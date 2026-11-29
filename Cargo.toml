@@ -37,7 +37,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 bon = "3.7.2"
 regex = "1.11.1"
-reqwest = { version = "0.13.4", features = ["cookies", "form", "query"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["cookies", "form", "query"] }
 url = "2.5"
 quick-xml = "0.37"
 

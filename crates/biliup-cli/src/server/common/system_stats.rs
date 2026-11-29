@@ -1214,7 +1214,7 @@ mod tests {
             sampler.disks.list().is_empty(),
             "construction must not perform blocking IO"
         );
-        let counters = sampler.counters();
+        let counters = sampler.counters(Path::new("."));
         // sysinfo intentionally skips network filesystems, but local mounts are
         // discovered by refresh_specifics without a separate initialization call.
         let local_mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();

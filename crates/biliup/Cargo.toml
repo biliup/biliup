@@ -52,3 +52,9 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 cli = ["clap"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { workspace = true, features = ["native-tls-vendored"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { workspace = true, features = ["default"] }

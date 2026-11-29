@@ -21,6 +21,7 @@ pub mod live;
 mod ts;
 
 pub use flv::classify as classify_flv_tag;
+pub(crate) use flv::has_media as flv_has_media;
 
 use super::segment_path;
 use bytes::Bytes;

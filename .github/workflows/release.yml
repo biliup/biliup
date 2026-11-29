@@ -146,14 +146,6 @@ jobs:
         with:
           tool: cargo-ndk
 
-      # NDK 里没有系统 OpenSSL 开发库，pkg-config 找不到库会直接编译失败，
-      # 这里改用 vendored（源码内置编译 OpenSSL）的方式规避
-      - name: Patch Cargo.toml for Android (vendored OpenSSL)
-        if: matrix.build == 'aarch64-android'
-        run: |
-          sed -i 's|reqwest = { version = "0.13.4", features = \["cookies", "form", "query"\] }|reqwest = { version = "0.13.4", default-features = false, features = ["cookies", "form", "query", "native-tls-vendored"] }|' Cargo.toml
-          cargo update
-
       - name: Run cargo test
         if: matrix.build != 'aarch64-macos' && matrix.build != 'aarch64-android'
         shell: bash

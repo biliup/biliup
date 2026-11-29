@@ -20,8 +20,7 @@ function clock(ms: number) {
 /** Only ask the frame service for visible covers. Use a stable timestamp even as a live session grows. */
 function Artwork({ record, backdrop = false }: { record: SessionSummary; backdrop?: boolean }) {
   const { ref, active } = useVisibleElement<HTMLSpanElement>()
-  const url = record.segment_count > 0 && record.duration_ms > 0
-    ? thumbUrl(record.id, record.duration_ms > 1000 ? 1000 : 0, backdrop ? 1280 : 480) : undefined
+  const url = record.poster_ms == null ? undefined : thumbUrl(record.id, record.poster_ms, backdrop ? 1280 : 480)
   // Share the editor's bounded, two-request preview queue and blob cache between hero and tiles.
   const poster = usePoster(url, active).value?.src
   const [broken, setBroken] = useState<string>()
