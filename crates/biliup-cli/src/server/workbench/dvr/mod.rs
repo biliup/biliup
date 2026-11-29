@@ -186,6 +186,7 @@ struct Stats {
 
 /// 一条 DVR 回看流。用 [`Dvr::into_stream`] 变成响应体；drop 即断开，不留后台任务。
 pub struct Dvr {
+    cached_only: bool,
     pub container: Container,
     /// 起播关键帧的场次时间（毫秒）。
     pub start_ms: i64,
@@ -261,11 +262,16 @@ async fn view_watch(pool: &ConnectionPool, id: i64) -> sqlx::Result<Option<LiveW
 }
 
 /// 打开场次 `session_id` 从场次时间 `from_ms` 起的回看流。
-pub async fn open(pool: &ConnectionPool, session_id: i64, from_ms: i64) -> Result<Dvr, OpenError> {
+pub async fn open(
+    pool: &ConnectionPool,
+    session_id: i64,
+    from_ms: i64,
+    cached_only: bool,
+) -> Result<Dvr, OpenError> {
     if store::session(pool, session_id).await?.is_none() {
         return Err(OpenError::NotFound);
     }
-    let located = super::locate(pool, session_id, from_ms.max(0))
+    let located = super::locate(pool, session_id, from_ms.max(0), cached_only)
         .await?
         .ok_or(OpenError::NoMedia)?;
     if located.container == Container::Fmp4 {
@@ -307,6 +313,7 @@ pub async fn open(pool: &ConnectionPool, session_id: i64, from_ms: i64) -> Resul
     file.seek(SeekFrom::Start(located.offset)).await?;
     let live = view_watch(pool, session_id).await?;
     Ok(Dvr {
+        cached_only,
         container: located.container,
         start_ms: located.keyframe_ms,
         segment_id: located.segment_id,
@@ -521,6 +528,10 @@ impl Dvr {
     }
 
     async fn next_segment(&mut self) -> io::Result<Step> {
+        // The playback page opens one segment at a time on the session timeline.
+        if self.cached_only {
+            return Ok(Step::End("回看分段结束"));
+        }
         let segments = store::session_segments(&self.pool, self.session_id)
             .await
             .map_err(io::Error::other)?;

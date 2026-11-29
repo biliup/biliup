@@ -9,7 +9,7 @@ use crate::server::workbench::dvr::{self, OpenError};
 use crate::server::workbench::store::{
     self, DeleteSessionOutcome, SegmentRow, SegmentState, SessionListRow,
 };
-use crate::server::workbench::{live, segment_index, session_groups, session_keyframes};
+use crate::server::workbench::{live, segment_index_for, session_groups, session_keyframes};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -209,15 +209,15 @@ pub struct SessionDetail {
 /// 回看流只从盘上的关键帧起播（`from` 超过它就退到盘上最后一个关键帧），两边必须一致：
 /// 盘上没有关键帧就是 0（还不能播）；有就一定大于 0。缓存覆盖的字节还没全部落盘时，盘上最后一个关键帧
 /// 之后那一截按字节在它和缓存末尾之间线性估计，只用来画可播范围，起播位置仍然落在盘上的关键帧。
-/// `index` 是 [`segment_index`] 的结果，里面的关键帧已经只剩落了盘的。
+/// `index` 是 [`segment_index_for`] 的结果，里面的关键帧已经只剩落了盘的。
 use crate::server::workbench::{preview_danmaku_path, readable_ms};
 
-async fn segment_view(row: SegmentRow) -> SegmentView {
+async fn segment_view(row: SegmentRow, cached_only: bool) -> SegmentView {
     let path = std::path::PathBuf::from(&row.path);
     let has_danmaku = preview_danmaku_path(&row).await.is_some();
     let (mut end_ms, mut bytes) = (row.end_ms, row.bytes);
     if row.state == SegmentState::Recording {
-        let index = segment_index(&row).await;
+        let index = segment_index_for(&row, cached_only).await;
         let on_disk = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
         if let (Ok(index), Some(len)) = (index, on_disk) {
             end_ms = Some(row.start_ms + readable_ms(&index, len));
@@ -242,7 +242,11 @@ async fn segment_view(row: SegmentRow) -> SegmentView {
 }
 
 /// `GET /v1/sessions/{id}`
-pub async fn get_session(State(pool): State<ConnectionPool>, Path(id): Path<i64>) -> Response {
+pub async fn get_session(
+    State(pool): State<ConnectionPool>,
+    Path(id): Path<i64>,
+    Query(query): Query<MediaQuery>,
+) -> Response {
     let summary = match store::session_summary(&pool, id).await {
         Ok(Some(row)) => match summary(&pool, row).await {
             Ok(row) => row,
@@ -257,7 +261,7 @@ pub async fn get_session(State(pool): State<ConnectionPool>, Path(id): Path<i64>
     };
     let mut segments = Vec::with_capacity(rows.len());
     for row in rows {
-        segments.push(segment_view(row).await);
+        segments.push(segment_view(row, query.cached_only).await);
     }
     let gaps = segments
         .iter()
@@ -398,6 +402,9 @@ pub async fn get_session_keyframes(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MediaQuery {
+    /// Lightweight playback uses an existing index and ends the response at the segment boundary.
+    #[serde(default)]
+    pub cached_only: bool,
     /// 场次时间（毫秒）；从不晚于它的最近关键帧起播。缺省 0。
     pub from: Option<i64>,
 }
@@ -423,9 +430,19 @@ async fn media_response(
     limit: &Arc<Semaphore>,
 ) -> Response {
     let from = query.from.unwrap_or(0).max(0);
-    let dvr = match dvr::open(pool, id, from).await {
+    let dvr = match dvr::open(pool, id, from, query.cached_only).await {
         Ok(dvr) => dvr,
         Err(OpenError::NotFound) => return not_found(),
+        Err(OpenError::Io(error))
+            if query.cached_only && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return (StatusCode::NOT_FOUND, "找不到该分段的录像文件").into_response();
+        }
+        Err(OpenError::Io(error))
+            if query.cached_only && error.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            return (StatusCode::CONFLICT, error.to_string()).into_response();
+        }
         Err(e @ OpenError::NoMedia) => {
             return (StatusCode::NOT_FOUND, e.to_string()).into_response();
         }
@@ -1043,6 +1060,13 @@ mod tests {
         }
 
         file.write_all(&flv.bytes[written..]).unwrap();
+        let playback_detail = format!("{detail_uri}?cached_only=true");
+        let detail = json(get_as(&f.app, Some(&viewer), &playback_detail).await).await;
+        assert_eq!(end_ms(&detail), 3965);
+        let playback_media = format!("{}&cached_only=true", media_uri(1500));
+        let response = get_as(&f.app, Some(&viewer), &playback_media).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["X-Dvr-Start-Ms"], "1000");
         let detail = json(get_as(&f.app, Some(&viewer), &detail_uri).await).await;
         assert_eq!(end_ms(&detail), 3965, "缓存覆盖的都落盘了：按内容时长");
         drop((file_tap, tap));

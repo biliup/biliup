@@ -126,9 +126,23 @@ async fn two_flv_segments(gap_before_ms: i64, second_seq: u8) -> (TempDir, Conne
 }
 
 #[tokio::test]
+async fn cached_playback_never_creates_an_index_or_reads_the_next_segment() {
+    let (dir, pool, session) = two_flv_segments(0, 3).await;
+    let a = dir.path().join("a.flv");
+    let b = dir.path().join("b.flv");
+    assert!(open(&pool, session, 0, true).await.is_err());
+    assert!(index::load(&a).is_none());
+    index::refresh(&a, true).unwrap();
+    let dvr = open(&pool, session, 1500, true).await.unwrap();
+    assert_eq!(dvr.start_ms, 1000);
+    assert!(!collect(dvr).await.is_empty());
+    assert!(index::load(&b).is_none());
+}
+
+#[tokio::test]
 async fn flv_starts_at_the_keyframe_before_from_and_joins_the_next_segment() {
     let (_dir, pool, session) = two_flv_segments(0, 3).await;
-    let dvr = open(&pool, session, 1500).await.unwrap();
+    let dvr = open(&pool, session, 1500, false).await.unwrap();
     assert_eq!((dvr.start_ms, dvr.content_type()), (1000, "video/x-flv"));
     let tags = flv_tags(&collect(dvr).await);
 
@@ -153,14 +167,14 @@ async fn flv_starts_at_the_keyframe_before_from_and_joins_the_next_segment() {
 async fn flv_response_ends_at_a_gap_or_a_codec_change() {
     for (gap, seq) in [(5_000, 3), (0, 4)] {
         let (_dir, pool, session) = two_flv_segments(gap, seq).await;
-        let dvr = open(&pool, session, 0).await.unwrap();
+        let dvr = open(&pool, session, 0, false).await.unwrap();
         let tags = flv_tags(&collect(dvr).await);
         let video = tags[2..].iter().filter(|t| t.0 == 9).count();
         assert_eq!(video, 100, "gap={gap} seq={seq}：只回放第一段");
     }
     // 从第二段里起播：直接从第二段开始
     let (_dir, pool, session) = two_flv_segments(5_000, 3).await;
-    let dvr = open(&pool, session, 9_000).await.unwrap();
+    let dvr = open(&pool, session, 9_000, false).await.unwrap();
     assert_eq!(dvr.start_ms, 8_965);
     let tags = flv_tags(&collect(dvr).await);
     assert_eq!(tags[2], (9, 8_965 + 1000, 0x17));
@@ -204,13 +218,13 @@ async fn response_ends_before_an_unreadable_segment() {
             "file gone" => std::fs::remove_file(&b).unwrap(),
             _ => store::delete_segment(&pool, ids[1]).await.unwrap(),
         }
-        let dvr = open(&pool, session, 0).await.unwrap();
+        let dvr = open(&pool, session, 0, false).await.unwrap();
         let tags = flv_tags(&collect(dvr).await);
         let video = tags[2..].iter().filter(|t| t.0 == 9).count();
         assert_eq!(video, 100, "{case}：只回放第一段");
 
         // 从读不了的那段里起播：前进到下一段的起点
-        let dvr = open(&pool, session, 5000).await.unwrap();
+        let dvr = open(&pool, session, 5000, false).await.unwrap();
         assert_eq!(dvr.start_ms, 2 * 3965, "{case}");
     }
 }
@@ -231,7 +245,7 @@ async fn segments_waiting_for_deletion_still_play() {
         .await
         .unwrap();
 
-    let dvr = open(&pool, session, 0).await.unwrap();
+    let dvr = open(&pool, session, 0, false).await.unwrap();
     assert_eq!(dvr.start_ms, 0);
     let tags = flv_tags(&collect(dvr).await);
     let video = tags[2..].iter().filter(|t| t.0 == 9).count();
@@ -276,14 +290,14 @@ async fn grouped_dvr_preserves_gap_and_uses_view_timestamps_for_source_media() {
         .await
         .unwrap();
     let offset = 13965;
-    let dvr = open(&pool, group, 0).await.unwrap();
+    let dvr = open(&pool, group, 0, false).await.unwrap();
     let tags = flv_tags(&collect(dvr).await);
     assert_eq!(
         tags[2..].iter().filter(|tag| tag.0 == 9).count(),
         100,
         "playback ends at the real gap"
     );
-    let dvr = open(&pool, group, offset + 1500).await.unwrap();
+    let dvr = open(&pool, group, offset + 1500, false).await.unwrap();
     assert_eq!(dvr.start_ms, offset + 1000);
     let tags = flv_tags(&collect(dvr).await);
     assert_eq!(
@@ -341,7 +355,7 @@ async fn grouped_dvr_follows_the_real_live_tail() {
     let group = session_groups::create(&pool, &[first, second])
         .await
         .unwrap();
-    let mut stream = Box::pin(open(&pool, group, 13965).await.unwrap().into_stream());
+    let mut stream = Box::pin(open(&pool, group, 13965, false).await.unwrap().into_stream());
     let mut received = Vec::new();
     while let Ok(Some(chunk)) = next_within(&mut stream, 100).await {
         received.extend_from_slice(&chunk.unwrap());
@@ -398,7 +412,7 @@ async fn follows_the_segment_being_written_without_polling() {
     let counter = ByteCounter::new();
     let guard = live::register(session, 1, Some(counter.clone()));
 
-    let dvr = open(&pool, session, 0).await.unwrap();
+    let dvr = open(&pool, session, 0, false).await.unwrap();
     let mut stream = Box::pin(dvr.into_stream());
     let mut received = Vec::new();
     while let Ok(Some(chunk)) = next_within(&mut stream, 300).await {
@@ -455,7 +469,7 @@ async fn joins_a_new_segment_when_its_streaming_index_is_saved() {
     .await
     .unwrap();
 
-    let mut stream = Box::pin(open(&pool, session, 0).await.unwrap().into_stream());
+    let mut stream = Box::pin(open(&pool, session, 0, false).await.unwrap().into_stream());
     let mut received = Vec::new();
     while let Ok(Some(chunk)) = next_within(&mut stream, 300).await {
         received.extend_from_slice(&chunk.unwrap());
@@ -508,7 +522,7 @@ async fn counter_growth_that_is_not_on_disk_yet_backs_off() {
     add_segment(&pool, session, &path, 0, 0, None).await;
     let counter = ByteCounter::new();
     let _guard = live::register(session, 1, Some(counter.clone()));
-    let mut stream = Box::pin(open(&pool, session, 0).await.unwrap().into_stream());
+    let mut stream = Box::pin(open(&pool, session, 0, false).await.unwrap().into_stream());
     while let Ok(Some(chunk)) = next_within(&mut stream, 300).await {
         chunk.unwrap();
     }
@@ -540,7 +554,7 @@ async fn ts_rewrites_pts_to_session_time() {
     let ts = build_ts((1 << 33) - 45_000, 90, false, false);
     let path = write(&dir, "a.ts", &ts.bytes);
     add_segment(&pool, session, &path, 10_000, 0, Some(12_967)).await;
-    let dvr = open(&pool, session, 11_100).await.unwrap();
+    let dvr = open(&pool, session, 11_100, false).await.unwrap();
     assert_eq!((dvr.start_ms, dvr.content_type()), (11_000, "video/mp2t"));
     let out = collect(dvr).await;
     assert_eq!(out.len() % 188, 0);
@@ -565,11 +579,11 @@ async fn ts_rewrites_pts_to_session_time() {
 async fn unknown_session_and_empty_session_are_reported() {
     let (_dir, pool, session) = setup().await;
     assert!(matches!(
-        open(&pool, session + 1, 0).await,
+        open(&pool, session + 1, 0, false).await,
         Err(OpenError::NotFound)
     ));
     assert!(matches!(
-        open(&pool, session, 0).await,
+        open(&pool, session, 0, false).await,
         Err(OpenError::NoMedia)
     ));
 }
