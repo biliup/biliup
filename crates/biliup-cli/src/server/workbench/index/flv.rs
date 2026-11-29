@@ -21,6 +21,7 @@ struct Tag {
     timestamp_ms: u32,
     data_size: u32,
     kind: FlvTagKind,
+    end_of_sequence: bool,
 }
 
 /// 从 `offset` 起、body 长 `data_size` 的 tag 之后的偏移。
@@ -109,6 +110,7 @@ fn read_tag(reader: &mut impl Source, offset: u64, file_len: u64) -> io::Result<
         timestamp_ms: header.timestamp_ms,
         data_size: header.data_size,
         kind: kind(header.tag_type, &class, keyframe),
+        end_of_sequence: class.end_of_sequence,
     }))
 }
 
@@ -180,6 +182,26 @@ fn first_tag_offset(reader: &mut impl Source, file_len: u64) -> io::Result<Optio
     }
     let data_offset = u32::from_be_bytes(head[5..9].try_into().unwrap()) as u64;
     Ok(Some(data_offset + PREV_TAG_SIZE_FIELD_SIZE as u64))
+}
+
+/// 断流复检只需知道有没有录到媒体：跳过元数据、序列头，读到第一个完整音视频 tag 就返回。
+pub(crate) fn has_media(path: &std::path::Path) -> io::Result<bool> {
+    use std::io::{BufReader, Seek};
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let Some(mut offset) = first_tag_offset(&mut reader, len)? else {
+        return Ok(false);
+    };
+    reader.seek(SeekFrom::Start(offset))?;
+    while let Some(tag) = read_tag(&mut reader, offset, len)? {
+        if tag.kind.media && !tag.kind.sequence_header && !tag.end_of_sequence && tag.data_size > 1
+        {
+            return Ok(true);
+        }
+        offset = tag_end(offset, tag.data_size);
+    }
+    Ok(false)
 }
 
 /// 从 `index.scanned_upto` 扫到文件末尾最后一个完整的 tag。

@@ -60,6 +60,8 @@ pub struct SegmentEventProcessor {
     ctx: Context,
     file_validator: FileValidator,
     output: UnitOutput,
+    /// Track media only for ordinary live pulls; other modes have their own retry policy.
+    recorded_media: Option<bool>,
     sent: Arc<AtomicUsize>,
     processing_failed: Arc<AtomicBool>,
     processing: Vec<tokio::task::JoinHandle<()>>,
@@ -79,6 +81,7 @@ impl SegmentEventProcessor {
             .with_retention(Retention::without_delay(ctx.pool().clone())),
             ctx,
             output: UnitOutput::default(),
+            recorded_media: None,
             sent: Arc::new(AtomicUsize::new(0)),
             processing_failed: Arc::new(AtomicBool::new(false)),
             processing: Vec::new(),
@@ -152,6 +155,18 @@ impl SegmentEventProcessor {
         let filtered = !protected && self.file_validator.will_delete(&event.prev_file_path);
         self.file_validator
             .validate_without_size(&event.prev_file_path)?;
+        if let Some(recorded @ false) = &mut self.recorded_media {
+            let path = &event.prev_file_path;
+            *recorded = if index::Container::from_path(path) == Some(index::Container::Flv) {
+                index::flv_has_media(path).unwrap_or(false)
+            } else {
+                event
+                    .size_bytes
+                    .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+                    .unwrap_or(0)
+                    > 0
+            };
+        }
         if protected || self.ctx.live_streamer().segment_processor.as_ref().is_some_and(|steps| steps.iter().any(|s| matches!(s, crate::server::infrastructure::models::hook_step::HookStep::Render { .. }))) {
             event.ready = Some(crate::server::core::downloader::SegmentReady(
                 settled.clone(),
@@ -322,8 +337,6 @@ pub struct DownloadTask {
     /// 本任务余下的拉流不再追加，直接用原直链（stream-gears 有自己的首连兜底，不受影响）。
     ws_expire_rejected: AtomicBool,
     audio_processing_failed: Arc<AtomicBool>,
-    #[cfg(test)]
-    recorder_handle: std::sync::RwLock<Option<RecorderHandle>>,
 }
 
 /// 每路实时弹幕广播的槽位数；掉队的订阅者跳过丢掉的那几条继续收，不断开。
@@ -350,20 +363,7 @@ impl DownloadTask {
             danmaku_tx,
             ws_expire_rejected: AtomicBool::new(false),
             audio_processing_failed: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            recorder_handle: Default::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn settle_recorder(&self) {
-        let handle = self
-            .recorder_handle
-            .read()
-            .unwrap()
-            .clone()
-            .expect("the recording should already have started its recorder");
-        handle.settled().await;
     }
 
     /// 当前正在录制的那条流的平台名与 CDN 直链。
@@ -469,10 +469,6 @@ impl DownloadTask {
             },
             live_index,
         );
-        #[cfg(test)]
-        {
-            *self.recorder_handle.write().unwrap() = Some(workbench.handle());
-        }
         let config = ctx.config();
         let output_dir = if matches!(self.downloader, DownloaderRuntime::Sync(_)) {
             config
@@ -537,6 +533,7 @@ impl DownloadTask {
             // 创建守卫确保清理
             // 创建事件处理器
             // 执行下载
+            processor.recorded_media = ordinary_live.then_some(false);
             let bytes_before = self.meter.counter().total();
             let components = {
                 let attempt = self.download(
@@ -598,9 +595,8 @@ impl DownloadTask {
                 break components;
             }
             if ordinary_live {
-                let seen = processor.output().seen;
-                let recorded = seen > last_seen || self.meter.counter().total() > bytes_before;
-                last_seen = seen;
+                // 关段回调和下载计数都可能只来自容器头，不能据此重开窗口。
+                let recorded = processor.recorded_media == Some(true);
                 if recorded {
                     reconnect = ReconnectWindow::default();
                 }

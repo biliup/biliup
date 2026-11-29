@@ -70,3 +70,9 @@ all-platforms = ["twitch", "twitcasting", "bilibili", "douyu", "huya", "douyin",
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 futures = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { workspace = true, features = ["native-tls-vendored"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { workspace = true, features = ["default"] }

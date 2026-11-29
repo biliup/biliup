@@ -22,6 +22,7 @@ export interface SessionSummary {
   /** 时间轴长度（毫秒）。列表里正在写的分段不算；详情按已写入的内容算到最新 */
   duration_ms: number
   segment_count: number
+  poster_ms: number | null
   /** 只算写完的分段 */
   bytes: number
 }

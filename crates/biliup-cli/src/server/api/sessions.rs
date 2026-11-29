@@ -63,6 +63,7 @@ pub struct SessionSummary {
     /// 写完的分段；详情接口按已写入的内容算到最新。
     pub duration_ms: i64,
     pub segment_count: i64,
+    pub poster_ms: Option<i64>,
     /// 可读分段的字节数，只算写完的分段。
     pub bytes: i64,
 }
@@ -83,6 +84,7 @@ impl From<SessionListRow> for SessionSummary {
             retain_until: row.retain_until,
             duration_ms: row.end_ms,
             segment_count: row.segment_count,
+            poster_ms: row.poster_ms,
             bytes: row.bytes,
         }
     }

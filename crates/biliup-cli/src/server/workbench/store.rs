@@ -550,6 +550,7 @@ pub struct SessionListRow {
     pub ended_at: Option<i64>,
     pub retain_until: Option<i64>,
     pub segment_count: i64,
+    pub poster_ms: Option<i64>,
     pub bytes: i64,
     /// 可读分段在时间轴上的最远位置（正在写的分段按开段位置算）。
     pub end_ms: i64,
@@ -562,6 +563,8 @@ fn session_list_select() -> String {
              (SELECT tail.ended_at FROM session_group_members t JOIN stream_sessions tail ON tail.id=t.source_session_id
               WHERE t.group_session_id=s.id ORDER BY t.ordinal DESC LIMIT 1) ELSE s.ended_at END AS ended_at,s.retain_until,
             COUNT(g.id) AS segment_count,
+            MIN(CASE WHEN g.end_ms > g.start_ms THEN COALESCE(m.offset_ms,0) + g.start_ms +
+                CASE WHEN g.end_ms-g.start_ms > 1000 THEN 1000 ELSE 0 END END) AS poster_ms,
             COALESCE(SUM(g.bytes), 0) AS bytes,
             COALESCE(MAX(COALESCE(g.end_ms,g.start_ms)+COALESCE(m.offset_ms,0)),0) AS end_ms
          FROM stream_sessions s

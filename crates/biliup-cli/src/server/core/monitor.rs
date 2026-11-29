@@ -1365,10 +1365,9 @@ mod tests {
         assert_eq!(probed(), 1, "建场次失败后应等一个检测间隔（30 s）再检测");
     }
 
-    /// A pause can return after its stop timeout while the old task is still in a
-    /// platform recheck. Its eventual completion must not overwrite a new task.
+    /// A blocked platform recheck must release its slot on pause, before the room resumes.
     #[tokio::test]
-    async fn finishing_a_stopped_recording_does_not_replace_its_resumed_task() {
+    async fn pausing_cancels_the_recheck_and_resume_uses_one_download_slot() {
         use crate::server::core::download_manager::DownloadManager;
         use crate::server::core::downloader::DownloaderType;
         use crate::server::services::streamers::toggle_pause;
@@ -1384,7 +1383,6 @@ mod tests {
             resumed: LiveStream,
             calls: AtomicUsize,
             rechecking: mpsc::UnboundedSender<()>,
-            release_old: Arc<Notify>,
         }
 
         #[async_trait]
@@ -1402,8 +1400,7 @@ mod tests {
                     }),
                     1 => {
                         self.rechecking.send(()).unwrap();
-                        self.release_old.notified().await;
-                        Ok(LiveStatus::Offline)
+                        std::future::pending().await
                     }
                     _ => Ok(LiveStatus::Live {
                         stream: Box::new(self.resumed.clone()),
@@ -1452,7 +1449,6 @@ mod tests {
             })).unwrap()
         };
         let (rechecking_tx, mut rechecking_rx) = mpsc::unbounded_channel();
-        let release_old = Arc::new(Notify::new());
         let config = Config {
             downloader: Some(DownloaderType::Mesio),
             event_loop_interval: 3600,
@@ -1468,7 +1464,6 @@ mod tests {
             resumed: make_stream("resumed"),
             calls: AtomicUsize::new(0),
             rechecking: rechecking_tx,
-            release_old: release_old.clone(),
         });
         managers.add_plugin(plugin.clone()).await;
         let mut streamer = worker(1, room_url).live_streamer.clone();
@@ -1496,29 +1491,12 @@ mod tests {
             WorkerStatus::Working(task) => task.clone(),
             other => panic!("old recording should be rechecking while Working, got {other:?}"),
         };
-        // SQLite runs on background threads and does not follow Tokio's clock.
-        // Settle its initialization before advancing only the stop timeout.
-        tokio::time::timeout(Duration::from_secs(5), old_task.settle_recorder())
+        // The plugin never returns from the recheck. Pause must cancel it and finish
+        // without waiting for the 30-second stop timeout.
+        tokio::time::timeout(Duration::from_secs(5), toggle_pause(&managers, 1))
             .await
-            .expect("old recorder initialization should finish before advancing time");
-
-        // Use the production pause API and its real stop timeout. Do not resume
-        // until that API has returned, matching sequential browser operations.
-        let pausing = tokio::spawn({
-            let managers = managers.clone();
-            async move { toggle_pause(&managers, 1).await.unwrap() }
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !matches!(*room.downloader_status.read().unwrap(), WorkerStatus::Pause) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("pause API should publish Pause before waiting for stop");
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        pausing.await.unwrap();
-        tokio::time::resume();
+            .expect("pause must interrupt the recheck")
+            .unwrap();
         assert!(matches!(
             *room.downloader_status.read().unwrap(),
             WorkerStatus::Pause
@@ -1541,19 +1519,7 @@ mod tests {
             other => panic!("resumed recording should be Working, got {other:?}"),
         };
         assert!(!Arc::ptr_eq(&old_task, &resumed_task));
-        assert_eq!(
-            managers.download_pool_occupied(),
-            2,
-            "both workflows are still alive"
-        );
-
-        release_old.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), old_task.stop())
-            .await
-            .unwrap()
-            .unwrap();
-        let after_old_finished = room.downloader_status.read().unwrap().clone();
-        let kept_resumed_task = matches!(&after_old_finished, WorkerStatus::Working(task) if Arc::ptr_eq(task, &resumed_task));
+        assert_eq!(managers.download_pool_occupied(), 1);
         let stopping_resumed = tokio::spawn(async move { resumed_task.stop().await });
         tokio::task::yield_now().await;
         release_resumed.notify_one();
@@ -1564,9 +1530,5 @@ mod tests {
             .unwrap();
         managers.del_room(1).await;
         cdn.abort();
-        assert!(
-            kept_resumed_task,
-            "old workflow overwrote the resumed task: {after_old_finished:?}"
-        );
     }
 }
