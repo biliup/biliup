@@ -1,8 +1,8 @@
 'use client'
 import Link from 'next/link'
 import { useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Clock3, Layers3, ListVideo, Scissors } from 'lucide-react'
-import { type SessionSummary, formatSpan, replayHref } from '@/app/lib/sessions'
+import { ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Clock3, Layers3, ListVideo, Play, Scissors } from 'lucide-react'
+import { type SessionSummary, formatSpan, replayHref, sessionPlaybackHref } from '@/app/lib/sessions'
 import { thumbUrl } from '@/app/lib/publish'
 import { useVisibleElement } from '@/app/lib/use-visible-element'
 import { usePoster } from '@/app/ui/editor/preview/resources'
@@ -67,6 +67,8 @@ export function SessionSpotlight({ records, detail, canEdit, onOpen, onBack }: {
       <div className={s.heroMeta}><span>{longDate.format(record.started_at)}</span><span>{formatSpan(record.duration_ms)}</span><span>{record.segment_count} 个分段</span></div>
       <div className={s.heroActions}>
         {detail ? <button type="button" className={s.heroPrimary} onClick={onBack}><ArrowLeft/>返回馆藏</button> : <button id="library-feature-open" type="button" className={s.heroPrimary} onClick={() => onOpen(record)}><ListVideo/>查看录像</button>}
+        {(record.segment_count > 0 || record.kind === 'group') &&
+          <Link href={sessionPlaybackHref(record.id)} className={s.heroSecondary}><Play/>回看</Link>}
         {edit && <Link href={replayHref(record.id)} className={s.heroSecondary}><Scissors/>进入剪辑</Link>}
       </div>
     </div>

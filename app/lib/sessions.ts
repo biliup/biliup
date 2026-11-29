@@ -172,7 +172,18 @@ export interface KeyframeList {
   truncated: boolean
 }
 
+export function sessionPlaybackHref(id: number, atMs?: number) {
+  const params = new URLSearchParams({ session: String(id) })
+  if (atMs !== undefined) params.set('t', String(Math.max(0, Math.round(atMs))))
+  return `/sessions/playback?${params}`
+}
+
 export const sessionUrl = (id: number) => `/v1/sessions/${id}`
+
+/** The file and XML previews resolve the segment on its source, including in a group view. */
+export function sessionSegmentMediaPath(session: number, segment: SegmentView, kind: 'file' | 'danmaku') {
+  return `/v1/editor/sessions/${session}/media/recording-${segment.source_session_id ?? session}-${segment.id}/${kind}`
+}
 
 /** 删除场次历史及其工作台记录；原始录像、切片和合成文件保留。 */
 export async function deleteSession(id: number): Promise<void> {
