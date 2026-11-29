@@ -1,23 +1,30 @@
 'use client'
-import { Suspense, useState } from 'react'
+import { Suspense, useEffect, useEffectEvent, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import useSWR from 'swr'
-import { Button, Spin, Tag } from '@douyinfe/semi-ui'
-import { MessageSquare, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-react'
+import { IconFlag, IconPause, IconPlay } from '@douyinfe/semi-icons'
+import { Button, Spin, Tag, Toast, Tooltip } from '@douyinfe/semi-ui'
+import { MessageSquare, Play, Volume2, VolumeX } from 'lucide-react'
 import PageHeader from '@/app/(app)/components/PageHeader'
 import { fetcher } from '@/app/lib/api-streamer'
-import { markersUrl, type Marker } from '@/app/lib/markers'
+import { createMarkerAt, markersUrl, ReportedError, type Marker } from '@/app/lib/markers'
 import { formatPrecise, isReadable, segmentEnd, sessionUrl, type SegmentView, type SessionDetail } from '@/app/lib/sessions'
 import { parseWorkbenchNumber } from '@/app/lib/workbench'
 import { useMe } from '@/app/lib/use-me'
+import { isTyping, showMarkerToast } from '@/app/ui/MarkerControls'
 import type { PlaybackRequest } from './PlaybackVideo'
 import SessionComments from './SessionComments'
 import styles from './playback.module.scss'
 
 const Video = dynamic(() => import('./PlaybackVideo'), { ssr: false })
 const playable = (s: SegmentView) => isReadable(s) && ['flv', 'ts'].includes(s.container) && segmentEnd(s) > s.start_ms
+const JUMP_MS = 10_000
+
+function Kbd({ children }: { children: string }) {
+  return <kbd className={styles.kbd} aria-hidden="true">{children}</kbd>
+}
 
 function Playback({ session, initial }: { session: number; initial: number }) {
   const { can } = useMe()
@@ -41,6 +48,33 @@ function Playback({ session, initial }: { session: number; initial: number }) {
   const [notice, setNotice] = useState('')
   const [muted, setMuted] = useState(true)
   const [chat, setChat] = useState(true)
+  const marking = useRef(false)
+  const [savingMarker, setSavingMarker] = useState(false)
+  const onKey = useEffectEvent((event: KeyboardEvent) => {
+    if (!data || event.defaultPrevented || event.isComposing || event.repeat ||
+        event.altKey || event.ctrlKey || event.metaKey ||
+        !(event.target instanceof HTMLElement)) return
+    const target = event.target
+    if ((isTyping(target) && !(target instanceof HTMLInputElement && target.type === 'range')) ||
+        target.closest('[role="dialog"], [role="menu"], [role="listbox"]')) return
+    const key = event.key.toLowerCase()
+    if (key === 'm') {
+      event.preventDefault()
+      void mark()
+      return
+    }
+    if (!canPlay || !hasMedia) return
+    if (key === 'j' && at > 0) seek(at - JUMP_MS)
+    else if (key === 'l' && at < duration) seek(at + JUMP_MS)
+    else if (key === 'k' || (key === ' ' && !target.closest('button, a, [role="button"]'))) togglePlay()
+    else return
+    event.preventDefault()
+  })
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => onKey(event)
+    window.addEventListener('keydown', listener)
+    return () => window.removeEventListener('keydown', listener)
+  }, [])
   if (!data) return error ? <p role="alert">{error.message}</p> : <Spin/>
   const { segments, gaps, duration_ms: duration } = data
   const markers = markerList?.markers
@@ -79,6 +113,24 @@ function Playback({ session, initial }: { session: number; initial: number }) {
   const pct = (ms: number) => `${100 * ms / Math.max(1, duration)}%`
   const playing = request !== null || waitingAfter !== null
   const hasMedia = segments.some(playable)
+  const markDisabled = !can('clip.edit') ? '需要管理标记权限' :
+    (!canPlay || !current || !playable(current)) ? '请先定位到可回看的画面' : ''
+  const togglePlay = () => playing ? pause() : seek(at >= duration ? 0 : at)
+  async function mark() {
+    if (markDisabled || marking.current) return
+    marking.current = true
+    setSavingMarker(true)
+    try {
+      showMarkerToast(await createMarkerAt(session, at))
+    } catch (error) {
+      if (!(error instanceof ReportedError)) {
+        Toast.error(`标记失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    } finally {
+      marking.current = false
+      setSavingMarker(false)
+    }
+  }
   return <>
     <PageHeader breadcrumbs={[{ href: '/sessions', label: '媒体库' }]}
       title={data.title || data.streamer_name}
@@ -89,6 +141,8 @@ function Playback({ session, initial }: { session: number; initial: number }) {
           <Video session={session} request={request} muted={muted} onTime={setPosition} onEnded={advance}
             onError={message => { setRequest(null); setNotice(message) }}/>
           {chat && current?.has_danmaku && <SessionComments key={current.id} session={session} segment={current} at={at}/>}
+          {!playing && !notice && canPlay && hasMedia && <button type="button" className={styles.start}
+            aria-label="开始回看" onClick={togglePlay}><IconPlay aria-hidden="true" size="extra-large"/></button>}
         </div>
         <div className={styles.transport}>
           <div className={styles.timeline}>
@@ -103,19 +157,29 @@ function Playback({ session, initial }: { session: number; initial: number }) {
               onPointerUp={e => seek(Number(e.currentTarget.value))}
               onKeyUp={e => { if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','PageUp','PageDown','Home','End'].includes(e.key)) seek(Number(e.currentTarget.value)) }}/>
           </div>
-          <div className={styles.controls}>
-            <Button size="small" theme="solid" icon={playing ? <Pause size={16}/> : <Play size={16}/>}
-              disabled={!canPlay || !hasMedia}
-              onClick={() => playing ? pause() : seek(at >= duration ? 0 : at)}>{playing ? '暂停' : '播放'}</Button>
-            <Button size="small" theme="borderless" icon={<RotateCcw size={16}/>} aria-label="后退 5 秒" title="后退 5 秒"
-              disabled={!canPlay || !hasMedia || at <= 0} onClick={() => seek(at - 5000)}/>
-            <Button size="small" theme="borderless" icon={<RotateCw size={16}/>} aria-label="前进 5 秒" title="前进 5 秒"
-              disabled={!canPlay || !hasMedia || at >= duration} onClick={() => seek(at + 5000)}/>
-            <span className={styles.clock}>{formatPrecise(at)} <small>/ {formatPrecise(duration)}</small></span>
+          <div className={styles.controls} role="group" aria-label="播放控制">
+            <div className={styles.actions}>
+              <Button theme="borderless" aria-keyshortcuts="J" disabled={!canPlay || !hasMedia || at <= 0}
+                onClick={() => seek(at - JUMP_MS)}>后退 10 秒 <Kbd>J</Kbd></Button>
+              <Button theme="light" icon={playing ? <IconPause aria-hidden="true"/> : <IconPlay aria-hidden="true"/>}
+                aria-keyshortcuts="Space K"
+                disabled={!canPlay || !hasMedia} onClick={togglePlay}>
+                {playing ? '暂停' : '播放'} <Kbd>空格</Kbd>
+              </Button>
+              <Button theme="borderless" aria-keyshortcuts="L" disabled={!canPlay || !hasMedia || at >= duration}
+                onClick={() => seek(at + JUMP_MS)}>前进 10 秒 <Kbd>L</Kbd></Button>
+              <Tooltip content={markDisabled || '在当前位置添加标记（M）'}>
+                <span className={styles.markAction}>
+                  <Button theme="borderless" icon={<IconFlag aria-hidden="true"/>} loading={savingMarker}
+                    disabled={!!markDisabled} aria-keyshortcuts="M" onClick={mark}>标记 <Kbd>M</Kbd></Button>
+                </span>
+              </Tooltip>
+            </div>
             <div className={styles.toggles}>
-              <Button size="small" theme={muted ? 'borderless' : 'light'} icon={muted ? <VolumeX size={16}/> : <Volume2 size={16}/>}
+              <span className={styles.clock}>{formatPrecise(at)} <small>/ {formatPrecise(duration)}</small></span>
+              <Button theme={muted ? 'borderless' : 'light'} icon={muted ? <VolumeX size={16}/> : <Volume2 size={16}/>}
                 aria-label="声音" aria-pressed={!muted} title={muted ? '开启声音' : '关闭声音'} onClick={() => setMuted(!muted)}/>
-              <Button size="small" theme={chat ? 'light' : 'borderless'} icon={<MessageSquare size={16}/>}
+              <Button theme={chat ? 'light' : 'borderless'} icon={<MessageSquare size={16}/>}
                 aria-pressed={chat} onClick={() => setChat(!chat)}>弹幕</Button>
             </div>
           </div>
@@ -150,7 +214,7 @@ function Playback({ session, initial }: { session: number; initial: number }) {
               <span className={styles.interval}>{formatPrecise(g.from_ms)} – {formatPrecise(g.to_ms)}</span>
             </li>)}
             {markers?.map(m => <li key={m.id} className={styles.row}>
-              <Button size="small" theme="borderless" disabled={!canPlay || !hasMedia}
+              <Button size="small" theme="borderless" icon={<IconFlag aria-hidden="true"/>} disabled={!canPlay || !hasMedia}
                 onClick={() => seek(m.at_ms)}>{formatPrecise(m.at_ms)}</Button>
               <span className={styles.file}>{m.label || '标记'}</span>
             </li>)}

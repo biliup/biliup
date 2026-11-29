@@ -25,6 +25,22 @@
 }
 
 .video, .still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.start {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border: 1px solid rgb(255 255 255 / 24%);
+  border-radius: 50%;
+  background: rgb(255 255 255 / 12%);
+  color: white;
+  cursor: pointer;
+  &:hover { background: rgb(255 255 255 / 22%); }
+  &:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+}
 .comments {
   position: absolute;
   bottom: 8%;
@@ -37,7 +53,7 @@
   overflow-wrap: anywhere;
 }
 
-.transport { padding: 8px 16px 12px; }
+.transport { padding: 10px 16px 12px; }
 .timeline { position: relative; }
 .track {
   position: absolute;
@@ -90,9 +106,29 @@
   }
 }
 
-.controls, .toggles { display: flex; align-items: center; gap: 6px; }
-.controls { flex-wrap: wrap; }
+.controls, .actions, .toggles { display: flex; align-items: center; gap: 6px; }
+.controls { flex-wrap: wrap; padding-top: 6px; }
+.actions { flex-wrap: wrap; }
+.markAction { display: inline-flex; }
 .toggles { margin-inline-start: auto; }
+.kbd {
+  display: inline-block;
+  min-width: 16px;
+  margin-inline-start: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--semi-color-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--semi-color-text-2);
+  background: var(--semi-color-fill-0);
+  text-align: center;
+}
+@media (max-width: 600px) {
+  .transport { padding-inline: 10px; }
+  .actions { gap: 2px; }
+  .kbd { display: none; }
+}
 .clock {
   margin-inline: 4px;
   color: var(--semi-color-text-0);
