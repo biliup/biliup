@@ -299,6 +299,21 @@ pub fn refresh(segment: &Path, finished: bool) -> io::Result<KeyframeIndex> {
     Ok(index)
 }
 
+/// Playback may use a validated checkpoint without scanning or updating the recording's index.
+pub(super) fn cached(segment: &Path, finished: bool) -> io::Result<KeyframeIndex> {
+    let unavailable = || io::Error::new(io::ErrorKind::InvalidData, "此分段尚无可用的关键帧索引");
+    let container = indexable(segment)?;
+    let index = load(segment).filter(|index| index.container == container).ok_or_else(unavailable)?;
+    let file = File::open(segment)?;
+    let len = file.metadata()?.len();
+    if finished && (!index.complete || index.source_len != len) {
+        return Err(unavailable());
+    }
+    validate_cache(index, &mut BufReader::new(file), len)
+        .filter(|index| !finished || index.complete)
+        .ok_or_else(unavailable)
+}
+
 /// 和 [`refresh`] 一样续扫到文件末尾，但从调用方手里的索引续扫、不读写缓存文件：录制中旁路观测
 /// 正在写的分段用，免得和场次记录器关段时对缓存的处理（改名、删除、标记完整）打架。
 pub fn rescan(segment: &Path, previous: Option<KeyframeIndex>) -> io::Result<KeyframeIndex> {

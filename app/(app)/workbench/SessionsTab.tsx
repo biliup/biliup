@@ -5,7 +5,7 @@ import Link from 'next/link'
 import useSWR from 'swr'
 import { API_BASE, fetcher, type StreamerInfo } from '@/app/lib/api-streamer'
 import {
-  isReadable, replayHref, type SessionDetail, type SessionSummary, type SessionPage, type SessionMergeCandidate,
+  isReadable, replayHref, sessionPlaybackHref, sessionSegmentMediaPath, type SessionDetail, type SessionSummary, type SessionPage, type SessionMergeCandidate,
   sessionUrl, deleteSession, mergeCandidatesUrl, dismissSessionMerge, mergeProblem, formatSpan, formatPrecise, segmentEnd,
 } from '@/app/lib/sessions'
 import { formatSize } from '@/app/lib/use-dashboard'
@@ -190,9 +190,11 @@ export default function SessionsTab({streamerId=null}:{streamerId?:number|null}=
       title: '',
       dataIndex: 'replay',
       fixed: 'right' as const,
-      width: can('clip.edit') ? 128 : 72,
+      width: canEdit ? 168 : 72,
       render: (_: unknown, record: SessionSummary) =>
         <div className={styles.actions}>
+          {(record.segment_count > 0 || record.kind === 'group') &&
+            <Link href={sessionPlaybackHref(record.id)} className={styles.replayLink}>回看</Link>}
           {canEdit && (record.segment_count > 0 || record.kind === 'group') ? (
             <Link href={replayHref(record.id)} className={styles.replayLink}>
               剪辑
@@ -392,6 +394,7 @@ const FileLists = ({ record, libraryView = false }: { record: SessionSummary; li
                 </svg>
                 弹幕
               </button>}
+              {start !== undefined && <Link href={sessionPlaybackHref(record.id, start)} className={styles.fileAction}>场次回看</Link>}
               {start !== undefined && can('clip.edit') && <Link href={replayHref(record.id,start)} className={styles.fileAction}><Scissors size={15}/>剪辑</Link>}
             </div>}
           </div>
@@ -409,7 +412,7 @@ function FilePreview({ sessionId, segment, kind, onClose }: {
   kind: 'file' | 'danmaku'
   onClose: () => void
 }) {
-  const url = `${API_BASE}/v1/editor/sessions/${sessionId}/media/recording-${segment.source_session_id??sessionId}-${segment.id}/${kind}`
+  const url = API_BASE + sessionSegmentMediaPath(sessionId, segment, kind)
   const frame = useRef<HTMLIFrameElement>(null)
   useEffect(() => {
     if (kind !== 'danmaku') return

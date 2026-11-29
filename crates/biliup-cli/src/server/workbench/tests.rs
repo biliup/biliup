@@ -613,7 +613,7 @@ async fn locate_maps_session_time_to_a_keyframe_offset() {
     let (_dir, pool, session_id, rows) = locate_fixture().await;
     let flv = build_flv(0, 100, 25, None);
 
-    let hit = locate(&pool, session_id, 1500).await.unwrap().unwrap();
+    let hit = locate(&pool, session_id, 1500, false).await.unwrap().unwrap();
     assert_eq!(hit.segment_id, rows[0].id);
     assert_eq!(hit.keyframe_ms, 1000);
     assert_eq!(hit.offset, flv.keyframes[1].1);
@@ -621,7 +621,7 @@ async fn locate_maps_session_time_to_a_keyframe_offset() {
     assert_eq!(hit.container, Container::Flv);
     assert_eq!(hit.base_ts, Some(0));
 
-    let hit = locate(&pool, session_id, 3965 + 2500)
+    let hit = locate(&pool, session_id, 3965 + 2500, false)
         .await
         .unwrap()
         .unwrap();
@@ -630,13 +630,13 @@ async fn locate_maps_session_time_to_a_keyframe_offset() {
     assert_eq!(hit.offset, flv.keyframes[2].1);
 
     // 落在断流空档：前进到下一段的第一个关键帧
-    let hit = locate(&pool, session_id, 10_000).await.unwrap().unwrap();
+    let hit = locate(&pool, session_id, 10_000, false).await.unwrap().unwrap();
     assert_eq!(hit.segment_id, rows[2].id);
     assert_eq!(hit.keyframe_ms, 30_000);
     assert_eq!(hit.offset, flv.keyframes[0].1);
 
     // 晚于最后一段：最后一个关键帧
-    let hit = locate(&pool, session_id, 1_000_000).await.unwrap().unwrap();
+    let hit = locate(&pool, session_id, 1_000_000, false).await.unwrap().unwrap();
     assert_eq!(hit.keyframe_ms, 33_000);
 
     // 从偏移起读就是一个关键帧 tag
@@ -644,7 +644,7 @@ async fn locate_maps_session_time_to_a_keyframe_offset() {
     assert_eq!(bytes[hit.offset as usize], 9);
     assert_eq!(bytes[hit.offset as usize + 11], 0x17);
 
-    assert!(locate(&pool, session_id + 1, 0).await.unwrap().is_none());
+    assert!(locate(&pool, session_id + 1, 0, false).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1149,6 +1149,7 @@ async fn session_totals_count_segments_waiting_for_deletion() {
     let response = crate::server::api::sessions::get_session(
         axum::extract::State(pool.clone()),
         axum::extract::Path(session),
+        axum::extract::Query(Default::default()),
     )
     .await;
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)

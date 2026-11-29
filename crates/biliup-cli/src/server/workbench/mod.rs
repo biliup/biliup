@@ -131,14 +131,25 @@ fn readable(segment: &SegmentRow) -> bool {
 /// （第一个关键帧之前）就只读地扫一遍，不写缓存：录制中缓存文件只有索引任务一个写者。
 /// 其余的按需续扫。
 pub(crate) async fn segment_index(segment: &SegmentRow) -> io::Result<index::KeyframeIndex> {
+    segment_index_for(segment, false).await
+}
+
+pub(crate) async fn segment_index_for(
+    segment: &SegmentRow,
+    cached_only: bool,
+) -> io::Result<index::KeyframeIndex> {
     let path = PathBuf::from(&segment.path);
     let finished = segment.state != SegmentState::Recording;
     tokio::task::spawn_blocking(move || {
         if index::live::is_live(&path) {
             return match index::load(&path) {
                 Some(cached) => Ok(on_disk(cached, &path)),
+                None if cached_only => Err(io::Error::new(io::ErrorKind::InvalidData, "正在等待录制索引")),
                 None => index::rescan(&path, None),
             };
+        }
+        if cached_only {
+            return index::cached(&path, finished);
         }
         index::refresh(&path, finished)
     })
@@ -158,7 +169,12 @@ fn on_disk(mut cached: index::KeyframeIndex, path: &Path) -> index::KeyframeInde
 /// `t_ms` 落在断流空档、早于第一个分段、或所在分段在它之前没有关键帧时，前进到之后
 /// 第一个关键帧；晚于最后一个分段末尾时取最后一个关键帧；场次里没有可读的关键帧返回
 /// `None`。读不到的分段（文件没了、容器不支持）跳过。
-pub async fn locate(pool: &ConnectionPool, session_id: i64, t_ms: i64) -> Result<Option<Located>> {
+pub async fn locate(
+    pool: &ConnectionPool,
+    session_id: i64,
+    t_ms: i64,
+    cached_only: bool,
+) -> Result<Option<Located>> {
     let segments: Vec<SegmentRow> = store::session_segments(pool, session_id)
         .await?
         .into_iter()
@@ -172,9 +188,12 @@ pub async fn locate(pool: &ConnectionPool, session_id: i64, t_ms: i64) -> Result
         if !is_last && segment.end_ms.is_some_and(|end| t_ms >= end) {
             continue;
         }
-        let index = match segment_index(segment).await {
+        let index = match segment_index_for(segment, cached_only).await {
             Ok(index) => index,
             Err(e) => {
+                if cached_only {
+                    return Err(e.into());
+                }
                 warn!(path = segment.path, error = %e, "分段读不到关键帧索引，跳过");
                 continue;
             }
