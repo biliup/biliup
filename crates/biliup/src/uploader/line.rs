@@ -67,6 +67,18 @@ impl Parcel {
             .await
     }
 
+    /// Override the server-recommended UPOS chunk size.
+    ///
+    /// `None` keeps the value returned by `preupload`.
+    pub fn with_chunk_size(mut self, chunk_size: Option<usize>) -> Self {
+        if let Some(chunk_size) = chunk_size
+            && let Bucket::Upos(bucket) = &mut self.line
+        {
+            bucket.chunk_size = chunk_size;
+        }
+        self
+    }
+
     pub async fn upload_with_observer<F, S, B>(
         self,
         client: StatelessClient,
