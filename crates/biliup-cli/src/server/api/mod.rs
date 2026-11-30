@@ -46,6 +46,7 @@ pub mod renders;
 pub mod session_groups;
 /// 「保留这场」：改场次的保留期
 pub mod session_retention;
+pub mod replay_share;
 pub mod sessions;
 /// 单页应用静态文件处理
 pub mod spa;

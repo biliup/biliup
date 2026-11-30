@@ -195,6 +195,11 @@ pub async fn list(
         }
     }
 }
+async fn is_file(path: Option<&std::path::Path>) -> bool {
+    let Some(path) = path else {return false};
+    tokio::fs::metadata(path).await.is_ok_and(|m|m.is_file())
+}
+
 async fn read(
     pool: &ConnectionPool,
     jobs: &RenderJobs,
@@ -218,7 +223,7 @@ async fn read(
         .await
         .map_err(|e| e.to_string())?;
     let rows = sqlx::query(&format!(
-        "SELECT *,CASE kind WHEN 'editor' THEN (SELECT retry.id FROM editor_exports retry WHERE retry.retry_of=selected.id) WHEN 'render' THEN (SELECT retry.id FROM render_jobs retry WHERE retry.retry_of=selected.id) END retry_id FROM ({selected}) selected ORDER BY created_at DESC,kind,id DESC LIMIT ?4 OFFSET ?5"
+        "SELECT *, (SELECT p.bvid FROM output_publications p WHERE p.kind=selected.kind AND p.output_id=selected.id AND p.state='succeeded' AND p.bvid IS NOT NULL ORDER BY p.created_at DESC,p.id DESC LIMIT 1) archive, CASE kind WHEN 'editor' THEN (SELECT retry.id FROM editor_exports retry WHERE retry.retry_of=selected.id) WHEN 'render' THEN (SELECT retry.id FROM render_jobs retry WHERE retry.retry_of=selected.id) END retry_id FROM ({selected}) selected ORDER BY created_at DESC,kind,id DESC LIMIT ?4 OFFSET ?5"
     ))
     .bind(&query.state)
     .bind(&query.kind)
@@ -234,7 +239,12 @@ async fn read(
         let id: i64 = row.get("id");
         let kind: &str = row.get("kind");
         let mut publish_clip = None;
+        let mut local_available = None;
         let job = if kind == "editor" {
+            if row.get::<&str, _>("state") == "ready" {
+                let download = jobs.editor_exports.download(row.get("project_id"), id).await.ok();
+                local_available = Some(is_file(download.as_ref().map(|(p, _)| p.as_path())).await);
+            }
             match jobs.editor_exports.live_snapshot(id) {
                 Some(job) => job,
                 None => serde_json::from_str(row.get::<&str, _>("job_json"))
@@ -244,6 +254,9 @@ async fn read(
             let Some(job) = store::get(pool, id).await.map_err(|e| e.to_string())? else {
                 continue;
             };
+            if job.view.state == "ready" {
+                local_available = Some(is_file(job.output_path.as_deref()).await);
+            }
             if job.view.state == "ready"
                 && let Some(clip_id) = job.view.clip_id
                 && let Some(clip) = clips::get(pool, clip_id).await.map_err(|e| e.to_string())?
@@ -259,6 +272,9 @@ async fn read(
             let Some(clip) = clips::get(pool, id).await.map_err(|e| e.to_string())? else {
                 continue;
             };
+            if matches!(clip.state, clips::State::Ready | clips::State::Published) {
+                local_available = Some(is_file(clip.output_path.as_deref().map(std::path::Path::new)).await);
+            }
             serde_json::to_value(super::clips::view(clip, exports)).map_err(|e| e.to_string())?
         };
         let publication = if kind == "editor" || kind == "render" {
@@ -268,7 +284,7 @@ async fn read(
         } else {
             None
         };
-        items.push(json!({"id":id,"kind":kind,"project_id":row.get::<Option<i64>,_>("project_id"),"project_name":row.get::<Option<String>,_>("name"),"project_exists":row.get::<bool,_>("project_exists"),"retry_id":row.get::<Option<i64>,_>("retry_id"),"created_at":row.get::<i64,_>("created_at"),"job":job,"clip":publish_clip,"publication":publication}));
+        items.push(json!({"id":id,"kind":kind,"project_id":row.get::<Option<i64>,_>("project_id"),"project_name":row.get::<Option<String>,_>("name"),"project_exists":row.get::<bool,_>("project_exists"),"retry_id":row.get::<Option<i64>,_>("retry_id"),"created_at":row.get::<i64,_>("created_at"),"job":job,"archive":row.get::<Option<String>,_>("archive"),"local_available":local_available,"clip":publish_clip,"publication":publication}));
     }
     Ok(json!({"jobs":items,"total":total}))
 }

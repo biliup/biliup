@@ -16,7 +16,7 @@ export interface AutomaticProcessingEntry {
 }
 export interface AutomaticProcessingPage {tasks:AutomaticProcessingEntry[];total:number}
 
-type OutputBase={id:number;created_at:number;project_id:number|null;project_name:string|null;project_exists:boolean;retry_id:number|null;publication:Publication|null}
+type OutputBase={archive?:string|null;local_available?:boolean|null;id:number;created_at:number;project_id:number|null;project_name:string|null;project_exists:boolean;retry_id:number|null;publication:Publication|null}
 export type OutputEntry=OutputBase&({kind:'editor';job:ExportJob}|{kind:'render';job:RenderJob;clip:Clip|null}|{kind:'clip';job:Clip})
 export const outputLabels={queued:'Queued',running:'Exporting…',ready:'Completed',failed:'Failed',cancelled:'Cancelled'} as const
 type State=keyof typeof outputLabels
@@ -27,6 +27,8 @@ export interface OutputDisplay {
 }
 export const outputHref=(kind:OutputEntry['kind'],id:number)=>`/outputs?output=${kind}-${id}`
 export const outputClip=(entry:OutputEntry)=>entry.kind==='clip'?entry.job:entry.kind==='render'?entry.clip:null
+/** An in-progress or failed resubmission does not invalidate an earlier successful archive. */
+export const outputArchive=(entry:OutputEntry)=>entry.archive??entry.publication?.bvid??outputClip(entry)?.archive_bvid
 /** Continue from the original registered source, without importing an already encoded output. */
 export function outputEditorHref(entry:OutputEntry):string|undefined{
   if(entry.kind==='editor')return entry.project_exists&&entry.project_id!=null?projectEditorHref(entry.project_id):undefined

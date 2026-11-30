@@ -154,6 +154,9 @@ pub struct TaskDetail {
     pub files: Vec<FileView>,
     #[serde(default)]
     pub processing_history: Vec<ProcessingProgress>,
+    /// Acknowledged platform receipts, keyed by the local segment id. Old task snapshots omit this.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub publications: HashMap<i64, (String, Option<i64>)>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Summary {
@@ -360,6 +363,7 @@ impl UploadObservations {
                     task,
                     files: Vec::new(),
                     processing_history: Vec::new(),
+                    publications: HashMap::new(),
                 },
                 samples: VecDeque::new(),
                 confirmed_parts: HashMap::new(),
@@ -463,6 +467,7 @@ impl UploadObservations {
             task: snapshot_task(task, positions.get(id).copied()),
             files: task.detail.files.clone(),
             processing_history: task.detail.processing_history.clone(),
+            publications: task.detail.publications.clone(),
         })
     }
     pub async fn list(
@@ -764,6 +769,24 @@ impl TaskObservation {
     }
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub async fn published_parts(
+        &self,
+        session: i64,
+        archive: &str,
+        parts: Vec<(i64, Option<i64>)>,
+    ) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.update(&self.id, |task| {
+                task.detail.task.session_id.get_or_insert(session);
+                for (id, part) in parts {
+                    task.detail
+                        .publications
+                        .insert(id, (archive.to_owned(), part));
+                }
+            });
+            registry.flush().await;
+        }
     }
     pub fn is_submitting(&self) -> bool {
         self.registry

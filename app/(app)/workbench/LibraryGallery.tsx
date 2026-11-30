@@ -1,8 +1,10 @@
 'use client'
+import ShareRecording from '@/app/ui/replay/ShareRecording'
 import Link from 'next/link'
 import { useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Clock3, Layers3, ListVideo, Play, Scissors } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Clock3, ExternalLink, Layers3, ListVideo, Play, Scissors } from 'lucide-react'
 import { type SessionSummary, formatSpan, replayHref, sessionPlaybackHref } from '@/app/lib/sessions'
+import { archiveHref } from '@/app/lib/replay'
 import { thumbUrl } from '@/app/lib/publish'
 import { useVisibleElement } from '@/app/lib/use-visible-element'
 import { usePoster } from '@/app/ui/editor/preview/resources'
@@ -46,8 +48,21 @@ export function SegmentPoster({ sessionId, at, index }: { sessionId: number; at?
   </span>
 }
 
-export function SessionSpotlight({ records, detail, canEdit, onOpen, onBack }: {
-  records: SessionSummary[]; detail: SessionSummary | null; canEdit: boolean
+/** Same destinations in the spotlight and table. Never route an archive receipt to the local player. */
+export function RecordingLinks({record, canPlay, className, icons = false}: {
+  record: SessionSummary; canPlay: boolean; className: string; icons?: boolean
+}) {
+  const local = record.playback.local && canPlay
+  const external = archiveHref(record.playback.archive, record.playback.part)
+  return <>
+    {local && <Link href={sessionPlaybackHref(record.id)} className={className}>{icons && <Play/>}回看</Link>}
+    {external && <a href={external} target="_blank" rel="noreferrer" className={className}>{icons && <ExternalLink/>}去 B 站看 ↗</a>}
+    {!local && !external && <span className={s.unavailable}>{record.playback.local ? '无播放权限' : '暂无可播录像'}</span>}
+  </>
+}
+
+export function SessionSpotlight({ records, detail, canEdit, canPlay, onOpen, onBack }: {
+  records: SessionSummary[]; detail: SessionSummary | null; canEdit: boolean; canPlay: boolean
   onOpen: (record: SessionSummary) => void; onBack: () => void
 }) {
   const [featuredId, setFeaturedId] = useState<number | null>(null)
@@ -65,9 +80,9 @@ export function SessionSpotlight({ records, detail, canEdit, onOpen, onBack }: {
       <h2 title={record.title}>{record.title || '无标题'}</h2>
       <div className={s.heroMeta}><span>{longDate.format(record.started_at)}</span><span>{formatSpan(record.duration_ms)}</span><span>{record.segment_count} 个分段</span></div>
       <div className={s.heroActions}>
-        {detail ? <button type="button" className={s.heroPrimary} onClick={onBack}><ArrowLeft/>返回馆藏</button> : <button id="library-feature-open" type="button" className={s.heroPrimary} onClick={() => onOpen(record)}><ListVideo/>查看录像</button>}
-        {(record.segment_count > 0 || record.kind === 'group') &&
-          <Link href={sessionPlaybackHref(record.id)} className={s.heroSecondary}><Play/>回看</Link>}
+        {detail ? <button type="button" className={s.heroPrimary} onClick={onBack}><ArrowLeft/>返回馆藏</button> : record.playback.local && <button id="library-feature-open" type="button" className={s.heroPrimary} onClick={() => onOpen(record)}><ListVideo/>查看录像</button>}
+        <RecordingLinks record={record} canPlay={canPlay} className={s.heroSecondary} icons/>
+        {detail && record.playback.local && canPlay && <ShareRecording key={record.id} session={record.id}/>}
         {edit && <Link href={replayHref(record.id)} className={s.heroSecondary}><Scissors/>进入剪辑</Link>}
       </div>
     </div>
@@ -85,16 +100,20 @@ export function SessionCard({ record, onOpen, selecting, selected, onSelect, act
   selected: boolean; onSelect: () => void; actions: ReactNode; job: ReactNode
 }) {
   const title = record.title || '无标题'
-  return <article className={s.card} data-selected={selecting && selected}>
-    <button id={`library-card-${record.id}`} type="button" className={s.cardOpen} onClick={() => onOpen(record)} aria-label={`查看录像：${title}`}>
+  const external = archiveHref(record.playback.archive, record.playback.part)
+  const body = <>
       <span className={s.cardArt}><Artwork record={record}/><span className={s.cardOverlay}/>
-        <span className={s.cardBadge} data-live={record.recording}><i/>{record.recording ? '录制中' : '已结束'}</span>
+        <span className={s.cardBadge} data-live={record.recording}><i/>{record.recording ? '录制中' : record.published ? (record.playback.local?'已投稿':'已投稿 · 无本地录像') : record.playback.local ? '已结束' : '暂无可播录像'}</span>
         {record.kind === 'group' && <span className={s.groupBadge}><Layers3/>合并 · {record.source_session_ids?.length ?? 0} 场</span>}
-        <span className={s.timecode}><Clock3/>{clock(record.duration_ms)}</span>
+        {record.playback.local && <span className={s.timecode}><Clock3/>{clock(record.duration_ms)}</span>}
       </span>
       <strong className={s.cardTitle} title={title}>{title}</strong>
       <span className={s.cardMeta}><span>{record.streamer_name}</span><i/> {shortDate.format(record.started_at)} <i/> {record.segment_count} 段</span>
-    </button>
+    </>
+  return <article className={s.card} data-selected={selecting && selected}>
+    {record.playback.local ? <button id={`library-card-${record.id}`} type="button" className={s.cardOpen} onClick={() => onOpen(record)} aria-label={`查看录像：${title}`}>{body}</button>
+      : external ? <a className={s.cardOpen} href={external} target="_blank" rel="noreferrer" aria-label={`去 B 站看：${title}`}>{body}</a>
+      : <div className={s.cardOpen}>{body}</div>}
     {job && <div className={s.cardJob}>自动切片 {job}</div>}
     {selecting && <div className={s.cardAdmin}>
       <label><input type="checkbox" aria-label={`选择场次：${title}`} checked={selected} disabled={record.kind === 'group' || record.group_session_id != null} onChange={onSelect}/>选择</label>{actions}

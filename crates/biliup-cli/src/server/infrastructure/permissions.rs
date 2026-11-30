@@ -220,6 +220,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/editor/projects/{id}/analysis" | "/v1/editor/projects/{id}/analysis/{job}/cancel" if method==Method::POST => ClipEdit,
         "/v1/editor/sessions/{id}/media/{media}/{kind}" if get => FileView,
         "/v1/editor/projects/{id}" if method == Method::PUT || method == Method::DELETE => ClipEdit,
+        "/v1/sessions/{id}/share" if method == Method::POST => ConfigEdit,
         "/v1/sessions/{id}/media" if get => PreviewView,
         "/v1/sessions/{id}/markers" if get => FileView,
         "/v1/sessions/{id}/markers" if method == Method::POST => ClipEdit,

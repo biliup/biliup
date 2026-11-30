@@ -1,7 +1,11 @@
 'use client'
-import { useEffect, useEffectEvent, useRef } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { mpegts, destroyMpegts, type LoaderHooks } from '@/app/lib/mpegts'
-import { attachMpegtsDiagnostics, describeMpegtsError, mpegtsLiveConfig } from '@/app/ui/Player'
+import Player, {
+  attachMpegtsDiagnostics,
+  describeMpegtsError,
+  mpegtsLiveConfig,
+} from '@/app/ui/Player'
 import { mediaUrl } from '@/app/lib/sessions'
 import styles from './playback.module.scss'
 
@@ -14,20 +18,29 @@ interface Props {
   session: number
   request: PlaybackRequest | null
   muted: boolean
+  onPaused: () => void
   onTime: (ms: number) => void
   onEnded: (ms: number) => void
   onError: (message: string) => void
 }
 
-export default function PlaybackVideo({ session, request, muted, onTime, onEnded, onError }: Props) {
-  const videoRef = useRef<HTMLVideoElement>(null)
+export default function PlaybackVideo({
+  session,
+  request,
+  muted,
+  onPaused,
+  onTime,
+  onEnded,
+  onError,
+}: Props) {
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null)
+  const paused = useEffectEvent(onPaused)
   const stillRef = useRef<HTMLCanvasElement>(null)
   const time = useEffectEvent(onTime)
   const ended = useEffectEvent(onEnded)
   const fail = useEffectEvent(onError)
 
   useEffect(() => {
-    const video = videoRef.current
     const still = stillRef.current
     if (!request || !video || !still) return
     if (!mpegts.isSupported()) {
@@ -40,7 +53,8 @@ export default function PlaybackVideo({ session, request, muted, onTime, onEnded
     let aligned = false
     let complete = false
     let terminal = false
-    const position = () => anchor === null ? from : Math.round(start + (video.currentTime - anchor) * 1000)
+    const position = () =>
+      anchor === null ? from : Math.round(start + (video.currentTime - anchor) * 1000)
     const finish = () => {
       if (terminal) return
       terminal = true
@@ -57,9 +71,13 @@ export default function PlaybackVideo({ session, request, muted, onTime, onEnded
       },
     }
     const player = mpegts.createPlayer(
-      { type: container === 'ts' ? 'mpegts' : 'flv', url: mediaUrl(session, from) + '&cached_only=true',
-        isLive: true, withCredentials: true },
-      { ...mpegtsLiveConfig('relay'), ...hooks },
+      {
+        type: container === 'ts' ? 'mpegts' : 'flv',
+        url: mediaUrl(session, from) + '&cached_only=true',
+        isLive: true,
+        withCredentials: true,
+      },
+      { ...mpegtsLiveConfig('relay'), ...hooks }
     )
     const tick = () => {
       if (terminal || !video.buffered.length) return
@@ -69,25 +87,37 @@ export default function PlaybackVideo({ session, request, muted, onTime, onEnded
         const target = anchor + Math.max(0, from - start) / 1000
         if (target > end && !complete) return
         aligned = true
-        if (target > video.currentTime) video.currentTime = Math.min(target, Math.max(anchor, end - 0.04))
+        if (target > video.currentTime)
+          video.currentTime = Math.min(target, Math.max(anchor, end - 0.04))
       }
       if (video.readyState >= 2) still.hidden = true
       time(Math.max(start, position()))
       if (complete && end - video.currentTime <= 0.08 && !video.paused) finish()
     }
-    player.on(mpegts.Events.LOADING_COMPLETE, () => { complete = true })
-    player.on(mpegts.Events.ERROR, (kind: string, detail: string, info?: { msg?: string; code?: number }) =>
-      error(info?.msg || describeMpegtsError(kind, detail, info)))
+    player.on(mpegts.Events.LOADING_COMPLETE, () => {
+      complete = true
+    })
+    player.on(
+      mpegts.Events.ERROR,
+      (kind: string, detail: string, info?: { msg?: string; code?: number }) =>
+        error(info?.msg || describeMpegtsError(kind, detail, info))
+    )
     const detach = attachMpegtsDiagnostics(video, player, finish, error)
     video.addEventListener('timeupdate', tick)
     video.addEventListener('loadeddata', tick)
     video.addEventListener('seeked', tick)
     video.addEventListener('progress', tick)
     video.addEventListener('waiting', tick)
+    const onPause = () => {
+      if (!terminal && !video.ended && video.readyState >= 2) paused()
+    }
+    video.addEventListener('pause', onPause)
     video.addEventListener('ended', finish)
     player.attachMediaElement(video)
     player.load()
-    void video.play().catch(() => { if (!terminal) error('无法开始播放，请点击播放重试') })
+    void video.play().catch(() => {
+      if (!terminal) error('无法开始播放，请点击播放重试')
+    })
     return () => {
       terminal = true
       // Keep one decoded frame visible when paused; release the response and MSE buffers.
@@ -97,6 +127,7 @@ export default function PlaybackVideo({ session, request, muted, onTime, onEnded
         still.getContext('2d')?.drawImage(video, 0, 0)
         still.hidden = false
       }
+      video.removeEventListener('pause', onPause)
       detach()
       video.removeEventListener('timeupdate', tick)
       video.removeEventListener('loadeddata', tick)
@@ -106,8 +137,14 @@ export default function PlaybackVideo({ session, request, muted, onTime, onEnded
       video.removeEventListener('ended', finish)
       destroyMpegts(player)
     }
-  }, [session, request])
+  }, [session, request, video])
 
-  return <><video ref={videoRef} muted={muted} playsInline className={styles.video}/>
-    <canvas ref={stillRef} hidden aria-hidden="true" className={styles.still}/></>
+  return (
+    <>
+      <div className={styles.video} inert>
+        <Player url="dvr" sessionDvr isLive autoplay={false} muted={muted} onMedia={setVideo} />
+      </div>
+      <canvas ref={stillRef} hidden aria-hidden="true" className={styles.still} />
+    </>
+  )
 }

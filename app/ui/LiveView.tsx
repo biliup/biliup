@@ -18,7 +18,7 @@ import {
 } from '@/app/lib/use-dashboard'
 import { useBoolPref } from '@/app/lib/use-local-pref'
 import { useMe } from '@/app/lib/use-me'
-import { recordingEditorHref as replayHref } from '@/app/lib/workbench'
+import { sessionPlaybackHref as replayHref } from '@/app/lib/sessions'
 import { useDanmakuFeed } from '@/app/lib/danmaku-feed'
 import { type LatencyProfile, RELAY_PROFILES, RELAY_PROFILES_SEGMENTED } from '@/app/lib/live-buffer'
 import PageHeader from '@/app/(app)/components/PageHeader'
@@ -34,7 +34,7 @@ const DANMAKU_KEY = 'biliup.preview.danmaku'
 const RATE_CHART_KEY = 'biliup.preview.rateChart'
 
 /**
- * 直播预览页 `/live?streamer=<id>` 的主体。
+ * 直播预览页 `/replay?streamer=<id>` 的主体。
  *
  * 播放器随页面挂载 / 卸载：离开页面（站内跳转、浏览器后退、关标签页）时播放器销毁，
  * 中转连接当场释放（`DELETE …/live?conn=`，关标签页走 `sendBeacon`），租约心跳随之放下。

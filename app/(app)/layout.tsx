@@ -1,10 +1,10 @@
 'use client'
 import './bg-global.css'
 import { useGlobalBackgroundInit } from '../lib/useGlobalBackground'
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import Link from 'next/link'
-import { usePathname } from 'next/navigation'
+import { usePathname, useSearchParams } from 'next/navigation'
 import Image from 'next/image'
 import useSWR from 'swr'
 import { API_BASE, fetcher } from '../lib/api-streamer'
@@ -79,7 +79,6 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         href: '/workbench',
         perm: 'file.view',
         label: '剪辑台',
-        activeOn: ['/replay'],
         icon: <Ic d="M6 9a3 3 0 100-6 3 3 0 000 6zM6 21a3 3 0 100-6 3 3 0 000 6z" extra="M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12" />,
       },
       {
@@ -156,10 +155,8 @@ const EXTRA_PAGE_PERMS: { prefix: string; perm: Permission }[] = [
   { prefix: '/runtime/logs', perm: 'log.view' },
   { prefix: '/logviewer', perm: 'log.view' },
   { prefix: '/nodes', perm: 'streamer.view' },
-  { prefix: '/live', perm: 'preview.view' },
   { prefix: '/upload-manager/add', perm: 'template.edit' },
   { prefix: '/upload-manager/edit', perm: 'template.edit' },
-  { prefix: '/replay', perm: 'file.view' },
   { prefix: '/renders', perm: 'file.view' },
   { prefix: '/outputs', perm: 'file.view' },
 ]
@@ -209,6 +206,21 @@ function initialOf(name: string) {
 const SIDER_KEY = 'biliup_sider_collapsed'
 
 export default function Layout({ children }: { children: React.ReactNode }) {
+  return usePathname() === '/replay'
+    ? <Suspense><ReplayLayout>{children}</ReplayLayout></Suspense>
+    : <AppLayout>{children}</AppLayout>
+}
+
+// Public share links are standalone; every member playback mode belongs to its normal workspace.
+function ReplayLayout({ children }: { children: ReactNode }) {
+  const q = useSearchParams()
+  if (q.has('share')) return <>{children}</>
+  const area = q.has('streamer') || q.get('view') === 'live' ? '/streamers'
+    : q.has('output') ? '/outputs' : '/sessions'
+  return <AppLayout area={area} permission={area === '/streamers' ? 'preview.view' : undefined}>{children}</AppLayout>
+}
+
+function AppLayout({ children, area, permission }: { children: ReactNode; area?: string; permission?: Permission }) {
   const pathname = usePathname()
   const isMobile = useIsMobile()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -370,7 +382,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const navCollapsed = !isMobile && collapsed
 
   const isActive = (item: NavItem) =>
-    matches(pathname, item.href) || !!item.activeOn?.some((href) => matches(pathname, href))
+    matches(area ?? pathname, item.href) || !!item.activeOn?.some((href) => matches(pathname, href))
 
   // 权限未加载完时整组菜单先不过滤（全部都是公开的静态页面，数据接口本身有后端拦截），
   // 避免每次进页面侧栏闪一下
@@ -385,7 +397,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         ...group,
         items: group.items.filter((item) => item.perm !== 'user.manage'),
       }))
-  const requiredPerm = pagePermission(pathname)
+  const requiredPerm = permission ?? pagePermission(area ?? pathname)
   const denied = !!me && !!requiredPerm && !can(requiredPerm)
   // 需要权限的页面一律等权限加载完再渲染：前端不假设哪个权限点人人都有，
   // 免得没有权限的人先发出一串注定 403 的请求。/v1/me 有缓存，只有首次进入会等

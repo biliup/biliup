@@ -131,6 +131,7 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         .route("/v1/ws/live-rates", get(ws_live_rates))
         .route("/v1/live-rates", get(get_live_rates))
         // 切片工作台：场次、可落刀位置、DVR 回看（只按场次 id 寻址，不接受路径）
+        .route("/v1/sessions/{id}/share", post(crate::server::api::replay_share::create))
         .route("/v1/sessions", get(list_sessions))
         .route(
             "/v1/editor/projects",

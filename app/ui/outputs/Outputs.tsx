@@ -1,13 +1,13 @@
 'use client'
 import {useEffect,useRef,useState} from 'react'
+import {archiveHref} from '@/app/lib/replay'
 import {useSearchParams} from 'next/navigation'
 import Link from 'next/link'
 import useSWR from 'swr'
-import {X} from 'lucide-react'
 import {apiFetch,fetcher,handleResponse} from '@/app/lib/api-streamer'
 import {apiResourceUrl} from '@/app/lib/renders'
 import {clipUrl,downloadClip,type Clip} from '@/app/lib/clips'
-import {displayOutput as display,outputLabels as labels,outputClip,outputHref,outputEditorHref,type OutputEntry as Entry} from '@/app/lib/outputs'
+import {displayOutput as display,outputLabels as labels,outputArchive,outputClip,outputHref,outputEditorHref,type OutputEntry as Entry} from '@/app/lib/outputs'
 import {PublishDrawer,type PublishTarget} from '@/app/ui/publish/PublishDrawer'
 import {PublishOutput} from './PublishOutput'
 import {publishable,publicationLabels} from '@/app/lib/output-publish'
@@ -15,12 +15,11 @@ import {formatSpan} from '@/app/lib/sessions'
 import {AutomaticProcessing} from './AutomaticProcessing'
 import {useMe} from '@/app/lib/use-me'
 import {editorText as t,useEditorLanguage} from '@/app/lib/editor/i18n'
-import {GlobalDialog} from '@/app/ui/editor/controls/GlobalDialog'
 import workspace from '@/app/ui/editor/workspace.module.css'
 import styles from './outputs.module.css'
 
 export default function Outputs(){
- useEditorLanguage();const {can,isLoading:permissionLoading,error:permissionError}=useMe(),[state,setState]=useState(''),[page,setPage]=useState(0),[playing,setPlaying]=useState<Entry>(),[error,setError]=useState(''),[busy,setBusy]=useState<string>()
+ useEditorLanguage();const {can,isLoading:permissionLoading,error:permissionError}=useMe(),[state,setState]=useState(''),[page,setPage]=useState(0),[error,setError]=useState(''),[busy,setBusy]=useState<string>()
  const [publishing,setPublishing]=useState<PublishTarget|null>(null),working=useRef(false),mounted=useRef(true)
  const [publishingOutput,setPublishingOutput]=useState<Entry>()
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
@@ -60,15 +59,15 @@ export default function Outputs(){
   {showExports&&!focus&&<h2 className={styles.sectionTitle}>{t('Video exports')}</h2>}
   {showExports&&!data&&!loadError&&<p role="status">{t('Loading…')}</p>}
   {showExports&&data&&!data.jobs.length&&<p className={styles.empty}>{t(focus?'This output is no longer available.':state?'No matching video exports':'No video exports yet')}</p>}
-  {showExports&&data?.jobs.map(entry=>{const item=display(entry),active=item.state==='queued'||item.state==='running',clip=outputClip(entry),source=can('clip.edit')?outputEditorHref(entry):undefined;return <article className={styles.row} key={`${entry.kind}-${entry.id}`}>
+  {showExports&&data?.jobs.map(entry=>{const item=display(entry),active=item.state==='queued'||item.state==='running',clip=outputClip(entry),archive=archiveHref(outputArchive(entry)),source=can('clip.edit')?outputEditorHref(entry):undefined;return <article className={styles.row} key={`${entry.kind}-${entry.id}`}>
    <div className={styles.name}><strong title={item.title}>{item.title}</strong><span>{source?<Link className={styles.source} href={source} title={t('Continue editing')}>{item.source||t('Recording')}</Link>:item.source||t('Recording')} · {new Date(entry.created_at).toLocaleString()}</span></div>
    <div className={styles.status}><span>{active&&item.stage&&!['queued','running','preparing'].includes(item.stage)?t(item.stage):t(labels[item.state])}{active&&item.progress!=null?` ${Math.round(item.progress*100)}%`:''}</span>{active&&<><progress aria-label={t('Progress')} max={1} value={item.progress??undefined}/>{item.processed!=null&&!!item.total&&<span>{formatSpan(item.processed)} / {formatSpan(item.total)}</span>}{item.eta!=null&&<span>{t('Remaining')} {formatSpan(item.eta)}</span>}</>}</div>
-   <div className={styles.actions}>{item.url&&<><button className="btn" onClick={()=>setPlaying(entry)}>{t('Play')}</button>{entry.kind==='clip'?<button className="btn" disabled={!!busy} onClick={()=>void run(`download:${entry.id}`,()=>downloadClip(entry.job,'source'))}>{t('Download')}</button>:<a className="btn" download href={apiResourceUrl(item.url)+'?attachment=true'}>{t('Download')}</a>}{entry.kind==='editor'&&entry.job.subtitlesFile&&<a className="btn" download href={apiResourceUrl(item.url)+'?attachment=true&subtitles=true'}>{t('Download subtitles')}</a>}</>}
-    {clip&&item.state==='ready'&&can('upload.submit')&&<button className="btn" disabled={!!busy} onClick={()=>void publish(clip)}>{t(clip.archive_bvid?'Publish again':'Publish')}</button>}
-    {publishable(entry)&&item.state==='ready'&&can('upload.submit')&&<button className="btn" disabled={!!busy||!!entry.publication&&['uploading','submitting'].includes(entry.publication.state)} onClick={()=>setPublishingOutput(entry)}>{t(entry.publication?.state==='succeeded'?'Publish again':'Publish')}</button>}
+   <div className={styles.actions}>{item.url&&entry.local_available!==false&&<><Link className="btn" href={'/replay?output='+entry.kind+'-'+entry.id}>本地播放</Link>{entry.kind==='clip'?<button className="btn" disabled={!!busy} onClick={()=>void run(`download:${entry.id}`,()=>downloadClip(entry.job,'source'))}>{t('Download')}</button>:<a className="btn" download href={apiResourceUrl(item.url)+'?attachment=true'}>{t('Download')}</a>}{entry.kind==='editor'&&entry.job.subtitlesFile&&<a className="btn" download href={apiResourceUrl(item.url)+'?attachment=true&subtitles=true'}>{t('Download subtitles')}</a>}</>}
+    {clip&&item.state==='ready'&&entry.local_available!==false&&can('upload.submit')&&<button className="btn" disabled={!!busy} onClick={()=>void publish(clip)}>{t(clip.archive_bvid?'Publish again':'Publish')}</button>}
+    {publishable(entry)&&item.state==='ready'&&entry.local_available!==false&&can('upload.submit')&&<button className="btn" disabled={!!busy||!!entry.publication&&['uploading','submitting'].includes(entry.publication.state)} onClick={()=>setPublishingOutput(entry)}>{t(entry.publication?.state==='succeeded'?'Publish again':'Publish')}</button>}
     {entry.publication?.task_id&&<Link className="btn" href={'/upload-queue?task='+encodeURIComponent(entry.publication.task_id)}>{t(publicationLabels[entry.publication.state])}</Link>}
-    {entry.publication?.bvid&&<a className="btn" target="_blank" rel="noreferrer" href={'https://www.bilibili.com/video/'+encodeURIComponent(entry.publication.bvid)}>{t('View submission')}</a>}
-    {clip?.archive_bvid&&<a className="btn" target="_blank" rel="noreferrer" href={`https://www.bilibili.com/video/${encodeURIComponent(clip.archive_bvid)}`}>{t('View submission')}</a>}
+    {entry.local_available===false&&<span>本地成片不可用</span>}
+    {archive&&<a className="btn" target="_blank" rel="noreferrer" href={archive}>{t('View submission')}</a>}
     {active&&item.cancel&&can('clip.edit')&&<button className="btn" disabled={!!busy} onClick={()=>void action(entry,item.cancel!)}>{t('Cancel')}</button>}
     {entry.retry_id?<Link className="btn" href={outputHref(entry.kind,entry.retry_id)}>{t('View retry')}</Link>:item.retry&&['failed','cancelled'].includes(item.state)&&can('clip.edit')&&<button className="btn" disabled={!!busy} title={t('Retry the saved export version and settings')} onClick={()=>void action(entry,item.retry!)}>{t('Retry')}</button>}
    </div>
@@ -77,18 +76,7 @@ export default function Outputs(){
    {entry.publication?.error&&<p className={styles.error} role="alert">{entry.publication.error}</p>}
   </article>})}
   {showExports&&!focus&&!!data?.total&&<footer className={styles.pager}><span>{page+1} / {Math.max(1,Math.ceil(data.total/25))}</span><button className="btn" disabled={!page} onClick={()=>setPage(page-1)}>{t('Previous')}</button><button className="btn" disabled={(page+1)*25>=data.total} onClick={()=>setPage(page+1)}>{t('Next')}</button></footer>}
-  {playing&&<OutputPreview key={`${playing.kind}-${playing.id}`} entry={playing} onClose={()=>setPlaying(undefined)}/>}
   <PublishDrawer target={publishing} onClose={()=>{setPublishing(null);void mutate()}}/>
   {publishingOutput&&<PublishOutput entry={publishingOutput} onClose={()=>{setPublishingOutput(undefined);void mutate()}} onSubmitted={()=>void mutate()}/>}
  </main></div>
 }
-
-function OutputPreview({entry,onClose}:{entry:Entry;onClose:()=>void}){
- const item=display(entry),[loading,setLoading]=useState(true),[failed,setFailed]=useState(false)
- return <GlobalDialog label={t('Export preview')} onClose={onClose}><section className="modal workspace-output" aria-label={t('Export preview')}>
-  <header><strong>{item.title}</strong><button className="icon-btn" aria-label={t('Close')} onClick={onClose}><X/></button></header>
-  {failed?<p role="alert">{t('The output could not be played.')}</p>:loading&&<p role="status">{t('Preparing playback…')}</p>}
-  {item.url&&<video controls autoPlay src={apiResourceUrl(item.url)} onCanPlay={()=>setLoading(false)} onError={()=>{setLoading(false);setFailed(true)}}/>}
- </section></GlobalDialog>
-}
-

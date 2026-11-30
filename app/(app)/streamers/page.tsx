@@ -42,12 +42,14 @@ import {
 import { platformName, streamerStatusTag } from '@/app/lib/status'
 import { hookStepListToForm, formListToHookStep } from '@/app/lib/postprocessor'
 import {
+  canPreview,
   timeAgo,
   formatRate,
   liveImageUrl,
   STREAMERS_REFRESH_MS,
 } from '@/app/lib/use-dashboard'
 import StreamerCard, { LiveAvatar } from '@/app/ui/StreamerCard'
+import { LivePreviewButton } from '@/app/ui/LivePreview'
 import { CardRateSwitch } from '@/app/ui/LiveRateChart'
 import PageHeader from '../components/PageHeader'
 import { pairLabel, pairPeer, useMe } from '@/app/lib/use-me'
@@ -527,6 +529,9 @@ export default function StreamersPage() {
                             <div className={styles.cellNameRow}>
                               {avatarSrc ? <LiveAvatar key={avatarSrc} src={avatarSrc} /> : null}
                               <div className={styles.cellName}>{item.remark || item.url}</div>
+                              {can('preview.view') && canPreview(item) && (
+                                <LivePreviewButton streamer={item} theme="borderless" />
+                              )}
                             </div>
                             {info?.title ? (
                               <div className={styles.cellSub}>{info.title}</div>

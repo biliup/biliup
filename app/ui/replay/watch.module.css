@@ -1,0 +1,212 @@
+.viewer {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  height: 100dvh;
+  min-width: 0;
+}
+.viewer[data-rail='true'] {
+  grid-template-columns: minmax(0, 1fr) clamp(236px, 21vw, 340px);
+}
+/* Normal playback fits the recording, not the window. Docked controls keep their own space. */
+.watchColumn {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.frameSlot {
+  width: 100%;
+  aspect-ratio: var(--watch-ratio);
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+}
+.eventDock {
+  flex: none;
+  min-width: 0;
+  max-height: 30dvh;
+  padding: 14px clamp(16px, 2vw, 32px) 18px;
+  box-sizing: border-box;
+  overflow: auto;
+  border-block-start: 1px solid #ffffff1f;
+  background: #181b20;
+}
+.rail {
+  grid-column: 2;
+  grid-row: 1 / -1;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 22px 18px;
+  border-inline-start: 1px solid #ffffff1f;
+  background: #14171b;
+}
+@media (max-width: 640px) {
+  [data-member-player] .stage:not(:fullscreen) .top {
+    padding-inline-start: 56px;
+  }
+}
+.stage {
+  flex: none;
+  aspect-ratio: var(--watch-ratio);
+  max-width: 100%;
+  min-height: 0;
+  --gutter: clamp(16px, 3vw, 54px);
+  position: relative;
+  isolation: isolate;
+  width: auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  color: #fff;
+  background: #000;
+  font-family: system-ui, sans-serif;
+}
+.stage:fullscreen {
+  aspect-ratio: auto;
+  width: 100%;
+  height: 100%;
+}
+.top,
+.bottom {
+  position: absolute;
+  z-index: 4;
+  inset-inline: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+.top {
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: max(12px, env(safe-area-inset-top)) max(var(--gutter), env(safe-area-inset-right)) 52px
+    max(var(--gutter), env(safe-area-inset-left));
+  background: linear-gradient(180deg, #000b, transparent);
+}
+.top h1 {
+  min-width: 0;
+  margin: 0;
+  font-size: clamp(15px, 1.3vw, 21px);
+  font-weight: 550;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 5px #000;
+}
+.tools {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin-inline-start: auto;
+}
+.bottom {
+  bottom: 0;
+  padding: 60px max(var(--gutter), env(safe-area-inset-right))
+    max(14px, env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
+  background: linear-gradient(0deg, #000d, transparent);
+}
+.top :is(a, button, dialog),
+.bottom > * {
+  pointer-events: auto;
+}
+.stage[data-idle='true']:not(:has(:focus-visible, dialog[open])) {
+  cursor: none;
+}
+.stage[data-idle='true']:not(:has(:focus-visible, dialog[open])) :is(.top, .bottom) {
+  opacity: 0;
+}
+.stage[data-idle='true']:not(:has(:focus-visible, dialog[open])) :is(.top, .bottom) * {
+  pointer-events: none;
+}
+.icon {
+  box-sizing: border-box;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  background: transparent;
+  color: white !important;
+  cursor: pointer;
+}
+.icon svg {
+  width: 22px;
+  height: 22px;
+  stroke-width: 1.85;
+  filter: drop-shadow(0 1px 2px #0008);
+}
+@media (hover: hover) {
+  .icon:hover {
+    background: #ffffff26;
+  }
+}
+.icon:focus-visible {
+  outline: 2px solid white;
+  outline-offset: -2px;
+}
+.icon:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.drawer {
+  box-sizing: border-box;
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  padding: 0 18px 24px;
+  width: min(420px, 92vw);
+  height: 100%;
+  max-height: none;
+  max-width: none;
+  border: 0;
+  border-left: 1px solid #ffffff26;
+  background: #14171b;
+  color: white;
+  pointer-events: auto;
+}
+.drawer::backdrop {
+  background: #0006;
+}
+.drawerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0;
+}
+.drawerHeader h2 {
+  font-size: 17px;
+  margin: 0;
+}
+@media (max-width: 600px) {
+  .stage {
+    --gutter: 10px;
+  }
+  .top {
+    gap: 4px;
+  }
+  .bottom {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .tools {
+    gap: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .top,
+  .bottom {
+    transition: none;
+  }
+}
+
+/* Keep Artplayer’s own layers behind the shared header, including on touch devices. */
+.picture {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
