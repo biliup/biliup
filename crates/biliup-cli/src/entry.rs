@@ -151,6 +151,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             config: None,
             line,
             limit,
+            chunk_size,
             studio,
             submit,
         } => {
@@ -161,6 +162,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                 video_path,
                 line,
                 limit,
+                chunk_size,
                 submit.unwrap_or(SubmitOption::App),
                 proxy,
             )
@@ -169,14 +171,16 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
         Commands::Upload {
             video_path: _,
             config: Some(config),
+            chunk_size,
             submit,
             ..
-        } => upload_by_config(expand_path(config), user_cookie, submit, proxy).await?,
+        } => upload_by_config(expand_path(config), user_cookie, chunk_size, submit, proxy).await?,
         Commands::Append {
             video_path,
             vid,
             line,
             limit,
+            chunk_size,
             studio: _,
             submit,
         } => {
@@ -187,6 +191,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                 video_path,
                 line,
                 limit,
+                chunk_size,
                 submit.unwrap_or(SubmitOption::App),
                 proxy,
             )

@@ -69,6 +69,10 @@ pub enum Commands {
         #[arg(long, default_value = "3")]
         limit: usize,
 
+        /// 上传分片大小，支持 K/M/G 后缀；不填时使用服务端返回值
+        #[arg(long, value_parser = human_size_usize)]
+        chunk_size: Option<usize>,
+
         #[command(flatten)]
         studio: Studio,
         // #[arg(required = false, last = true, default_value = "client")]
@@ -96,6 +100,10 @@ pub enum Commands {
         /// 单视频文件最大并发数
         #[arg(long, default_value = "3")]
         limit: usize,
+
+        /// 上传分片大小，支持 K/M/G 后缀；不填时使用服务端返回值
+        #[arg(long, value_parser = human_size_usize)]
+        chunk_size: Option<usize>,
 
         #[command(flatten)]
         studio: Studio,
@@ -275,6 +283,11 @@ fn human_size(s: &str) -> Result<u64, String> {
     Ok(ret as u64)
 }
 
+fn human_size_usize(s: &str) -> Result<usize, String> {
+    let bytes = human_size(s)?;
+    usize::try_from(bytes).map_err(|_| format!("{s} exceeds the platform size limit"))
+}
+
 fn parse_u8(string: &[u8]) -> Result<f64, String> {
     let string = String::from_utf8_lossy(string);
     string
@@ -312,6 +325,20 @@ mod tests {
             );
         }
         assert_eq!(super::human_size("1.5M").unwrap(), 1_500_000);
+    }
+
+    #[test]
+    fn upload_chunk_size_parses() {
+        let cli =
+            Cli::try_parse_from(["biliup", "upload", "video.mp4", "--chunk-size", "100M"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Commands::Upload {
+                chunk_size: Some(100_000_000),
+                ..
+            }
+        ));
     }
 
     #[test]

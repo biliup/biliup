@@ -44,6 +44,9 @@ pub struct Config {
     pub line: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// 上传分片大小（字节）；不填时使用服务端返回值
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
     #[serde(default = "default_submit")]
     pub submit: SubmitOption,
     pub streamers: HashMap<String, Studio>,

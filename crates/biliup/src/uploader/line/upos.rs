@@ -27,6 +27,17 @@ pub struct Upos {
     upload_id: String,
 }
 
+/// 单个分片 PUT 的超时：10 MiB 及以下为 240 秒，更大的分片按比例延长，
+/// 所需的最低上传速度与 10 MiB 分片相同。
+fn chunk_timeout(chunk_size: usize) -> Duration {
+    const BASE_SECS: u64 = 240;
+    const BASE_CHUNK: u64 = 10 * 1024 * 1024;
+    let secs = (chunk_size as u64)
+        .saturating_mul(BASE_SECS)
+        .div_ceil(BASE_CHUNK);
+    Duration::from_secs(secs.max(BASE_SECS))
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Bucket {
     pub chunk_size: usize,
@@ -116,6 +127,7 @@ impl Upos {
         let chunk_size = self.bucket.chunk_size;
         // 获取分块数量
         let chunks_num = total_size.div_ceil(chunk_size as u64) as usize;
+        let timeout = chunk_timeout(chunk_size);
         // let file = tokio::io::BufReader::with_capacity(chunk_size, file);
         let client = &self.client.client;
         let url = &self.url;
@@ -156,7 +168,7 @@ impl Upos {
                                 header::HeaderValue::from_str(&self.bucket.auth)?,
                             )
                             .query(&params)
-                            .timeout(Duration::from_secs(240))
+                            .timeout(timeout)
                             .header(CONTENT_LENGTH, len)
                             .body(chunk.clone())
                             .send()
@@ -272,7 +284,7 @@ fn sorted_parts(parts: &[UposPart]) -> Result<Vec<UposPart>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bucket, Upos, UposPart, sorted_parts, uploaded_video};
+    use super::{Bucket, Upos, UposPart, chunk_timeout, sorted_parts, uploaded_video};
     use crate::client::StatelessClient;
     use crate::error::Kind;
     use bytes::Bytes;
@@ -311,6 +323,14 @@ mod tests {
             upload_id: "upload-id".into(),
         };
         (upos, puts)
+    }
+
+    #[test]
+    fn chunk_timeout_scales_above_ten_mib() {
+        assert_eq!(chunk_timeout(4 * 1024 * 1024), Duration::from_secs(240));
+        assert_eq!(chunk_timeout(10 * 1024 * 1024), Duration::from_secs(240));
+        assert_eq!(chunk_timeout(100 * 1024 * 1024), Duration::from_secs(2400));
+        assert_eq!(chunk_timeout(100_000_000), Duration::from_secs(2289));
     }
 
     /// 并发上限为 0（CLI `--limit 0`、stream-gears `limit=0`、服务端 `threads: 0`）时

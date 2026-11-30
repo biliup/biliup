@@ -170,6 +170,7 @@ pub async fn upload_by_command(
     video_path: Vec<PathBuf>,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
     submit: SubmitOption,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -188,7 +189,7 @@ pub async fn upload_by_command(
             .unwrap();
     }
     cover_up(&mut studio, &bili).await?;
-    studio.videos = upload(&video_path, &bili, line, limit).await?;
+    studio.videos = upload(&video_path, &bili, line, limit, chunk_size).await?;
 
     match submit {
         SubmitOption::BCutAndroid => bili
@@ -211,6 +212,7 @@ pub async fn upload_by_command(
 pub async fn upload_by_config(
     config: PathBuf,
     user_cookie: PathBuf,
+    chunk_size_override: Option<usize>,
     submit_override: Option<SubmitOption>,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -239,6 +241,7 @@ pub async fn upload_by_config(
                 .as_ref()
                 .and_then(|l| UploadLine::from_str(l, true).ok()),
             config.limit,
+            chunk_size_override.or(config.chunk_size),
         )
         .await?;
         // 命令行参数优先，如果没有提供则使用配置文件中的设置
@@ -267,6 +270,7 @@ pub async fn append(
     video_path: Vec<PathBuf>,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
     submit: SubmitOption,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -277,7 +281,7 @@ pub async fn append(
         .into());
     }
     let bilibili = login_by_cookies(user_cookie, proxy).await?;
-    let mut uploaded_videos = upload(&video_path, &bilibili, line, limit).await?;
+    let mut uploaded_videos = upload(&video_path, &bilibili, line, limit, chunk_size).await?;
     let mut studio = bilibili
         .studio_data(&vid, proxy)
         .await
@@ -439,6 +443,7 @@ pub async fn upload(
     bili: &BiliBili,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
 ) -> AppResult<Vec<Video>> {
     info!("number of concurrent futures: {limit}");
 
@@ -542,7 +547,9 @@ pub async fn upload(
                     let video_file_clone = VideoFile::new(video_path).map_err(|e| {
                         Kind::Custom(format!("file {}: {}", video_path.to_string_lossy(), e))
                     })?;
-                    line.pre_upload(bili, video_file_clone).await
+                    line.pre_upload(bili, video_file_clone)
+                        .await
+                        .map(|parcel| parcel.with_chunk_size(chunk_size))
                 },
                 5,
                 Some(move |e: &Kind| {
