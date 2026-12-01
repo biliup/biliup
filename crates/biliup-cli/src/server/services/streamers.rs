@@ -53,6 +53,7 @@ pub async fn update_streamer(
     services: &ServiceRegister,
     streamer: LiveStreamer,
 ) -> AppResult<LiveStreamer> {
+    let _edit = services.managers.lock_room_edit(streamer.id).await;
     let streamer = streamer
         .update_all_fields(&services.pool)
         .await
@@ -95,6 +96,7 @@ pub async fn delete_streamer(
     managers: &DownloadManager,
     id: i64,
 ) -> AppResult<LiveStreamer> {
+    let _edit = managers.lock_room_edit(id).await;
     managers.del_room(id).await;
 
     let live_streamers = del_streamer(pool, id).await?;
@@ -105,6 +107,7 @@ pub async fn delete_streamer(
 /// 暂停或恢复主播的监控：暂停中的恢复，其他状态（包括正在录制）一律暂停。
 /// 主播不在监控里时什么也不做。
 pub async fn toggle_pause(managers: &DownloadManager, id: i64) -> AppResult<()> {
+    let _edit = managers.lock_room_edit(id).await;
     let worker = managers.get_room_by_id(id).await;
     if let Some(w) = worker {
         let _control = w.recording_control.lock().await;
@@ -453,6 +456,32 @@ mod tests {
             .expect("恢复应重新开始检测");
         assert_eq!(restarted.as_deref(), Some(added.url.as_str()));
         assert!(matches!(status(), WorkerStatus::Pending));
+    }
+
+    #[tokio::test]
+    async fn pause_waiting_on_a_replaced_room_applies_to_its_new_worker() {
+        let f = fixture().await;
+        let row = add_streamer(&f.services, insert("https://stuck.example/1"))
+            .await
+            .unwrap();
+        let managers = &f.services.managers;
+        let guard = managers.lock_room_edit(row.id).await;
+        let update = update_streamer(&f.services, row.clone());
+        let pause = toggle_pause(managers, row.id);
+        tokio::pin!(update, pause);
+        // Poll each acquisition once, in order, while the stable room lock is held.
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(futures::poll!(&mut pause).is_pending());
+        drop(guard);
+        let (updated, paused) = tokio::join!(update, pause);
+        updated.unwrap();
+        paused.unwrap();
+        let room = managers.get_room_by_id(row.id).await.unwrap();
+        assert!(matches!(
+            *room.downloader_status.read().unwrap(),
+            WorkerStatus::Pause
+        ));
+        assert!(saved_pause(&f.services.pool, row.id).await);
     }
 
     #[tokio::test]

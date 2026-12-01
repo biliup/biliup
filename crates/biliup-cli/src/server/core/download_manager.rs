@@ -8,7 +8,9 @@ use crate::server::infrastructure::context::{Stage, Worker, WorkerStatus};
 use async_channel::unbounded;
 use biliup::downloader::live::LivePlugin;
 use error_stack::ResultExt;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
@@ -18,6 +20,8 @@ pub struct DownloadManager {
     /// 下载插件
     // plugins: Vec<Arc<dyn LivePlugin + Send + Sync>>,
     rooms_handle: Arc<Monitor>,
+    // A worker may be replaced while a room settings update is in flight.
+    room_edits: Mutex<HashMap<i64, Weak<AsyncMutex<()>>>>,
     pool: ConnectionPool,
 
     /// 下载池（pool1_size）：同时录制的直播间上限，由 Monitor 在检测开播前占用。
@@ -50,6 +54,7 @@ impl DownloadManager {
 
         Self {
             rooms_handle,
+            room_edits: Mutex::default(),
             pool,
             download_slots,
             upload_slots,
@@ -138,6 +143,20 @@ impl DownloadManager {
             .await
             .change_context(AppError::Custom("保存录制暂停状态失败".into()))?;
         Ok(())
+    }
+
+    pub(crate) async fn lock_room_edit(&self, id: i64) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.room_edits.lock().unwrap();
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            let entry = locks.entry(id).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     pub async fn del_room(&self, id: i64) {

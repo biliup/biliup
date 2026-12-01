@@ -132,6 +132,7 @@ impl Context {
         DownloadConfig {
             // 流URL
             url: stream.raw_stream_url.to_string(),
+            mesio_media_proxy: config.mesio_media_proxy,
             segment_time: config.segment_time,
             time_range: self.live_streamer().time_range.clone(),
             file_size: config.file_size,

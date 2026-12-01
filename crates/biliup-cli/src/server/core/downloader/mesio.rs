@@ -88,8 +88,20 @@ impl Mesio {
         let base = DownloaderConfig::builder()
             .with_headers(headers)
             .with_caching_enabled(false)
-            .with_system_proxy(true)
-            .build();
+            .with_system_proxy(true);
+        let base = match download_config.mesio_media_proxy.as_ref() {
+            Some(endpoint) => base.with_proxy(mesio_engine::ProxyConfig {
+                url: endpoint.as_str().to_owned(),
+                proxy_type: if endpoint.as_str().starts_with("https:") {
+                    mesio_engine::ProxyType::Https
+                } else {
+                    mesio_engine::ProxyType::Http
+                },
+                auth: None,
+            }),
+            None => base,
+        }
+        .build();
         let flv_config = FlvProtocolConfig::builder()
             .with_base_config(base.clone())
             .build();
@@ -680,6 +692,7 @@ mod tests {
         );
         let config = DownloadConfig {
             url: format!("http://{addr}/live.flv"),
+            mesio_media_proxy: None,
             segment_time: None,
             time_range: None,
             file_size: Some(4096),
