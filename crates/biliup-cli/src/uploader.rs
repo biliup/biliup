@@ -314,6 +314,47 @@ pub async fn show(user_cookie: PathBuf, vid: Vid, proxy: Option<&str>) -> AppRes
     Ok(())
 }
 
+/// 定时稿件要改到的发布时间
+pub enum RescheduleTarget {
+    /// 指定的10位时间戳
+    At(u32),
+    /// 比其余定时稿件中最晚的一个再晚一天
+    EndOfQueue,
+}
+
+pub async fn reschedule(
+    user_cookie: PathBuf,
+    vid: Vid,
+    target: RescheduleTarget,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    const ONE_DAY: u64 = 24 * 60 * 60;
+
+    let bilibili = login_by_cookies(user_cookie, proxy).await?;
+    let dtime = match target {
+        RescheduleTarget::At(dtime) => dtime,
+        RescheduleTarget::EndOfQueue => {
+            let last = bilibili
+                .scheduled_archives()
+                .await
+                .change_context_lazy(|| AppError::Unknown)?
+                .into_iter()
+                .filter(|archive| !vid.matches(archive))
+                .map(|archive| archive.dtime)
+                .max()
+                .ok_or_else(|| {
+                    AppError::Custom("没有其他定时稿件，请使用 --dtime 指定发布时间".to_string())
+                })?;
+            u32::try_from(last + ONE_DAY).change_context_lazy(|| AppError::Unknown)?
+        }
+    };
+    bilibili
+        .reschedule(&vid, dtime, proxy)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+    Ok(())
+}
+
 pub async fn comments(
     user_cookie: PathBuf,
     vid: Vid,

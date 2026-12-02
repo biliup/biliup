@@ -114,6 +114,19 @@ pub enum Commands {
         // #[clap()]
         vid: Vid,
     },
+    /// 修改定时稿件的发布时间
+    Reschedule {
+        /// vid为稿件 av 或 bv 号
+        vid: Vid,
+
+        /// 新的发布时间，距离提交大于4小时，格式为10位时间戳
+        #[arg(long, required_unless_present = "to_end", conflicts_with = "to_end")]
+        dtime: Option<u32>,
+
+        /// 排到定时队列末尾，即比其余定时稿件中最晚的一个再晚一天
+        #[arg(long)]
+        to_end: bool,
+    },
     /// 查看视频评论
     Comments {
         /// vid为稿件 av 或 bv 号

@@ -427,6 +427,16 @@ impl FromStr for Vid {
     }
 }
 
+impl Vid {
+    /// 是否指向该稿件
+    pub fn matches(&self, archive: &Archive) -> bool {
+        match self {
+            Vid::Aid(aid) => *aid == archive.aid,
+            Vid::Bvid(bvid) => *bvid == archive.bvid,
+        }
+    }
+}
+
 impl Display for Vid {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1008,6 +1018,48 @@ impl BiliBili {
             .archives)
     }
 
+    /// 获取已定时、尚未发布的稿件，按发布时间升序排列
+    pub async fn scheduled_archives(&self) -> Result<Vec<Archive>> {
+        let now = unix_timestamp();
+        let mut archives = self.recent_archives("is_pubing", 1, None).await?;
+        archives.retain(|archive| archive.dtime > now);
+        archives.sort_by_key(|archive| archive.dtime);
+        Ok(archives)
+    }
+
+    /// 修改定时稿件的发布时间，其余投稿信息保持不变
+    ///
+    /// 仅适用于已定时、尚未发布的稿件；`dtime` 为10位时间戳，须距离提交大于4小时
+    pub async fn reschedule(
+        &self,
+        vid: &Vid,
+        dtime: u32,
+        proxy: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let now = unix_timestamp();
+        if u64::from(dtime) <= now + MIN_SCHEDULE_AHEAD.as_secs() {
+            return Err(Kind::Custom(format!(
+                "发布时间 {} 距离现在不足4小时",
+                format_timestamp(dtime.into())
+            )));
+        }
+
+        let mut studio = self.studio_data(vid, proxy).await?;
+        let current = studio
+            .dtime
+            .filter(|&current| u64::from(current) > now)
+            .ok_or_else(|| Kind::Custom(format!("稿件 {vid} 未定时或已发布，无法修改发布时间")))?;
+
+        info!(
+            "{}: {} -> {}",
+            studio.title,
+            format_timestamp(current.into()),
+            format_timestamp(dtime.into())
+        );
+        studio.dtime = Some(dtime);
+        self.edit_by_web(&studio).await
+    }
+
     /// Web 投稿请求用的 cookie jar。`Jar::add_cookie_str` 按单条 `Set-Cookie` 解析，
     /// 把 `a=1; b=2` 整串传进去只会存下第一个 cookie（其余被当成属性丢掉），
     /// 所以逐个加入。
@@ -1026,6 +1078,27 @@ impl BiliBili {
         }
         Ok(jar)
     }
+}
+
+/// 定时发布时间距离提交的最小间隔
+pub const MIN_SCHEDULE_AHEAD: Duration = Duration::from_secs(4 * 60 * 60);
+
+fn unix_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// 将时间戳格式化为本地时间
+fn format_timestamp(timestamp: u64) -> String {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| timestamp.to_string())
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
