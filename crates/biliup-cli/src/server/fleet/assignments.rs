@@ -169,8 +169,8 @@ pub async fn template(pool: &ConnectionPool, id: i64) -> AppResult<Option<Templa
     Ok(row.map(Template::from))
 }
 
-pub async fn insert_template(
-    pool: &ConnectionPool,
+pub async fn insert_template<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     spec: &TemplateSpec,
     now: i64,
 ) -> AppResult<Template> {
@@ -256,6 +256,7 @@ pub struct Room {
     pub template_id: Option<i64>,
     /// 应该在哪台节点上录；`None` 为未分派
     pub node_id: Option<i64>,
+    pub auto_node: bool,
     pub epoch: i64,
     pub paused: bool,
     /// 分到的节点必须带齐的标签（F4）；不下发给节点，改它不会让节点重启录制
@@ -313,6 +314,7 @@ struct RoomRow {
     opt_args: Option<String>,
     excluded_keywords: Option<String>,
     node_id: Option<i64>,
+    auto_node: bool,
     epoch: i64,
     paused: bool,
     required_labels: String,
@@ -343,6 +345,7 @@ impl From<RoomRow> for Room {
             },
             template_id: row.template_id,
             node_id: row.node_id,
+            auto_node: row.auto_node,
             epoch: row.epoch,
             paused: row.paused,
             required_labels: super::labels::parse(&row.required_labels),
@@ -380,6 +383,14 @@ const ROOM_SPEC_COLUMNS: &str = "url, remark, filename_prefix, time_range, forma
 /// 房间地址已被另一个房间占用（包括正在删除、等释放的房间）
 #[derive(Debug, PartialEq, Eq)]
 pub struct UrlTaken;
+
+pub(super) async fn intake_has_url(pool: &ConnectionPool, url: &str) -> AppResult<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fleet_room_intake WHERE url=?)")
+        .bind(url)
+        .fetch_one(pool)
+        .await
+        .change_context(db_error("check room transfer"))
+}
 
 pub async fn list_rooms(pool: &ConnectionPool) -> AppResult<Vec<Room>> {
     let rows: Vec<RoomRow> = sqlx::query_as("SELECT * FROM fleet_rooms ORDER BY id")
@@ -420,15 +431,39 @@ pub async fn insert_room_with(
     required_labels: &[String],
     now: i64,
 ) -> AppResult<Result<Room, UrlTaken>> {
+    insert_with_policy(
+        pool,
+        spec,
+        template_id,
+        node_id,
+        paused,
+        required_labels,
+        false,
+        now,
+    )
+    .await
+}
+
+pub async fn insert_with_policy<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    spec: &RoomSpec,
+    template_id: Option<i64>,
+    node_id: Option<i64>,
+    paused: bool,
+    required_labels: &[String],
+    auto_node: bool,
+    now: i64,
+) -> AppResult<Result<Room, UrlTaken>> {
     let sql = format!(
-        "INSERT INTO fleet_rooms ({ROOM_SPEC_COLUMNS}, template_id, node_id, paused, required_labels, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
+        "INSERT INTO fleet_rooms ({ROOM_SPEC_COLUMNS}, template_id, node_id, paused, required_labels, auto_node, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
     );
     let inserted: Result<RoomRow, sqlx::Error> = bind_room(sqlx::query_as(&sql), spec)
         .bind(template_id)
         .bind(node_id)
         .bind(paused)
         .bind(super::labels::to_json(required_labels))
+        .bind(auto_node)
         .bind(now)
         .bind(now)
         .fetch_one(pool)
@@ -438,6 +473,61 @@ pub async fn insert_room_with(
         Err(e) if is_unique_violation(&e) => Ok(Err(UrlTaken)),
         Err(e) => Err(e).change_context(db_error("insert room")),
     }
+}
+
+/// Idempotent transfer: an existing cluster room wins (including its explicit pin).
+pub(super) async fn import_recording(
+    tx: &mut sqlx::SqliteConnection,
+    offer: &super::intake::Offer,
+    owner: Option<i64>,
+    now: i64,
+) -> AppResult<()> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fleet_rooms WHERE url=?)")
+        .bind(&offer.spec.url)
+        .fetch_one(&mut *tx)
+        .await
+        .change_context(db_error("find imported room"))?;
+    if exists {
+        return Ok(());
+    }
+    let mut template = None;
+    if let Some(t) = &offer.template {
+        let named: Vec<TemplateRow> =
+            sqlx::query_as("SELECT * FROM fleet_templates WHERE template_name=?")
+                .bind(&t.template_name)
+                .fetch_all(&mut *tx)
+                .await
+                .change_context(db_error("find imported template"))?;
+        template = named
+            .into_iter()
+            .map(Template::from)
+            .find(|v| serde_json::to_value(&v.spec).ok() == serde_json::to_value(t).ok())
+            .map(|v| v.id);
+        if template.is_none() {
+            template = Some(insert_template(&mut *tx, t, now).await?.id);
+        }
+    }
+    let room = insert_with_policy(
+        &mut *tx,
+        &offer.spec,
+        template,
+        owner,
+        offer.paused,
+        &[],
+        true,
+        now,
+    )
+    .await?
+    .map_err(|_| db_error("conflicting imported room"))?;
+    if owner.is_some() {
+        sqlx::query("UPDATE fleet_rooms SET origin_local_id=? WHERE id=?")
+            .bind(offer.local_id)
+            .bind(room.id)
+            .execute(&mut *tx)
+            .await
+            .change_context(db_error("bind original room"))?;
+    }
+    Ok(())
 }
 
 /// 改录制设置与模板，不动分派。已删除（等释放）的房间不能改。
@@ -540,7 +630,7 @@ async fn write_assignment(
         Some(_) => Some(version),
     };
     let row: RoomRow = sqlx::query_as(
-        "UPDATE fleet_rooms SET node_id = ?, releasing_node_id = ?, release_after = ?, epoch = ?, \
+        "UPDATE fleet_rooms SET idle_release = 0, node_id = ?, releasing_node_id = ?, release_after = ?, epoch = ?, \
          updated_at = ? WHERE id = ? RETURNING *",
     )
     .bind(next.node_id)
@@ -564,6 +654,19 @@ pub async fn assign_room(
     version: i64,
     now: i64,
 ) -> AppResult<Option<Room>> {
+    assign_with_policy(pool, id, target, version, now, None, false).await
+}
+
+/// Change the policy and owner atomically. None preserves the existing policy (node removal).
+pub async fn assign_with_policy(
+    pool: &ConnectionPool,
+    id: i64,
+    target: Option<i64>,
+    version: i64,
+    now: i64,
+    auto: Option<bool>,
+    idle_only: bool,
+) -> AppResult<Option<Room>> {
     let mut tx = pool
         .begin()
         .await
@@ -577,10 +680,15 @@ pub async fn assign_room(
     let Some(room) = row.map(Room::from) else {
         return Ok(None);
     };
-    let Some(next) = plan_assignment(room.assignment(), target) else {
-        return Ok(Some(room));
-    };
-    let room = write_assignment(&mut tx, &room, next, version, now).await?;
+    let mut room = room;
+    if let Some(next) = plan_assignment(room.assignment(), target) {
+        room = write_assignment(&mut tx, &room, next, version, now).await?;
+    }
+    if auto.is_some() || idle_only {
+        let row: RoomRow = sqlx::query_as("UPDATE fleet_rooms SET auto_node=COALESCE(?,auto_node), idle_release=? WHERE id=? RETURNING *")
+            .bind(auto).bind(idle_only).bind(id).fetch_one(&mut *tx).await.change_context(db_error("set room policy"))?;
+        room = row.into();
+    }
     tx.commit()
         .await
         .change_context(db_error("commit transaction"))?;
@@ -611,7 +719,7 @@ pub async fn force_release(pool: &ConnectionPool, id: i64, now: i64) -> AppResul
         room
     } else {
         let row: RoomRow = sqlx::query_as(
-            "UPDATE fleet_rooms SET releasing_node_id = NULL, release_after = NULL, updated_at = ? \
+            "UPDATE fleet_rooms SET idle_release = 0, releasing_node_id = NULL, release_after = NULL, updated_at = ? \
              WHERE id = ? RETURNING *",
         )
         .bind(now)
@@ -696,16 +804,25 @@ pub async fn confirm_releases(
         .begin()
         .await
         .change_context(db_error("begin transaction"))?;
-    let waiting: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, release_after, deleted_at FROM fleet_rooms WHERE releasing_node_id = ?",
+    let waiting: Vec<(i64, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT id, release_after, deleted_at, idle_release FROM fleet_rooms WHERE releasing_node_id = ?",
     )
     .bind(node)
     .fetch_all(&mut *tx)
     .await
     .change_context(db_error("read releasing rooms"))?;
     let mut confirmed = Vec::new();
-    for (id, release_after, deleted_at) in waiting {
-        if held.contains(&id) || release_after.is_some_and(|after| version <= after) {
+    for (id, release_after, deleted_at, idle_only) in waiting {
+        if release_after.is_some_and(|after| version <= after) {
+            continue;
+        }
+        if held.contains(&id) {
+            // The probe started after the heartbeat. Keep its owner and undo the proposed steal.
+            if idle_only && deleted_at.is_none() {
+                sqlx::query("UPDATE fleet_rooms SET node_id=releasing_node_id, releasing_node_id=NULL, release_after=NULL, idle_release=0, epoch=epoch+1, updated_at=? WHERE id=?")
+                    .bind(now).bind(id).execute(&mut *tx).await.change_context(db_error("keep active room"))?;
+                confirmed.push(id);
+            }
             continue;
         }
         if deleted_at.is_some() {
@@ -716,7 +833,7 @@ pub async fn confirm_releases(
                 .change_context(db_error("delete room"))?;
         } else {
             sqlx::query(
-                "UPDATE fleet_rooms SET releasing_node_id = NULL, release_after = NULL, updated_at = ? \
+                "UPDATE fleet_rooms SET idle_release = 0, releasing_node_id = NULL, release_after = NULL, updated_at = ? \
                  WHERE id = ?",
             )
             .bind(now)
@@ -731,6 +848,28 @@ pub async fn confirm_releases(
         .await
         .change_context(db_error("commit transaction"))?;
     Ok(confirmed)
+}
+
+pub async fn idle_releases(pool: &ConnectionPool, node: i64) -> AppResult<Vec<i64>> {
+    sqlx::query_scalar("SELECT id FROM fleet_rooms WHERE releasing_node_id=? AND idle_release=1 AND deleted_at IS NULL")
+        .bind(node).fetch_all(pool).await.change_context(db_error("read idle handoffs"))
+}
+
+pub async fn automatic_rooms(pool: &ConnectionPool) -> AppResult<Vec<Room>> {
+    let rows: Vec<RoomRow> = sqlx::query_as("SELECT * FROM fleet_rooms WHERE auto_node=1 AND paused=0 AND deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM fleet_room_intake i WHERE i.url=fleet_rooms.url) ORDER BY node_id IS NOT NULL, id")
+        .fetch_all(pool).await.change_context(db_error("read automatic rooms"))?;
+    Ok(rows.into_iter().map(Room::from).collect())
+}
+
+pub async fn enable_auto(pool: &ConnectionPool, id: i64) -> AppResult<Option<Room>> {
+    let row: Option<RoomRow> = sqlx::query_as(
+        "UPDATE fleet_rooms SET auto_node=1 WHERE id=? AND deleted_at IS NULL RETURNING *",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .change_context(db_error("enable automatic placement"))?;
+    Ok(row.map(Room::from))
 }
 
 /// 节点 `node` 的期望状态：分派给它、迁移已完成、没被删除的房间，以及这些房间引用的模板
@@ -766,24 +905,32 @@ pub async fn desired_state(
 
 /// 节点被移除（或主动离开）：分派给它的房间变成未分派，等它释放的房间不再等。
 /// 被移除的节点把托管房间转成本地房间并暂停，主动离开的转成本地房间继续录，控制面不再管它。返回受影响的房间 id。
-pub async fn unassign_node(pool: &ConnectionPool, node: i64, now: i64) -> AppResult<Vec<i64>> {
+pub async fn unassign_node(
+    pool: &ConnectionPool,
+    node: i64,
+    now: i64,
+    keep_auto: bool,
+) -> AppResult<Vec<i64>> {
     let mut tx = pool
         .begin()
         .await
         .change_context(db_error("begin transaction"))?;
     let released: Vec<i64> = sqlx::query_scalar(
-        "UPDATE fleet_rooms SET releasing_node_id = NULL, release_after = NULL, updated_at = ? \
-         WHERE releasing_node_id = ? RETURNING id",
+        "UPDATE fleet_rooms SET node_id=CASE WHEN idle_release AND NOT ? THEN NULL ELSE node_id END, \
+         auto_node=auto_node AND (NOT idle_release OR ?), idle_release=0, releasing_node_id=NULL, release_after=NULL, updated_at=? \
+         WHERE releasing_node_id=? RETURNING id",
     )
+    .bind(keep_auto).bind(keep_auto)
     .bind(now)
     .bind(node)
     .fetch_all(&mut *tx)
     .await
     .change_context(db_error("drop releasing rooms"))?;
     let unassigned: Vec<i64> = sqlx::query_scalar(
-        "UPDATE fleet_rooms SET node_id = NULL, epoch = epoch + 1, updated_at = ? \
+        "UPDATE fleet_rooms SET node_id = NULL, auto_node = auto_node AND ?, epoch = epoch + 1, updated_at = ? \
          WHERE node_id = ? RETURNING id",
     )
+    .bind(keep_auto)
     .bind(now)
     .bind(node)
     .fetch_all(&mut *tx)
@@ -1224,7 +1371,7 @@ mod tests {
         assign_room(&pool, moving.id, Some(b), 10, 2).await.unwrap();
         delete_room(&pool, deleting.id, false, 10, 2).await.unwrap();
 
-        let affected = unassign_node(&pool, a, 3).await.unwrap();
+        let affected = unassign_node(&pool, a, 3, false).await.unwrap();
         assert_eq!(affected, [kept.id, moving.id, deleting.id]);
         let kept = super::room(&pool, kept.id).await.unwrap().unwrap();
         assert_eq!((kept.node_id, kept.epoch), (None, 2));

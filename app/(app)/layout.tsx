@@ -4,7 +4,7 @@ import { useGlobalBackgroundInit } from '../lib/useGlobalBackground'
 import { Suspense, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import Link from 'next/link'
-import { usePathname, useSearchParams } from 'next/navigation'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Image from 'next/image'
 import useSWR from 'swr'
 import { API_BASE, fetcher } from '../lib/api-streamer'
@@ -387,15 +387,18 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
   // 权限未加载完时整组菜单先不过滤（全部都是公开的静态页面，数据接口本身有后端拦截），
   // 避免每次进页面侧栏闪一下
   const { me, error: meError, can } = useMe()
+  const router = useRouter()
+  const closedRooms = !!me?.fleet_mode && matches(pathname, '/streamers')
+  useEffect(() => { if (closedRooms) router.replace('/nodes?tab=rooms') }, [closedRooms, router])
   const visibleGroups = me
     ? NAV_GROUPS.map((group) => ({
         ...group,
-        items: group.items.filter(item => can(item.perm)||(item.href==='/runtime'&&can('log.view')))
+        items: group.items.filter(item => !(me.fleet_mode && item.href === '/streamers') && (can(item.perm)||(item.href==='/runtime'&&can('log.view'))))
           .map(item=>item.href==='/runtime'&&!can('streamer.view')?{...item,href:'/runtime/logs'}:item),
       })).filter((group) => group.items.length > 0)
     : NAV_GROUPS.map((group) => ({
         ...group,
-        items: group.items.filter((item) => item.perm !== 'user.manage'),
+        items: group.items.filter((item) => item.perm !== 'user.manage' && item.href !== '/streamers'),
       }))
   const requiredPerm = permission ?? pagePermission(area ?? pathname)
   const denied = !!me && !!requiredPerm && !can(requiredPerm)
@@ -585,7 +588,7 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
       </aside>
 
       <main className={styles.main} inert={isMobile && mobileNavOpen} aria-hidden={isMobile && mobileNavOpen ? true : undefined}>
-        {pending ? (
+        {pending || closedRooms ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <Spin size="large" />
           </div>

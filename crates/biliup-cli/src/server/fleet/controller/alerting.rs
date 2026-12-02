@@ -282,6 +282,9 @@ pub(super) async fn alert_loop(controller: Weak<Controller>) {
         let Some(controller) = controller.upgrade() else {
             break;
         };
+        if let Err(e) = controller.intake_local().await {
+            tracing::warn!(error=?e,"could not transfer standalone rooms");
+        }
         controller.evaluate_alerts().await;
     }
 }

@@ -105,7 +105,7 @@ export default function StreamersPage() {
   // 批量操作至少要能暂停或删除其一，否则连勾选框都不显示
   const canBatch = canEdit || canControl
   // 本机加入了控制面时，控制面分派下来的直播间只读（后端对它们的增删改返回 409）
-  const fleet = me?.fleet_node
+  const fleet = me?.fleet_mode ? me.fleet_node : undefined
   const managedIds = useMemo(() => new Set(fleet?.streamers ?? []), [fleet])
   const managedHint = fleet
     ? fleet.local

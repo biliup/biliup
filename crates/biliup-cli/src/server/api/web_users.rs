@@ -49,9 +49,17 @@ fn internal(error: impl std::fmt::Debug) -> Response {
 /// `fleet_controller`：本进程提供控制面能力，前端据此显示任务平台里的节点管理。
 /// `fleet_node`：只有被控制面托管的节点才有，前端据此把托管的主播与模板显示为只读。
 /// `fleet_revoked`：被控制面移除过、原受管主播还暂停着等确认时才有，前端据此提示并给恢复入口。
-fn me_body(username: Option<&str>, subject: Subject, fleet: Option<FleetCapability>) -> Response {
+async fn me_body(
+    username: Option<&str>,
+    subject: Subject,
+    fleet: Option<FleetCapability>,
+) -> Response {
     let fleet = fleet.unwrap_or_default();
+    let Ok(fleet_mode) = fleet.rooms_managed().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let mut body = json!({
+        "fleet_mode": fleet_mode,
         "id": subject.user_id,
         "username": username,
         "role": subject.role,
@@ -70,11 +78,14 @@ fn me_body(username: Option<&str>, subject: Subject, fleet: Option<FleetCapabili
 
 async fn me(auth_session: AuthSession, fleet: Option<Extension<FleetCapability>>) -> Response {
     match auth_session.user {
-        Some(user) => me_body(
-            Some(&user.username),
-            Subject::user(user.id, user.role),
-            fleet.map(|Extension(fleet)| fleet),
-        ),
+        Some(user) => {
+            me_body(
+                Some(&user.username),
+                Subject::user(user.id, user.role),
+                fleet.map(|Extension(fleet)| fleet),
+            )
+            .await
+        }
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
@@ -85,6 +96,7 @@ async fn unrestricted_me(fleet: Option<Extension<FleetCapability>>) -> Response 
         Subject::unrestricted(),
         fleet.map(|Extension(fleet)| fleet),
     )
+    .await
 }
 
 #[derive(Deserialize)]

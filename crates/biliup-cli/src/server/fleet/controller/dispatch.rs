@@ -50,9 +50,9 @@ pub struct CreateRoom {
     pub node_id: Option<i64>,
     #[serde(default)]
     pub paused: bool,
-    /// 由控制面按负载选节点（与 `node_id` 二选一）
+    /// 未指定节点时默认自动；显式 false + null 表示暂不分派。
     #[serde(default)]
-    pub auto_node: bool,
+    pub auto_node: Option<bool>,
     /// 分到的节点必须带齐的标签
     #[serde(default)]
     pub required_labels: Vec<String>,
@@ -86,6 +86,7 @@ pub struct UpdateRoom {
 pub enum RoomStatus {
     /// 没有分派给任何节点
     Unassigned,
+    Waiting,
     /// 等上一台节点释放（迁移或取消分派中）
     Releasing,
     /// 已删除，等节点释放
@@ -138,7 +139,16 @@ fn room_status(
         return (RoomStatus::Releasing, None);
     }
     let Some(node_id) = room.node_id else {
-        return (RoomStatus::Unassigned, None);
+        return (
+            if room.paused {
+                RoomStatus::Paused
+            } else if room.auto_node {
+                RoomStatus::Waiting
+            } else {
+                RoomStatus::Unassigned
+            },
+            None,
+        );
     };
     let Some(node) = live.get(&node_id).filter(|node| node.online(now)) else {
         return (RoomStatus::Offline, None);
@@ -155,7 +165,7 @@ fn room_status(
     let status = match heartbeat_status(node, &room.spec.url) {
         Some("Working") => RoomStatus::Recording,
         Some("Pause") => RoomStatus::Paused,
-        _ if room.paused => RoomStatus::Paused,
+        _ if room.paused => RoomStatus::Syncing,
         _ => RoomStatus::Monitoring,
     };
     (status, None)
@@ -309,13 +319,28 @@ impl Controller {
             .collect())
     }
 
-    /// 按负载给房间选一台节点（见 `placement`）；一台都不行时说明每台的原因
+    /// 管理员移除节点时指定自动改派；持续自动的房间只选能安全交接的节点。
     pub(super) async fn auto_node(
         &self,
         spec: &RoomSpec,
         template: Option<&Template>,
         required_labels: &[String],
+        dynamic: bool,
     ) -> Result<i64> {
+        let mut candidates = self.placement_candidates().await?;
+        if dynamic {
+            candidates.retain(|c| c.dynamic);
+        }
+        let needs = Needs {
+            hooks: spec.has_hooks(),
+            account: template.and_then(|t| t.spec.account_mid),
+            labels: required_labels,
+        };
+        placement::choose(&candidates, needs)
+            .map_err(|rejected| DispatchError::Invalid(placement::explain(&rejected)))
+    }
+
+    pub(super) async fn placement_candidates(&self) -> Result<Vec<Candidate>> {
         let rows = store::list_nodes(&self.pool).await?;
         let counts = assignments::assigned_counts(&self.pool).await?;
         let mut accounts: HashMap<i64, Vec<u64>> = HashMap::new();
@@ -336,6 +361,9 @@ impl Controller {
                     Candidate {
                         id: row.id,
                         online: node.is_some(),
+                        dynamic: node.is_some_and(|n| {
+                            n.proto >= crate::server::fleet::protocol::AUTO_ROOMS_SINCE
+                        }) && !self.ha().is_some_and(|p| p.involves(&[row.id])),
                         removing: self.is_removing(row.id),
                         outdated: node
                             .filter(|node| !node.accepts_desired_state())
@@ -354,13 +382,7 @@ impl Controller {
                 })
                 .collect()
         };
-        let needs = Needs {
-            hooks: spec.has_hooks(),
-            account: template.and_then(|template| template.spec.account_mid),
-            labels: required_labels,
-        };
-        placement::choose(&candidates, needs)
-            .map_err(|rejected| DispatchError::Invalid(placement::explain(&rejected)))
+        Ok(candidates)
     }
 
     pub async fn create_room(&self, request: CreateRoom) -> Result<Room> {
@@ -368,34 +390,37 @@ impl Controller {
         check_room_spec(&spec)?;
         let required_labels = normalize_labels(&request.required_labels)?;
         let template = self.template_or_invalid(request.template_id).await?;
-        let node_id = match (request.auto_node, request.node_id) {
-            (true, Some(_)) => {
-                return Err(DispatchError::Invalid(
-                    "「自动」与指定节点只能选一个".into(),
-                ));
-            }
-            (true, None) => Some(
-                self.auto_node(&spec, template.as_ref(), &required_labels)
-                    .await?,
-            ),
-            (false, node_id) => node_id,
-        };
+        let auto = request.auto_node.unwrap_or(request.node_id.is_none());
+        if auto && request.node_id.is_some() {
+            return Err(DispatchError::Invalid(
+                "「自动」与指定节点只能选一个".into(),
+            ));
+        }
+        let guard = self.dispatch.lock().await;
+        if assignments::intake_has_url(&self.pool, &spec.url).await? {
+            return Err(DispatchError::Conflict(
+                "这个直播间正在从原机交接，无需重复添加".into(),
+            ));
+        }
+        let node_id = request.node_id;
         if let Some(node) = node_id {
             let node = self.node_or_invalid(node).await?;
             self.check_target(&node, &spec, template.as_ref(), &required_labels)
                 .await?;
         }
-        let room = assignments::insert_room_with(
+        let room = assignments::insert_with_policy(
             &self.pool,
             &spec,
             request.template_id,
             node_id,
             request.paused,
             &required_labels,
+            auto,
             now_ms(),
         )
         .await?
         .map_err(url_taken)?;
+        drop(guard);
         self.push_many([room.node_id]).await;
         Ok(room)
     }
@@ -408,11 +433,17 @@ impl Controller {
         request: UpdateRoom,
         keep_hooks: bool,
     ) -> Result<Room> {
+        let guard = self.dispatch.lock().await;
         let current = assignments::room(&self.pool, id)
             .await?
             .filter(|room| room.deleted_at.is_none())
             .ok_or(DispatchError::NotFound("房间不存在"))?;
         let mut spec = request.spec.normalized();
+        if spec.url != current.spec.url
+            && assignments::intake_has_url(&self.pool, &spec.url).await?
+        {
+            return Err(DispatchError::Conflict("新地址已有直播间正在交接".into()));
+        }
         if keep_hooks {
             spec.override_cfg = current.spec.override_cfg.clone();
             spec.preprocessor = current.spec.preprocessor.clone();
@@ -445,13 +476,32 @@ impl Controller {
         .await?
         .map_err(url_taken)?
         .ok_or(DispatchError::NotFound("房间不存在"))?;
+        drop(guard);
         self.push_many([room.node_id]).await;
         Ok(room)
+    }
+
+    /// 启用自动不打断当前持有者；空闲时才允许其他节点接手。
+    pub async fn enable_auto(&self, id: i64) -> Result<Room> {
+        let _guard = self.dispatch.lock().await;
+        assignments::enable_auto(&self.pool, id)
+            .await?
+            .ok_or(DispatchError::NotFound("房间不存在"))
     }
 
     /// 改派（`target` 为 `None` 是取消分派）。上一台先释放、确认后才交给新节点；
     /// `force` 时不等上一台确认，上一台若其实还在录，会与新节点同时录。
     pub async fn assign(&self, id: i64, target: Option<i64>, force: bool) -> Result<Room> {
+        self.assign_target(id, target, force, Some(false)).await
+    }
+
+    pub(super) async fn assign_target(
+        &self,
+        id: i64,
+        target: Option<i64>,
+        force: bool,
+        policy: Option<bool>,
+    ) -> Result<Room> {
         let current = assignments::room(&self.pool, id)
             .await?
             .filter(|room| room.deleted_at.is_none())
@@ -470,9 +520,17 @@ impl Controller {
         let room = {
             let _guard = self.dispatch.lock().await;
             let version = self.current_version();
-            let mut room = assignments::assign_room(&self.pool, id, target, version, now_ms())
-                .await?
-                .ok_or(DispatchError::NotFound("房间不存在"))?;
+            let mut room = assignments::assign_with_policy(
+                &self.pool,
+                id,
+                target,
+                version,
+                now_ms(),
+                policy,
+                false,
+            )
+            .await?
+            .ok_or(DispatchError::NotFound("房间不存在"))?;
             if force && room.releasing_node_id.is_some() {
                 room = assignments::force_release(&self.pool, id, now_ms())
                     .await?
@@ -511,9 +569,11 @@ impl Controller {
     }
 
     pub async fn pause_room(&self, id: i64, paused: bool) -> Result<Room> {
+        let guard = self.dispatch.lock().await;
         let room = assignments::set_paused(&self.pool, id, paused, now_ms())
             .await?
             .ok_or(DispatchError::NotFound("房间不存在"))?;
+        drop(guard);
         self.push_many([room.node_id]).await;
         Ok(room)
     }

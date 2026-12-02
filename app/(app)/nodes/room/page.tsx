@@ -36,7 +36,7 @@ function RoomPage() {
   const save = async (values: Record<string, any>) => {
     try {
       if (room) await updateRoom(room.id, roomFromForm(values))
-      else await createRoom({ ...roomFromForm(values), node_id: values.node_id === -1 ? null : values.node_id ?? null, auto_node: values.node_id === -1 })
+      else await createRoom({ ...roomFromForm(values), node_id: values.node_id > 0 ? values.node_id : null, auto_node: (values.node_id ?? -1) === -1 })
       Toast.success(room ? '已保存，已下发到节点' : '已添加房间')
       await Promise.all([mutate(FLEET_ROOMS_KEY), mutate(FLEET_NODES_KEY)])
       router.push(BACK.href)

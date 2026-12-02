@@ -14,7 +14,8 @@ import styles from './page.module.scss'
 
 const { Text } = Typography
 
-const UNASSIGN = -1
+const AUTO = -1
+const UNASSIGN = 0
 
 /**
  * 分派 / 迁移一个房间。正常迁移是「上一台先停录、确认释放后才交给新节点」；
@@ -33,18 +34,20 @@ export default function AssignModal({
   onClose: () => void
   onDone: () => void
 }) {
-  const [target, setTarget] = useState<number | undefined>(room.node_id ?? undefined)
+  const [target, setTarget] = useState<number | undefined>(room.auto_node ? AUTO : (room.node_id ?? UNASSIGN))
   const [force, setForce] = useState(false)
   const [saving, setSaving] = useState(false)
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
 
   const holderId = room.releasing_node_id ?? room.node_id
   const holder = holderId !== null ? byId.get(holderId) : undefined
-  const targetId = target === UNASSIGN ? null : (target ?? null)
-  const moving = target !== undefined && holderId !== null && holderId !== targetId
-  const unchanged = target === undefined || targetId === room.node_id
+  const auto = target === AUTO
+  const targetId = target !== undefined && target > 0 ? target : null
+  const moving = !auto && target !== undefined && holderId !== null && holderId !== targetId
+  const unchanged = target === undefined || (auto === room.auto_node && (auto || targetId === room.node_id))
 
   const options = [
+    { value: AUTO, label: '自动分派' },
     ...[...nodes]
       .sort((a, b) => Number(b.online) - Number(a.online) || a.id - b.id)
       .map((node) => {
@@ -55,7 +58,7 @@ export default function AssignModal({
           label: (
             <span className={styles.nodeOption}>
               <span className={`${styles.dot} ${node.online ? styles.dotOn : ''}`} aria-hidden="true" />
-              <span className={styles.nodeOptionName}>{node.name}</span>
+              <span className={styles.nodeOptionName}>固定到 {node.name}</span>
               <Text type={issue ? 'danger' : 'tertiary'} size="small">
                 {issue ?? `${node.online ? '在线' : '离线'} · ${node.assigned_rooms} 个房间`}
               </Text>
@@ -73,10 +76,12 @@ export default function AssignModal({
     }
     setSaving(true)
     try {
-      const next = await assignRoom(room.id, targetId, moving && force)
-      const to = targetId !== null ? byId.get(targetId)?.name : null
-      if (next?.releasing_node_id) {
-        Toast.info(`等 ${byId.get(next.releasing_node_id)?.name ?? '上一台'} 停录后交给 ${to ?? '—'}`)
+      const next = await assignRoom(room.id, targetId, moving && force, auto)
+      const to = targetId !== null ? (byId.get(targetId)?.name ?? `节点 ${targetId}`) : null
+      if (auto) Toast.success('已启用自动分派')
+      else if (next?.releasing_node_id) {
+        const from = byId.get(next.releasing_node_id)?.name ?? `节点 ${next.releasing_node_id}`
+        Toast.info(`等待「${from}」停录${to ? `，再交给「${to}」` : '，之后不再分派'}`)
       } else {
         Toast.success(to ? `已分派到 ${to}` : '已取消分派')
       }

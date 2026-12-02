@@ -105,10 +105,29 @@ pub async fn delete_streamer(
 /// 暂停或恢复主播的监控：暂停中的恢复，其他状态（包括正在录制）一律暂停。
 /// 主播不在监控里时什么也不做。
 pub async fn toggle_pause(managers: &DownloadManager, id: i64) -> AppResult<()> {
+    set_monitor_pause(managers, id, None, None)
+        .await
+        .map(|_| ())
+}
+
+/// A stop command may be delivered more than once. Check identity and desired state under the
+/// same recording lock as pause/resume; retrying a stop must never resume the recording.
+pub(crate) async fn set_monitor_pause(
+    managers: &DownloadManager,
+    id: i64,
+    url: Option<&str>,
+    desired: Option<bool>,
+) -> AppResult<bool> {
     let worker = managers.get_room_by_id(id).await;
     if let Some(w) = worker {
         let _control = w.recording_control.lock().await;
+        if url.is_some_and(|url| w.live_streamer.url != url) {
+            return Ok(false);
+        }
         let worker_status = w.downloader_status.read().unwrap().clone();
+        if desired == Some(matches!(worker_status, WorkerStatus::Pause)) {
+            return Ok(true);
+        }
         managers
             .persist_pause(id, !matches!(worker_status, WorkerStatus::Pause))
             .await?;
@@ -124,8 +143,9 @@ pub async fn toggle_pause(managers: &DownloadManager, id: i64) -> AppResult<()> 
                 info!(url=?&w.live_streamer.url, "successfully pause live streamers");
             }
         };
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

@@ -140,6 +140,10 @@ impl DownloadManager {
         Ok(())
     }
 
+    pub async fn release_if_idle(&self, id: i64, original: Option<&str>) -> bool {
+        self.rooms_handle.release_if_idle(id, original).await
+    }
+
     pub async fn del_room(&self, id: i64) {
         self.rooms_handle.del(id).await
     }

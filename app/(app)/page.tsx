@@ -12,6 +12,7 @@ import EventTimeline from '../ui/EventTimeline'
 import SystemStatsPanel from '../ui/SystemStatsPanel'
 import BackgroundSetter from './components/BackgroundSetter'
 import FleetRevokedBanner from '../ui/FleetRevokedBanner'
+import { useMe } from '../lib/use-me'
 import FleetSummary from '../ui/FleetSummary'
 import styles from './page.module.scss'
 
@@ -22,6 +23,8 @@ const { Text } = Typography
  * 概览汇总数据见 use-dashboard,系统状态(CPU / 内存 / 磁盘 / 网速)见 use-system-stats。
  */
 export default function Home() {
+  const { me } = useMe()
+  const roomsHref = me?.fleet_mode ? '/nodes?tab=rooms' : '/streamers'
   const d = useDashboard()
 
   const streamers = d.streamers ?? []
@@ -104,8 +107,8 @@ export default function Home() {
               </span>
               <span className={styles.secTools}>
                 {live.length > 0 ? <CardRateSwitch /> : null}
-                <Link href="/streamers" prefetch={false} className={styles.secLink}>
-                  直播管理 →
+                <Link href={roomsHref} prefetch={false} className={styles.secLink}>
+                  {me?.fleet_mode ? '任务平台 · 房间' : '直播管理'} →
                 </Link>
               </span>
             </div>
@@ -120,7 +123,7 @@ export default function Home() {
             )}
           </section>
 
-          {d.recording > live.length && <Link href="/streamers" prefetch={false} className={styles.secLink}>查看全部 {d.recording} 路录制 →</Link>}
+          {!me?.fleet_mode && d.recording > live.length && <Link href={roomsHref} prefetch={false} className={styles.secLink}>查看全部 {d.recording} 路录制 →</Link>}
         </>
       )}
       </div>

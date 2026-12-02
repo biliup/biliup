@@ -298,7 +298,7 @@ fn controller_label(file: &NodeFile) -> String {
         .unwrap_or_else(|| file.controller.chars().take(10).collect())
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     sysinfo::System::host_name()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "node".to_string())
@@ -804,12 +804,19 @@ async fn session(
     let (link_frames, mut frames) = mpsc::unbounded_channel();
     let link = Link::Node(link_frames);
     let mut since = None;
+    let mut intake: Option<Vec<super::intake::Ticket>> = None;
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     // 读帧不能在 `select!` 里每轮重建：别的分支先就绪时，读了一半的长度或正文随它丢掉，之后的字节就对不上帧边界了
     let mut reading = Box::pin(next_frame(recv));
     loop {
         tokio::select! {
             _ = ticker.tick() => {
+                if let Some(tickets)= &intake {
+                    match super::intake::report(services,reconciler.state(),tickets).await {
+                        Ok(messages) => for msg in messages { if protocol::write_frame(&mut send,&NodeMessage::Intake(msg)).await.is_err(){return Outcome::Failed;} },
+                        Err(e) => warn!(error=?e,"could not offer standalone rooms"),
+                    }
+                }
                 let mut heartbeat = heartbeat(services, &mut since).await;
                 let current = accounts::public(&accounts::scan(&services.pool).await);
                 if current != reported_accounts {
@@ -828,7 +835,11 @@ async fn session(
                     Ok(Some(ControllerMessage::Relays { relays })) => {
                         update_relays(node_file, file, &connected, relays)
                     }
-                    Ok(Some(ControllerMessage::DesiredState(desired))) => {
+                    Ok(Some(ControllerMessage::DesiredState(mut desired))) => {
+                        for (id,url) in std::mem::take(&mut desired.source_stops){
+                            if !reconciler.state().rooms.values().any(|r|r.local_id==id) && let Err(e)=crate::server::services::streamers::set_monitor_pause(&services.managers,id,Some(&url),Some(true)).await {warn!(error=?e,"could not stop source monitor");}
+                        }
+                        intake = desired.intake.take();
                         ha.pair(&desired, &link).await;
                         if let Some(report) = ha.assign(desired.ha.clone(), &desired.rooms, &link).await {
                             link.ha(report);

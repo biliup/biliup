@@ -157,6 +157,47 @@ impl Managed {
     }
 }
 
+/// Only room-definition writes move to the controller. Reads, previews and live controls still work.
+pub async fn room_management(
+    State(mode): State<super::FleetCapability>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().trim_end_matches('/');
+    let writes_room = match (
+        request.method().as_str(),
+        path.strip_prefix("/v1/streamers"),
+    ) {
+        ("POST" | "PUT", Some("")) => true,
+        ("DELETE", Some(tail)) => tail
+            .strip_prefix('/')
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some(),
+        ("PUT", Some(tail)) => tail
+            .strip_prefix('/')
+            .and_then(|v| v.strip_suffix("/pause"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some(),
+        _ => false,
+    };
+    if writes_room {
+        match mode.rooms_managed().await {
+            Ok(true) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ApiError::new(
+                        "Fleet 模式：请到控制面「任务平台 → 房间」管理直播间".into(),
+                    )),
+                )
+                    .into_response();
+            }
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Ok(false) => (),
+        }
+    }
+    next.run(request).await
+}
+
 fn watched(method: &Method, path: &str) -> bool {
     matches!(*method, Method::PUT | Method::POST | Method::DELETE)
         && (path.starts_with("/v1/streamers") || path.starts_with("/v1/upload/streamers"))

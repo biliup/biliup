@@ -36,9 +36,9 @@ function LocalNodeDialog({ onClose, onEnabled }: { onClose: () => void; onEnable
       <ul className={styles.localList}>
         <li>节点列表里多一台「本机」：房间可以手动分派给它，自动选节点时它也是候选。</li>
         <li>
-          录制用这台机器自己的「空间配置」，不收 Fleet 配置；「直播管理」里已有的直播间照常录，不会被改动，也不会被导入。
+          录制用这台机器自己的「空间配置」。只有本机节点且没有 Fleet 房间时，仍用「直播管理」。
         </li>
-        <li>分派来的房间在「直播管理」里标为「托管」、只读；与已有直播间同地址的房间不收，不会重复录制。</li>
+        <li>组网后统一在「任务平台 → 房间」管理；本机可以直接认领正在录制的房间，不必重开录制。</li>
         <li>关闭时先交出房间、等它停录确认后再关，不留暂停的直播间。</li>
       </ul>
       <Checkbox checked={allowHooks} onChange={(e) => setAllowHooks(Boolean(e.target.checked))}>
@@ -60,7 +60,7 @@ export default function LocalNodeOffer({ onEnabled }: { onEnabled: () => void })
       <div className={styles.localText}>
         <Text strong>让控制面这台机器也录 Fleet 房间</Text>
         <Text type="tertiary" size="small">
-          启用后列表里多一台「本机」，可以手动或自动分派房间给它；已有的直播间不受影响
+          只启用本机不会切换模式。组网后，本机和其他节点一样可以认领房间。
         </Text>
       </div>
       <Button onClick={() => setOpen(true)}>启用本机节点</Button>

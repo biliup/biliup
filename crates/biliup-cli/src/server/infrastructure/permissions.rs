@@ -141,6 +141,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/streamers" | "/v1/streamers/page" | "/v1/overview" if get => StreamerView,
         "/v1/streamers" if method == Method::POST || method == Method::PUT => StreamerEdit,
         "/v1/streamers/{id}" if method == Method::DELETE => StreamerEdit,
+        "/v1/node/pending" if get => StreamerView,
         "/v1/streamers/{id}/pause" if method == Method::PUT => RecordingControl,
         "/v1/streamers/{id}/cover" | "/v1/streamers/{id}/avatar" if get => StreamerView,
         "/v1/streamers/{id}/live"
@@ -399,6 +400,9 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         }
         "/v1/fleet/configuration" | "/v1/fleet/nodes/{id}/config" => NodeManage,
         "/v1/fleet/nodes/{id}"
+        | "/v1/fleet/nodes/{id}/trust-room-settings"
+        | "/v1/fleet/sources/{source}/rooms/{id}/stop"
+        | "/v1/node/pending/{id}/stop"
         | "/v1/fleet/local-node"
         | "/v1/fleet/nodes/{id}/labels"
         | "/v1/fleet/alerts"

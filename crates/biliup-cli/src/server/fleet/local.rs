@@ -45,6 +45,24 @@ pub struct LocalNode {
     busy: tokio::sync::Mutex<()>,
 }
 
+/// Upgraded installations predate the persistent local-member bit. Match the key, not the name.
+pub(super) async fn recognize_local(
+    pool: &crate::server::infrastructure::connection_pool::ConnectionPool,
+    file: &NodeFile,
+) -> AppResult<()> {
+    use error_stack::ResultExt;
+    let endpoint = file.secret()?.public().to_string();
+    sqlx::query(
+        "UPDATE fleet_nodes SET local_member=1 WHERE id=? AND endpoint_id=? AND local_member=0",
+    )
+    .bind(file.node_id)
+    .bind(endpoint)
+    .execute(pool)
+    .await
+    .change_context(AppError::Unknown)?;
+    Ok(())
+}
+
 impl LocalNode {
     pub fn new(
         file: PathBuf,
@@ -61,6 +79,10 @@ impl LocalNode {
             node_id: Mutex::default(),
             busy: tokio::sync::Mutex::default(),
         }
+    }
+
+    pub(super) fn forget_revoked(&self, id: i64) {
+        self.revoked.remove(&[id])
     }
 
     pub fn services(&self) -> &ServiceRegister {
@@ -104,6 +126,10 @@ impl LocalNode {
         let same_controller = file.controller == controller.endpoint_id().to_string();
         match row {
             Some(row) if same_controller && Some(&row.endpoint_id) == endpoint.as_ref() => {
+                if let Err(e) = recognize_local(controller.pool(), &file).await {
+                    error!(error=?e, "无法恢复本机节点身份");
+                    return;
+                }
                 *self.node_id.lock().unwrap() = Some(row.id);
                 if row.revoked_at.is_some() {
                     // 上次吊销后没来得及收尾

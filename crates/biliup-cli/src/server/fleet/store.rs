@@ -18,6 +18,7 @@ pub struct NodeRow {
     pub endpoint_id: String,
     pub labels: String,
     pub allow_hooks: bool,
+    pub trust_room_settings: bool,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub last_version: Option<String>,
@@ -35,6 +36,7 @@ pub struct TokenRow {
     pub expires_at: i64,
     pub used_at: Option<i64>,
     pub used_by_node: Option<i64>,
+    pub trust_room_settings: bool,
 }
 
 /// join 秘密校验的结果
@@ -114,11 +116,22 @@ fn random_token_id() -> String {
 }
 
 /// 生成一张一次性令牌，返回令牌行与明文秘密（只在这一次返回，库里只存摘要）。
+#[cfg(test)]
 pub async fn create_token(
     pool: &ConnectionPool,
     created_by: Option<i64>,
     now: i64,
     expires_at: i64,
+) -> AppResult<(TokenRow, [u8; SECRET_LEN])> {
+    create_join_token(pool, created_by, now, expires_at, false).await
+}
+
+pub async fn create_join_token(
+    pool: &ConnectionPool,
+    created_by: Option<i64>,
+    now: i64,
+    expires_at: i64,
+    trust_room_settings: bool,
 ) -> AppResult<(TokenRow, [u8; SECRET_LEN])> {
     let mut secret = [0u8; SECRET_LEN];
     OsRng.fill_bytes(&mut secret);
@@ -127,14 +140,15 @@ pub async fn create_token(
     for _ in 0..8 {
         let id = random_token_id();
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO fleet_join_tokens (id, secret_hash, created_by, created_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO fleet_join_tokens (id, secret_hash, created_by, created_at, expires_at, trust_room_settings) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&secret_hash)
         .bind(created_by)
         .bind(now)
         .bind(expires_at)
+        .bind(trust_room_settings)
         .execute(pool)
         .await
         .change_context(db_error("create join token"))?
@@ -148,6 +162,7 @@ pub async fn create_token(
                 expires_at,
                 used_at: None,
                 used_by_node: None,
+                trust_room_settings,
             };
             return Ok((row, secret));
         }
@@ -226,14 +241,15 @@ pub async fn redeem_token(
         // 同一把钥匙重复 join（例如上次写 node.json 失败）：沿用原来的节点
         Some(node) => node,
         None => sqlx::query_as(
-            "INSERT INTO fleet_nodes (name, endpoint_id, allow_hooks, created_at, last_seen_at) \
-             VALUES (?, ?, ?, ?, ?) RETURNING *",
+            "INSERT INTO fleet_nodes (name, endpoint_id, allow_hooks, created_at, last_seen_at, trust_room_settings) \
+             VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
         )
         .bind(name)
         .bind(endpoint_id)
         .bind(allow_hooks)
         .bind(now)
         .bind(now)
+        .bind(row.trust_room_settings)
         .fetch_one(&mut *tx)
         .await
         .change_context(db_error("insert node"))?,
@@ -260,8 +276,8 @@ pub async fn insert_node(
     now: i64,
 ) -> AppResult<NodeRow> {
     sqlx::query_as(
-        "INSERT INTO fleet_nodes (name, endpoint_id, allow_hooks, created_at, last_seen_at) \
-         VALUES (?, ?, ?, ?, ?) RETURNING *",
+        "INSERT INTO fleet_nodes (name, endpoint_id, allow_hooks, created_at, last_seen_at, local_member) \
+         VALUES (?, ?, ?, ?, ?, 1) RETURNING *",
     )
     .bind(name)
     .bind(endpoint_id)
@@ -302,14 +318,32 @@ pub async fn list_nodes(pool: &ConnectionPool) -> AppResult<Vec<NodeRow>> {
 
 /// 移除节点：只写 `revoked_at`，公钥之后再连上来也会被拒。返回被移除节点的公钥。
 pub async fn revoke_node(pool: &ConnectionPool, id: i64, now: i64) -> AppResult<Option<String>> {
-    sqlx::query_scalar(
-        "UPDATE fleet_nodes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING endpoint_id",
-    )
-    .bind(now)
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .change_context(db_error("revoke node"))
+    let mut tx = pool
+        .begin()
+        .await
+        .change_context(db_error("begin revoke"))?;
+    let endpoint=sqlx::query_scalar("UPDATE fleet_nodes SET revoked_at=? WHERE id=? AND revoked_at IS NULL RETURNING endpoint_id")
+        .bind(now).bind(id).fetch_optional(&mut *tx).await.change_context(db_error("revoke node"))?;
+    if endpoint.is_some() {
+        // If the release acknowledgement was lost, retain the configuration but never start a second recording.
+        let transfers: Vec<(bool, String)> = sqlx::query_as(
+            "DELETE FROM fleet_room_intake WHERE source=? RETURNING approved,payload",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .change_context(db_error("retire intake"))?;
+        for (_, payload) in transfers.into_iter().filter(|(approved, _)| *approved) {
+            let mut o: super::intake::Offer =
+                serde_json::from_str(&payload).change_context(db_error("read intake"))?;
+            o.paused = true;
+            super::assignments::import_recording(&mut tx, &o, None, now).await?;
+        }
+    }
+    tx.commit()
+        .await
+        .change_context(db_error("commit revoke"))?;
+    Ok(endpoint)
 }
 
 /// 节点连上时按它 `node.json` 里的 `allow_hooks` 更新：是否接受钩子是节点自己的意愿

@@ -649,6 +649,56 @@ impl Reconciler {
             wanted.push(room);
         }
 
+        // For a first claim the original process is already doing the work. Bind its saved
+        // IDs to the Fleet assignment, instead of issuing a stop and a second download.
+        let origin_rows: HashMap<_, _> = desired.origin_rows.into_iter().collect();
+        for room in &wanted {
+            let Some(&local_id) = origin_rows.get(&room.id) else {
+                continue;
+            };
+            if self.state.rooms.contains_key(&room.id)
+                || self.state.rooms.values().any(|r| r.local_id == local_id)
+            {
+                continue;
+            }
+            let Some(row) = local_row(&self.services, local_id).await else {
+                continue;
+            };
+            if row.url != room.spec.url {
+                continue;
+            }
+            let Some((original, local_template)) = room_spec_of(&row) else {
+                continue;
+            };
+            if let (Some(t), Some(local)) = (room.template_id, local_template)
+                && !self.state.templates.contains_key(&t)
+                && !self.state.templates.values().any(|m| m.local_id == local)
+                && let Some((spec, cookie)) = resolved.get(&t)
+                && template_row_matches(&self.services, local, spec, cookie.as_deref()).await
+            {
+                self.state.templates.insert(
+                    t,
+                    ManagedTemplate {
+                        local_id: local,
+                        applied: json!({"spec":spec,"user_cookie":cookie}),
+                    },
+                );
+            }
+            self.state.rooms.insert(
+                room.id,
+                ManagedRoom {
+                    local_id,
+                    epoch: room.epoch,
+                    url: row.url,
+                    paused: room.paused,
+                    applied: json!({"spec":original,"template":local_template}),
+                    error: None,
+                },
+            );
+            self.state.adding.remove(&room.id);
+            self.persist();
+        }
+
         // 用得到的模板先落地（新建或更新），落不了的连带房间一起算失败。
         // 配对里的模板都留着：用它的房间可能正因为本机改过而这一次不动
         let mut needed: BTreeSet<i64> = wanted.iter().filter_map(|room| room.template_id).collect();
@@ -692,6 +742,15 @@ impl Reconciler {
             .copied()
             .collect();
         for id in stale {
+            if desired.idle_releases.contains(&id) {
+                let local = self.state.rooms[&id].local_id;
+                if !self.services.managers.release_if_idle(local, None).await {
+                    continue;
+                }
+                self.state.rooms.remove(&id);
+                self.persist();
+                continue;
+            }
             self.remove_room(id).await;
         }
         for room in wanted {
@@ -710,6 +769,23 @@ impl Reconciler {
             }
         }
 
+        // If the monitor declined a steal, keep its existing template too. A new local template
+        // id on the next snapshot would rebuild that monitor and interrupt the recording.
+        for id in &desired.idle_releases {
+            if let Some(local_template) = self
+                .state
+                .rooms
+                .get(id)
+                .and_then(|r| r.applied["template"].as_i64())
+            {
+                needed.extend(
+                    self.state
+                        .templates
+                        .iter()
+                        .filter_map(|(t, m)| (m.local_id == local_template).then_some(*t)),
+                );
+            }
+        }
         // 不再被引用的托管模板：没有任何本地主播在用就删掉；有本地主播在用就留下当本地模板
         let stale: Vec<(i64, i64)> = self
             .state
