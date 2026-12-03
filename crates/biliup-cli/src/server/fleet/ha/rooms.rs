@@ -268,7 +268,7 @@ pub(super) async fn node_room(
 }
 
 /// 节点上的模板行按控制面模板的形状：凭据路径换回 mid（按登记的账号，或直接读那个文件）
-pub(super) async fn node_template(
+pub(crate) async fn node_template(
     services: &ServiceRegister,
     accounts: &[LocalAccount],
     local: i64,

@@ -189,7 +189,12 @@ pub async fn serve_on(
     .await;
 
     if let Some(path) = config_path.as_deref() {
-        import_config_streamers(path, &service_register).await?;
+        if server::fleet::persisted_room_mode().await? {
+            tracing::info!("Fleet 模式：只恢复数据库内的监控，不从配置文件再次导入主播");
+            import_database_streamers(&service_register).await?;
+        } else {
+            import_config_streamers(path, &service_register).await?;
+        }
     } else {
         import_database_streamers(&service_register).await?;
     }

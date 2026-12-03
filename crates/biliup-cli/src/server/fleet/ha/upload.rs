@@ -217,6 +217,16 @@ where
         return Ok(Submitted::Fenced);
     }
     let bvid = session.submit(ctx, upload_config, uploaded.videos).await?;
+    crate::server::common::upload::remember_parts(
+        ctx,
+        &bvid,
+        uploaded
+            .part_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p, Some(i as i64 + 1))),
+    )
+    .await;
     Ok(Submitted::Done {
         bvid,
         paths: uploaded.paths,
@@ -249,6 +259,16 @@ pub(crate) async fn run_standby(
         return Ok(Submitted::Fenced);
     }
     let bvid = session.submit(ctx, &upload_config, uploaded.videos).await?;
+    crate::server::common::upload::remember_parts(
+        ctx,
+        &bvid,
+        uploaded
+            .part_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p, Some(i as i64 + 1))),
+    )
+    .await;
     Ok(Submitted::Done {
         bvid,
         paths: uploaded.paths,
@@ -283,6 +303,12 @@ pub(crate) async fn run_append(
         return Ok(Submitted::Fenced);
     }
     session.append(ctx, bvid, uploaded.videos).await?;
+    crate::server::common::upload::remember_parts(
+        ctx,
+        bvid,
+        uploaded.part_paths.iter().map(|p| (p, None)),
+    )
+    .await;
     Ok(Submitted::Done {
         bvid: bvid.to_string(),
         paths: uploaded.paths,

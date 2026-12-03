@@ -62,6 +62,7 @@ export interface Me {
   /** 未开启 `--auth` 时为 false：零鉴权，视为超级管理员 */
   auth_enabled: boolean
   /** 本机提供 Fleet 控制面能力，在任务平台内显示节点管理入口 */
+  fleet_mode: boolean
   fleet_controller: boolean
   /**
    * 本机是加入了控制面的节点（或启用了「本机」节点的控制面）时才有：
@@ -84,6 +85,7 @@ export interface FleetRevoked {
 }
 
 export interface FleetManaged {
+  name: string
   /** 控制面的显示名（relay 地址的主机名或控制面 ID 前缀）；「本机」节点为「本机」 */
   controller: string
   /** 控制面自己的「本机」节点：托管行是分派到本机的 Fleet 房间，到「任务平台 › 节点管理 › 房间」修改 */
@@ -132,7 +134,7 @@ export function useMe() {
     dedupingInterval: 10_000,
     // 被控制面托管的节点：托管哪些行随分派变化，定时刷新让只读标记跟上；
     // 被移除后逐个恢复直播间也会缩短待恢复清单
-    refreshInterval: (latest) => (latest?.fleet_node || latest?.fleet_revoked ? 10_000 : 0),
+    refreshInterval: (latest) => (latest?.fleet_controller || latest?.fleet_node || latest?.fleet_revoked ? 10_000 : 0),
   })
   const permissions = data?.permissions
   const can = (permission: Permission) => permissions?.includes(permission) ?? false

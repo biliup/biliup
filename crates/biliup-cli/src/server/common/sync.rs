@@ -160,7 +160,27 @@ async fn run_inner(
         )
         .await,
     )
-    .await?;
+    .await;
+    let publication = {
+        let state = session.lock().await;
+        state.studio.as_ref().and_then(|s| s.aid).map(|aid| {
+            (
+                aid,
+                state
+                    .files
+                    .iter()
+                    .take(state.confirmed_parts)
+                    .enumerate()
+                    .filter_map(|(i, p)| p.clone().map(|p| (p, Some(i as i64 + 1))))
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    if let Some((aid, parts)) = publication {
+        super::upload::remember_parts(ctx, &format!("av{aid}"), parts.iter().map(|(p, i)| (p, *i)))
+            .await;
+    }
+    let result = result?;
     // Keep the paths available for a subsequent attempt if the callback fails.
     let paths = session.lock().await.postprocess_paths.clone();
     if !super::downloaded::configured(ctx) {

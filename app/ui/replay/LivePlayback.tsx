@@ -4,14 +4,14 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { Button, Empty, Spin } from '@douyinfe/semi-ui'
 import { IconLive } from '@douyinfe/semi-icons'
 import useSWR from 'swr'
-import PageHeader from '../components/PageHeader'
+import PageHeader from '@/app/(app)/components/PageHeader'
 import { fetcher, LiveStreamerEntity } from '@/app/lib/api-streamer'
 import { canPreview, STREAMERS_REFRESH_MS } from '@/app/lib/use-dashboard'
 import LiveView from '@/app/ui/LiveView'
 import { livePageHref } from '@/app/ui/LivePreview'
 import styles from '@/app/ui/live-view.module.scss'
 
-/** 静态导出不支持动态路由，直播间走查询串：`/live?streamer=<id>` */
+/** 静态导出不支持动态路由，直播间走查询串：`/replay?streamer=<id>` */
 export default function LivePage() {
   return (
     <Suspense
@@ -34,7 +34,7 @@ function LiveRoute() {
   const [restored, setRestored] = useState(0)
   useEffect(() => {
     const onPageShow = (e: PageTransitionEvent) => {
-      if (e.persisted) setRestored((n) => n + 1)
+      if (e.persisted) setRestored(n => n + 1)
     }
     window.addEventListener('pageshow', onPageShow)
     return () => window.removeEventListener('pageshow', onPageShow)

@@ -48,6 +48,7 @@ pub(crate) struct UploadContext {
 #[derive(Default)]
 pub(crate) struct UploadedVideos {
     pub(crate) videos: Vec<Video>,
+    pub(crate) part_paths: Vec<PathBuf>,
     pub(crate) paths: Vec<PathBuf>,
 }
 
@@ -69,6 +70,45 @@ where
     let paths =
         super::webhook::on_failure(ctx, upload_and_submit(rx, ctx, upload_config).await).await?;
     execute_postprocessor(paths, ctx).await
+}
+
+/// Record only an acknowledged archive and exact registered paths, before postprocessing removes them.
+/// Failing to save viewing metadata must never retry a successful submission.
+pub(crate) async fn remember_parts<'a>(
+    ctx: &Context,
+    archive: &str,
+    parts: impl Iterator<Item = (&'a PathBuf, Option<i64>)>,
+) {
+    // Some successful APIs omit the archive number; do not invent a playable link.
+    if !(archive
+        .strip_prefix("BV")
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || archive
+            .strip_prefix("av")
+            .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0)))
+    {
+        return;
+    }
+    let Some(task) = TaskObservation::current() else {
+        return;
+    };
+    let mut receipts = Vec::new();
+    for (path, part) in parts {
+        let path = crate::server::workbench::segment_path(path);
+        match sqlx::query_scalar::<_, i64>("SELECT id FROM segments WHERE session_id=? AND path=?")
+            .bind(ctx.id())
+            .bind(path.to_string_lossy().as_ref())
+            .fetch_optional(ctx.pool())
+            .await
+        {
+            Ok(Some(id)) => receipts.push((id, part)),
+            Ok(None) => (),
+            Err(e) => tracing::warn!(%e, "无法匹配已投稿的录像分段"),
+        }
+    }
+    if !receipts.is_empty() {
+        task.published_parts(ctx.id(), archive, receipts).await;
+    }
 }
 
 async fn upload_and_submit<F>(
@@ -133,7 +173,31 @@ where
         if let Some(task) = TaskObservation::current() {
             task.title(&studio.title);
         }
-        submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        let receipt =
+            submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        if let Some(data) = receipt.data {
+            let archive = data
+                .get("bvid")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    data.get("aid")
+                        .and_then(|v| v.as_i64())
+                        .map(|id| format!("av{id}"))
+                });
+            if let Some(a) = archive {
+                remember_parts(
+                    ctx,
+                    &a,
+                    uploaded_videos
+                        .part_paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (p, Some(i as i64 + 1))),
+                )
+                .await;
+            }
+        }
     } else if TaskObservation::current().is_some() {
         return Err(AppError::Custom("没有一个分段上传成功".into()).into());
     }
@@ -523,6 +587,7 @@ where
     }
     match upload(path.clone()).await {
         Ok(video) => {
+            uploaded.part_paths.push(path);
             uploaded.videos.push(video);
             uploaded.paths.extend(paths);
         }

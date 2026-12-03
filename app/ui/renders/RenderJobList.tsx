@@ -37,7 +37,6 @@ export default function RenderJobList({ jobs, canEdit, canDownload }: {
   jobs: RenderJob[]; canEdit: boolean; canDownload: boolean
 }) {
   const [busy, setBusy] = useState<number | null>(null)
-  const [view, setView] = useState<{ id: number; url: string } | null>(null)
   const action = async (job: RenderJob, name: 'cancel' | 'retry') => {
     setBusy(job.id)
     try { await renderJobAction(job.session_id, job.id, name) }
@@ -64,14 +63,10 @@ export default function RenderJobList({ jobs, canEdit, canDownload }: {
           {['queued', 'running'].includes(job.state) && <Button size="small" disabled={!canEdit || busy !== null} loading={busy === job.id} onClick={() => void action(job, 'cancel')}>取消</Button>}
           {['failed', 'cancelled'].includes(job.state) && <Button size="small" disabled={!canEdit || busy !== null} loading={busy === job.id} onClick={() => void action(job, 'retry')}>重试</Button>}
           {job.state === 'ready' && canDownload && <>
-            <Button size="small" onClick={() => setView({ id: job.id, url })}>播放</Button>
+            <Link href={`/replay?output=render-${job.id}`}>播放</Link>
             <a href={`${url}?attachment=true`} download>下载 MP4</a>
           </>}
         </div>
-        {view?.id === job.id && <div className={styles.jobPreview}>
-          <Button size="small" onClick={() => setView(null)}>关闭预览</Button>
-          <video src={view.url} controls preload="metadata" />
-        </div>}
       </li>
     })}</ul> : <p className={styles.empty}>还没有压制任务。</p>}
   </>

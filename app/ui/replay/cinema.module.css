@@ -1,0 +1,124 @@
+.cinema {
+  min-height: 100dvh;
+  background: #0d1116;
+  color: #e7edf1;
+  color-scheme: dark;
+  --semi-color-text-0: #f1f5f7;
+  --semi-color-text-1: #cbd4da;
+  --semi-color-text-2: #a5b4bd;
+  --semi-color-bg-0: #10161b;
+  --semi-color-bg-1: #182026;
+  --semi-color-border: #334047;
+  --semi-color-fill-0: #ffffff0c;
+  --semi-color-primary: #74ddc6;
+  --semi-color-primary-light-active: #437b74;
+  --semi-color-link: #85ddcc;
+}
+.wrap {
+  width: min(1440px, 100%);
+  margin: auto;
+  padding: 0 clamp(12px, 3vw, 48px) 48px;
+  box-sizing: border-box;
+}
+.row,
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cinema a {
+  color: #91dfd1;
+}
+.pill {
+  display: inline-flex;
+  border: 1px solid #78908c66;
+  border-radius: 100px;
+  padding: 7px 15px;
+  color: #dbf7ef;
+  background: #27393a;
+  cursor: pointer;
+  font: inherit;
+}
+.pill:hover,
+.pill[aria-pressed='true'] {
+  background: #345b54;
+}
+.list {
+  border-top: 1px solid #304149;
+}
+.row {
+  padding: 12px 4px;
+  border-bottom: 1px solid #304149;
+  flex-wrap: wrap;
+}
+.row span {
+  color: #aebfc5;
+}
+.dialog {
+  color: #e9f0f1;
+  background: #192429;
+  border: 1px solid #50616a;
+  border-radius: 16px;
+  width: min(90vw, 460px);
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 24px;
+  box-sizing: border-box;
+}
+.dialogHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.dialogHeader button {
+  margin: -10px -10px -10px 0;
+}
+.feedback:empty {
+  margin: 0;
+}
+.dialog::backdrop {
+  background: #05090cc9;
+}
+.dialog input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 6px 0 14px;
+  background: #0f171b;
+  color: white;
+  padding: 9px;
+  border: 1px solid #64777c;
+  border-radius: 6px;
+}
+.dialog hr {
+  margin: 18px 0;
+  border: 0;
+  border-top: 1px solid #405056;
+}
+.dialog p {
+  color: #c2ced2;
+}
+.dialog h2,
+.dialog h3 {
+  margin: 0;
+}
+.cinema :global(.art-video-player) {
+  --art-theme: #6adcc2;
+}
+
+.unavailable {
+  max-width: 680px;
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
+  margin: auto;
+  padding: 80px 24px 24px;
+}
+.error {
+  position: absolute;
+  inset-inline: 16px;
+  bottom: 80px;
+  text-align: center;
+  pointer-events: none;
+}

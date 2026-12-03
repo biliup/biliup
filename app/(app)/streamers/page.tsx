@@ -42,12 +42,14 @@ import {
 import { platformName, streamerStatusTag } from '@/app/lib/status'
 import { hookStepListToForm, formListToHookStep } from '@/app/lib/postprocessor'
 import {
+  canPreview,
   timeAgo,
   formatRate,
   liveImageUrl,
   STREAMERS_REFRESH_MS,
 } from '@/app/lib/use-dashboard'
 import StreamerCard, { LiveAvatar } from '@/app/ui/StreamerCard'
+import { LivePreviewButton } from '@/app/ui/LivePreview'
 import { CardRateSwitch } from '@/app/ui/LiveRateChart'
 import PageHeader from '../components/PageHeader'
 import { pairLabel, pairPeer, useMe } from '@/app/lib/use-me'
@@ -103,7 +105,7 @@ export default function StreamersPage() {
   // 批量操作至少要能暂停或删除其一，否则连勾选框都不显示
   const canBatch = canEdit || canControl
   // 本机加入了控制面时，控制面分派下来的直播间只读（后端对它们的增删改返回 409）
-  const fleet = me?.fleet_node
+  const fleet = me?.fleet_mode ? me.fleet_node : undefined
   const managedIds = useMemo(() => new Set(fleet?.streamers ?? []), [fleet])
   const managedHint = fleet
     ? fleet.local
@@ -527,6 +529,9 @@ export default function StreamersPage() {
                             <div className={styles.cellNameRow}>
                               {avatarSrc ? <LiveAvatar key={avatarSrc} src={avatarSrc} /> : null}
                               <div className={styles.cellName}>{item.remark || item.url}</div>
+                              {can('preview.view') && canPreview(item) && (
+                                <LivePreviewButton streamer={item} theme="borderless" />
+                              )}
                             </div>
                             {info?.title ? (
                               <div className={styles.cellSub}>{info.title}</div>

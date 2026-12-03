@@ -42,6 +42,7 @@ export interface FleetNode {
   endpoint_id: string
   labels: string[]
   allow_hooks: boolean
+  trust_room_settings: boolean
   created_at: number
   last_seen_at: number | null
   version: string | null
@@ -141,6 +142,7 @@ export interface JoinTokens {
 /** 与后端 `RoomStatus` 一致 */
 export type RoomStatus =
   | 'unassigned'
+  | 'waiting'
   | 'releasing'
   | 'deleting'
   | 'offline'
@@ -169,6 +171,7 @@ export interface RoomSpec {
 
 /** 与后端 `RoomView` 一致 */
 export interface FleetRoom extends RoomSpec {
+  auto_node: boolean
   id: number
   template_id: number | null
   node_id: number | null
@@ -188,7 +191,28 @@ export interface FleetRoom extends RoomSpec {
   labels_missing: string[]
 }
 
+export interface SourceMonitor {
+  local_id: number
+  remark: string
+  url: string
+  status: string | null
+}
+export interface RoomIntake extends SourceMonitor {
+  source: number
+  source_only: boolean
+  blocked?: string | null
+  online: boolean | null
+  stop_requested: boolean
+}
+export const stopSourceRoom = (r: RoomIntake) =>
+  send('POST', `/v1/fleet/sources/${r.source}/rooms/${r.local_id}/stop`, { url: r.url })
+export const stopPendingOnNode = (r: SourceMonitor) => send('POST', `/v1/node/pending/${r.local_id}/stop`, { url: r.url })
+const monitorLabels: Record<string, string> = { Working: '录制中', Pause: '已暂停', Pending: '检测中', Idle: '监控中' }
+export const monitorLabel = (status: string | null) => monitorLabels[status ?? ''] ?? '状态待上报'
+export const trustNodeSettings = (id: number) => send('PUT', `/v1/fleet/nodes/${id}/trust-room-settings`)
 export interface FleetRooms {
+  controller_name: string
+  intake?: RoomIntake[]
   now: number
   rooms: FleetRoom[]
 }
@@ -247,7 +271,7 @@ export async function issueTicket(extraRelays: string[] = []): Promise<IssuedTic
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(extraRelays.length ? { extra_relays: extraRelays } : {}),
+    body: JSON.stringify({ extra_relays: extraRelays, trust_room_settings: true }),
   })
   await handleResponse(res)
   return res.json()
@@ -354,8 +378,8 @@ export function updateRoom(id: number, room: RoomInput) {
 }
 
 /** `nodeId` 为 null 是取消分派。`force` 时不等上一台确认释放 */
-export function assignRoom(id: number, nodeId: number | null, force = false) {
-  return send<FleetRoom>('POST', `${FLEET_ROOMS_KEY}/${id}/assign`, { node_id: nodeId, force })
+export function assignRoom(id: number, nodeId: number | null, force = false, autoNode = false) {
+  return send<FleetRoom>('POST', `${FLEET_ROOMS_KEY}/${id}/assign`, { node_id: nodeId, force, auto_node: autoNode })
 }
 
 /** 不再等上一台确认释放；返回 null 表示房间已删除（它本来在等删除） */

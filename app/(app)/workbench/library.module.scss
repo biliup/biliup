@@ -33,12 +33,12 @@
 .heroCopy { align-self: flex-start; width: min(52%, 760px); }
 .heroLabel { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: #edf0f5; font-size: clamp(13px,1vw,16px); font-weight: 600; }
 .heroLabel i { width: 3px; height: 3px; background: #c1c8d0; border-radius: 50%; }
-.heroCopy h2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; text-wrap: balance; font-size: clamp(35px, 3.9vw, 70px); letter-spacing: -.055em; font-weight: 760; line-height: 1.12; margin: 14px 0 16px; text-shadow: 0 2px 18px #080b1360; }
-.heroMeta, .heroMeta span, .heroActions, .heroActions > *, .pager, .pager button, .cardBadge, .groupBadge, .timecode { display: inline-flex; align-items: center; }
+.heroCopy > h2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; text-wrap: balance; font-size: clamp(35px, 3.9vw, 70px); letter-spacing: -.055em; font-weight: 760; line-height: 1.12; margin: 14px 0 16px; text-shadow: 0 2px 18px #080b1360; }
+.heroMeta, .heroMeta span, .heroActions, .heroActions > :is(a, button), .pager, .pager button, .cardBadge, .groupBadge, .timecode { display: inline-flex; align-items: center; }
 .heroMeta { flex-wrap: wrap; gap: 4px 10px; color: #e2e6eb; font-size: 14px; line-height: 1.5; }
 .heroMeta span + span::before { content: ''; height: 3px; width: 3px; margin-right: 10px; background: #aeb4bc; border-radius: 50%; }
-.heroActions { display: flex; gap: 10px; margin-top: 24px; }
-.heroActions > * { gap: 8px; justify-content: center; min-height: 44px; padding: 0 19px; border: 1px solid transparent; border-radius: 10px; text-decoration: none; cursor: pointer; font: inherit; font-size: 14px; font-weight: 620; }
+.heroActions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+.heroActions > :is(a, button) { gap: 8px; justify-content: center; min-height: 44px; padding: 0 19px; border: 1px solid transparent; border-radius: 10px; text-decoration: none; cursor: pointer; font: inherit; font-size: 14px; font-weight: 620; }
 .heroActions svg { width: 17px; height: 17px; }
 .heroPrimary { background: #fff; color: #14171d; }
 .heroPrimary:hover { background: #e7eaf0; }
@@ -76,10 +76,10 @@
 .toolButton[aria-pressed='true'] { color: var(--accent); border-color: currentColor; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr)); gap: 26px 18px; }
 .card { min-width: 0; }
-.cardOpen { border: 0; padding: 0; width: 100%; text-align: start; font: inherit; cursor: pointer; color: inherit; background: transparent; border-radius: 10px; }
+.cardOpen { display: block; box-sizing: border-box; text-decoration: none; border: 0; padding: 0; width: 100%; text-align: start; font: inherit; cursor: pointer; color: inherit; background: transparent; border-radius: 10px; }
 .cardArt { display: block; position: relative; isolation: isolate; overflow: hidden; aspect-ratio: 16 / 9; border-radius: 10px; background: #393443; }
 .cardOverlay { box-sizing: border-box; border: 1px solid #ffffff20; border-radius: inherit; background: linear-gradient(0deg, #0a112557, transparent 36%, transparent 76%, #07081435); }
-.cardOpen:hover .cardArt, .card[data-selected='true'] .cardArt { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cardOpen:is(a, button):hover .cardArt, .card[data-selected='true'] .cardArt { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cardBadge, .groupBadge, .timecode { position: absolute; gap: 5px; padding: 4px 7px; border-radius: 5px; color: #fff; background: #161820b8; font-size: 11px; line-height: 1.3; }
 .cardBadge { top: 10px; left: 10px; }
 .cardBadge i { width: 5px; height: 5px; background: #d5d9e1; border-radius: 50%; }
@@ -116,10 +116,10 @@
   .spotlight > .artwork { width:100%; height: 76%; }
   .shade { background: linear-gradient(0deg, #10151c 0%, #10151cf2 27%, #10151c94 52%, transparent 80%),linear-gradient(90deg,#0e121c40,transparent); }
   .heroCopy { width: 100%; }
-  .heroCopy h2 { font-size: 32px; margin: 9px 0 10px; }
+  .heroCopy > h2 { font-size: 32px; margin: 9px 0 10px; }
   .heroMeta { font-size: 12px; }
   .heroActions { margin-top: 16px; }
-  .heroActions > * { min-height: 38px; padding: 0 13px; font-size:13px; }
+  .heroActions > :is(a, button) { min-height: 38px; padding: 0 13px; font-size:13px; }
   .strip { display: none; }
   .pager button { width: 28px; height: 28px; }
   .tools { width: 100%; }
@@ -144,3 +144,7 @@
   .filePanel .segmentRow { display: grid; grid-template-columns: 64px minmax(0,1fr); }
   .segmentRow > :last-child:not(:nth-child(2)) { grid-column: 1/-1; margin: 0; flex-wrap: wrap; }
 }
+
+.unavailable { color: var(--semi-color-text-2); font-size: 13px; }
+.spotlight .unavailable { color: #d4d9de; align-self: center; }
+.cardOpen:not(a,button) { cursor: default; }

@@ -21,7 +21,12 @@ pub const ALPN: &[u8] = b"biliup/fleet/1";
 /// 3：节点发 `Event`（录制出错、投稿失败，见 [`RoomEvent`]），`Heartbeat` 带 `min_free_space`。
 /// 4：主副配对（[`super::ha`]）：给备机的 `DesiredState` 带 `ha`，主备之间互发 `Ha` 场次消息。
 /// 5：配对双向同步（[`super::ha::sync`]）：给配对节点的 `DesiredState` 带 `pair`，两台之间互发 `Pair`。
-pub const PROTOCOL_MINOR: u32 = 5;
+/// 6：空闲节点通过心跳领取房间，原节点仅在还未开始检测时交出房间。
+pub const AUTO_ROOMS_SINCE: u32 = 6;
+pub const INTAKE_SINCE: u32 = 7;
+/// 8: an operator can stop an observed source monitor without approving its settings.
+pub const SOURCE_STOP_SINCE: u32 = 8;
+pub const PROTOCOL_MINOR: u32 = SOURCE_STOP_SINCE;
 /// 能收 `DesiredState` 的最低次版本号。更旧的节点收到不认识的帧会卡住，控制面不给它们发。
 pub const DESIRED_STATE_SINCE: u32 = 1;
 /// 能收配置的最低次版本号。次版本 1 的节点照常收房间，配置不发给它。
@@ -86,6 +91,7 @@ impl CloseCode {
 pub enum NodeMessage {
     Hello(Hello),
     Heartbeat(Heartbeat),
+    Intake(super::intake::Message),
     Event(Event),
     /// `biliup node leave`：请控制面把自己移出节点表
     Leave,
@@ -120,6 +126,16 @@ pub struct DesiredState {
     /// 控制面的期望状态版本号，单调递增；节点在 `Ack` 里原样带回
     pub version: u64,
     pub rooms: Vec<DesiredRoom>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_releases: Vec<i64>,
+    /// First claims only: bind these source-side row IDs without restarting their monitors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_rows: Vec<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_stops: Vec<(i64, String)>,
+    /// Some (even an empty list) opts the node in to reporting standalone rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<Vec<super::intake::Ticket>>,
     pub templates: Vec<DesiredTemplate>,
     /// 这台节点的配置（自次版本 2 起）。控制面对次版本 ≥ 2 的节点总是带上；
     /// 没有这个字段表示控制面不管配置，节点的配置照旧在本机改。
@@ -306,6 +322,9 @@ pub struct RoomEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Summary {
     pub pools: Pools,
+    /// Minimal last-seen inventory for operators when a source goes offline before intake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inventory: Vec<super::intake::Monitor>,
     pub rooms: usize,
     pub recording: usize,
     pub cpu: Option<CpuInfo>,
@@ -318,6 +337,11 @@ impl Summary {
     pub fn of(heartbeat: &Heartbeat) -> Self {
         Summary {
             pools: heartbeat.pools,
+            inventory: heartbeat
+                .rooms
+                .iter()
+                .filter_map(super::intake::Monitor::from_heartbeat)
+                .collect(),
             rooms: heartbeat.rooms.len(),
             recording: heartbeat.recording,
             cpu: heartbeat.stats.cpu,

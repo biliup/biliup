@@ -10,7 +10,7 @@ use super::node::{self, NodeAgent};
 use super::relay::{EmbeddedRelay, FleetAccess};
 use super::revoked::{Revoked, RevokedHandle, revoked_path};
 use super::ticket::JoinTicket;
-use super::{FLEET_MIGRATOR, net, now_ms, store};
+use super::{FLEET_MIGRATOR, assignments, net, now_ms, store};
 use crate::server::config::Config;
 use crate::server::core::download_manager::DownloadManager;
 use crate::server::infrastructure::connection_pool::ConnectionManager;
@@ -806,21 +806,49 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
         .create_room(auto("https://stuck.example/1", Some(template.id)))
         .await
         .unwrap();
-    assert_eq!(first.node_id, Some(a));
-    // 其余都一样时去分到房间少的 B
+    assert!(first.auto_node && first.node_id.is_none());
+    // A 的唯一下载槽被本机探测占住，下一次领取交给 B。
+    nodes[0].1.managers.resize_pools(1, 1);
+    eventually(
+        "A claims the account-bound room and reports full",
+        Duration::from_secs(40),
+        || async {
+            controller.nodes().await.unwrap().iter().any(|n| {
+                n.id == a
+                    && n.summary.as_ref().is_some_and(|s| {
+                        s.pools.download.occupied == 1 && s.pools.download.capacity == 1
+                    })
+            }) && assignments::room(&pool, first.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .node_id
+                == Some(a)
+        },
+    )
+    .await;
     let second = controller
         .create_room(auto("https://stuck.example/2", None))
         .await
         .unwrap();
-    assert_eq!(second.node_id, Some(b));
+    eventually(
+        "B claims while A is full",
+        Duration::from_secs(25),
+        || async {
+            assignments::room(&pool, second.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .node_id
+                == Some(b)
+        },
+    )
+    .await;
     let mut hooked = auto("https://stuck.example/h", None);
     hooked.spec.postprocessor =
         serde_json::from_value(serde_json::json!([{ "run": "echo" }])).unwrap();
-    let rejected = controller.create_room(hooked).await.unwrap_err();
-    assert!(
-        matches!(&rejected, DispatchError::Invalid(m) if m.contains("不允许钩子")),
-        "{rejected:?}"
-    );
+    let waiting = controller.create_room(hooked).await.unwrap();
+    assert!(waiting.auto_node && waiting.node_id.is_none());
 
     // 标签：只有 B 带「海外」。不看标签时平局取 id 小的 A，要求「海外」就只能去 B
     controller
@@ -830,9 +858,21 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
     let mut abroad = auto("https://stuck.example/abroad", None);
     abroad.required_labels = vec!["海外".into()];
     let abroad = controller.create_room(abroad).await.unwrap();
-    assert_eq!(abroad.node_id, Some(b));
+    eventually(
+        "eligible node claims the labeled room",
+        Duration::from_secs(25),
+        || async {
+            assignments::room(&pool, abroad.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .node_id
+                == Some(b)
+        },
+    )
+    .await;
     let mut pinned = auto("https://stuck.example/pinned", None);
-    pinned.auto_node = false;
+    pinned.auto_node = Some(false);
     pinned.node_id = Some(a);
     pinned.required_labels = vec!["海外".into()];
     let rejected = controller.create_room(pinned).await.unwrap_err();
@@ -850,12 +890,8 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
     );
     let mut nowhere = auto("https://stuck.example/nowhere", Some(template.id));
     nowhere.required_labels = vec!["海外".into()];
-    let rejected = controller.create_room(nowhere).await.unwrap_err();
-    assert!(
-        matches!(&rejected, DispatchError::Invalid(m)
-            if m.contains("」缺少标签「海外」") && m.contains("」没有登记 B 站账号 42")),
-        "{rejected:?}"
-    );
+    let waiting = controller.create_room(nowhere).await.unwrap();
+    assert!(waiting.auto_node && waiting.node_id.is_none());
     // 摘掉 B 的标签：房间不挪，只标出来
     controller.set_node_labels(b, &[]).await.unwrap();
     let rooms = controller.rooms(true).await.unwrap();
@@ -1457,7 +1493,7 @@ impl LocalFixture {
 }
 
 /// 启用「本机」：不用票据加入自己，房间手动与自动都能分派给它，不收 Fleet 配置，
-/// 控制面自己的主播不受影响；重启后按缓存接着录；关掉时先交出房间再吊销，不留暂停的本地行。
+/// 进入 Fleet 后原直播间由本机节点认领；重启后按缓存接着录；关掉时先交出房间再吊销，不留暂停的本地行。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -1526,12 +1562,12 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
         )
         .await
         .unwrap();
-    assert_eq!(auto.node_id, Some(id));
+    assert!(auto.auto_node && auto.node_id.is_none());
     eventually("both rooms are monitored", Duration::from_secs(20), || {
         let controller = controller.clone();
         async move {
             let rooms = controller.rooms(true).await.unwrap();
-            rooms.len() == 2
+            rooms.len() == 3
                 && rooms
                     .iter()
                     .all(|room| room.status == RoomStatus::Monitoring)
@@ -1541,8 +1577,8 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
     let managed = fx.managed.read().unwrap().clone().unwrap();
     assert!(managed.local);
     assert_eq!(managed.controller, "本机");
-    assert_eq!(managed.streamers.len(), 2);
-    assert!(!managed.streamers.values().any(|url| url == own));
+    assert_eq!(managed.streamers.len(), 3);
+    assert!(managed.streamers.values().any(|url| url == own));
     assert!(managed.config.is_none());
 
     // 带 run 命令的房间：没勾 allow_hooks 不收
@@ -1559,29 +1595,18 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
         "{rejected:?}"
     );
 
-    // 与控制面自己的主播同地址的房间：节点拒收，不会两份一起录
-    let clash = controller
-        .create_room(
-            serde_json::from_value(serde_json::json!({
-                "url": own, "remark": "撞车", "node_id": id,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    eventually("clash is reported", Duration::from_secs(20), || {
-        let controller = controller.clone();
-        async move {
-            controller
-                .rooms(true)
-                .await
+    // 已认领的原直播间和新建房间在同一个命名空间，不允许再建一份。
+    assert!(matches!(
+        controller
+            .create_room(
+                serde_json::from_value(serde_json::json!({
+                    "url": own, "remark": "撞车", "node_id": id
+                }))
                 .unwrap()
-                .iter()
-                .any(|room| room.room.id == clash.id && room.status == RoomStatus::Failed)
-        }
-    })
-    .await;
-    controller.delete_room(clash.id, true).await.unwrap();
+            )
+            .await,
+        Err(DispatchError::Conflict(_))
+    ));
 
     // Fleet 配置不下发给「本机」：即使库里有覆盖，控制面自己的配置也不变
     let pool1 = fx.services.config.read().unwrap().pool1_size;
@@ -1622,7 +1647,7 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
     assert_eq!(local.node_id(), Some(id));
     assert_eq!(
         fx.managed.read().unwrap().as_ref().unwrap().streamers.len(),
-        2
+        3
     );
     assert_eq!(
         node::NodeFile::load(&fx.file).unwrap().relays,
@@ -1633,7 +1658,7 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
         let controller = controller.clone();
         async move {
             let rooms = controller.rooms(true).await.unwrap();
-            rooms.len() == 2
+            rooms.len() == 3
                 && rooms
                     .iter()
                     .all(|room| room.status == RoomStatus::Monitoring)
@@ -1642,12 +1667,12 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
     .await;
     assert_eq!(local_urls(&fx.services).await.len(), 3);
 
-    // 关掉「本机」（不改派）：先取消分派、等它释放，再吊销；房间留在控制面未分派，本机只剩自己的主播
+    // 关掉「本机」（不改派）：先取消分派、等它释放，再吊销；房间留在控制面未分派，包括原有直播间在内，本机不留下第二份监控
     let started = controller.remove_node(id, false).await.unwrap().unwrap();
     assert_eq!(started.state, RemovalState::Removing);
     let removed = wait_removed(&controller, id, Duration::from_secs(70)).await;
     assert!(removed.local && !removed.reassign);
-    assert_eq!(removed.rooms.len(), 2);
+    assert_eq!(removed.rooms.len(), 3);
     assert!(
         removed
             .rooms
@@ -1655,9 +1680,7 @@ async fn the_controller_records_fleet_rooms_as_its_own_local_node() {
             .all(|room| room.release == Release::Released && room.node_id.is_none()),
         "{removed:?}"
     );
-    assert_eq!(local_urls(&fx.services).await, [own]);
-    let worker = fx.services.managers.get_rooms().await;
-    assert!(!worker_paused(&worker[0]));
+    assert!(local_urls(&fx.services).await.is_empty());
     assert!(fx.managed.read().unwrap().is_none());
     assert!(fx.revoked.is_empty());
     assert!(!fx.file.exists() && !fx.state().exists());

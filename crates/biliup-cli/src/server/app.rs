@@ -84,6 +84,17 @@ impl ApplicationController {
         }
         protected_routes = fleet.guard(protected_routes);
         let mut app = with_optional_auth(protected_routes, enable_login_guard);
+        if enable_login_guard {
+            let key = server::api::replay_share::ShareKey::load(&service_register.pool)
+                .await
+                .change_context(AppError::Unknown)?;
+            app = app
+                .merge(server::api::replay_share::public(
+                    service_register.pool.clone(),
+                    secure_session_cookie,
+                ))
+                .layer(Extension(key));
+        }
         app = app
             .layer(Extension(fleet.capability()))
             .layer(auth_layer) // 添加认证层

@@ -52,8 +52,8 @@ export default function RemovalNotices({
         const unplaced = removal.rooms.filter((room) => room.node_id === null)
         const targets = [...new Set(handed.map((room) => nodeName(room.node_id as number)))]
         const pausedNote = removal.local
-          ? '；本机已把它们转为本地直播间并暂停，确认后在「直播管理」恢复'
-          : '；原节点将在发现被移除后暂停它们'
+          ? '；本机已暂停这些直播间。请先确认没有其他节点在录，再恢复'
+          : `；「${removal.node_name}」重新连线后会暂停这些房间`
         return (
           <Banner
             key={key(removal)}

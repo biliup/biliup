@@ -499,15 +499,23 @@
 }
 
 .roomNode {
-  display: flex;
+  display: inline-flex;
+  vertical-align: middle;
   flex-direction: column;
   gap: 2px;
 }
 
-.roomNodeName {
+.roomPlacement {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+
+.nodeTagName {
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

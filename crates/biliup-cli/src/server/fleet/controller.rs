@@ -4,6 +4,7 @@ mod alerting;
 mod configuration;
 mod dispatch;
 mod removal;
+mod work_stealing;
 
 pub use alerting::{AlertList, FleetSummary, OFFLINE_ALERT_AFTER_MS};
 pub use configuration::{CONTROLLER_VERSION, NodeConfigState, version_older};
@@ -157,6 +158,7 @@ pub struct NodeView {
     pub endpoint_id: String,
     pub labels: Vec<String>,
     pub allow_hooks: bool,
+    pub trust_room_settings: bool,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub version: Option<String>,
@@ -198,7 +200,7 @@ pub struct Controller {
     /// 期望状态版本号：毫秒时钟与「上一个 + 1」取大，重启后也不会倒退
     version: AtomicU64,
     /// 改分派与下发期望状态互斥：同一台节点收到的快照按版本号递增，改动之后生成的快照一定看得到改动
-    dispatch: tokio::sync::Mutex<()>,
+    pub(crate) dispatch: tokio::sync::Mutex<()>,
     /// 进行中与最近结束的「移除并自动改派」，按节点 id
     removals: Mutex<HashMap<i64, Removal>>,
     /// 节点确认释放了房间或掉线时通知等待中的移除
@@ -284,6 +286,46 @@ impl Controller {
 
     pub fn ha(&self) -> Option<&Arc<Pairing>> {
         self.ha.get()
+    }
+
+    /// Real workers on this host and the last heartbeat of each registered remote host.
+    pub async fn source_inventory(&self) -> AppResult<Vec<(i64, bool, super::intake::Monitor)>> {
+        let mut out = Vec::new();
+        if let Some(local) = self.local() {
+            out.extend(
+                super::intake::local_monitors(local.services())
+                    .await
+                    .into_iter()
+                    .map(|m| (0, true, m)),
+            );
+        }
+        let rows = store::list_nodes(&self.pool).await?;
+        let live = self.live.lock().unwrap();
+        for row in rows {
+            if self.is_local(row.id) {
+                continue;
+            }
+            let report = live
+                .get(&row.id)
+                .filter(|n| n.heartbeat_at > 0 && n.online(now_ms()))
+                .and_then(|n| n.summary.as_ref());
+            let cached = if report.is_none() {
+                row.last_summary
+                    .as_deref()
+                    .and_then(|v| serde_json::from_str::<Summary>(v).ok())
+            } else {
+                None
+            };
+            if let Some(s) = report.or(cached.as_ref()) {
+                out.extend(
+                    s.inventory
+                        .iter()
+                        .cloned()
+                        .map(|m| (row.id, report.is_some(), m)),
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// 启用中的「本机」节点 id
@@ -374,6 +416,9 @@ impl Controller {
             .map(|row| {
                 let id = row.id;
                 let mut view = view(row, live.get(&id), now);
+                if let Some(s) = view.summary.as_mut() {
+                    s.inventory.clear();
+                }
                 view.removing = removing.contains(&id);
                 if local == Some(id) {
                     view.local = true;
@@ -404,7 +449,14 @@ impl Controller {
             }
             None => false,
         };
-        let affected = assignments::unassign_node(&self.pool, id, now_ms()).await?;
+        // An explicit removal without reassignment also opts these rooms out of future claims.
+        let reassign = self
+            .removals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|r| r.reassign);
+        let affected = assignments::unassign_node(&self.pool, id, now_ms(), reassign).await?;
         drop(guard);
         info!(node = id, %endpoint_id, rooms = affected.len(), "fleet node revoked");
         // 「本机」节点就在本进程里：确认它停下、托管行转走之后再返回，调用方接着改派时不会两边同时录
@@ -510,7 +562,54 @@ impl Controller {
         if let (Some(pairing), Some(handback)) = (self.ha(), &handback) {
             pairing.handback_sent(node, handback, version);
         }
+        let idle_releases = match assignments::idle_releases(&self.pool, node).await {
+            Ok(ids) if ids.is_empty() || proto >= protocol::AUTO_ROOMS_SINCE => ids,
+            // A downgraded donor cannot interpret a conditional release. Never send it a stop.
+            Ok(_) => return,
+            Err(e) => {
+                warn!(node, error=?e, "could not read idle handoffs");
+                return;
+            }
+        };
+        let intake = if proto >= protocol::INTAKE_SINCE
+            && !self.is_local(node)
+            && pair.is_none()
+            && ha.is_none()
+            && handback.is_none()
+        {
+            match self.intake_tickets(node).await {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    warn!(error=?e,"read intake tickets");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let origin_rows = if proto >= protocol::INTAKE_SINCE {
+            match sqlx::query_as::<_, (i64,i64)>("SELECT id,origin_local_id FROM fleet_rooms WHERE node_id=? AND epoch=1 AND origin_local_id IS NOT NULL AND deleted_at IS NULL").bind(node).fetch_all(&self.pool).await {
+                Ok(rows) => rows,
+                Err(e) => { warn!(node,error=?e,"could not read original room assignments"); return; }
+            }
+        } else {
+            Default::default()
+        };
         let message = ControllerMessage::DesiredState(DesiredState {
+            source_stops: if proto >= protocol::SOURCE_STOP_SINCE && !self.is_local(node) {
+                match self.source_stops(node).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(error=?e,"read source stops");
+                        return;
+                    }
+                }
+            } else {
+                Vec::new()
+            },
+            origin_rows,
+            intake,
+            idle_releases,
             version,
             rooms,
             templates,
@@ -806,6 +905,7 @@ impl Controller {
         id: i64,
         seq: u64,
     ) -> AppResult<()> {
+        let mut intake_changed = false;
         loop {
             let frame = tokio::select! {
                 frame = timeout(OFFLINE_AFTER, protocol::read_frame_bytes(recv)) => frame,
@@ -838,7 +938,12 @@ impl Controller {
                 }
             };
             match message {
-                NodeMessage::Heartbeat(heartbeat) => self.heartbeat(id, seq, heartbeat).await,
+                NodeMessage::Heartbeat(heartbeat) => {
+                    self.heartbeat(id, seq, heartbeat).await;
+                    if std::mem::take(&mut intake_changed) {
+                        self.push(id).await;
+                    }
+                }
                 NodeMessage::Event(event) => {
                     self.touch(id, seq);
                     self.record_event(id, event).await;
@@ -858,11 +963,20 @@ impl Controller {
                         None => debug!(node = id, op = message.op(), "pair frame without a pair"),
                     }
                 }
+                NodeMessage::Intake(msg) => {
+                    if !self.is_local(id)
+                        && !self.ha().is_some_and(|p| p.involves(&[id]))
+                        && self.intake_message(id, msg).await?
+                    {
+                        intake_changed = true;
+                    }
+                }
                 NodeMessage::Leave => {
                     {
                         let _guard = self.dispatch.lock().await;
                         store::revoke_node(&self.pool, id, now_ms()).await?;
-                        assignments::unassign_node(&self.pool, id, now_ms()).await?;
+                        // Voluntary leave keeps recording locally. Never hand that room to a second node.
+                        assignments::unassign_node(&self.pool, id, now_ms(), false).await?;
                     }
                     info!(node = id, "fleet node left");
                     close_with(connection, CloseCode::Normal);
@@ -969,8 +1083,11 @@ impl Controller {
             let Some(node) = live.get_mut(&id).filter(|node| node.seq == seq) else {
                 return;
             };
+            let previous = node.summary.take();
             node.apply(heartbeat, now);
-            if now - node.last_persisted_at >= PERSIST_EVERY_MS {
+            let inventory_changed = previous.as_ref().map(|s| &s.inventory)
+                != node.summary.as_ref().map(|s| &s.inventory);
+            if inventory_changed || now - node.last_persisted_at >= PERSIST_EVERY_MS {
                 node.last_persisted_at = now;
                 Some((
                     node.version.clone(),
@@ -987,6 +1104,9 @@ impl Controller {
                 store::record_seen(&self.pool, id, now, &version, summary.as_deref()).await
         {
             warn!(node = id, error = ?e, "could not persist fleet heartbeat");
+        }
+        if let Err(e) = self.claim_on_heartbeat(id, seq).await {
+            warn!(node=id, error=?e, "could not claim fleet rooms");
         }
     }
 }
@@ -1009,6 +1129,7 @@ fn view(row: NodeRow, live: Option<&LiveNode>, now: i64) -> NodeView {
             endpoint_id: row.endpoint_id,
             labels,
             allow_hooks: row.allow_hooks,
+            trust_room_settings: row.trust_room_settings,
             created_at: row.created_at,
             last_seen_at: Some(node.last_message_at),
             version: Some(node.version.clone()),
@@ -1035,6 +1156,7 @@ fn view(row: NodeRow, live: Option<&LiveNode>, now: i64) -> NodeView {
             endpoint_id: row.endpoint_id,
             labels,
             allow_hooks: row.allow_hooks,
+            trust_room_settings: row.trust_room_settings,
             created_at: row.created_at,
             last_seen_at: row.last_seen_at,
             version: row.last_version,
@@ -1087,6 +1209,10 @@ fn redacted_frame(body: &[u8]) -> String {
 
 /// 配对两台之间的同步帧（H2）带着配置值与凭据原文：记录前把值抹掉，只留键名与版本
 fn redact_pair(value: &mut serde_json::Value) {
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("intake") {
+        *value = serde_json::json!({"type":"intake","payload":"[redacted]"});
+        return;
+    }
     if value.get("type").and_then(serde_json::Value::as_str) != Some("pair") {
         return;
     }

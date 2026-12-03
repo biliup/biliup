@@ -107,11 +107,29 @@ pub async fn delete_streamer(
 /// 暂停或恢复主播的监控：暂停中的恢复，其他状态（包括正在录制）一律暂停。
 /// 主播不在监控里时什么也不做。
 pub async fn toggle_pause(managers: &DownloadManager, id: i64) -> AppResult<()> {
+    set_monitor_pause(managers, id, None, None)
+        .await
+        .map(|_| ())
+}
+
+/// A stop command may be delivered more than once. Check identity and desired state under the
+/// same room lock as edits and release; retrying a stop must never resume the recording.
+pub(crate) async fn set_monitor_pause(
+    managers: &DownloadManager,
+    id: i64,
+    url: Option<&str>,
+    desired: Option<bool>,
+) -> AppResult<bool> {
     let _edit = managers.lock_room_edit(id).await;
     let worker = managers.get_room_by_id(id).await;
     if let Some(w) = worker {
-        let _control = w.recording_control.lock().await;
+        if url.is_some_and(|url| w.live_streamer.url != url) {
+            return Ok(false);
+        }
         let worker_status = w.downloader_status.read().unwrap().clone();
+        if desired == Some(matches!(worker_status, WorkerStatus::Pause)) {
+            return Ok(true);
+        }
         managers
             .persist_pause(id, !matches!(worker_status, WorkerStatus::Pause))
             .await?;
@@ -127,8 +145,9 @@ pub async fn toggle_pause(managers: &DownloadManager, id: i64) -> AppResult<()> 
                 info!(url=?&w.live_streamer.url, "successfully pause live streamers");
             }
         };
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -466,22 +485,87 @@ mod tests {
             .unwrap();
         let managers = &f.services.managers;
         let guard = managers.lock_room_edit(row.id).await;
-        let update = update_streamer(&f.services, row.clone());
-        let pause = toggle_pause(managers, row.id);
-        tokio::pin!(update, pause);
+        let edited = LiveStreamer {
+            override_cfg: Some(
+                serde_json::from_value(serde_json::json!({
+                    "mesio_media_proxy": "http://127.0.0.1:3128"
+                }))
+                .unwrap(),
+            ),
+            ..row.clone()
+        };
+        let update = update_streamer(&f.services, edited);
+        let pause = set_monitor_pause(managers, row.id, Some(&row.url), Some(true));
+        let retry = set_monitor_pause(managers, row.id, Some(&row.url), Some(true));
+        tokio::pin!(update, pause, retry);
         // Poll each acquisition once, in order, while the stable room lock is held.
         assert!(futures::poll!(&mut update).is_pending());
         assert!(futures::poll!(&mut pause).is_pending());
+        assert!(futures::poll!(&mut retry).is_pending());
         drop(guard);
-        let (updated, paused) = tokio::join!(update, pause);
+        let (updated, paused, retried) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(update, pause, retry)
+        })
+        .await
+        .unwrap();
         updated.unwrap();
-        paused.unwrap();
+        assert!(paused.unwrap() && retried.unwrap());
         let room = managers.get_room_by_id(row.id).await.unwrap();
         assert!(matches!(
             *room.downloader_status.read().unwrap(),
             WorkerStatus::Pause
         ));
         assert!(saved_pause(&f.services.pool, row.id).await);
+    }
+
+    #[tokio::test]
+    async fn fleet_release_rechecks_the_url_after_an_edit() {
+        let f = fixture_with_probe_gate(Some(Arc::new(Semaphore::new(0)))).await;
+        let row = add_streamer(&f.services, insert("https://stuck.example/old"))
+            .await
+            .unwrap();
+        let other = add_streamer(&f.services, insert("https://stuck.example/other"))
+            .await
+            .unwrap();
+        let managers = &f.services.managers;
+        let guard = managers.lock_room_edit(row.id).await;
+        let edited = LiveStreamer {
+            url: "https://stuck.example/new".into(),
+            ..row.clone()
+        };
+        let update = update_streamer(&f.services, edited);
+        let release = managers.release_if_idle(row.id, Some(&row.url));
+        tokio::pin!(update, release);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(futures::poll!(&mut release).is_pending());
+        let other_worker = managers.get_room_by_id(other.id).await.unwrap();
+        // A pending edit/release must not hold up a different room.
+        tokio::time::timeout(Duration::from_secs(5), toggle_pause(managers, other.id))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        let (updated, released) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(update, release)
+        })
+        .await
+        .unwrap();
+        let updated = updated.unwrap();
+        assert!(!released);
+        assert!(
+            !set_monitor_pause(managers, row.id, Some(&row.url), Some(true))
+                .await
+                .unwrap()
+        );
+        assert!(!saved_pause(&f.services.pool, row.id).await);
+        assert!(managers.release_if_idle(row.id, Some(&updated.url)).await);
+        assert!(saved(&f.services.pool, row.id).await.is_none());
+        assert!(managers.get_room_by_id(row.id).await.is_none());
+        assert!(Arc::ptr_eq(
+            &other_worker,
+            &managers.get_room_by_id(other.id).await.unwrap()
+        ));
+        assert!(saved_pause(&f.services.pool, other.id).await);
     }
 
     #[tokio::test]

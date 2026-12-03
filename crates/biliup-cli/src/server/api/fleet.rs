@@ -34,6 +34,14 @@ const MAX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
 pub fn router(controller: Arc<Controller>) -> Router<()> {
     Router::new()
+        .route(
+            "/v1/fleet/nodes/{id}/trust-room-settings",
+            put(fleet_rooms::trust_node_settings),
+        )
+        .route(
+            "/v1/fleet/sources/{source}/rooms/{id}/stop",
+            post(fleet_rooms::stop_source),
+        )
         .route("/v1/fleet/nodes", get(list_nodes))
         .route("/v1/fleet/nodes/{id}", delete(revoke_node))
         .route("/v1/fleet/local-node", post(fleet_local::enable))
@@ -184,6 +192,8 @@ const MAX_EXTRA_RELAYS: usize = 4;
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CreateToken {
+    #[serde(default)]
+    trust_room_settings: bool,
     /// 有效期（秒），默认 24 小时，允许 1 分钟到 7 天
     ttl_secs: Option<i64>,
     /// 额外写进票据的 relay 地址（「添加节点」弹层里的候选地址）；`--relay-url` 仍排在它们前面
@@ -235,6 +245,11 @@ async fn create_token(
             Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
         }
     };
+    if request.trust_room_settings
+        && !caller.can_access(crate::server::infrastructure::policy::Field::StreamerHooks)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let ttl = request.ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
     if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl) {
         return (
@@ -256,11 +271,12 @@ async fn create_token(
             .into_response();
     }
     let now = now_ms();
-    let (token, secret) = match store::create_token(
+    let (token, secret) = match store::create_join_token(
         controller.pool(),
         caller.subject.user_id,
         now,
         now + ttl * 1000,
+        request.trust_room_settings,
     )
     .await
     {
@@ -771,7 +787,7 @@ mod tests {
 
         let (status, listed) = send(&app, Method::GET, "/v1/fleet/rooms").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed["rooms"][0]["status"], "unassigned");
+        assert_eq!(listed["rooms"][0]["status"], "waiting");
         let id = created["id"].as_i64().unwrap();
         let (status, paused) = send_json(
             &app,

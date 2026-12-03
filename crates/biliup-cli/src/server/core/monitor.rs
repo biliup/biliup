@@ -434,6 +434,20 @@ impl Monitor {
         recv.await.expect("Actor task has been killed")
     }
 
+    pub async fn release_if_idle(&self, id: i64, original: Option<&str>) -> bool {
+        let (reply, result) = oneshot::channel();
+        let _ = self
+            .sender
+            .send(ActorMessage::ReleaseIdle(
+                id,
+                original.map(str::to_owned),
+                self.pool.clone(),
+                reply,
+            ))
+            .await;
+        result.await.unwrap_or(false)
+    }
+
     /// 删除指定ID的工作器
     ///
     /// # 参数
@@ -692,6 +706,7 @@ enum ActorMessage {
     /// 添加工作器
     AddPlugin(oneshot::Sender<()>, Arc<dyn LivePlugin + Send + Sync>),
     /// 删除工作器
+    ReleaseIdle(i64, Option<String>, ConnectionPool, oneshot::Sender<bool>),
     Del {
         respond_to: oneshot::Sender<Option<Arc<Worker>>>,
         id: i64,
@@ -775,6 +790,43 @@ impl RoomsActor {
                 ActorMessage::Add(respond_to, worker) => {
                     let plugin = self.add(worker);
                     let _ = respond_to.send(plugin);
+                }
+                ActorMessage::ReleaseIdle(id, original, pool, reply) => {
+                    let idle = self.get_worker(id).is_none_or(|w| {
+                        let status = w.downloader_status.read().unwrap();
+                        original
+                            .as_ref()
+                            .is_none_or(|url| *url == w.live_streamer.url)
+                            && (matches!(*status, WorkerStatus::Idle)
+                                || (original.is_some() && matches!(*status, WorkerStatus::Pause)))
+                            && matches!(*w.uploader_status.read().unwrap(), WorkerStatus::Idle)
+                    });
+                    // 与 NextRoom 串行：先删本地登记再移出检测队列。写盘失败则仍由本机监控。
+                    let released = if idle {
+                        match sqlx::query(
+                            "DELETE FROM livestreamers WHERE id=? AND (? IS NULL OR url=?)",
+                        )
+                        .bind(id)
+                        .bind(&original)
+                        .bind(&original)
+                        .execute(&pool)
+                        .await
+                        {
+                            Ok(result) => {
+                                if result.rows_affected() > 0 {
+                                    self.del(id).await;
+                                }
+                                true
+                            }
+                            Err(error) => {
+                                warn!(id, %error, "could not release idle fleet room");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = reply.send(released);
                 }
                 ActorMessage::Del { respond_to, id } => {
                     // `let _ =` 忽略发送时的任何错误

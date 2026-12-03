@@ -15,14 +15,13 @@ use super::now_ms;
 use super::protocol::{Ack, DesiredState, FailedRoom, HeldRoom};
 use super::revoked::Revoked;
 use crate::server::errors::{AppError, AppResult};
-use crate::server::infrastructure::context::WorkerStatus;
 use crate::server::infrastructure::models::live_streamer::{InsertLiveStreamer, LiveStreamer};
 use crate::server::infrastructure::models::upload_streamer::{
     InsertUploadStreamer, UploadStreamer,
 };
 use crate::server::infrastructure::service_register::ServiceRegister;
 use crate::server::services::streamers::{
-    AddStreamerError, add_streamer, delete_streamer, toggle_pause, update_streamer,
+    AddStreamerError, add_streamer, delete_streamer, set_monitor_pause, update_streamer,
 };
 use error_stack::ResultExt;
 use ormlite::Model;
@@ -311,16 +310,7 @@ async fn row_exists(services: &ServiceRegister, table: &str, id: i64) -> bool {
 
 /// 让本地主播的暂停状态与控制面的期望一致。
 pub(super) async fn apply_paused(services: &ServiceRegister, local_id: i64, paused: bool) {
-    let Some(worker) = services.managers.get_room_by_id(local_id).await else {
-        return;
-    };
-    let is_paused = matches!(
-        *worker.downloader_status.read().unwrap(),
-        WorkerStatus::Pause
-    );
-    if is_paused != paused
-        && let Err(error) = toggle_pause(&services.managers, local_id).await
-    {
+    if let Err(error) = set_monitor_pause(&services.managers, local_id, None, Some(paused)).await {
         warn!(local_id, ?error, "同步录制暂停状态失败");
     }
 }
@@ -649,6 +639,56 @@ impl Reconciler {
             wanted.push(room);
         }
 
+        // For a first claim the original process is already doing the work. Bind its saved
+        // IDs to the Fleet assignment, instead of issuing a stop and a second download.
+        let origin_rows: HashMap<_, _> = desired.origin_rows.into_iter().collect();
+        for room in &wanted {
+            let Some(&local_id) = origin_rows.get(&room.id) else {
+                continue;
+            };
+            if self.state.rooms.contains_key(&room.id)
+                || self.state.rooms.values().any(|r| r.local_id == local_id)
+            {
+                continue;
+            }
+            let Some(row) = local_row(&self.services, local_id).await else {
+                continue;
+            };
+            if row.url != room.spec.url {
+                continue;
+            }
+            let Some((original, local_template)) = room_spec_of(&row) else {
+                continue;
+            };
+            if let (Some(t), Some(local)) = (room.template_id, local_template)
+                && !self.state.templates.contains_key(&t)
+                && !self.state.templates.values().any(|m| m.local_id == local)
+                && let Some((spec, cookie)) = resolved.get(&t)
+                && template_row_matches(&self.services, local, spec, cookie.as_deref()).await
+            {
+                self.state.templates.insert(
+                    t,
+                    ManagedTemplate {
+                        local_id: local,
+                        applied: json!({"spec":spec,"user_cookie":cookie}),
+                    },
+                );
+            }
+            self.state.rooms.insert(
+                room.id,
+                ManagedRoom {
+                    local_id,
+                    epoch: room.epoch,
+                    url: row.url,
+                    paused: room.paused,
+                    applied: json!({"spec":original,"template":local_template}),
+                    error: None,
+                },
+            );
+            self.state.adding.remove(&room.id);
+            self.persist();
+        }
+
         // 用得到的模板先落地（新建或更新），落不了的连带房间一起算失败。
         // 配对里的模板都留着：用它的房间可能正因为本机改过而这一次不动
         let mut needed: BTreeSet<i64> = wanted.iter().filter_map(|room| room.template_id).collect();
@@ -692,6 +732,15 @@ impl Reconciler {
             .copied()
             .collect();
         for id in stale {
+            if desired.idle_releases.contains(&id) {
+                let local = self.state.rooms[&id].local_id;
+                if !self.services.managers.release_if_idle(local, None).await {
+                    continue;
+                }
+                self.state.rooms.remove(&id);
+                self.persist();
+                continue;
+            }
             self.remove_room(id).await;
         }
         for room in wanted {
@@ -710,6 +759,23 @@ impl Reconciler {
             }
         }
 
+        // If the monitor declined a steal, keep its existing template too. A new local template
+        // id on the next snapshot would rebuild that monitor and interrupt the recording.
+        for id in &desired.idle_releases {
+            if let Some(local_template) = self
+                .state
+                .rooms
+                .get(id)
+                .and_then(|r| r.applied["template"].as_i64())
+            {
+                needed.extend(
+                    self.state
+                        .templates
+                        .iter()
+                        .filter_map(|(t, m)| (m.local_id == local_template).then_some(*t)),
+                );
+            }
+        }
         // 不再被引用的托管模板：没有任何本地主播在用就删掉；有本地主播在用就留下当本地模板
         let stale: Vec<(i64, i64)> = self
             .state
@@ -1068,6 +1134,7 @@ mod tests {
     use crate::server::core::download_manager::DownloadManager;
     use crate::server::fleet::model::DesiredTemplate;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use crate::server::infrastructure::context::WorkerStatus;
     use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
     use async_trait::async_trait;
     use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
@@ -1206,6 +1273,23 @@ mod tests {
             templates,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_pause_snapshots_leave_the_room_paused() {
+        let f = Fixture::new().await;
+        let row = add_streamer(
+            &f.services,
+            serde_json::from_value(json!({"url": "https://stuck.example/1", "remark": "room"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::join!(
+            apply_paused(&f.services, row.id, true),
+            apply_paused(&f.services, row.id, true)
+        );
+        assert!(matches!(f.status(row.id).await, Some(WorkerStatus::Pause)));
     }
 
     #[tokio::test]

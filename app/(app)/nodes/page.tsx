@@ -18,6 +18,7 @@ import {
   FLEET_TOKENS_KEY,
   disableLocalNode,
   knownLabels,
+  monitorLabel, stopPendingOnNode, trustNodeSettings, type SourceMonitor,
   revokeAndReassign,
   revokeNode,
   voidToken,
@@ -50,13 +51,41 @@ type Tab = 'nodes' | 'rooms' | 'templates' | 'alerts' | 'ha'
 
 const TABS: Tab[] = ['nodes', 'rooms', 'templates', 'alerts', 'ha']
 
+function NodePendingRooms() {
+  const { can, me } = useMe()
+  const name = me?.fleet_node?.name
+  const { data, error, mutate } = useSWR<SourceMonitor[]>('/v1/node/pending', fetcher, { refreshInterval: FLEET_REFRESH_MS })
+  if (error) return <div role="alert" className={styles.notice}>无法读取本机运行房间：{String(error.message || error)}</div>
+  if (!data?.length) return null
+  const pause = async (room: SourceMonitor) => {
+    try { await stopPendingOnNode(room); Toast.success(`「${name}」已暂停`) }
+    catch (e) { Toast.error((e as Error).message) }
+    await mutate()
+  }
+  return (
+    <section className={styles.roomCards} aria-label={`${name}的房间`}>
+      {data.map(r => (
+        <article className={styles.roomCard} key={r.local_id} aria-label={`${name} 的房间 ${r.remark}`}>
+          <div className={styles.roomCardHead}><strong>{r.remark || r.url}</strong> · {monitorLabel(r.status)}</div>
+          <Text size="small" type="tertiary" className={styles.roomUrl}>{r.url} · {name}</Text>
+          {can('node.manage') && <div className={styles.roomCardActions}>
+            <Button size="small" disabled={r.status === 'Pause'} onClick={() => pause(r)}>暂停</Button>
+          </div>}
+        </article>
+      ))}
+    </section>
+  )
+}
+
 function NotController() {
+  const { me } = useMe()
+  const node = me?.fleet_node
   return (
     <div className={styles.center}>
       <Empty
         image={<IconServer size="extra-large" style={{ color: 'var(--semi-color-text-3)' }} />}
-        title="本机不是控制面"
-        description="已加入其他控制面的机器，请到控制面的任务平台管理节点。独立运行的 biliup 默认开启控制面。"
+        title={node ? `录制节点：${node.name}` : "未连接控制面"}
+        description={node ? `全部房间请到控制面「${node.controller}」的任务平台查看。` : undefined}
       />
     </div>
   )
@@ -130,7 +159,7 @@ function Nodes() {
     refreshInterval: FLEET_REFRESH_MS,
   })
   const showHa = !!ha && (ha.pair !== null || Object.keys(ha.handback ?? {}).length > 0)
-  const hasFleet = !!data?.nodes.some(n => !n.local) || !!roomList?.rooms.length || data?.local_node != null
+  const hasFleet = me?.fleet_mode === true
   const tab: Tab = hasFleet ? TABS.find((t) => t === requested && (t !== 'ha' || showHa)) ?? 'nodes' : 'nodes'
   const [labelFilter, setLabelFilter] = useState<string[]>([])
   const [joining, setJoining] = useState(false)
@@ -191,8 +220,9 @@ function Nodes() {
     refreshRooms()
   }
 
-  const nodes = data?.nodes ?? []
+  const nodes = (data?.nodes ?? []).map(n => n.local && roomList?.controller_name ? { ...n, name: roomList.controller_name } : n)
   const rooms = roomList?.rooms ?? []
+  const roomCount = rooms.length + (roomList?.intake?.length ?? 0)
   const online = nodes.filter((n) => n.online)
   const recording = online.reduce((sum, n) => sum + (n.summary?.recording ?? 0), 0)
   const unassigned = rooms.filter((r) => r.node_id === null && r.deleted_at === null).length
@@ -251,8 +281,8 @@ function Nodes() {
       <div className={styles.center}>
         <Empty
           image={<IconServer size="extra-large" style={{ color: 'var(--semi-color-text-3)' }} />}
-          title="当前仅本机运行"
-          description={
+          title={hasFleet ? "暂无录制节点" : "当前仅本机运行"}
+          description={hasFleet ? "房间仍由任务平台管理，节点加入后继续分派。" :
             canManage
               ? '直播间仍在本机录制和投稿。添加其他节点后，可在这里分派房间、管理配置和查看告警。'
               : '直播间仍在本机录制和投稿，暂时没有其他节点加入。'
@@ -309,6 +339,10 @@ function Nodes() {
                   node={node}
                   canManage={canManage}
                   onRevoke={revoke}
+                  onTrustSettings={canManage && can('streamer.hooks') && !node.local && !node.trust_room_settings && roomList?.intake?.some(r => r.source === node.id && r.source_only) ? async () => {
+                    try { await trustNodeSettings(node.id); refreshRooms() }
+                    catch (e) { Toast.error((e as Error).message) }
+                  } : undefined}
                   controllerVersion={data.controller_version}
                   onEditConfig={
                     canViewConfig
@@ -344,7 +378,7 @@ function Nodes() {
             ? createRoom
             : createTemplate
 
-  if (me && !controller && me.fleet_node?.pair) return <NodeHa />
+  if (me && !controller && me.fleet_node?.pair) return <><NodeHa /><NodePendingRooms /></>
 
   return (
     <>
@@ -354,7 +388,7 @@ function Nodes() {
       />
       <div className={dc.content}>
         {me && !controller ? (
-          <NotController />
+          <><NotController />{me.fleet_mode && <NodePendingRooms />}</>
         ) : (
           <>
             {data && error ? (
@@ -362,7 +396,7 @@ function Nodes() {
                 连接中断，下面是最后一次拿到的数据（{(error as Error).message}）
               </div>
             ) : null}
-            {nodes.length > 0 || rooms.length > 0 ? (
+            {nodes.length > 0 || roomCount > 0 ? (
               <div className={dc.kpiStrip}>
                 <span className={dc.kpiItem}>
                   节点 <b>{nodes.length}</b>
@@ -374,7 +408,7 @@ function Nodes() {
                   录制中 <b>{recording}</b>
                 </span>
                 <span className={dc.kpiItem}>
-                  房间 <b>{rooms.length}</b>
+                  房间 <b>{roomCount}</b>
                 </span>
                 {unassigned > 0 ? (
                   <span className={dc.kpiItem}>
@@ -393,14 +427,14 @@ function Nodes() {
                 {data?.removals?.length ? (
                   <RemovalNotices removals={data.removals} rooms={rooms} nodes={nodes} />
                 ) : null}
-                {canManage && hasFleet && data && data.local_node === null ? <LocalNodeOffer onEnabled={refresh} /> : null}
+                {canManage && data && data.local_node === null ? <LocalNodeOffer onEnabled={refresh} /> : null}
                 {canManage && data && ha && !showHa && nodes.some((n) => !n.local) ? (
                   <PairEntry onOpen={() => setPairing(true)} />
                 ) : null}
                 {nodesBody}
                 {controller ? <PendingTokens canManage={canManage} /> : null}
               </TabPane>
-              {hasFleet && <TabPane tab={`房间${rooms.length ? ` ${rooms.length}` : ''}`} itemKey="rooms">
+              {hasFleet && <TabPane tab={`房间${roomCount ? ` ${roomCount}` : ''}`} itemKey="rooms">
                 {controller ? (
                   <RoomsPanel
                     nodes={nodes}

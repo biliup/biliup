@@ -1,6 +1,6 @@
 //! 按负载自动选节点（§10.2「动态负载均衡」倾向 A：控制面仲裁、不漂移）。
 //!
-//! 只在两种时候用：新建房间时选了「自动」，以及移除节点时选了「自动改派」（正在移除的节点不参与）。
+//! 动态领取、首次放置和管理员移除节点复用相同的账号、标签和钩子约束。
 //! 已经在录的房间不会因为负载变化被挪走（D9）。
 //!
 //! 先按硬约束筛：不在移除中、在线、版本够新、登记了模板要用的账号、带钩子的房间只给允许钩子的节点、
@@ -17,6 +17,7 @@ pub struct Candidate {
     pub id: i64,
     pub name: String,
     pub online: bool,
+    pub dynamic: bool,
     /// 正在「移除并自动改派」
     pub removing: bool,
     /// Fleet 协议次版本低于 [`DESIRED_STATE_SINCE`]、收不了房间时是它的次版本
@@ -73,7 +74,7 @@ pub fn outdated_reason(proto: u32) -> String {
     format!("Fleet 协议版本是 {proto}，需要至少 {DESIRED_STATE_SINCE}")
 }
 
-fn check(candidate: &Candidate, needs: Needs) -> Result<(), Rejected> {
+pub(super) fn check(candidate: &Candidate, needs: Needs) -> Result<(), Rejected> {
     if candidate.removing {
         return Err(Rejected::Removing);
     }
@@ -98,7 +99,7 @@ fn check(candidate: &Candidate, needs: Needs) -> Result<(), Rejected> {
     Ok(())
 }
 
-fn free_slots(candidate: &Candidate) -> usize {
+pub(super) fn free_slots(candidate: &Candidate) -> usize {
     candidate
         .download_capacity
         .saturating_sub(candidate.download_occupied)

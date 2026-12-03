@@ -21,6 +21,9 @@ import {
   DESIRED_STATE_SINCE,
   FLEET_REFRESH_MS,
   FLEET_ROOMS_KEY,
+  stopSourceRoom,
+  monitorLabel,
+  type RoomIntake,
   deleteRoom,
   errorMessage,
   forceRelease,
@@ -39,8 +42,9 @@ import labelStyles from './labels.module.scss'
 const { Text } = Typography
 
 const STATUS: Record<RoomStatus, { label: string; color: React.ComponentProps<typeof Tag>['color']; hint: string }> = {
+  waiting: { label: '等待节点', color: 'grey', hint: '有余量且满足房间要求的节点会自动领取' },
   unassigned: { label: '未分派', color: 'grey', hint: '没有节点在录，分派到节点后开始监控' },
-  releasing: { label: '迁移中', color: 'orange', hint: '等上一台节点停录并确认释放，之后交给新节点' },
+  releasing: { label: '迁移中', color: 'orange', hint: '正在迁移房间' },
   deleting: { label: '删除中', color: 'orange', hint: '已删除，等节点停录并确认释放' },
   offline: { label: '节点离线', color: 'grey', hint: '节点离线；它上线时按分派接着录，离线期间它仍按本地缓存在录' },
   outdated: {
@@ -122,6 +126,9 @@ export default function RoomsPanel({
     })
   }, [rooms, query, filter])
 
+  const pending = data?.intake ?? []
+  const sourceId = (s: number) => s || nodes.find(n => n.local)?.id || 0
+  const shownPending = pending.filter(r => (filter === FILTER_ALL || filter === FILTER_PENDING || String(sourceId(r.source)) === filter) && (r.remark+' '+r.url).toLowerCase().includes(query.trim().toLowerCase()))
   const nodeName = (id: number | null) => (id === null ? null : (nodeById.get(id)?.name ?? `节点 ${id}`))
 
   const run = async (action: () => Promise<unknown>, ok: string) => {
@@ -147,7 +154,9 @@ export default function RoomsPanel({
 
   const statusTag = (room: FleetRoom) => {
     const s = STATUS[room.status]
-    const hint = room.status === 'failed' && room.error ? `${s.hint}：${room.error}` : s.hint
+    const hint = room.status === 'releasing' && room.releasing_node_id !== null
+      ? `等待「${nodeName(room.releasing_node_id)}」停录${room.node_id !== null ? `，再交给「${nodeName(room.node_id)}」` : ''}`
+      : room.status === 'failed' && room.error ? `${s.hint}：${room.error}` : s.hint
     return (
       <Tooltip content={hint}>
         <Tag size="small" color={s.color}>
@@ -162,7 +171,7 @@ export default function RoomsPanel({
     if (!missing.length) return null
     return (
       <Tooltip
-        content={`${nodeName(room.node_id) ?? '当前节点'} 缺少房间要求的标签${quoteLabels(missing)}：节点标签是分派之后改的，房间不会自动挪走，需要时手动迁移`}
+        content={`${nodeName(room.node_id) ?? '当前节点'} 缺少房间要求的标签${quoteLabels(missing)}；${room.auto_node ? '符合条件的节点可在空闲时接手' : '固定房间需要手动迁移'}`}
       >
         <Tag size="small" color="orange">
           标签不满足
@@ -182,28 +191,29 @@ export default function RoomsPanel({
       </span>
     ) : null
 
+  const nodeTag = (name: string, online?: boolean | null) => (
+    <Tag size="small" color={online ? 'green' : 'grey'}>
+      <span className={styles.nodeTagName} title={online == null ? name : `${name}（${online ? '在线' : '离线'}）`}>
+        {name}
+      </span>
+    </Tag>
+  )
   const nodeCell = (room: FleetRoom) => {
     const target = nodeName(room.node_id)
-    if (room.releasing_node_id !== null) {
-      const from = nodeName(room.releasing_node_id)
-      return (
-        <div className={styles.roomNode}>
-          <span>
-            {from}
-            {room.deleted_at === null ? <> → {target ?? '不分派'}</> : null}
-          </span>
-          <Text type={room.releasing_online === false ? 'warning' : 'tertiary'} size="small">
-            {room.releasing_online === false ? `${from} 离线，会一直等它上线释放` : `等 ${from} 停录`}
-          </Text>
-        </div>
-      )
-    }
-    if (target === null) return <Text type="tertiary">—</Text>
-    const node = room.node_id !== null ? nodeById.get(room.node_id) : undefined
+    const from = nodeName(room.releasing_node_id)
     return (
-      <span className={styles.roomNodeName}>
-        <span className={`${styles.dot} ${node?.online ? styles.dotOn : ''}`} aria-hidden="true" />
-        {target}
+      <span className={styles.roomNode}>
+        <span className={styles.roomPlacement}>
+          <span>{room.auto_node ? '自动' : target ? '固定' : '不分派'}</span>
+          {from && nodeTag(from, room.releasing_online)}
+          {from && target && <span aria-hidden="true">→</span>}
+          {target && nodeTag(target, room.node_id !== null && nodeById.get(room.node_id)?.online)}
+        </span>
+        {from && (
+          <Text type={room.releasing_online === false ? 'warning' : 'tertiary'} size="small">
+            {room.releasing_online === false ? `等待「${from}」上线停录` : `等待「${from}」停录`}
+          </Text>
+        )}
       </span>
     )
   }
@@ -258,13 +268,13 @@ export default function RoomsPanel({
           icon={room.paused ? <IconPlay /> : <IconPause />}
           aria-label={room.paused ? '恢复' : '暂停'}
           title={room.paused ? '恢复监控' : '暂停监控'}
-          onClick={() => run(() => pauseRoom(room.id, !room.paused), room.paused ? '已恢复' : '已暂停')}
+          onClick={() => run(() => pauseRoom(room.id, !room.paused), room.paused ? '已请求恢复' : '已请求暂停')}
         />
         <Popconfirm
           title={`删除房间「${room.remark}」？`}
           content={
             room.node_id !== null
-              ? '节点会停录并删掉本机的这一行（已录的文件保留）'
+              ? `「${nodeName(room.node_id)}」会停止录制并移除这个房间，已录的文件保留。`
               : '此操作不可逆'
           }
           okType="danger"
@@ -276,6 +286,35 @@ export default function RoomsPanel({
     )
   }
 
+  const unseen = nodes.filter(n => !n.local && !n.summary).map(n => `「${n.name}」`).join('、')
+  const sourceNode = (r: RoomIntake) => r.source === 0 ? (data?.controller_name ?? '控制面') : (nodeById.get(r.source)?.name ?? `节点 ${r.source}`)
+  const sourceStatus = (r: RoomIntake) => (
+    <Tag size="small" color={r.online === false ? 'grey' : r.status === 'Working' ? 'red' : r.status === 'Pause' ? 'amber' : 'blue'}>
+      {r.online === false ? '节点离线' : monitorLabel(r.status)}
+    </Tag>
+  )
+  const sourceInfo = (r: RoomIntake) => (
+    <>
+      <div className={styles.roomName}>{r.remark || r.url}</div>
+      <div className={styles.roomUrl}>{r.url}</div>
+      <Text type="tertiary" size="small">
+        {r.online === false && r.status ? `上次上报：${monitorLabel(r.status)} · ` : ''}
+        {r.stop_requested && !(r.online && r.status === 'Pause') ? `等待「${sourceNode(r)}」暂停`
+          : r.blocked || (r.source_only ? `仅在「${sourceNode(r)}」运行` : '正在同步')}
+      </Text>
+    </>
+  )
+  const sourceActions = (r: RoomIntake) => {
+    const proto = nodeById.get(r.source)?.proto
+    return (
+      <>
+        {r.source !== 0 && proto != null && proto < 8 ? <Text size="small" type="tertiary">请在「{sourceNode(r)}」暂停</Text> : (
+          <Button type="warning" size="small" disabled={r.stop_requested || (r.online === true && r.status === 'Pause')}
+            icon={<IconPause />} onClick={() => run(() => stopSourceRoom(r), '已请求暂停，请以节点上报状态为准')}>暂停</Button>
+        )}
+      </>
+    )
+  }
   let body: React.ReactNode
   if (!data && isLoading) {
     body = (
@@ -292,22 +331,22 @@ export default function RoomsPanel({
         </Button>
       </div>
     )
-  } else if (rooms.length === 0) {
+  } else if (rooms.length + pending.length === 0) {
     body = (
       <div className={styles.center}>
         <Empty
           image={<IconVideo size="extra-large" style={{ color: 'var(--semi-color-text-3)' }} />}
-          title="还没有房间"
+          title={unseen ? `等待${unseen}首次上报房间` : "还没有房间"}
           description={
             canManage
-              ? '在这里添加直播间并分派给节点，节点会自动开始监控录制；控制面本机「直播管理」里的直播间不受影响'
+              ? '添加直播间后由节点自动领取，也可以固定到指定节点。'
               : '管理员添加房间后会显示在这里'
           }
         />
         {canManage ? <div style={{ marginTop: 12 }}>{creating}</div> : null}
       </div>
     )
-  } else if (filtered.length === 0) {
+  } else if (filtered.length + shownPending.length === 0) {
     body = (
       <div className={styles.center}>
         <Empty title="没有匹配的房间" description="调整搜索或筛选条件试试" />
@@ -316,6 +355,13 @@ export default function RoomsPanel({
   } else if (compact) {
     body = (
       <div className={styles.roomCards}>
+        {shownPending.map(r => (
+          <article key={`s:${r.source}:${r.local_id}`} className={styles.roomCard} aria-label={`${sourceNode(r)} 的房间 ${r.remark}`}>
+            <div className={styles.roomCardHead}>{sourceStatus(r)}{nodeTag(sourceNode(r), r.online)}</div>
+            {sourceInfo(r)}
+            {canManage && <div className={styles.roomCardActions}>{sourceActions(r)}</div>}
+          </article>
+        ))}
         {filtered.map((room) => (
           <article key={room.id} className={styles.roomCard} aria-label={`房间 ${room.remark}`}>
             <div className={styles.roomCardHead}>
@@ -352,6 +398,15 @@ export default function RoomsPanel({
             </tr>
           </thead>
           <tbody>
+            {shownPending.map(r => (
+              <tr key={`s:${r.source}:${r.local_id}`} aria-label={`${sourceNode(r)} 的房间 ${r.remark}`}>
+                <td>{sourceStatus(r)}</td>
+                <td className={styles.roomMain}>{sourceInfo(r)}</td>
+                <td>{nodeTag(sourceNode(r), r.online)}</td>
+                <td>—</td>
+                {canManage && <td><div className={styles.rowActions}>{sourceActions(r)}</div></td>}
+              </tr>
+            ))}
             {filtered.map((room) => (
               <tr key={room.id} aria-label={`房间 ${room.remark}`}>
                 <td>
@@ -391,16 +446,16 @@ export default function RoomsPanel({
   }
 
   const filterOptions = [
-    { value: FILTER_ALL, label: `全部节点（${rooms.length}）` },
+    { value: FILTER_ALL, label: `全部节点（${rooms.length + pending.length}）` },
     { value: FILTER_NONE, label: `未分派（${counts.none}）` },
-    ...(counts.pending > 0 ? [{ value: FILTER_PENDING, label: `迁移 / 删除中（${counts.pending}）` }] : []),
+    ...(counts.pending + pending.length > 0 ? [{ value: FILTER_PENDING, label: `未同步 / 迁移中（${counts.pending + pending.length}）` }] : []),
     ...(counts.labels > 0 ? [{ value: FILTER_LABELS, label: `标签不满足（${counts.labels}）` }] : []),
-    ...nodes.map((n) => ({ value: String(n.id), label: `${n.name}（${counts.byNode.get(n.id) ?? 0}）` })),
+    ...nodes.map((n) => ({ value: String(n.id), label: `${n.name}（${(counts.byNode.get(n.id) ?? 0) + pending.filter(r => sourceId(r.source)===n.id).length}）` })),
   ]
 
   return (
     <>
-      {rooms.length > 0 ? (
+      {rooms.length + pending.length > 0 ? (
         <div className={styles.toolbar}>
           <label className={styles.search}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="15" height="15">
@@ -424,6 +479,9 @@ export default function RoomsPanel({
           />
         </div>
       ) : null}
+      {unseen && (
+        <div className={styles.notice} role="status">{unseen} 尚未上报。可打开{unseen}的任务平台查看或暂停录制。</div>
+      )}
       {data && error ? (
         <div className={styles.notice} role="status">
           连接中断，下面是最后一次拿到的数据（{errorMessage(error)}）

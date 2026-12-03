@@ -5,7 +5,7 @@ import Link from 'next/link'
 import useSWR from 'swr'
 import { API_BASE, fetcher, type StreamerInfo } from '@/app/lib/api-streamer'
 import {
-  isReadable, replayHref, sessionPlaybackHref, sessionSegmentMediaPath, type SessionDetail, type SessionSummary, type SessionPage, type SessionMergeCandidate,
+  isReadable, isPlayableSegment, replayHref, sessionPlaybackHref, sessionSegmentMediaPath, type SegmentView, type SessionDetail, type SessionSummary, type SessionPage, type SessionMergeCandidate,
   sessionUrl, deleteSession, mergeCandidatesUrl, dismissSessionMerge, mergeProblem, formatSpan, formatPrecise, segmentEnd,
 } from '@/app/lib/sessions'
 import { formatSize } from '@/app/lib/use-dashboard'
@@ -23,10 +23,10 @@ import SessionMergeDialog from './SessionMergeDialog'
 import {GlobalDialog} from '@/app/ui/editor/controls/GlobalDialog'
 import { X, Film, Play, Scissors, Search, LayoutGrid, List, ListChecks, LibraryBig } from 'lucide-react'
 import { useEnumPref } from '@/app/lib/use-local-pref'
-import { SegmentPoster, SessionCard, SessionSpotlight } from './LibraryGallery'
+import { RecordingLinks, SegmentPoster, SessionCard, SessionSpotlight } from './LibraryGallery'
 import library from './library.module.scss'
-import dynamic from 'next/dynamic'
-const Player=dynamic(()=>import('@/app/ui/Player'),{ssr:false})
+import ShareRecording from '@/app/ui/replay/ShareRecording'
+import { archiveHref } from '@/app/lib/replay'
 
 /** 媒体库和管理列表共用分页、选择状态、场次详情和写操作。 */
 export default function SessionsTab({streamerId=null}:{streamerId?:number|null}={}) {
@@ -190,11 +190,10 @@ export default function SessionsTab({streamerId=null}:{streamerId?:number|null}=
       title: '',
       dataIndex: 'replay',
       fixed: 'right' as const,
-      width: canEdit ? 168 : 72,
+      width: canEdit ? 220 : 148,
       render: (_: unknown, record: SessionSummary) =>
         <div className={styles.actions}>
-          {(record.segment_count > 0 || record.kind === 'group') &&
-            <Link href={sessionPlaybackHref(record.id)} className={styles.replayLink}>回看</Link>}
+          <RecordingLinks record={record} canPlay={can('preview.view')} className={styles.replayLink}/>
           {canEdit && (record.segment_count > 0 || record.kind === 'group') ? (
             <Link href={replayHref(record.id)} className={styles.replayLink}>
               剪辑
@@ -208,7 +207,7 @@ export default function SessionsTab({streamerId=null}:{streamerId?:number|null}=
   return (
     <div className={`${styles.sessionPage} ${library.collection}`}>
       {view === 'gallery' && (detail || items.length > 0) && <div ref={spotlight} className={library.featureAnchor}>
-        <SessionSpotlight records={items} detail={detail} canEdit={canEdit} onOpen={openFiles} onBack={closeFiles}/>
+        <SessionSpotlight records={items} detail={detail} canEdit={canEdit} canPlay={can('preview.view')} onOpen={openFiles} onBack={closeFiles}/>
       </div>}
 
       {candidateData?.items.length ? <div className={dc.card}>
@@ -355,7 +354,7 @@ function TextForGroup() {
 // 展开子行:该次直播的录制文件列表；有时间轴的场次，能回看的文件可以直接定位到这一段
 const FileLists = ({ record, libraryView = false }: { record: SessionSummary; libraryView?: boolean }) => {
   const {can}=useMe()
-  const [preview,setPreview]=useState<{ segment: SessionDetail['segments'][number], kind: 'file' | 'danmaku' }>()
+  const [preview,setPreview]=useState<SegmentView>()
   const closePreview = () => setPreview(undefined)
   const { data: detail, isLoading } = useSWR<SessionDetail>(
     sessionUrl(record.id),
@@ -371,64 +370,69 @@ const FileLists = ({ record, libraryView = false }: { record: SessionSummary; li
 
   return (
     <div className={`${styles.recordingFiles} ${libraryView ? library.filePanel : ''}`}>
+      {!libraryView && detail.playback.local && can('preview.view') && <ShareRecording session={record.id}/>}
       {detail.kind === 'group' ? <div className={styles.members}>
         <strong>来源场次</strong>
-        {detail.members?.map(member => <div key={member.source_session_id}>
-          <Link href={replayHref(member.source_session_id)} className={styles.replayLink}>原场次 #{member.source_session_id}</Link>
-          <span>{member.title || '无标题'} · 合并位置 {formatPrecise(member.offset_ms)}{member.gap_before_ms > 0 ? ` · 前有 ${formatSpan(member.gap_before_ms)} 缺口` : ''}</span>
-        </div>)}
+        {detail.members?.map(member => {
+          const files = detail.segments.filter(s => s.source_session_id === member.source_session_id)
+          const local = can('preview.view') && files.some(isPlayableSegment)
+          const receipt = files.find(s => archiveHref(s.archive, s.part))
+          const href = receipt && archiveHref(receipt.archive, receipt.part)
+          const label = `原场次 #${member.source_session_id}`
+          return <div key={member.source_session_id}>
+            {local ? <Link href={sessionPlaybackHref(member.source_session_id)} className={styles.replayLink}>{label}</Link> : <span>{label}</span>}
+            {href && <a href={href} className={styles.replayLink} target="_blank" rel="noreferrer">去 B 站看 ↗</a>}
+            <span>{member.title || '无标题'} · 合并位置 {formatPrecise(member.offset_ms)}{member.gap_before_ms > 0 ? ` · 前有 ${formatSpan(member.gap_before_ms)} 缺口` : ''}</span>
+          </div>
+        })}
       </div> : null}
       {detail.segments.map((segment, index) => {
-        const start = isReadable(segment) ? segment.start_ms : undefined
+        const start = isPlayableSegment(segment) ? segment.start_ms : undefined
         const duration = segmentEnd(segment)-segment.start_ms
         const showDanmaku = segment.has_danmaku && segment.state !== 'deleted'
         return (
           <div key={segment.id} className={`${styles.recordingFile} ${libraryView ? library.segmentRow : ''}`}>
             {libraryView ? <SegmentPoster sessionId={record.id} at={start !== undefined && duration > 0 ? start + Math.min(1000, duration - 1) : undefined} index={index}/> : <div className={styles.fileIcon}><Film size={21}/></div>}
-            <div className={styles.fileInfo}><strong>{baseName(segment.file_name)}</strong><div className={styles.fileMeta}><span className={styles.fileFormat}>{segment.container.toUpperCase()}</span>{duration>0&&<span>{formatSpan(duration)}</span>}{segment.bytes!==null&&<span>{formatSize(segment.bytes)}</span>}{segment.state==='recording'&&<span className={styles.fileRecording}>录制中</span>}{!isReadable(segment)&&<span className={styles.fileUnavailable}>{segment.state==='missing'?'文件缺失':'已删除'}</span>}</div></div>
-            {(start !== undefined || showDanmaku) && <div className={styles.fileActions}>
-              {start !== undefined && <button type="button" className={styles.fileAction} onClick={() => setPreview({ segment, kind: 'file' })}><Play size={15}/>播放</button>}
-              {showDanmaku && <button type="button" className={styles.fileAction} onClick={() => setPreview({ segment, kind: 'danmaku' })}>
+            <div className={styles.fileInfo}><strong>{baseName(segment.file_name)}</strong><div className={styles.fileMeta}><span className={styles.fileFormat}>{segment.container.toUpperCase()}</span>{duration>0&&<span>{formatSpan(duration)}</span>}{segment.bytes!==null&&<span>{formatSize(segment.bytes)}</span>}{segment.archive&&<span>已投稿</span>}{segment.state==='recording'&&<span className={styles.fileRecording}>录制中</span>}{!isReadable(segment)&&<span className={styles.fileUnavailable}>{segment.state==='missing'?'文件缺失':'已删除'}</span>}</div></div>
+            {(start !== undefined || showDanmaku || segment.archive) && <div className={styles.fileActions}>
+              {start !== undefined && can('preview.view') && <Link href={sessionPlaybackHref(record.id,start)+'&play=1'} className={styles.fileAction}><Play size={15}/>本地播放</Link>}
+              {showDanmaku && <button type="button" className={styles.fileAction} onClick={() => setPreview(segment)}>
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 5.75h10.5m3.75 0h3.25M6.5 12h15M2.5 18.25h5m4 0h7.25"/>
                 </svg>
                 弹幕
               </button>}
-              {start !== undefined && <Link href={sessionPlaybackHref(record.id, start)} className={styles.fileAction}>场次回看</Link>}
+              {archiveHref(segment.archive,segment.part) && <a className={styles.fileAction} href={archiveHref(segment.archive,segment.part)!} target="_blank" rel="noreferrer">去 B 站看 ↗</a>}
               {start !== undefined && can('clip.edit') && <Link href={replayHref(record.id,start)} className={styles.fileAction}><Scissors size={15}/>剪辑</Link>}
             </div>}
           </div>
         )
       })}
       {!detail.segments.length&&<div className={styles.fileListStatus}>暂无录制文件</div>}
-      {preview && <FilePreview sessionId={record.id} {...preview} onClose={closePreview}/>}
+      {preview && <FilePreview sessionId={record.id} segment={preview} onClose={closePreview}/>}
     </div>
   )
 }
 
-function FilePreview({ sessionId, segment, kind, onClose }: {
+function FilePreview({ sessionId, segment, onClose }: {
   sessionId: number
   segment: SessionDetail['segments'][number]
-  kind: 'file' | 'danmaku'
   onClose: () => void
 }) {
-  const url = API_BASE + sessionSegmentMediaPath(sessionId, segment, kind)
+  const url = API_BASE + sessionSegmentMediaPath(sessionId, segment, 'danmaku')
   const frame = useRef<HTMLIFrameElement>(null)
   useEffect(() => {
-    if (kind !== 'danmaku') return
     const closeOnEscape = (event: MessageEvent) => {
       const previewWindow = frame.current?.contentWindow
       if (previewWindow && event.source === previewWindow && event.data === 'biliup:close-danmaku-preview') onClose()
     }
     window.addEventListener('message', closeOnEscape)
     return () => window.removeEventListener('message', closeOnEscape)
-  }, [kind, onClose])
-  return <GlobalDialog label={kind === 'danmaku' ? '弹幕预览' : '播放录像'} onClose={onClose}>
+  }, [onClose])
+  return <GlobalDialog label="弹幕预览" onClose={onClose}>
     <section className="modal workspace-output">
       <header><strong>{baseName(segment.file_name)}</strong><button className="icon-btn" aria-label="关闭" onClick={onClose}><X/></button></header>
-      {kind === 'danmaku'
-        ? <iframe ref={frame} className={styles.danmakuPreview} title="弹幕预览" src={url} sandbox="allow-scripts"/>
-        : <Player url={url} type={segment.container==='flv'?'flv':segment.container==='ts'?'mpegts':undefined} height="50vh"/>}
+      <iframe ref={frame} className={styles.danmakuPreview} title="弹幕预览" src={url} sandbox="allow-scripts"/>
     </section>
   </GlobalDialog>
 }

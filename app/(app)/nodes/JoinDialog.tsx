@@ -1,6 +1,6 @@
 'use client'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Banner, Button, Empty, Input, Spin, Toast, Typography } from '@douyinfe/semi-ui'
+import { useCallback, useEffect, useState } from 'react'
+import { Banner, Button, Checkbox, Empty, Input, Spin, Toast, Typography } from '@douyinfe/semi-ui'
 import { IconCopy } from '@douyinfe/semi-icons'
 import { copyText, errorMessage, issueTicket, voidToken, type IssuedTicket } from '@/app/lib/use-fleet'
 import { FormDialog } from '@/app/ui/shell'
@@ -110,7 +110,7 @@ function CandidateRelay({
 }
 
 /**
- * 添加节点：打开即向控制面要一张一次性加入票据，给出命令行和 Docker 两种用法。
+ * 添加节点：管理员确认节点的信任范围后签发一次性加入票据，给出命令行和 Docker 两种用法。
  * 票据只在这里出现一次，关掉就拿不回来了（没用掉的可以在票据列表里作废）。
  */
 export default function JoinDialog({ onClose }: { onClose: () => void }) {
@@ -119,7 +119,7 @@ export default function JoinDialog({ onClose }: { onClose: () => void }) {
   const [loading, setLoading] = useState(false)
   const [extra, setExtra] = useState<string[]>([])
   const [now, setNow] = useState(() => Date.now())
-  const requested = useRef(false)
+  const [allowHooks, setAllowHooks] = useState(false)
 
   const generate = useCallback(async (relays: string[], replaces?: string) => {
     setLoading(true)
@@ -139,13 +139,6 @@ export default function JoinDialog({ onClose }: { onClose: () => void }) {
       setLoading(false)
     }
   }, [])
-
-  // StrictMode 下 effect 会跑两遍，一次打开只发一张票
-  useEffect(() => {
-    if (requested.current) return
-    requested.current = true
-    generate([])
-  }, [generate])
 
   useEffect(() => {
     if (!ticket) return
@@ -201,20 +194,29 @@ export default function JoinDialog({ onClose }: { onClose: () => void }) {
             </>
           )}
         </div>
-        <CopyBlock label="在节点上执行" text={ticket.command} hint="节点加入后重启 biliup server 即开始向控制面上报。" />
+        <CopyBlock label="在节点上执行" text={ticket.command + (allowHooks ? ' --allow-hooks' : '')} hint="节点加入后重启 biliup server 即开始向控制面上报。" />
         <CopyBlock
           label="Docker：已在运行的容器"
-          text={ticket.docker_command}
+          text={ticket.docker_command + (allowHooks ? ' --allow-hooks' : '')}
           hint="把 <容器名> 换成节点的容器名，然后重启该容器。"
         />
         <CopyBlock
           label="Docker：新建容器时"
-          text={ticket.docker_env}
+          text={ticket.docker_env + (allowHooks ? '\nBILIUP_JOIN_ALLOW_HOOKS=1' : '')}
           hint="作为环境变量传入（-e 或 compose 的 environment），首次启动时自动加入；data 目录需要挂载持久卷。"
         />
         <Text type="tertiary" size="small" className={styles.relays}>
           票据里的 relay：{ticket.relays.join('、')}
         </Text>
+      </div>
+    )
+  } else {
+    body = (
+      <div className={styles.dialogBody}>
+        <p>节点加入后，已有直播间和录制设置（包括自定义脚本）会自动同步到任务平台，可分派给其他节点。请只把票据交给信任的机器。</p>
+        <Checkbox checked={allowHooks} onChange={e => setAllowHooks(!!e.target.checked)}>
+          允许这台节点执行 Fleet 分派的脚本和自定义 FFmpeg 参数
+        </Checkbox>
       </div>
     )
   }
@@ -224,12 +226,13 @@ export default function JoinDialog({ onClose }: { onClose: () => void }) {
       title="添加节点"
       size="md"
       onCancel={onClose}
-      cancelText={null}
-      okText="完成"
-      onOk={onClose}
-      footerExtra={
-        <Button onClick={() => generate(extra)} loading={loading} disabled={loading}>
-          {ticket || error ? '重新生成' : '生成'}
+      cancelText={ticket ? null : '取消'}
+      okText={ticket ? '完成' : '信任节点并生成票据'}
+      okDisabled={loading}
+      onOk={ticket ? onClose : () => generate(extra)}
+      footerExtra={ticket &&
+        <Button onClick={() => generate(extra, ticket.id)} loading={loading} disabled={loading}>
+          重新生成
         </Button>
       }
     >

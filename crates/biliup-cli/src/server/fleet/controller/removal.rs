@@ -164,9 +164,15 @@ impl Controller {
         }
         let template = self.template_or_invalid(room.template_id).await?;
         let target = self
-            .auto_node(&room.spec, template.as_ref(), &room.required_labels)
+            .auto_node(
+                &room.spec,
+                template.as_ref(),
+                &room.required_labels,
+                room.auto_node,
+            )
             .await?;
-        self.assign(room.id, Some(target), false).await?;
+        self.assign_target(room.id, Some(target), false, None)
+            .await?;
         Ok(target)
     }
 
@@ -303,7 +309,15 @@ impl Controller {
             let unplaced = match &placed {
                 Ok(_) => None,
                 Err(error) => {
-                    if let Err(e) = self.assign(room.id, None, false).await {
+                    if let Err(e) = self
+                        .assign_target(
+                            room.id,
+                            None,
+                            false,
+                            if reassign { None } else { Some(false) },
+                        )
+                        .await
+                    {
                         warn!(
                             room = room.id,
                             error = e.message(),
@@ -547,14 +561,11 @@ mod tests {
             matches!(&rejected, DispatchError::Invalid(m) if m.contains("正在移除")),
             "{rejected:?}"
         );
-        let rejected = controller
+        let waiting = controller
             .create_room(room_on(None, "https://live.example/2", true))
             .await
-            .unwrap_err();
-        assert!(
-            matches!(&rejected, DispatchError::Invalid(m) if m.contains("「aa」正在移除")),
-            "{rejected:?}"
-        );
+            .unwrap();
+        assert!(waiting.auto_node && waiting.node_id.is_none());
         let rejected = controller.revoke_and_reassign(a).await.unwrap_err();
         assert!(
             matches!(rejected, DispatchError::Conflict(_)),

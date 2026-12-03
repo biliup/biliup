@@ -141,6 +141,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/streamers" | "/v1/streamers/page" | "/v1/overview" if get => StreamerView,
         "/v1/streamers" if method == Method::POST || method == Method::PUT => StreamerEdit,
         "/v1/streamers/{id}" if method == Method::DELETE => StreamerEdit,
+        "/v1/node/pending" if get => StreamerView,
         "/v1/streamers/{id}/pause" if method == Method::PUT => RecordingControl,
         "/v1/streamers/{id}/cover" | "/v1/streamers/{id}/avatar" if get => StreamerView,
         "/v1/streamers/{id}/live"
@@ -220,6 +221,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/editor/projects/{id}/analysis" | "/v1/editor/projects/{id}/analysis/{job}/cancel" if method==Method::POST => ClipEdit,
         "/v1/editor/sessions/{id}/media/{media}/{kind}" if get => FileView,
         "/v1/editor/projects/{id}" if method == Method::PUT || method == Method::DELETE => ClipEdit,
+        "/v1/sessions/{id}/share" if method == Method::POST => ConfigEdit,
         "/v1/sessions/{id}/media" if get => PreviewView,
         "/v1/sessions/{id}/markers" if get => FileView,
         "/v1/sessions/{id}/markers" if method == Method::POST => ClipEdit,
@@ -398,6 +400,9 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         }
         "/v1/fleet/configuration" | "/v1/fleet/nodes/{id}/config" => NodeManage,
         "/v1/fleet/nodes/{id}"
+        | "/v1/fleet/nodes/{id}/trust-room-settings"
+        | "/v1/fleet/sources/{source}/rooms/{id}/stop"
+        | "/v1/node/pending/{id}/stop"
         | "/v1/fleet/local-node"
         | "/v1/fleet/nodes/{id}/labels"
         | "/v1/fleet/alerts"

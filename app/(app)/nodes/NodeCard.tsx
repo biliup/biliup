@@ -75,6 +75,7 @@ export default function NodeCard({
   onRevoke,
   controllerVersion,
   onEditConfig,
+  onTrustSettings,
   badge,
   children,
 }: {
@@ -83,6 +84,7 @@ export default function NodeCard({
   onRevoke: (node: FleetNode, reassign: boolean) => void
   controllerVersion?: string
   onEditConfig?: (node: FleetNode) => void
+  onTrustSettings?: () => Promise<void>
   /** 名字旁的告警标记 */
   badge?: React.ReactNode
   /** 放在账号行下面（标签） */
@@ -123,7 +125,7 @@ export default function NodeCard({
           {node.name}
         </Text>
         {node.local ? (
-          <Tooltip content="控制面这台机器自己：录制用这里的「空间配置」，「直播管理」里已有的直播间照常录、不受影响">
+          <Tooltip content="控制面这台机器自己：录制用这里的「空间配置」，房间统一在任务平台管理">
             <Tag size="small" color="violet">
               本机
             </Tag>
@@ -186,6 +188,12 @@ export default function NodeCard({
         </span>
       </header>
 
+      {onTrustSettings && (
+        <Popconfirm title={`允许同步「${node.name}」的录制设置？`}
+          content="这台节点使用了旧票据。授权后，它的自定义地址、脚本等设置可分派到其他节点，无需逐个房间确认。" onConfirm={onTrustSettings}>
+          <Button size="small" theme="borderless">允许同步自定义设置</Button>
+        </Popconfirm>
+      )}
       <div className={styles.nodeStats}>
         <span className={styles.pool}>
           录制中
@@ -314,7 +322,7 @@ export default function NodeCard({
                 <div className={styles.revokeBody}>
                   <span>
                     先把分派给本机的 {node.assigned_rooms}{' '}
-                    个房间取消分派，等本机停录、确认释放后再关闭：不会重复录制，也不留暂停的直播间。「直播管理」里本机自己的直播间不受影响
+                    个房间取消分派，等本机停录、确认释放后再关闭：不会重复录制，也不留暂停的直播间
                   </span>
                   <Checkbox checked={reassign} onChange={(e) => setReassign(Boolean(e.target.checked))}>
                     改为按负载自动改派到其他节点

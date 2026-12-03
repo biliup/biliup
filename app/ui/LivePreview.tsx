@@ -403,7 +403,7 @@ export function LivePreviewPlayer({
 
 /** 直播预览页的地址（静态导出不支持动态路由，直播间走查询串） */
 export function livePageHref(id: number): string {
-  return `/live?streamer=${id}`
+  return `/replay?streamer=${id}`
 }
 
 /**
@@ -453,7 +453,7 @@ export function LivePreviewButton({
       icon={<IconPlay />}
       disabled={!enabled}
       className={className}
-      aria-label={iconOnly ? '预览' : undefined}
+      aria-label="预览"
       onClick={(e) => {
         e.stopPropagation()
         openLivePage(streamer.id, e)

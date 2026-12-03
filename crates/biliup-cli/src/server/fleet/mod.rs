@@ -20,6 +20,7 @@ mod e2e_tests;
 pub mod events;
 pub mod guard;
 pub mod ha;
+pub mod intake;
 pub mod labels;
 pub mod layers;
 pub mod local;
@@ -116,23 +117,58 @@ pub struct FleetOptions {
     pub relay_urls: Vec<Url>,
 }
 
+/// A config-file restart must not recreate monitors already transferred to the cluster.
+pub async fn persisted_room_mode() -> AppResult<bool> {
+    if !Path::new(FLEET_DB)
+        .try_exists()
+        .change_context(AppError::Unknown)?
+    {
+        return Ok(false);
+    }
+    let pool = ConnectionManager::new_pool_with(FLEET_DB, &FLEET_MIGRATOR).await?;
+    if let Ok(file) = node::NodeFile::load(Path::new(local::LOCAL_NODE_FILE)) {
+        local::recognize_local(&pool, &file).await?;
+    }
+    let result = sqlx::query_scalar(MODE_SQL)
+        .fetch_one(&pool)
+        .await
+        .change_context(AppError::Unknown);
+    pool.close().await;
+    result
+}
+
 /// `/v1/me` 里的能力标记，前端据此显示任务平台中的节点管理与托管提示
 #[derive(Debug, Clone, Default)]
 pub struct FleetCapability {
     pub controller: bool,
+    pool: Option<crate::server::infrastructure::connection_pool::ConnectionPool>,
     /// 节点进程与控制面进程才有：此刻托管在本机的行（控制面上是「本机」节点的）
     pub node: Option<ManagedHandle>,
     /// 被控制面移除过、还有主播等管理员确认恢复时才有（节点进程与控制面进程总有）
     pub revoked: Option<RevokedHandle>,
 }
 
+const MODE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM fleet_nodes WHERE revoked_at IS NULL AND local_member=0) OR EXISTS(SELECT 1 FROM fleet_rooms) OR EXISTS(SELECT 1 FROM fleet_room_intake)";
+
 impl FleetCapability {
+    /// Registration, not connectivity: the last offline worker still belongs to the fleet.
+    pub async fn rooms_managed(&self) -> Result<bool, sqlx::Error> {
+        match &self.pool {
+            Some(pool) => sqlx::query_scalar(MODE_SQL).fetch_one(pool).await,
+            None => Ok(self
+                .node
+                .as_ref()
+                .is_some_and(|n| n.read().unwrap().is_some())),
+        }
+    }
+
     /// `/v1/me` 的 `fleet_node`；没有被控制面托管时为 `None`，响应里不出现这个键。
     /// 配对里的节点另带 `pair.primary`：本机此刻是不是上传主机
     pub fn managed_view(&self) -> Option<serde_json::Value> {
         let node = self.node.as_ref()?;
         let managed = node.read().unwrap();
         let mut view = managed.as_ref().map(guard::Managed::view)?;
+        view["name"] = node::host_name().into();
         // 上传主备两台都在线时随时能对调，对账状态里不记，按此刻的角色给
         if let Some(pair) = view.get_mut("pair") {
             pair["primary"] = ha::primary().is_some().into();
@@ -184,6 +220,10 @@ impl Fleet {
     pub fn capability(&self) -> FleetCapability {
         FleetCapability {
             controller: matches!(self.role, Role::Controller(..)),
+            pool: match &self.role {
+                Role::Controller(c, _) => Some(c.pool().clone()),
+                _ => None,
+            },
             node: match &self.role {
                 Role::Node(_, managed) | Role::Controller(_, managed) => Some(managed.clone()),
                 Role::Standalone => None,
@@ -207,6 +247,10 @@ impl Fleet {
                 ha::capture::capture,
             ));
         }
+        router = router.layer(axum::middleware::from_fn_with_state(
+            self.capability(),
+            guard::room_management,
+        ));
         match &self.role {
             Role::Node(_, managed) | Role::Controller(_, managed) => router.layer(
                 axum::middleware::from_fn_with_state(managed.clone(), guard::guard),
@@ -222,10 +266,11 @@ impl Fleet {
             Role::Controller(controller, _) => {
                 Some(crate::server::api::fleet::router(controller.clone()))
             }
-            Role::Node(..) => self
-                .services
-                .clone()
-                .map(crate::server::api::fleet_ha::node_router),
+            Role::Node(_, managed) => self.services.clone().map(|s| {
+                crate::server::api::fleet_ha::node_router(s.clone()).merge(
+                    crate::server::api::fleet_rooms::pending_router(s, managed.clone()),
+                )
+            }),
             Role::Standalone => None,
         };
         let revoked = self.revoked.clone().map(|revoked| {
@@ -562,6 +607,10 @@ mod tests {
                 7,
                 "94355800e8a52e4816853a06da63ec58152de630dd3bccc15eb65d98b853be5ec9f08c4a47a122b0855f280f6e209ea7",
             ),
+            (
+                8,
+                "6b547ed2b422bd9988ab11e19bcd60c45fcf2b4ab0706931b2eac658ade504303ea994fda99f7eee8ac1dfce71b795ec",
+            ),
         ];
         let embedded: Vec<(i64, String)> = FLEET_MIGRATOR
             .iter()
@@ -586,7 +635,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fleet_%' ORDER BY name",
         )
@@ -601,6 +650,7 @@ mod tests {
                 "fleet_join_tokens",
                 "fleet_node_accounts",
                 "fleet_nodes",
+                "fleet_room_intake",
                 "fleet_rooms",
                 "fleet_templates"
             ]
@@ -629,6 +679,6 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, versions.len() as i64);
     }
 }

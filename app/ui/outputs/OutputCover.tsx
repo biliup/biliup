@@ -1,5 +1,6 @@
 'use client'
 import {useEffect,useRef,useState} from 'react'
+import {FilePlayer} from '@/app/ui/replay/FilePlayback'
 import {Camera,ImagePlus} from 'lucide-react'
 import {apiResourceUrl} from '@/app/lib/renders'
 import {displayOutput,type OutputEntry} from '@/app/lib/outputs'
@@ -44,7 +45,7 @@ export function OutputCover({entry,cover,choice,durationMs,disabled,onChoice,onU
    }}/>
   </div>
   {capturing&&url?<div className={styles.coverCapture}>
-   <video ref={video} src={apiResourceUrl(url)} crossOrigin="use-credentials" controls muted preload="metadata" onError={()=>setVideoError(true)} onTimeUpdate={event=>setAt(Math.min(max,event.currentTarget.currentTime))} onLoadedMetadata={event=>{event.currentTarget.currentTime=Math.min(at,max)}}/>
+   <FilePlayer url={apiResourceUrl(url)} autoplay={false} muted height="min(28vh, 280px)" initial={Math.min(at,max)} onMedia={v=>{video.current=v}} onError={()=>setVideoError(true)} onTime={seconds=>setAt(Math.min(max,seconds))}/>
    {videoError&&<p role="status">{t('This browser cannot play the output. Choose a time to capture on the server.')}</p>}
    <label className={styles.coverTime}>{t('Time (seconds)')}<input className="input" type="number" min={0} max={max} step={0.001} disabled={disabled} value={Number(at.toFixed(3))} onChange={event=>seek(Number(event.target.value))}/><input type="range" aria-label={t('Capture time')} min={0} max={max} step={0.001} value={at} disabled={disabled} onChange={event=>seek(Number(event.target.value))}/></label>
    <div className={styles.dialogFooter}><button type="button" className="btn" disabled={disabled} onClick={()=>setCapturing(false)}>{t('Cancel')}</button><button type="button" className="btn primary" disabled={disabled} onClick={()=>void capture()}>{t('Use this frame')}</button></div>

@@ -641,6 +641,39 @@ pub async fn search_sessions(
     Ok((rows, total))
 }
 
+/// Read confirmed segment destinations from existing upload history, never guess a historical P.
+/// Both exact receipts and legacy filename/size matches are resolved for the whole page at once.
+pub async fn playback_receipts(
+    pool: &ConnectionPool,
+    sources: &[i64],
+) -> sqlx::Result<std::collections::HashMap<i64, (String, Option<i64>)>> {
+    let rows = sqlx::query_as::<_, (i64, String, Option<i64>)>(
+        "WITH tasks AS MATERIALIZED (
+            SELECT t.id,t.source,t.state,t.snapshot,t.updated_at,t.snapshot->>'$.session_id' sid
+            FROM upload_observation_tasks t WHERE t.snapshot->>'$.session_id' IN (SELECT value FROM json_each(?))
+              AND (json_type(t.snapshot,'$.publications')='object' OR (t.source='automatic' AND t.state='succeeded' AND t.snapshot->>'$.bvid' IS NOT NULL))
+         ), exact AS (
+            SELECT s.id, p.value->>0 archive, p.value->>1 part,
+                   row_number() OVER (PARTITION BY s.id ORDER BY t.updated_at DESC,t.id DESC) n
+            FROM tasks t, json_each(t.snapshot,'$.publications') p JOIN segments s ON s.id=CAST(p.key AS INTEGER) AND s.session_id=t.sid
+         ), legacy AS (
+            SELECT min(s.id) id,t.snapshot->>'$.bvid' archive
+            FROM tasks t, json_each(t.snapshot,'$.files') f JOIN segments s ON s.session_id=t.sid
+              AND s.bytes=f.value->>'$.total_bytes'
+              AND substr('/'||replace(s.path,char(92),'/'),-length(f.value->>'$.name')-1)='/'||(f.value->>'$.name')
+            WHERE t.source='automatic' AND t.state='succeeded' AND f.value->>'$.state'='succeeded'
+              AND json_type(t.snapshot,'$.publications') IS NULL AND t.snapshot->>'$.bvid' IS NOT NULL
+            GROUP BY t.id,f.value->>'$.name',f.value->>'$.total_bytes' HAVING count(*)=1
+         ) SELECT id,archive,part FROM exact WHERE n=1
+           UNION ALL SELECT id,min(archive),NULL FROM legacy WHERE id NOT IN (SELECT id FROM exact)
+           GROUP BY id HAVING count(DISTINCT archive)=1",
+    ).bind(sqlx::types::Json(sources)).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, archive, part)| (id, (archive, part)))
+        .collect())
+}
+
 pub async fn session_summary(
     pool: &ConnectionPool,
     id: i64,
