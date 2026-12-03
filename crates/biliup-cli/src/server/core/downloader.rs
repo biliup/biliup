@@ -38,6 +38,8 @@ use tracing::warn;
 pub struct DownloadConfig {
     /// 流 URL
     pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mesio_media_proxy: Option<crate::server::config::MediaProxy>,
     /// 分段时长 (格式: "HH:MM:SS")
     pub segment_time: Option<String>,
 

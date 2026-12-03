@@ -621,6 +621,7 @@ mod tests {
     fn download_config(url: &str) -> DownloadConfig {
         DownloadConfig {
             url: url.to_string(),
+            mesio_media_proxy: None,
             segment_time: None,
             time_range: None,
             file_size: None,

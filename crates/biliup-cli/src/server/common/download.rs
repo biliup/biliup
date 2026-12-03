@@ -866,7 +866,12 @@ impl DownloadTask {
                     original.to_string()
                 }
                 _ => {
-                    resolve_ws_expire_override(download_config.url, &download_config.headers).await
+                    let proxy = match &self.downloader {
+                        DownloaderRuntime::Mesio(_) => download_config.mesio_media_proxy.as_ref(),
+                        _ => None,
+                    };
+                    resolve_ws_expire_override(download_config.url, &download_config.headers, proxy)
+                        .await
                 }
             };
         }

@@ -15,14 +15,13 @@ use super::now_ms;
 use super::protocol::{Ack, DesiredState, FailedRoom, HeldRoom};
 use super::revoked::Revoked;
 use crate::server::errors::{AppError, AppResult};
-use crate::server::infrastructure::context::WorkerStatus;
 use crate::server::infrastructure::models::live_streamer::{InsertLiveStreamer, LiveStreamer};
 use crate::server::infrastructure::models::upload_streamer::{
     InsertUploadStreamer, UploadStreamer,
 };
 use crate::server::infrastructure::service_register::ServiceRegister;
 use crate::server::services::streamers::{
-    AddStreamerError, add_streamer, delete_streamer, toggle_pause, update_streamer,
+    AddStreamerError, add_streamer, delete_streamer, set_monitor_pause, update_streamer,
 };
 use error_stack::ResultExt;
 use ormlite::Model;
@@ -311,16 +310,7 @@ async fn row_exists(services: &ServiceRegister, table: &str, id: i64) -> bool {
 
 /// 让本地主播的暂停状态与控制面的期望一致。
 pub(super) async fn apply_paused(services: &ServiceRegister, local_id: i64, paused: bool) {
-    let Some(worker) = services.managers.get_room_by_id(local_id).await else {
-        return;
-    };
-    let is_paused = matches!(
-        *worker.downloader_status.read().unwrap(),
-        WorkerStatus::Pause
-    );
-    if is_paused != paused
-        && let Err(error) = toggle_pause(&services.managers, local_id).await
-    {
+    if let Err(error) = set_monitor_pause(&services.managers, local_id, None, Some(paused)).await {
         warn!(local_id, ?error, "同步录制暂停状态失败");
     }
 }
@@ -1144,6 +1134,7 @@ mod tests {
     use crate::server::core::download_manager::DownloadManager;
     use crate::server::fleet::model::DesiredTemplate;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use crate::server::infrastructure::context::WorkerStatus;
     use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
     use async_trait::async_trait;
     use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
@@ -1282,6 +1273,23 @@ mod tests {
             templates,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_pause_snapshots_leave_the_room_paused() {
+        let f = Fixture::new().await;
+        let row = add_streamer(
+            &f.services,
+            serde_json::from_value(json!({"url": "https://stuck.example/1", "remark": "room"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::join!(
+            apply_paused(&f.services, row.id, true),
+            apply_paused(&f.services, row.id, true)
+        );
+        assert!(matches!(f.status(row.id).await, Some(WorkerStatus::Pause)));
     }
 
     #[tokio::test]

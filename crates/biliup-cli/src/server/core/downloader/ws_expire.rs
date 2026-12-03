@@ -20,13 +20,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) async fn resolve_ws_expire_override(
     url: String,
     headers: &HashMap<String, String>,
+    proxy: Option<&crate::server::config::MediaProxy>,
 ) -> String {
     let Some(original) = strip_ws_expire_override(&url) else {
         return url;
     };
     let original = original.to_string();
+    let mut builder = reqwest::Client::builder();
+    if let Some(endpoint) = proxy {
+        let Ok(proxy) = reqwest::Proxy::all(endpoint.as_str()) else {
+            return original;
+        };
+        builder = builder.proxy(proxy);
+    }
     let client = match construct_headers(headers).map(|headers| {
-        reqwest::Client::builder()
+        builder
             .default_headers(headers)
             .connect_timeout(PROBE_TIMEOUT)
             .timeout(PROBE_TIMEOUT)
@@ -117,11 +125,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mesio_media_proxy_handles_the_preflight_head() {
+        let origin = wangsu(false, StatusCode::FORBIDDEN).await;
+        let relay = wangsu(false, StatusCode::OK).await;
+        let endpoint = relay
+            .base
+            .strip_suffix("/live/a.flv")
+            .unwrap()
+            .to_owned()
+            .try_into()
+            .unwrap();
+        let url = format!("{}?wsAuth=a&expire=300&fcdn=ws&expire=0", origin.base);
+        assert_eq!(
+            resolve_ws_expire_override(url.clone(), &headers(), Some(&endpoint)).await,
+            url
+        );
+        assert!(origin.hits.lock().unwrap().is_empty());
+        assert_eq!(relay.hits.lock().unwrap()[0].method, Method::HEAD);
+    }
+
+    #[tokio::test]
     async fn keeps_override_when_wangsu_accepts_it() {
         let cdn = wangsu(false, StatusCode::OK).await;
         let overridden = format!("{}?wsAuth=a&token=t&expire=300&fcdn=ws&expire=0", cdn.base);
 
-        let url = resolve_ws_expire_override(overridden.clone(), &headers()).await;
+        let url = resolve_ws_expire_override(overridden.clone(), &headers(), None).await;
 
         assert_eq!(url, overridden);
         assert_eq!(
@@ -138,7 +166,8 @@ mod tests {
         let cdn = wangsu(true, StatusCode::OK).await;
         let original = format!("{}?wsAuth=a&token=t&expire=300&fcdn=ws", cdn.base);
 
-        let url = resolve_ws_expire_override(format!("{original}&expire=0"), &headers()).await;
+        let url =
+            resolve_ws_expire_override(format!("{original}&expire=0"), &headers(), None).await;
 
         assert_eq!(url, original);
         assert_eq!(cdn.hits.lock().unwrap().len(), 1);
@@ -149,13 +178,13 @@ mod tests {
         let cdn = wangsu(false, StatusCode::METHOD_NOT_ALLOWED).await;
         let original = format!("{}?wsAuth=a&expire=300&fcdn=ws", cdn.base);
         assert_eq!(
-            resolve_ws_expire_override(format!("{original}&expire=0"), &headers()).await,
+            resolve_ws_expire_override(format!("{original}&expire=0"), &headers(), None).await,
             original
         );
 
         let unreachable = "http://127.0.0.1:1/live/a.flv?wsAuth=a&expire=300&fcdn=ws";
         assert_eq!(
-            resolve_ws_expire_override(format!("{unreachable}&expire=0"), &headers()).await,
+            resolve_ws_expire_override(format!("{unreachable}&expire=0"), &headers(), None).await,
             unreachable
         );
     }
@@ -169,7 +198,7 @@ mod tests {
             "https://example.com/live.m3u8".to_string(),
         ] {
             assert_eq!(
-                resolve_ws_expire_override(url.clone(), &headers()).await,
+                resolve_ws_expire_override(url.clone(), &headers(), None).await,
                 url
             );
         }

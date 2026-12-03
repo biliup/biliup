@@ -14,6 +14,7 @@ import { useBiliUsers } from '../lib/use-streamers'
 import { FileSizeField } from './FileSizeInput'
 import { FormSheet } from './shell'
 import { MosaicPanel } from './MosaicPanel'
+import { MediaProxyField, validateMediaProxy, type MediaProxyValue } from './MediaProxyField'
 import { SegmentTimeField } from './SegmentTimeField'
 import { updateSegmentTimeOverride, validateSegmentTime, type SegmentTimeValue } from '../lib/segment-time'
 import { parseOverrideText, updateMosaicOverrideText, validateMosaicConfig } from '../lib/mosaic-config'
@@ -186,6 +187,17 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
     }
   }
 
+  const syncMediaProxy = (value: MediaProxyValue) => {
+    try {
+      const override = parseOverrideText(api.current?.getValue('override_text') ?? '')
+      if (value === undefined) delete override.mesio_media_proxy
+      else override.mesio_media_proxy = value
+      api.current?.setValue('override_text', JSON.stringify(override, null, 2))
+    } catch {
+      // Preserve incomplete edits until the JSON field can be validated.
+    }
+  }
+
   const syncSegmentTime = (value: SegmentTimeValue) => {
     try {
       const text = api.current?.getValue('override_text')
@@ -233,6 +245,16 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
         <Select.Option value="sync-downloader">sync-downloader（边录边传）</Select.Option>
         <Select.Option value="mesio">mesio（默认）</Select.Option>
       </Form.Select>
+
+      <MediaProxyField
+        field="mesio_media_proxy"
+        allowEmptyString
+        label="Mesio 媒体代理"
+        initValue={entity?.override?.mesio_media_proxy}
+        onChange={syncMediaProxy}
+        validator={validateMediaProxy}
+        extraText="仅用于 Mesio 的 FLV / HLS 媒体请求。平台查询、弹幕和投稿沿用原有网络设置。"
+      />
 
       <FileSizeField
         label="视频分段大小（file_size）"
@@ -292,6 +314,7 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
                 const override = parseOverrideText(text)
                 api.current?.setValue('mosaic_config', override.mosaic_config)
                 api.current?.setValue('segment_time', override.segment_time)
+                api.current?.setValue('mesio_media_proxy', override.mesio_media_proxy)
                 api.current?.setValue('douyu_cookie', override.douyu_cookie ?? null)
               } catch {
                 // While a JSON edit is incomplete, retain the last usable configuration.
