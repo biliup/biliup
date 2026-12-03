@@ -81,8 +81,17 @@
 ## 🚀 快速开始
 
 ### Windows
-- 下载 Release 中的桌面版安装包 [biliup_*_x64-setup.exe](https://github.com/biliup/biliup/releases/latest)，内置 FFmpeg
-- 或用 Release 中的二进制 `biliupR-*-x86_64-windows.zip`，或下方 npm 方式
+- **桌面版**：从 [GitHub Releases](https://github.com/biliup/biliup/releases/latest) 下载 `biliup_*_x64-setup.exe`，双击安装即可。默认按当前用户安装，无需管理员权限，也不用另装 Python 或 FFmpeg。批量部署可用 `.msi`。
+- **命令行版**：下载 `biliupR-*-x86_64-windows.zip`，或使用下方的 npm 方式。
+
+<details>
+<summary>安装提示与内置 FFmpeg 说明</summary>
+
+若安装在系统盘，首次启动会询问数据和录像的存放位置。安装包暂未签名；如果浏览器或 SmartScreen 提示风险，请先核对下载来源是否为上面的官方 Release。确认来源后，可在 Edge 下载列表选择「保留」，或在 SmartScreen 的「更多信息」中选择「仍要运行」。
+
+安装目录下的 `ffmpeg/README.txt` 列出了所用 FFmpeg 版本、对应源码和 BtbN 构建脚本的固定链接；许可文本见同目录的 `LICENSE.txt`。
+
+</details>
 
 ### Linux 或 macOS
 1. 安装：下载 Release 中对应平台的 [biliupR](https://github.com/biliup/biliup/releases/latest) 二进制，解压后把 `biliup` 放进 PATH；或用下方 npm 方式

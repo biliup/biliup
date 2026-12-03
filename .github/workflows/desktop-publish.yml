@@ -40,8 +40,7 @@ jobs:
         npm install
         npm run build
     # 只取 ffmpeg.exe 和许可文本，由 tauri.ffmpeg.conf.json 作为资源打进安装包（安装目录下的 ffmpeg\）。
-    # GPL 对应源码不由我们托管：README.txt 和 Release 说明链接到上游固定 commit 的 FFmpeg 源码
-    # 与 BtbN 构建脚本（scripts.d/ 固定了各依赖的版本与源码地址）。
+    # 随包 README.txt 保留本次构建的 FFmpeg 源码与 BtbN 构建脚本链接。
     - name: Download FFmpeg
       shell: bash
       env:
@@ -55,12 +54,6 @@ jobs:
           echo "cannot resolve FFmpeg ${FFMPEG_COMMIT} / BtbN ${FFMPEG_TAG}: '${ffmpeg_sha}' '${btbn_sha}'" >&2
           exit 1
         }
-        {
-          echo "FFMPEG_TAG=${FFMPEG_TAG}"
-          echo "FFMPEG_VERSION=${FFMPEG_VERSION}"
-          echo "FFMPEG_SOURCE_URL=https://github.com/FFmpeg/FFmpeg/tree/${ffmpeg_sha}"
-          echo "FFMPEG_BUILD_SCRIPTS_URL=https://github.com/BtbN/FFmpeg-Builds/tree/${btbn_sha}"
-        } >> "$GITHUB_ENV"
         asset="ffmpeg-${FFMPEG_VERSION}-win64-gpl-${FFMPEG_BRANCH}"
         curl -fsSL --retry 3 -o ffmpeg.zip \
           "https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_TAG}/${asset}.zip"
@@ -85,16 +78,6 @@ jobs:
         EOF
         ls -l "$dest"
         rm ffmpeg.zip
-    - name: Render download notes
-      shell: bash
-      run: |
-        sed -e "s|{{FFMPEG_VERSION}}|${FFMPEG_VERSION}|g" \
-          -e "s|{{FFMPEG_TAG}}|${FFMPEG_TAG}|g" \
-          -e "s|{{FFMPEG_SOURCE_URL}}|${FFMPEG_SOURCE_URL}|g" \
-          -e "s|{{FFMPEG_BUILD_SCRIPTS_URL}}|${FFMPEG_BUILD_SCRIPTS_URL}|g" \
-          .github/desktop-release-notes.md > desktop-notes.md
-        if grep -n '{{' desktop-notes.md; then exit 1; fi
-        cat desktop-notes.md
     - name: install Rust stable
       uses: dtolnay/rust-toolchain@stable
     - uses: Swatinem/rust-cache@v2
@@ -122,7 +105,8 @@ jobs:
       run: |
         body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
         if ! grep -q 'biliup-desktop-notes' <<<"$body"; then
-          printf '%s\n\n%s\n' "$body" "$(cat desktop-notes.md)" > notes.md
+          printf '%s\n\n' "$body" > notes.md
+          cat .github/desktop-release-notes.md >> notes.md
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
         fi
     - name: Build
