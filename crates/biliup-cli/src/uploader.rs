@@ -314,6 +314,48 @@ pub async fn show(user_cookie: PathBuf, vid: Vid, proxy: Option<&str>) -> AppRes
     Ok(())
 }
 
+/// 定时稿件要改到的发布时间
+pub enum PublishTime {
+    /// 指定的10位时间戳
+    At(u32),
+    /// 比其余定时稿件中最晚的一个再晚一天
+    EndOfQueue,
+}
+
+/// 编辑已有稿件：只修改显式指定的字段，其余投稿信息与已有分P保持原样
+pub async fn edit(
+    user_cookie: PathBuf,
+    vid: Vid,
+    publish_time: PublishTime,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    const ONE_DAY: u64 = 24 * 60 * 60;
+
+    let bilibili = login_by_cookies(user_cookie, proxy).await?;
+    let dtime = match publish_time {
+        PublishTime::At(dtime) => dtime,
+        PublishTime::EndOfQueue => {
+            let last = bilibili
+                .scheduled_archives()
+                .await
+                .change_context_lazy(|| AppError::Unknown)?
+                .into_iter()
+                .filter(|archive| !vid.matches(archive))
+                .map(|archive| archive.dtime)
+                .max()
+                .ok_or_else(|| {
+                    AppError::Custom("没有其他定时稿件，请使用 --dtime 指定发布时间".to_string())
+                })?;
+            u32::try_from(last + ONE_DAY).change_context_lazy(|| AppError::Unknown)?
+        }
+    };
+    bilibili
+        .reschedule(&vid, dtime, proxy)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+    Ok(())
+}
+
 pub async fn comments(
     user_cookie: PathBuf,
     vid: Vid,

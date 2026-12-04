@@ -236,21 +236,22 @@ Upload video to bilibili.
 Usage: biliup [OPTIONS] <COMMAND>
 
 Commands:
-  login     登录B站并保存登录信息
-  renew     手动验证并刷新登录信息
-  upload    上传视频
-  append    是否要对某稿件追加视频
-  show      打印视频详情
-  comments  查看视频评论
-  reply     回复视频评论，默认只打印将要回复的内容
-  dump-flv  输出flv元数据
-  download  下载视频
-  server    启动web服务，默认端口19159
-  season    管理自己的合集：列合集、查小节、加入 / 移出稿件、排序
-  user      管理 Web 界面的登录用户（在 biliup 服务的工作目录下执行，直接读写 data/data.sqlite3）
-  node      把这台机器加入 Fleet 控制面或退出（在 biliup 服务的工作目录下执行，读写 data/node.json）
-  list      列出所有已上传的视频
-  help      Print this message or the help of the given subcommand(s)
+  login       登录B站并保存登录信息
+  renew       手动验证并刷新登录信息
+  upload      上传视频
+  append      是否要对某稿件追加视频
+  show        打印视频详情
+  edit        编辑已有稿件，只修改显式指定的字段
+  comments    查看视频评论
+  reply       回复视频评论，默认只打印将要回复的内容
+  dump-flv    输出flv元数据
+  download    下载视频
+  server      启动web服务，默认端口19159
+  season      管理自己的合集：列合集、查小节、加入 / 移出稿件、排序
+  user        管理 Web 界面的登录用户（在 biliup 服务的工作目录下执行，直接读写 data/data.sqlite3）
+  node        把这台机器加入 Fleet 控制面或退出（在 biliup 服务的工作目录下执行，读写 data/node.json）
+  list        列出所有已上传的视频
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -p, --proxy <PROXY>              配置代理
