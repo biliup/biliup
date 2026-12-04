@@ -228,7 +228,7 @@ Commands:
   upload      上传视频
   append      是否要对某稿件追加视频
   show        打印视频详情
-  reschedule  修改定时稿件的发布时间
+  edit        编辑已有稿件，只修改显式指定的字段
   comments    查看视频评论
   reply       回复视频评论，默认只打印将要回复的内容
   dump-flv    输出flv元数据
