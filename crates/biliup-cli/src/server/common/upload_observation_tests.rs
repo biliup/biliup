@@ -13,6 +13,139 @@ async fn pool() -> ConnectionPool {
     pool
 }
 
+#[test]
+fn file_transfer_time_excludes_gaps_and_overlapping_puts_count_once() {
+    let start = Instant::now();
+    let mut timer = TransferTime::default();
+    for (second, begin) in [
+        (2, true),
+        (3, true),
+        (4, false),
+        (6, false),
+        (60, true),
+        (61, false),
+    ] {
+        timer.observe(begin, start + Duration::from_secs(second));
+    }
+    assert_eq!(timer.elapsed_us, 5_000_000);
+}
+
+#[tokio::test]
+async fn last_measured_file_survives_restart_and_is_independent_of_task_lifetime() {
+    let pool = pool().await;
+    let registry = UploadObservations::new(pool.clone());
+    let guard = registry.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "rate",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let task = guard.observation();
+    for name in ["first", "second"] {
+        let file = task.file(name, Some(400));
+        file.request_activity(true);
+        file.confirmed(1, 400);
+        file.request_activity(false);
+        file.finish(None);
+    }
+    task.prepare_files([("not transferred".into(), Some(20))]);
+    guard.finish("succeeded", None, None);
+    registry.flush().await;
+    let restarted = UploadObservations::new(pool);
+    // Read without hydrating the cache to exercise the historical SQL projection.
+    let basis = restarted
+        .detail(task.id())
+        .await
+        .unwrap()
+        .unwrap()
+        .task
+        .file_rate_basis
+        .unwrap();
+    assert_eq!(basis.name, "second");
+    assert_eq!(basis.confirmed_bytes, 400);
+    for page in [
+        registry.list(None, None, 1, 0, true).await,
+        restarted.list(None, None, 1, 0, true).await,
+        cached_queue(&lock(&registry.inner), None, None, 1, 0, true),
+    ] {
+        let files = page.tasks[0].files.as_ref().unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(
+            files
+                .iter()
+                .any(|f| f.name == "second" && f.bytes_confirmed == 400)
+        );
+    }
+    assert!(
+        restarted.list(None, None, 1, 0, false).await.tasks[0]
+            .files
+            .is_none()
+    );
+    assert!(basis.transfer_us > 0);
+    assert_eq!(
+        restarted.list(None, None, 10, 0, false).await.tasks[0]
+            .task
+            .file_rate_basis
+            .as_ref()
+            .unwrap()
+            .name,
+        "second"
+    );
+}
+
+#[tokio::test]
+async fn upload_line_survives_retry_failure_and_restart() {
+    let pool = pool().await;
+    let observations = UploadObservations::new(pool.clone());
+    let guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "test",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let task = guard.observation();
+    let pending = observations.detail(task.id()).await.unwrap().unwrap();
+    assert!(pending.task.upload_line.is_none());
+    let mut legacy = serde_json::to_value(pending).unwrap();
+    legacy.as_object_mut().unwrap().remove("upload_line");
+    assert!(
+        serde_json::from_value::<TaskDetail>(legacy)
+            .unwrap()
+            .task
+            .upload_line
+            .is_none()
+    );
+
+    task.selected_line(Some("tx"), UploadLineMode::Manual);
+    task.retry(Duration::from_secs(30), "connection error");
+    observations.flush().await;
+    let page = observations.list(None, None, 10, 0, false).await;
+    let line = page.tasks[0].task.upload_line.as_ref().unwrap();
+    assert_eq!(line.name.as_deref(), Some("tx"));
+    assert_eq!(line.mode, UploadLineMode::Manual);
+
+    guard.finish("failed", Some("connection error"), None);
+    observations.flush().await;
+    let restarted = UploadObservations::new(pool);
+    restarted.initialize().await.unwrap();
+    let line = restarted
+        .detail(task.id())
+        .await
+        .unwrap()
+        .unwrap()
+        .task
+        .upload_line
+        .unwrap();
+    assert_eq!(line.name.as_deref(), Some("tx"));
+    assert_eq!(line.mode, UploadLineMode::Manual);
+}
+
 #[tokio::test]
 async fn records_confirmed_ranges_partial_results_and_restart_recovery() {
     let pool = pool().await;
@@ -190,7 +323,7 @@ async fn old_history_is_paginated_from_sql_without_growing_the_live_cache() {
     );
     let old = observations.detail(&first_id).await.unwrap().unwrap();
     assert_eq!(old.task.state, "failed");
-    let page = observations.list(None, None, 10, 500).await;
+    let page = observations.list(None, None, 10, 500, false).await;
     assert_eq!(page.total, 503);
     assert_eq!(page.tasks.len(), 3);
     first.reopen();
@@ -219,5 +352,58 @@ fn scrub_hides_upos_credentials_and_url_userinfo() {
         assert!(!scrubbed.contains("secret-value"));
         assert!(!scrubbed.contains("password@example"));
         assert!(scrubbed.contains("已隐藏"));
+    }
+}
+
+#[tokio::test]
+async fn queue_overview_counts_global_states_and_phases_across_filtered_pages() {
+    let observations = UploadObservations::new(pool().await);
+    let mut guards = Vec::new();
+    for phase in [
+        "queued",
+        "waiting_slot",
+        "waiting_segment",
+        "retrying",
+        "preparing_file",
+        "submitting",
+        "uploading",
+        "failed",
+        "succeeded",
+    ] {
+        let guard = observations.register(NewTask {
+            source: "automatic",
+            scheduler_group: "automatic-pool",
+            title: phase,
+            streamer_name: None,
+            session_id: None,
+            template_name: None,
+            fifo: true,
+        });
+        let task = guard.observation();
+        match phase {
+            "queued" => (),
+            "retrying" => task.retry(Duration::from_secs(20), "test"),
+            "submitting" => task.submitting().await,
+            "failed" | "succeeded" => task.finish(phase, None, None),
+            other => task.phase(other),
+        }
+        guards.push(guard);
+    }
+    observations.flush().await;
+    let page = observations.list(None, Some("queued"), 1, 0, true).await;
+    assert_eq!(page.tasks.len(), 1);
+    assert_eq!(page.tasks[0].task.queue_position, Some(1));
+    let cache = cached_queue(&lock(&observations.inner), None, Some("queued"), 1, 0, true);
+    for stats in [page.summary, cache.summary] {
+        assert_eq!(
+            (
+                stats.uploading,
+                stats.working,
+                stats.queued,
+                stats.waiting,
+                stats.attention
+            ),
+            (1, 2, 1, 3, 1)
+        );
     }
 }

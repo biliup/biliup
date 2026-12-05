@@ -12,6 +12,8 @@ pub struct ListQuery {
     pub state: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub include_files: bool,
 }
 pub async fn list(
     State(services): State<ServiceRegister>,
@@ -25,6 +27,7 @@ pub async fn list(
                 query.state.as_deref(),
                 query.limit.unwrap_or(50).clamp(1, 200),
                 query.offset.unwrap_or(0),
+                query.include_files,
             )
             .await,
     )

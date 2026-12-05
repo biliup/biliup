@@ -95,6 +95,39 @@ fn contains_secret_key(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Union of this file's PUT intervals. A concurrent PUT does not start a second clock.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TransferTime {
+    elapsed_us: u64,
+    initial_bytes: u64,
+    #[serde(skip)]
+    active: usize,
+    #[serde(skip)]
+    since: Option<Instant>,
+}
+impl TransferTime {
+    fn observe(&mut self, start: bool, at: Instant) {
+        if let Some(since) = self.since {
+            self.elapsed_us = self
+                .elapsed_us
+                .saturating_add(at.duration_since(since).as_micros() as u64);
+        }
+        self.active = if start {
+            self.active + 1
+        } else {
+            self.active.saturating_sub(1)
+        };
+        self.since = (self.active != 0).then_some(at);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileRateBasis {
+    name: String,
+    confirmed_bytes: u64,
+    transfer_us: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileView {
     pub id: String,
@@ -103,6 +136,8 @@ pub struct FileView {
     pub state: String,
     pub bytes_confirmed: u64,
     pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_time: Option<TransferTime>,
     pub retries: u32,
     pub error: Option<String>,
 }
@@ -119,6 +154,18 @@ pub struct ProcessingProgress {
     pub output_file: Option<String>,
     pub error: Option<String>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadLineMode {
+    Auto,
+    Manual,
+    Fallback,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadLineView {
+    pub name: Option<String>,
+    pub mode: UploadLineMode,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskView {
     pub id: String,
@@ -134,10 +181,14 @@ pub struct TaskView {
     pub phase: String,
     #[serde(default)]
     pub processing: Option<ProcessingProgress>,
+    #[serde(default)]
+    pub upload_line: Option<UploadLineView>,
     pub current_file: Option<String>,
     pub bytes_confirmed: u64,
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_rate_basis: Option<FileRateBasis>,
     pub files_succeeded: u32,
     pub files_failed: u32,
     pub retries: u32,
@@ -161,13 +212,34 @@ pub struct TaskDetail {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Summary {
     pub uploading: usize,
+    pub working: usize,
+    pub waiting: usize,
     pub queued: usize,
     pub attention: usize,
     pub speed_bytes_per_sec: f64,
 }
+impl Summary {
+    fn count(&mut self, state: &str, phase: &str, n: usize) {
+        match (state, phase) {
+            ("queued", _) => self.queued += n,
+            ("retrying", _) | ("running", "waiting_slot" | "waiting_segment") => self.waiting += n,
+            ("running", "uploading") => self.uploading += n,
+            ("running" | "submitting", _) => self.working += n,
+            ("partial" | "failed" | "unknown" | "interrupted" | "paused", _) => self.attention += n,
+            _ => (),
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct QueueItem {
+    #[serde(flatten)]
+    pub task: TaskView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileView>>,
+}
 #[derive(Serialize)]
 pub struct QueueView {
-    pub tasks: Vec<TaskView>,
+    pub tasks: Vec<QueueItem>,
     pub total: usize,
     pub summary: Summary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,10 +415,12 @@ impl UploadObservations {
             state: "queued".into(),
             phase: "waiting_slot".into(),
             processing: None,
+            upload_line: None,
             current_file: None,
             bytes_confirmed: 0,
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
+            file_rate_basis: None,
             files_succeeded: 0,
             files_failed: 0,
             retries: 0,
@@ -456,7 +530,10 @@ impl UploadObservations {
                 }
             };
         row.map(|snapshot| {
-            serde_json::from_str(&snapshot).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+            let mut detail: TaskDetail = serde_json::from_str(&snapshot)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            detail.task.file_rate_basis = file_rate_basis(&detail.files);
+            Ok(detail)
         })
         .transpose()
     }
@@ -476,6 +553,7 @@ impl UploadObservations {
         state: Option<&str>,
         limit: usize,
         offset: usize,
+        include_files: bool,
     ) -> QueueView {
         let filter =
             "source != 'processing' AND (? IS NULL OR source=?) AND (? IS NULL OR state=?)";
@@ -488,51 +566,61 @@ impl UploadObservations {
         .bind(state)
         .fetch_one(&self.pool)
         .await;
-        let summary = sqlx::query_as::<_, (i64,i64,i64)>("SELECT COALESCE(SUM(CASE WHEN state NOT IN ('succeeded','partial','failed','cancelled','interrupted','unknown','paused','skipped') AND json_extract(snapshot,'$.phase')='uploading' THEN 1 ELSE 0 END),0), COALESCE(SUM(state='queued'),0), COALESCE(SUM(state IN ('partial','failed','unknown','interrupted','paused')),0) FROM upload_observation_tasks WHERE source != 'processing'").fetch_one(&self.pool).await;
+        let summary = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT state, CASE WHEN state='running' THEN COALESCE(json_extract(snapshot,'$.phase'),'') ELSE '' END AS phase, COUNT(*)
+             FROM upload_observation_tasks WHERE source != 'processing' AND state NOT IN ('succeeded','skipped','cancelled')
+             GROUP BY state, phase",
+        ).fetch_all(&self.pool).await;
         let snapshots: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(&format!(
             "SELECT snapshot FROM upload_observation_tasks WHERE {filter} ORDER BY CASE WHEN state IN ('succeeded','partial','failed','cancelled','interrupted','unknown','paused','skipped') THEN 1 ELSE 0 END, CASE WHEN state IN ('succeeded','partial','failed','cancelled','interrupted','unknown','paused','skipped') THEN updated_at END DESC, scheduler_group,task_order LIMIT ? OFFSET ?"
         )).bind(source).bind(source).bind(state).bind(state).bind(limit as i64).bind(offset as i64).fetch_all(&self.pool).await;
-        let (total, (uploading, queued, attention), snapshots) = match (total, summary, snapshots) {
+        let (total, counts, snapshots) = match (total, summary, snapshots) {
             (Ok(total), Ok(summary), Ok(snapshots)) => (total.max(0) as usize, summary, snapshots),
             (_, _, Err(error)) | (Err(error), _, _) | (_, Err(error), _) => {
                 self.monitor_error(&error.to_string());
                 let inner = lock(&self.inner);
-                return cached_queue(&inner, source, state, limit, offset);
+                return cached_queue(&inner, source, state, limit, offset, include_files);
             }
         };
         let inner = lock(&self.inner);
         let positions = queue_positions(&inner.tasks);
-        let mut speed = 0.0;
+        let mut summary = Summary::default();
+        for (state, phase, n) in counts {
+            summary.count(&state, &phase, n as usize);
+        }
         for live in inner.tasks.values() {
             if live.detail.task.source != "processing" {
-                speed += rolling_speed(live, &live.detail.task.state);
+                summary.speed_bytes_per_sec += rolling_speed(live, &live.detail.task.state);
             }
         }
         let tasks: Vec<_> = snapshots
             .into_iter()
             .filter_map(|snapshot| serde_json::from_str::<TaskDetail>(&snapshot).ok())
-            .map(|detail| {
-                inner
-                    .tasks
-                    .get(&detail.task.id)
-                    .map(|live| snapshot_task(live, positions.get(&detail.task.id).copied()))
-                    .unwrap_or(detail.task)
-            })
-            .filter(|task| {
-                task.source != "processing"
-                    && source.is_none_or(|source| task.source == source)
-                    && state.is_none_or(|state| task.state == state)
+            .filter_map(|mut detail| {
+                let live = inner.tasks.get(&detail.task.id);
+                let task = if let Some(live) = live {
+                    snapshot_task(live, positions.get(&detail.task.id).copied())
+                } else {
+                    detail.task.file_rate_basis = file_rate_basis(&detail.files);
+                    detail.task
+                };
+                if task.source == "processing"
+                    || source.is_some_and(|s| task.source != s)
+                    || state.is_some_and(|s| task.state != s)
+                {
+                    return None;
+                }
+                let files = include_files.then(|| match live {
+                    Some(live) => live.detail.files.clone(),
+                    None => detail.files,
+                });
+                Some(QueueItem { task, files })
             })
             .collect();
         QueueView {
             tasks,
             total,
-            summary: Summary {
-                uploading: uploading.max(0) as usize,
-                queued: queued.max(0) as usize,
-                attention: attention.max(0) as usize,
-                speed_bytes_per_sec: speed,
-            },
+            summary,
             error: inner.error.clone(),
         }
     }
@@ -668,8 +756,21 @@ impl UploadObservations {
         }
     }
 }
+fn file_rate_basis(files: &[FileView]) -> Option<FileRateBasis> {
+    // File order is append-only. A later queued or untimed file must not hide a measured one.
+    files.iter().rev().find_map(|file| {
+        let time = file.transfer_time.as_ref()?;
+        let confirmed_bytes = file.bytes_confirmed.saturating_sub(time.initial_bytes);
+        (confirmed_bytes > 0 && time.elapsed_us > 0).then(|| FileRateBasis {
+            name: file.name.clone(),
+            confirmed_bytes,
+            transfer_us: time.elapsed_us,
+        })
+    })
+}
 fn snapshot_task(task: &LiveTask, queue_position: Option<u64>) -> TaskView {
     let mut view = task.detail.task.clone();
+    view.file_rate_basis = file_rate_basis(&task.detail.files);
     view.speed_bytes_per_sec = rolling_speed(task, &view.state);
     view.queue_position = queue_position.filter(|_| task.fifo && view.state == "queued");
     view
@@ -699,6 +800,7 @@ fn cached_queue(
     state: Option<&str>,
     limit: usize,
     offset: usize,
+    include_files: bool,
 ) -> QueueView {
     let positions = queue_positions(&inner.tasks);
     let mut tasks: Vec<_> = inner
@@ -731,16 +833,19 @@ fn cached_queue(
         if task.source == "processing" {
             continue;
         }
-        summary.uploading += usize::from(task.phase == "uploading" && !terminal(&task.state));
-        summary.queued += usize::from(task.state == "queued");
-        summary.attention += usize::from(matches!(
-            task.state.as_str(),
-            "partial" | "failed" | "unknown" | "interrupted" | "paused"
-        ));
+        summary.count(&task.state, &task.phase, 1);
         summary.speed_bytes_per_sec += rolling_speed(live, &task.state);
     }
     QueueView {
-        tasks: tasks.into_iter().skip(offset).take(limit).collect(),
+        tasks: tasks
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|task| {
+                let files = include_files.then(|| inner.tasks[&task.id].detail.files.clone());
+                QueueItem { task, files }
+            })
+            .collect(),
         total,
         summary,
         error: inner.error.clone(),
@@ -855,6 +960,16 @@ impl TaskObservation {
     pub fn title(&self, title: &str) {
         if let Some(registry) = self.registry.upgrade() {
             registry.update(&self.id, |task| task.detail.task.title = title.into());
+        }
+    }
+    pub fn selected_line(&self, name: Option<&str>, mode: UploadLineMode) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.update(&self.id, |task| {
+                task.detail.task.upload_line = Some(UploadLineView {
+                    name: name.map(str::to_owned),
+                    mode,
+                });
+            });
         }
     }
     pub fn template_name(&self, template_name: Option<&str>) {
@@ -978,6 +1093,7 @@ impl TaskObservation {
                         state: "queued".into(),
                         bytes_confirmed: 0,
                         total_bytes,
+                        transfer_time: None,
                         retries: 0,
                         error: None,
                     });
@@ -1015,6 +1131,7 @@ impl TaskObservation {
                         state: "running".into(),
                         bytes_confirmed: 0,
                         total_bytes,
+                        transfer_time: None,
                         retries: 0,
                         error: None,
                     });
@@ -1125,6 +1242,19 @@ pub struct FileObservation {
     id: String,
 }
 impl FileObservation {
+    pub fn request_activity(&self, start: bool) {
+        if let Some(registry) = self.task.registry.upgrade() {
+            registry.update(&self.task.id, |task| {
+                if let Some(file) = task.detail.files.iter_mut().find(|f| f.id == self.id) {
+                    let timer = file.transfer_time.get_or_insert_with(|| TransferTime {
+                        initial_bytes: file.bytes_confirmed,
+                        ..Default::default()
+                    });
+                    timer.observe(start, Instant::now());
+                }
+            });
+        }
+    }
     pub fn cancel(&self) {
         if let Some(registry) = self.task.registry.upgrade() {
             registry.update(&self.task.id, |task| {

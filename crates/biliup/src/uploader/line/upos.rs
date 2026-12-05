@@ -20,6 +20,19 @@ use crate::{retry, retry_with_config};
 #[path = "upos_observation_tests.rs"]
 mod observation_tests;
 
+struct RequestTimer<'a>(&'a dyn UploadObserver);
+impl<'a> RequestTimer<'a> {
+    fn start(observer: &'a dyn UploadObserver) -> Self {
+        observer.chunk_request_started();
+        Self(observer)
+    }
+}
+impl Drop for RequestTimer<'_> {
+    fn drop(&mut self) {
+        self.0.chunk_request_finished();
+    }
+}
+
 pub struct Upos {
     client: StatelessClient,
     bucket: Bucket,
@@ -161,6 +174,7 @@ impl Upos {
                     }
                     attempts += 1;
                     async {
+                        let _timer = observer.map(RequestTimer::start);
                         let response = client
                             .put(url)
                             .header(

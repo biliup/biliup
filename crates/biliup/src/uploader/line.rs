@@ -43,6 +43,9 @@ pub trait UploadObserver: Send + Sync {
         self.chunk_confirmed(part_number, bytes)
     }
     fn chunk_retry(&self, _part_number: usize) {}
+    /// Bounds one network PUT attempt; retries and waiting for stream input are outside it.
+    fn chunk_request_started(&self) {}
+    fn chunk_request_finished(&self) {}
 }
 
 pub struct Parcel {
@@ -379,6 +382,19 @@ fn with_stream_video_title(mut video: Video, file_name: &str) -> Video {
 }
 
 impl Line {
+    /// The CDN identifier selected for preupload. Never expose the full probe query.
+    pub fn upcdn(&self) -> Option<&str> {
+        self.query
+            .split('&')
+            .find_map(|param| param.strip_prefix("upcdn="))
+            .filter(|name| {
+                (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    }
+
     async fn request_bucket(
         &self,
         bili: &BiliBili,
@@ -701,6 +717,19 @@ mod tests {
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], 601);
         server.abort();
+    }
+
+    #[test]
+    fn upload_line_label_exposes_only_upcdn() {
+        assert_eq!(bda2().upcdn(), Some("bda2"));
+        assert_eq!(Line::default().upcdn(), Some("bldsa"));
+        assert_eq!(
+            broken_line("auth=secret&upcdn=new-cdn_2").upcdn(),
+            Some("new-cdn_2")
+        );
+        for query in ["auth=secret", "upcdn=", "upcdn=tx?auth=secret"] {
+            assert_eq!(broken_line(query).upcdn(), None);
+        }
     }
 
     fn broken_line(query: &str) -> Line {

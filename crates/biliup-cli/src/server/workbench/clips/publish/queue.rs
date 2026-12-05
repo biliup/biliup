@@ -826,6 +826,10 @@ impl ClipPublisher {
         let Some((view, settings, mode, mut videos)) = self.snapshot(id) else {
             return Outcome::Failed("任务不见了".into());
         };
+        let task = crate::server::common::upload_observation::TaskObservation::current();
+        if let Some(task) = &task {
+            task.phase("preparing_clips");
+        }
         // 1. 导出
         let mut parts: Vec<Clip> = Vec::with_capacity(view.clip_ids.len());
         let total = view.clip_ids.len();
@@ -863,6 +867,9 @@ impl ClipPublisher {
             task.template_name(Some(&archive.template.template_name));
         }
         // 3. 登录、上传
+        if let Some(task) = &task {
+            task.phase("initializing");
+        }
         self.progress(id, Step::Upload, "登录 B 站、选上传线路", None);
         let connection = match self.backend.connect(&archive.template).await {
             Ok(c) => c,

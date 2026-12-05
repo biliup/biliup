@@ -41,10 +41,12 @@ export interface UploadQueueTask {
   phase: string | null
   processing?: ProcessingProgress | null
   processing_history?: ProcessingProgress[]
+  upload_line?: { name: string | null; mode: 'auto' | 'manual' | 'fallback' } | null
   current_file: string | null
   bytes_confirmed: number
   total_bytes: number | null
   speed_bytes_per_sec: number
+  file_rate_basis?: { name: string; confirmed_bytes: number; transfer_us: number } | null
   files_succeeded: number
   files_failed: number
   retries: number
@@ -58,6 +60,8 @@ export interface UploadQueueTask {
 
 export interface UploadQueueSummary {
   uploading: number
+  working?: number
+  waiting?: number
   queued: number
   attention: number
   speed_bytes_per_sec: number
@@ -93,7 +97,7 @@ export const uploadStateMeta: Record<string, { label: string; tone: 'blue' | 'gr
 
 export const uploadPhaseLabels: Record<string, string> = {
   waiting_slot: '等待上传位置', waiting_segment: '等待新分段', processing: '处理中',
-  remux: '转封装', rendering: '自动压制',
+  preparing_file: '准备文件', preparing_clips: '准备切片', remux: '转封装', rendering: '自动压制',
   initializing: '初始化', uploading: '上传中', retrying: '重试中', submitting: '提交稿件', finished: '已结束',
 }
 
@@ -115,17 +119,64 @@ export function uploadGroupLabel(group: string) {
   return groupLabels[group] ?? '其他任务'
 }
 
-/** Tasks are ordered only within their real scheduler group; queue_position is shown only when supplied by the scheduler. */
+export const laneLabels = {
+  active: '执行中', fifo: '排队候场', unranked: '等待调度', waiting: '等待恢复',
+  attention: '需要关注', history: '已结束', other: '其他状态',
+} as const
+export type QueueLane = keyof typeof laneLabels
+const laneOrder = Object.keys(laneLabels) as QueueLane[]
+
+export function queueLane(task: UploadQueueTask): QueueLane {
+  switch (task.state) {
+    case 'queued': return task.queue_position != null && task.queue_position > 0 ? 'fifo' : 'unranked'
+    case 'retrying': return 'waiting'
+    case 'running': return task.phase === 'waiting_slot' || task.phase === 'waiting_segment' ? 'waiting' : 'active'
+    case 'submitting': return 'active'
+    case 'partial': case 'failed': case 'interrupted': case 'paused': case 'unknown': return 'attention'
+    case 'succeeded': case 'skipped': case 'cancelled': return 'history'
+    default: return 'other'
+  }
+}
+
+/** Keep schedulers independent. A filtered/paginated FIFO still uses its absolute backend positions. */
 export function groupUploadTasks(tasks: UploadQueueTask[]) {
-  const groups = new Map<string, UploadQueueTask[]>()
-  for (const task of tasks) groups.set(task.scheduler_group || 'other', [...(groups.get(task.scheduler_group || 'other') ?? []), task])
-  return [...groups.entries()]
-    .map(([key, items]) => ({
-      key,
-      label: uploadGroupLabel(key),
-      tasks: items.sort((a, b) => a.order - b.order || a.created_at - b.created_at || a.id.localeCompare(b.id)),
-    }))
-    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+  const groups = new Map<string, Map<QueueLane, UploadQueueTask[]>>()
+  for (const task of tasks) {
+    const key = task.scheduler_group || 'other'
+    if (!groups.has(key)) groups.set(key, new Map())
+    const lanes = groups.get(key)!
+    const lane = queueLane(task)
+    if (!lanes.has(lane)) lanes.set(lane, [])
+    lanes.get(lane)!.push(task)
+  }
+  return [...groups].map(([key, byLane]) => ({
+    key, label: uploadGroupLabel(key), lanes: laneOrder.flatMap(lane => {
+      const items = byLane.get(lane)
+      if (!items) return []
+      if (lane === 'fifo') items.sort((a, b) => a.queue_position! - b.queue_position!)
+      if (lane === 'history' || lane === 'attention') items.sort((a, b) => b.updated_at - a.updated_at)
+      return [{ lane, tasks: items }]
+    }),
+  })).sort((a, b) => a.label.localeCompare(b.label, 'zh-CN') || a.key.localeCompare(b.key))
+}
+
+/** A source card may span multiple schedulers (e.g. HA); FIFO ranks stay local to each scheduler. */
+export function uploadSourceCards(tasks: UploadQueueTask[]) {
+  const sources = new Map<string, UploadQueueTask[]>()
+  for (const task of tasks) {
+    const rows = sources.get(task.source)
+    if (rows) rows.push(task)
+    else sources.set(task.source, [task])
+  }
+  const order = new Map(Object.keys(uploadSourceLabels).map((key, index) => [key, index]))
+  return [...sources].sort(([a], [b]) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity) || a.localeCompare(b))
+    .map(([source, rows]) => ({ source, count: rows.length, schedulers: groupUploadTasks(rows) }))
+}
+
+export function averageFileSpeed(basis: UploadQueueTask['file_rate_basis']) {
+  if (!basis || !Number.isFinite(basis.confirmed_bytes) || basis.confirmed_bytes <= 0 ||
+    !Number.isFinite(basis.transfer_us) || basis.transfer_us <= 0) return null
+  return basis.confirmed_bytes / (basis.transfer_us / 1_000_000)
 }
 
 export function formatUploadBytes(bytes: number | null | undefined): string {

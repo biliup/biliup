@@ -1,13 +1,14 @@
 'use client'
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useState } from 'react'
 import {useSearchParams} from 'next/navigation'
 import Link from 'next/link'
+import useSWR from 'swr'
 import { Button, Spin } from '@douyinfe/semi-ui'
 import { IconCloudStroked } from '@douyinfe/semi-icons'
 import PageHeader from '../components/PageHeader'
 import { useMe } from '@/app/lib/use-me'
 import {
-  fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, type UploadQueuePage,
+  fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, uploadSourceLabels, type UploadQueueSummary,
 } from '@/app/lib/upload-queue'
 import { UploadTaskList } from '@/app/ui/upload-queue/UploadTaskList'
 import styles from '@/app/ui/upload-queue/upload-queue.module.scss'
@@ -25,90 +26,46 @@ function UploadQueueContent() {
   const [source, setSource] = useState('')
   const [state, setState] = useState('')
   const [offset, setOffset] = useState(0)
-  const [data, setData] = useState<UploadQueuePage | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [connectionError, setConnectionError] = useState('')
-  const [visible, setVisible] = useState(true)
-  const hasLoaded = useRef(false)
-  const request = useRef(0)
-
-  const load = useCallback(async (initial = false) => {
-    if (!canView) return
-    const current=++request.current
-    if (initial && !hasLoaded.current) setLoading(true)
-    try {
-      const next = focusedTask
-        ? {tasks:[await fetchUploadQueueTask(focusedTask)],total:1,summary:{uploading:0,queued:0,attention:0,speed_bytes_per_sec:0}}
-        : await fetchUploadQueue({ source, state, limit: PAGE_SIZE, offset })
-      if(current!==request.current)return
-      setData(next)
-      hasLoaded.current = true
-      setConnectionError('')
-    } catch (error) {
-      if(current!==request.current)return
-      setConnectionError(error instanceof Error ? error.message : String(error))
-    } finally { if(current===request.current)setLoading(false) }
-  }, [canView, source, state, offset,focusedTask])
-  useEffect(()=>{hasLoaded.current=false;setData(null);setConnectionError('');return()=>{request.current++}},[focusedTask,canView,source,state,offset])
-
-  useEffect(() => {
-    const onVisibility = () => setVisible(document.visibilityState === 'visible')
-    onVisibility()
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => document.removeEventListener('visibilitychange', onVisibility)
-  }, [])
-
-  useEffect(() => {
-    let stopped = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const poll = async (initial: boolean) => {
-      await load(initial)
-      if (!stopped && visible) timer = setTimeout(() => poll(false), 1000)
-    }
-    if (visible) void poll(true)
-    return () => { stopped = true; if (timer) clearTimeout(timer) }
-  }, [load, visible])
-
+  const queue = useSWR(canView && !focusedTask ? ['upload-queue', source, state, offset] as const : null,
+    ([, source, state, offset]) => fetchUploadQueue({ source, state, limit: PAGE_SIZE, offset }),
+    { refreshInterval: 1000, dedupingInterval: 800 })
+  const focus = useSWR(canView && focusedTask ? ['upload-task', focusedTask] as const : null,
+    ([, id]) => fetchUploadQueueTask(id), { refreshInterval: 1000, dedupingInterval: 800 })
+  const { error: connectionError, isLoading: loading, mutate } = focusedTask ? focus : queue
+  const data = focusedTask ? focus.data : queue.data
   const changeSource = (value: string) => { setSource(value); setOffset(0) }
   const changeState = (value: string) => { setState(value); setOffset(0) }
-  const summary = data?.summary ?? { uploading: 0, queued: 0, attention: 0, speed_bytes_per_sec: 0 }
-  const tasks = data?.tasks ?? []
-  const total = data?.total ?? 0
+  const tasks = focusedTask ? (focus.data ? [focus.data] : []) : queue.data?.tasks ?? []
+  const total = focusedTask ? tasks.length : queue.data?.total ?? 0
 
   return <>
     <PageHeader icon={<IconCloudStroked size="large" />} title="上传队列" />
     <div className={dc.content}>
       {!canView ? <div className={styles.notice}>需要“文件查看”权限才能查看上传队列。</div> : <>
-        {!focusedTask&&<section className={styles.summary} aria-label="上传队列概况">
-          <SummaryCard label="上传中" value={summary.uploading} detail="正在传输的任务" tone="blue" />
-          <SummaryCard label="等待中" value={summary.queued} detail="等待调度或新分段" tone="grey" />
-          <SummaryCard label="需要关注" value={summary.attention} detail="失败、中断或结果待确认" tone="orange" />
-          <SummaryCard label="总上传速度" value={formatUploadSpeed(summary.speed_bytes_per_sec)} detail="所有上传任务合计" tone="green" />
-        </section>}
+        {!focusedTask && <QueueOverview summary={queue.data?.summary} />}
 
         {connectionError && <div className={`${styles.notice} ${styles.connectionNotice}`} role="status">
-          <strong>队列连接中断</strong><span>{connectionError}。保留上次成功读取的数据，页面会继续重试。</span>
-          <Button size="small" onClick={() => void load(true)}>立即重试</Button>
+          <strong>队列连接中断</strong><span>{String(connectionError instanceof Error ? connectionError.message : connectionError)}。页面会继续重试。</span>
+          <Button size="small" onClick={() => void mutate()}>立即重试</Button>
         </div>}
-        {data?.error && <div className={`${styles.notice} ${styles.persistenceNotice}`} role="status">
-          <strong>监控记录异常</strong><span>{data.error}</span>
+        {!focusedTask && queue.data?.error && <div className={`${styles.notice} ${styles.persistenceNotice}`} role="status">
+          <strong>监控记录异常</strong><span>{queue.data.error}</span>
         </div>}
 
         <section className={styles.panel}>
           <div className={styles.toolbar}>
             {focusedTask?<Link href="/upload-queue">全部上传任务</Link>:<><label>来源<select value={source} onChange={event => changeSource(event.target.value)}>
-              <option value="">全部来源</option><option value="automatic">自动投稿</option><option value="manual">手动投稿</option>
-              <option value="clip">切片发布</option><option value="sync">边录边传</option><option value="ha">HA 投稿</option>
-              <option value="ha_append">HA 追加投稿</option><option value="ha_resume">HA 补投</option>
+              <option value="">全部来源</option>
+              {Object.entries(uploadSourceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select></label>
             <label>状态<select value={state} onChange={event => changeState(event.target.value)}>
-              <option value="">全部状态</option><option value="queued">等待中</option><option value="running">上传中</option>
+              <option value="">全部状态</option><option value="queued">等待中</option><option value="running">运行中</option>
               <option value="retrying">重试中</option><option value="submitting">提交稿件</option><option value="succeeded">成功</option>
               <option value="partial">部分成功</option><option value="failed">失败</option><option value="interrupted">已中断</option>
               <option value="unknown">结果未知</option><option value="cancelled">已取消</option><option value="paused">已暂停</option>
               <option value="skipped">未投稿</option>
             </select></label>
-            </>}<span className={styles.polling}>{visible ? '每秒更新' : '切回页面后继续更新'}</span>
+            </>}<span className={styles.polling}>{connectionError ? '等待重新连接' : '自动更新'}</span>
           </div>
 
           {!data && loading ? <div className={styles.loading}><Spin /><span>正在读取上传队列…</span></div>
@@ -128,8 +85,25 @@ function UploadQueueContent() {
   </>
 }
 
-function SummaryCard({ label, value, detail, tone }: { label: string; value: string | number; detail: string; tone: string }) {
-  return <div className={`${styles.summaryCard} ${styles[`tone_${tone}`]}`}>
-    <span>{label}</span><strong>{value}</strong><small>{detail}</small>
-  </div>
+const overviewMetrics = [
+  ['uploading', '上传中'], ['working', '处理与提交'], ['queued', '排队中'],
+  ['waiting', '等待恢复'], ['attention', '需要关注'],
+] as const
+
+function QueueOverview({ summary }: { summary?: UploadQueueSummary }) {
+  return <section className={styles.summary} aria-label="全局队列概览">
+    <header className={styles.overviewHeader}>
+      <h2>全局队列概览</h2>
+      <span>总上传速度 <strong>{summary ? formatUploadSpeed(summary.speed_bytes_per_sec) : '—'}</strong></span>
+    </header>
+    <div className={styles.overviewBand} aria-hidden="true">
+      {overviewMetrics.map(([key]) => (summary?.[key] ?? 0) > 0 &&
+        <span key={key} data-metric={key} style={{ flexGrow: summary![key] }} />)}
+    </div>
+    <dl className={styles.overviewLegend}>
+      {overviewMetrics.map(([key, label]) => <div key={key} data-metric={key}>
+        <dt>{label}</dt><dd>{summary?.[key] ?? '—'}</dd>
+      </div>)}
+    </dl>
+  </section>
 }

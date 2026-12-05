@@ -1,6 +1,6 @@
 use crate::UploadLine;
 use crate::server::common::upload_observation::{
-    FileObservation, NewTask, TaskGuard, TaskObservation,
+    FileObservation, NewTask, TaskGuard, TaskObservation, UploadLineMode,
 };
 use crate::server::common::util::Recorder;
 use crate::server::config::{Config, TemplateCredit};
@@ -249,7 +249,17 @@ pub(crate) async fn initialize_upload_context(
     };
 
     // 获取上传线路
-    let line = get_upload_line(&client.client, &config.lines).await?;
+    let fixed_line = match config.lines.as_str() {
+        "bda2" => Some(UploadLine::Bda2),
+        "tx" => Some(UploadLine::Tx),
+        "txa" => Some(UploadLine::Txa),
+        "bldsa" => Some(UploadLine::Bldsa),
+        "alia" => Some(UploadLine::Alia),
+        "estx" => Some(UploadLine::Estx),
+        "akbd" => Some(UploadLine::Akbd),
+        _ => None,
+    };
+    let line = select_upload_line(&client.client, fixed_line).await;
 
     Ok(UploadContext {
         bilibili,
@@ -259,25 +269,41 @@ pub(crate) async fn initialize_upload_context(
     })
 }
 
-async fn get_upload_line(client: &reqwest::Client, line: &str) -> AppResult<Line> {
-    let line = match line {
-        "bda2" => line::bda2(),
-        "tx" => line::tx(),
-        "txa" => line::txa(),
-        "bldsa" => line::bldsa(),
-        "alia" => line::alia(),
-        "estx" => line::estx(),
-        "akbd" => line::akbd(),
-        _ => match Probe::probe(client).await {
-            Ok(line) => line,
+async fn select_upload_line(client: &reqwest::Client, fixed: Option<UploadLine>) -> Line {
+    let (line, mode) = if let Some(fixed) = fixed {
+        let line = match fixed {
+            UploadLine::Bldsa => line::bldsa(),
+            UploadLine::Cnbldsa => line::cnbldsa(),
+            UploadLine::Andsa => line::andsa(),
+            UploadLine::Atdsa => line::atdsa(),
+            UploadLine::Bda2 => line::bda2(),
+            UploadLine::Cnbd => line::cnbd(),
+            UploadLine::Anbd => line::anbd(),
+            UploadLine::Atbd => line::atbd(),
+            UploadLine::Tx => line::tx(),
+            UploadLine::Cntx => line::cntx(),
+            UploadLine::Antx => line::antx(),
+            UploadLine::Attx => line::attx(),
+            UploadLine::Txa => line::txa(),
+            UploadLine::Alia => line::alia(),
+            UploadLine::Estx => line::estx(),
+            UploadLine::Akbd => line::akbd(),
+        };
+        (line, UploadLineMode::Manual)
+    } else {
+        match Probe::probe(client).await {
+            Ok(line) => (line, UploadLineMode::Auto),
             Err(e) => {
                 let fallback = Line::default();
                 warn!(error = %e, ?fallback, "AUTO 线路测速失败，回退到默认线路");
-                fallback
+                (fallback, UploadLineMode::Fallback)
             }
-        },
+        }
     };
-    Ok(line)
+    if let Some(task) = TaskObservation::current() {
+        task.selected_line(line.upcdn(), mode);
+    }
+    line
 }
 
 pub(crate) fn segment_paths(event: &SegmentInfo) -> Vec<PathBuf> {
@@ -741,6 +767,16 @@ impl<F: Fn(usize) -> bool + Send + Sync> UploadObserver for ConfirmedProgress<'_
         }
         (self.progress)(bytes)
     }
+    fn chunk_request_started(&self) {
+        if let Some(file) = self.observation {
+            file.request_activity(true);
+        }
+    }
+    fn chunk_request_finished(&self) {
+        if let Some(file) = self.observation {
+            file.request_activity(false);
+        }
+    }
     fn chunk_retry(&self, _part_number: usize) {
         if let Some(observation) = self.observation {
             observation.retry();
@@ -757,11 +793,21 @@ async fn upload_file_inner(
     if crate::server::common::processing::masking::is_unmasked(file_path) {
         return Err(AppError::Custom("未遮挡录像禁止上传，请先完成画面遮挡".into()).into());
     }
+    let task = TaskObservation::current();
     if repair_audio {
+        if let Some(task) = &task {
+            task.phase("preparing_file");
+        }
         prepare_upload_audio(file_path).await?;
     }
     // 音频准备、等下一段、网络退避和提交稿件都不消费传输槽。
+    if let Some(task) = &task {
+        task.phase("waiting_slot");
+    }
     let _slot = session_transfer_slot().await;
+    if let Some(task) = &task {
+        task.phase("uploading");
+    }
     let video_path = file_path;
     let UploadContext {
         bilibili,
@@ -1244,32 +1290,7 @@ pub async fn upload(
 
     let client = StatelessClient::default();
     let mut videos = Vec::new();
-    let line = match line {
-        Some(UploadLine::Bldsa) => line::bldsa(),
-        Some(UploadLine::Cnbldsa) => line::cnbldsa(),
-        Some(UploadLine::Andsa) => line::andsa(),
-        Some(UploadLine::Atdsa) => line::atdsa(),
-        Some(UploadLine::Bda2) => line::bda2(),
-        Some(UploadLine::Cnbd) => line::cnbd(),
-        Some(UploadLine::Anbd) => line::anbd(),
-        Some(UploadLine::Atbd) => line::atbd(),
-        Some(UploadLine::Tx) => line::tx(),
-        Some(UploadLine::Cntx) => line::cntx(),
-        Some(UploadLine::Antx) => line::antx(),
-        Some(UploadLine::Attx) => line::attx(),
-        Some(UploadLine::Txa) => line::txa(),
-        Some(UploadLine::Alia) => line::alia(),
-        Some(UploadLine::Estx) => line::estx(),
-        Some(UploadLine::Akbd) => line::akbd(),
-        _ => match Probe::probe(&client.client).await {
-            Ok(line) => line,
-            Err(e) => {
-                let fallback = Line::default();
-                warn!(error = %e, ?fallback, "AUTO 线路测速失败，回退到默认线路");
-                fallback
-            }
-        },
-    };
+    let line = select_upload_line(&client.client, line).await;
     let context = UploadContext {
         bilibili: bilibili.clone(),
         line,

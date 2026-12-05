@@ -1,122 +1,279 @@
 'use client'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import Link from 'next/link'
+import useSWR from 'swr'
+import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers } from 'lucide-react'
+import { Tag } from '@douyinfe/semi-ui'
 import { recordingEditorHref } from '@/app/lib/workbench'
-import {formatSpan} from '@/app/lib/sessions'
-import { Button, Spin, Tag } from '@douyinfe/semi-ui'
+import { formatSpan } from '@/app/lib/sessions'
 import {
-  fetchUploadQueueTask, formatUploadBytes, formatUploadSpeed, uploadPhaseLabel,
-  groupUploadTasks, uploadSourceLabels, uploadStateLabel, uploadStateMeta, uploadTaskProgress, uploadPercent,
-  type UploadQueueTask,
+  fetchUploadQueueTask, averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
+  uploadSourceCards, uploadSourceLabels, uploadStateLabel, uploadStateMeta,
+  type QueueLane, type UploadQueueFile, type UploadQueueTask, type UploadSource,
 } from '@/app/lib/upload-queue'
 import styles from './upload-queue.module.scss'
 
-function dateTime(value: number) {
-  if (!Number.isFinite(value)) return '—'
-  return new Date(value).toLocaleString('zh-CN')
-}
+const lineModeLabels = { auto: '自动选线', manual: '手动指定', fallback: '默认回退' } as const
+const sourceTones = { automatic: 'blue', manual: 'violet', clip: 'orange', sync: 'teal', ha: 'indigo', ha_append: 'pink', ha_resume: 'amber' } as const satisfies Record<UploadSource, string>
+const families: Record<UploadSource, string> = { automatic: 'recording', manual: 'batch', clip: 'clip', sync: 'live', ha: 'ha', ha_append: 'append', ha_resume: 'recovery' }
+const laneIcons = { active: Activity, fifo: ListOrdered, unranked: Hourglass, waiting: Clock3, attention: TriangleAlert, history: History, other: CircleHelp }
+// HA tasks can use either pool. Only omit a scheduler name when the source already identifies it.
+const impliedScheduler: Partial<Record<UploadSource, string>> = { automatic: 'automatic-pool', manual: 'manual', clip: 'clip-publish', sync: 'sync' }
+const dateTime = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
 
-function StateTag({ state,phase }: { state: string;phase?:string|null }) {
-  const meta = uploadStateMeta[state] ?? { label: uploadStateLabel(state), tone: 'grey' as const }
-  return <Tag size="small" color={meta.tone}>{state==='running'&&phase?uploadPhaseLabel(phase):meta.label}</Tag>
-}
-
-function ProgressBar({ confirmed, total }: { confirmed: number; total: number | null }) {
-  const percent = uploadPercent(confirmed, total)
-  return <div className={styles.progressWrap}>
-    {percent == null ? <div className={styles.progressUnknown}><span style={{ width: '38%' }} /></div>
-      : <progress className={styles.progress} max={100} value={percent} aria-label={`上传进度 ${Math.round(percent)}%`} />}
-    <span>{percent == null ? `${formatUploadBytes(confirmed)} · 总量未知` : `${Math.round(percent)}%`}</span>
-  </div>
-}
-
-function FileRows({ files }: { files: NonNullable<UploadQueueTask['files']> }) {
-  if (files.length === 0) return <p className={styles.noFiles}>此任务暂无文件明细。</p>
-  return <div className={styles.filesTable}>
-    <div className={`${styles.fileRow} ${styles.fileHeader}`}><span>顺序 / 文件</span><span>进度</span><span>状态</span><span>重试 / 错误</span></div>
-    {files.slice().sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map(file => {
-      const meta = uploadStateMeta[file.state] ?? { label: uploadStateLabel(file.state), tone: 'grey' as const }
-      const ratio = uploadTaskProgress({ bytes_confirmed: file.bytes_confirmed, total_bytes: file.total_bytes })
-      return <div className={styles.fileRow} key={file.id}>
-      <span className={styles.fileName}><b>#{file.order}</b> {file.name}</span>
-        <span>{ratio}</span>
-        <span><Tag size="small" color={meta.tone}>{meta.label}</Tag></span>
-        <span className={styles.fileError}>{file.retries ? `${file.retries} 次重试` : '—'}{file.error ? ` · ${file.error}` : ''}</span>
-      </div>
-    })}
-  </div>
-}
-
-function TaskCard({ task }: { task: UploadQueueTask }) {
-  const [expanded, setExpanded] = useState(false)
-  const [files, setFiles] = useState(task.files)
-  const [loading, setLoading] = useState(false)
-  const [detailError, setDetailError] = useState('')
-  const progress = uploadTaskProgress(task)
-  const toggleDetails = async () => {
-    if (expanded) { setExpanded(false); return }
-    setExpanded(true)
-    if (files) return
-    setLoading(true); setDetailError('')
-    try {
-      const detail = await fetchUploadQueueTask(task.id)
-      setFiles(detail.files ?? [])
-    } catch (error) {
-      setDetailError(error instanceof Error ? error.message : String(error))
-    } finally { setLoading(false) }
+function rowStatus(task: UploadQueueTask, lane: QueueLane) {
+  if (task.state === 'queued' && (lane === 'fifo' || lane === 'unranked')) return null
+  if (task.state === 'running') {
+    const phase = task.processing?.state === 'running' ? task.processing.operation : task.phase
+    return phase ? uploadPhaseLabels[phase] ?? phase : null
   }
-  return <article className={styles.task}>
-    <div className={styles.taskMain}>
-      <div className={styles.orderCell}>
-        {task.queue_position != null ? <span className={styles.queuePosition}>#{task.queue_position}</span> : <span className={styles.orderFallback}>序 #{task.order}</span>}
-      </div>
-      <div className={styles.taskInfo}>
-        <div className={styles.titleLine}>
-          <strong title={task.title}>{task.title || '未命名任务'}</strong>
-          <StateTag state={task.state} phase={task.phase}/>
-          {task.source && <Tag size="small" color="violet" type="light">{uploadSourceLabels[task.source] ?? '其他来源'}</Tag>}
-        </div>
-        <div className={styles.metaLine}>
-          {task.streamer_name && <span>{task.streamer_name}</span>}
-          {task.template_name && <span>模板：{task.template_name}</span>}
-          {task.session_id != null && <Link href={recordingEditorHref(task.session_id)}>场次 #{task.session_id}</Link>}
-          {task.bvid && <a href={`https://www.bilibili.com/video/${encodeURIComponent(task.bvid)}`} target="_blank" rel="noreferrer">稿件 {task.bvid}</a>}
-        </div>
-        {task.processing?.state==='running'?<div className={styles.progressLine}>
-          <progress className={styles.progress} max={1} value={task.processing.total_ms?Math.max(0,Math.min(1,task.processing.processed_ms/task.processing.total_ms)):undefined} aria-label="后处理进度"/>
-          <span>{uploadPhaseLabel(task.processing.operation)} {formatSpan(task.processing.processed_ms)} / {task.processing.total_ms?formatSpan(task.processing.total_ms):'—'}</span>
-          <span className={styles.currentFile}>{task.processing.file}</span>
-        </div>:<div className={styles.progressLine}>
-          <ProgressBar confirmed={task.bytes_confirmed} total={task.total_bytes} />
-          <span>{progress}</span>
-          {task.current_file && <span className={styles.currentFile} title={task.current_file}>当前：{task.current_file}</span>}
-        </div>}
-        <div className={styles.metaLine}>
-          {task.phase==='uploading'&&<span>速度 {formatUploadSpeed(task.speed_bytes_per_sec)}</span>}
-          {task.phase && <span>{uploadPhaseLabel(task.phase)}</span>}
-          {task.processing&&<Link href={`/outputs?task=${encodeURIComponent(task.id)}`}>后处理记录</Link>}
-          <span>{task.files_succeeded} 成功 · {task.files_failed} 失败</span>
-          {task.retries > 0 && <span>{task.retries} 次重试</span>}
-          {task.next_retry_at != null && <span>下次重试：{dateTime(task.next_retry_at)}</span>}
-          <span>创建于 {dateTime(task.created_at)}</span>
-        </div>
-        {(task.error || task.state === 'unknown' || task.state === 'interrupted' || task.state === 'partial') && <p className={styles.taskError}>{task.error || (task.state === 'unknown' ? '提交结果暂时无法确认，请检查稿件列表。' : task.state === 'interrupted' ? '服务重启时任务尚未完成。' : '部分文件上传失败。')}</p>}
-      </div>
-      <Button size="small" type="tertiary" onClick={toggleDetails}>{expanded ? '收起明细' : '文件明细'}</Button>
+  const label = uploadStateLabel(task.state)
+  return label === laneLabels[lane] ? null : label
+}
+
+function Bytes({ confirmed, total, showBar = false }: { confirmed: number; total: number | null; showBar?: boolean }) {
+  const percent = uploadPercent(confirmed, total)
+  return <span className={styles.bytes}>
+    {percent != null && showBar && <><progress value={percent} max={100} aria-label="上传进度" data-complete={confirmed === total} /><b>{Math.round(percent)}%</b></>}
+    <span>{formatUploadBytes(confirmed)}{confirmed !== total && <span className={styles.muted}> / {total == null ? '总量未知' : formatUploadBytes(total)}</span>}</span>
+  </span>
+}
+
+function TransferMeter({ task }: { task: UploadQueueTask }) {
+  const speed = averageFileSpeed(task.file_rate_basis)
+  const hasVolume = task.total_bytes != null || task.bytes_confirmed > 0
+  const percent = uploadPercent(task.bytes_confirmed, task.total_bytes)
+  if (!hasVolume && speed == null) return null
+  return <div className={styles.transferNumbers}>
+    <div className={styles.meterValues}>
+      {hasVolume && <span className={styles.meterAmount}><Bytes confirmed={task.bytes_confirmed} total={task.total_bytes} />{percent != null && <small>{Math.round(percent)}%</small>}</span>}
+      {speed != null && <span className={styles.speed} title={`文件均速：${task.file_rate_basis?.name}`}><Gauge size={14} aria-hidden="true" /><span className={styles.srOnly}>文件均速 </span>{formatUploadSpeed(speed)}</span>}
     </div>
-    {expanded && <div className={styles.detail}>
-      {loading ? <div className={styles.detailLoading}><Spin size="small" /> 正在读取文件明细…</div>
-        : detailError ? <p className={styles.detailError}>明细加载失败：{detailError}</p>
-          : <FileRows files={files ?? []} />}
+    {percent != null && <div className={styles.meterTrack}>
+      <progress value={percent} max={100} aria-label="上传进度" data-complete={task.bytes_confirmed === task.total_bytes} />
     </div>}
+  </div>
+}
+
+function FileDetailsButton({ task, expanded, controls, onToggle }: {
+  task: UploadQueueTask; expanded: boolean; controls: string; onToggle: () => void
+}) {
+  const { state, files_succeeded: succeeded, files_failed: failed } = task
+  const result = isFileResult(state) ? uploadStateLabel(state) : null
+  // A task can fail during submission even if every file uploaded successfully.
+  // Merge identical labels, but never infer the task outcome from the file counters.
+  const sharesResult = (state === 'succeeded' && succeeded > 0 && !failed) || (state === 'failed' && failed > 0 && !succeeded)
+  const hasCounts = succeeded > 0 || failed > 0
+  const mixed = state === 'partial' && succeeded > 0 && failed > 0
+  const action = expanded ? '收起文件明细' : '展开文件明细'
+  const accessible = [action, result && `任务${result}`, succeeded > 0 && `${succeeded} 个文件成功`, failed > 0 && `${failed} 个文件失败`].filter(Boolean).join('，')
+  return <button type="button" className={styles.detailToggle} onClick={onToggle} aria-expanded={expanded} aria-controls={controls} aria-label={accessible} title={action}>
+    {result && !sharesResult && <span className={styles.taskResult} data-state={state}>{state !== 'partial' && hasCounts ? `任务${result}` : result}</span>}
+    {!result && !hasCounts && '文件明细'}
+    {succeeded > 0 && <span className={styles.count} title="成功文件数"><CircleCheck size={13} aria-hidden="true" />{!mixed && (sharesResult ? '成功' : '文件成功')}<b>{succeeded}</b></span>}
+    {failed > 0 && <span className={`${styles.count} ${styles.failure}`} title="失败文件数"><CircleX size={13} aria-hidden="true" />{!mixed && (sharesResult ? '失败' : '文件失败')}<b>{failed}</b></span>}
+    <ChevronDown className={styles.detailChevron} size={13} aria-hidden="true" />
+  </button>
+}
+
+function isFileResult(state: string) {
+  return state === 'succeeded' || state === 'failed' || state === 'partial'
+}
+
+function SessionLink({ id }: { id: number }) {
+  return <Link href={recordingEditorHref(id)}><Clapperboard />场次 #{id}</Link>
+}
+function PublicationLink({ bvid }: { bvid: string }) {
+  return <a href={`https://www.bilibili.com/video/${encodeURIComponent(bvid)}`} rel="noreferrer" target="_blank"><ExternalLink />{bvid}</a>
+}
+function StreamContext({ task }: { task: UploadQueueTask }) {
+  return <>
+    {task.streamer_name && <span title="直播间"><Radio /><span className={styles.srOnly}>直播间：</span>{task.streamer_name}</span>}
+    {task.template_name && <span title="投稿模板"><LayoutTemplate /><span className={styles.srOnly}>模板：</span>{task.template_name}</span>}
+  </>
+}
+function CreatedAt({ task }: { task: UploadQueueTask }) {
+  return Number.isFinite(task.created_at) && <time title="创建时间" dateTime={new Date(task.created_at).toISOString()}><Clock3 /><span className={styles.srOnly}>创建于 </span>{dateTime(task.created_at)}</time>
+}
+function LineInfo({ line }: { line: UploadQueueTask['upload_line'] }) {
+  return line
+    ? <span className={styles.route} aria-label="上传线路"><Tag size="small" color={line.mode === 'fallback' ? 'orange' : 'grey'}>{line.name ?? '线路未知'}</Tag><span>{lineModeLabels[line.mode]}</span></span>
+    : <span className={styles.route}><Route size={13} aria-hidden="true" />待选线</span>
+}
+function TaskLinks({ task, session, publication }: { task: UploadQueueTask; session: boolean; publication: boolean }) {
+  const id = session ? task.session_id : null
+  const bvid = publication ? task.bvid : null
+  if (id == null && !bvid) return null
+  return <div className={styles.destination}>
+    {id != null && <SessionLink id={id} />}
+    {id != null && bvid && <ArrowRight aria-hidden="true" />}
+    {bvid && <PublicationLink bvid={bvid} />}
+  </div>
+}
+
+function isQueueLane(lane: QueueLane) { return lane === 'fifo' || lane === 'unranked' }
+
+function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFile[] }) {
+  const speedFile = averageFileSpeed(task.file_rate_basis) != null ? task.file_rate_basis?.name : null
+  const processing = task.processing
+  const manifest = task.source === 'manual'
+  const withNotes = files.some(file => file.retries > 0 || file.error)
+  const rows = <ol className={styles.files} aria-label="文件清单">
+    {[...files].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map(file => {
+      const current = file.name === task.current_file
+      return <li key={file.id}>
+        <span className={styles.fileNumber}>#{file.order}</span>
+        <span className={styles.fileEntry}><span className={styles.fileName}><FileVideo size={14} aria-hidden="true" />{file.name}</span>
+          {current && <span className={styles.fileRole}>当前文件</span>}
+          {processing?.file === file.name && <span className={styles.fileRole}>后处理文件</span>}
+          {speedFile === file.name && <span className={styles.fileRole} title="文件均速取自此文件"><Gauge size={12} aria-hidden="true" />测速文件</span>}
+        </span>
+        <span className={styles.fileState} data-state={file.state}>{uploadStateLabel(file.state)}</span>
+        <span className={styles.fileVolume}><Bytes confirmed={file.bytes_confirmed} total={file.total_bytes} showBar /></span>
+        {(file.retries > 0 || file.error) && <span className={styles.fileNote}>
+          {file.retries > 0 && <span>文件重试 {file.retries} 次</span>}{file.error && <span className={styles.failure}>{file.error}</span>}
+        </span>}
+      </li>
+    })}
+  </ol>
+  if (!manifest) return rows
+  return <div className={styles.manifest} data-has-notes={withNotes}>
+    <div className={styles.manifestHead} aria-hidden="true">
+      <span>文件明细</span><span>状态</span><span>上传进度</span>{withNotes && <span>重试与错误</span>}
+    </div>
+    {rows}
+  </div>
+}
+
+function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
+  const detailsId = useId()
+  const detail = useSWR(expanded && task.files == null ? ['upload-task', task.id] as const : null,
+    ([, id]) => fetchUploadQueueTask(id), { refreshInterval: 1000, dedupingInterval: 800 })
+  const files = expanded ? task.files ?? detail.data?.files : undefined
+  const featureSession = task.source === 'clip' || task.source === 'ha_resume'
+  const featurePublication = task.source === 'clip' || task.source === 'ha_append'
+  const label = rowStatus(task, lane)
+  const step = task.processing
+  const listedNames = new Set(files?.map(file => file.name))
+  const speed = averageFileSpeed(task.file_rate_basis)
+  const rateFile = speed == null ? null : task.file_rate_basis?.name
+  const hasVolume = task.total_bytes != null || task.bytes_confirmed > 0
+  const line = task.upload_line
+  // Name each file once, even if it is being uploaded, processed and measured.
+  const names = new Map<string, string[]>()
+  for (const [name, role] of [[task.current_file, '当前文件'], [step?.file, '后处理文件'], [rateFile, '测速文件']] as const) {
+    if (name && !listedNames.has(name)) names.set(name, [...(names.get(name) ?? []), role])
+  }
+  const problem = task.error || (task.state === 'unknown' ? '请核对稿件列表确认提交结果。' : task.state === 'interrupted' ? '服务重启时任务尚未完成。' : null)
+  const showProblem = problem && !files?.some(f => f.error === problem)
+  const manual = task.source === 'manual'
+  const stackResult = manual && lane === 'attention'
+  const detailsButton = <FileDetailsButton task={task} expanded={expanded} controls={detailsId} onToggle={onToggle} />
+  const notes = (task.retries > 0 || task.next_retry_at != null || showProblem) && <div className={styles.note}>
+    {showProblem && <span><TriangleAlert size={13} aria-hidden="true" />{problem}</span>}
+    {task.next_retry_at != null && <span><Timer size={13} aria-hidden="true" />下次重试 <time dateTime={new Date(task.next_retry_at).toISOString()}>{dateTime(task.next_retry_at)}</time></span>}
+    {task.retries > 0 && <span><RotateCcw size={13} aria-hidden="true" />已重试 {task.retries} 次</span>}
+  </div>
+  const queued = isQueueLane(lane)
+  const clip = task.source === 'clip'
+  const live = task.source === 'sync'
+  const showLine = !queued && !live && (!!line || task.phase === 'initializing')
+  const hasTransfer = names.size > 0 || showLine || hasVolume || speed != null || !!step
+  const phaseTag = label && !isFileResult(task.state) && <Tag size="small" color={uploadStateMeta[task.state]?.tone ?? 'grey'}>{label}</Tag>
+  const links = <TaskLinks task={task} session={featureSession} publication={featurePublication} />
+  const fileNames = [...names].map(([name, roles]) => <span className={styles.fileName} key={name} title={roles.join('、')}><FileVideo size={14} aria-hidden="true" />
+        {name !== task.current_file && <span className={styles.fileRole}>{roles[0]}</span>}{name}</span>)
+  const processing = step && <div className={styles.processing}><Link href={`/outputs?task=${encodeURIComponent(task.id)}`}><Layers size={13} aria-hidden="true" />{step.state === 'running' && label === uploadPhaseLabel(step.operation) ? '处理记录' : `${uploadPhaseLabel(step.operation)}记录`}</Link>
+      {step.total_ms != null && step.total_ms > 0 && <progress max={step.total_ms} value={step.processed_ms} aria-label="后处理进度" />}
+      <span>{formatSpan(step.processed_ms)} / {step.total_ms == null ? '时长未知' : formatSpan(step.total_ms)}</span>
+    </div>
+  const transfer = hasTransfer && <div className={styles.transfer}>
+    {(showLine || names.size > 0) && <div className={styles.transferMeta}>{fileNames}{showLine && <LineInfo line={line} />}</div>}
+    <TransferMeter task={task} />
+    {processing}
+  </div>
+  return <article className={styles.task} data-lane={lane}>
+    {queued ? <>
+      <div className={styles.identity}>
+        {lane === 'fifo' && <span className={styles.queuePosition} aria-label={`组内排队第 ${task.queue_position} 位`}>{task.queue_position}</span>}
+        <div className={styles.nameBlock}>
+          <div className={styles.titleLine}><strong>{task.title || '未命名任务'}</strong></div>
+          {(task.streamer_name || task.template_name) && <div className={styles.context}><StreamContext task={task} /></div>}
+        </div>
+      </div>
+      <div className={styles.queueRefs}><TaskLinks task={task} session publication /></div>
+      <div className={styles.queueRoute}><LineInfo line={line} /></div>
+      <div className={styles.queueTime}><CreatedAt task={task} /></div>
+    </> : <div className={styles.taskMain}>
+      <div className={styles.identity}>
+        <div className={styles.nameBlock}>
+          <div className={styles.titleLine}><strong>{task.title || '未命名任务'}</strong>{!live && phaseTag}</div>
+          {!clip && links}
+          <div className={styles.context}>
+            <StreamContext task={task} />
+            {!featureSession && task.session_id != null && <SessionLink id={task.session_id} />}
+            {!featurePublication && task.bvid && <PublicationLink bvid={task.bvid} />}
+            <CreatedAt task={task} />
+          </div>
+          {!manual && notes}
+        </div>
+      </div>
+      {clip ? <div className={styles.clipFlow}>{links}{transfer}</div>
+        : live ? <>
+          <div className={styles.liveSegment}>{phaseTag}{fileNames}{processing}</div>
+          <div className={styles.liveTransmission}>
+            {(line || task.phase === 'initializing') && <LineInfo line={line} />}
+            <TransferMeter task={task} />
+          </div>
+        </> : transfer}
+      {manual && !stackResult && notes && <div className={styles.actionInfo}>{notes}</div>}
+    </div>}
+    {stackResult ? <div className={styles.resultStack}>
+      {detailsButton}
+      {notes && <div className={styles.actionInfo}>{notes}</div>}
+    </div> : detailsButton}
+    {queued && (transfer || notes) && <div className={styles.queueExtra}>{transfer}{notes}</div>}
+    <div id={detailsId} className={styles.fileDetails} hidden={!expanded}>
+      {expanded && <>
+        {detail.error && !task.files && <div className={styles.detailMessage} role="status">明细读取失败：{detail.error instanceof Error ? detail.error.message : String(detail.error)}<button type="button" onClick={() => void detail.mutate()}>重试</button></div>}
+        {files ? (files.length ? <FileRows files={files} task={task} /> : <p className={styles.detailMessage}>此任务暂无文件明细。</p>)
+          : !detail.error && <p className={styles.detailMessage} role="status">正在读取文件明细…</p>}
+      </>}
+    </div>
   </article>
 }
 
 export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
+  const [openTasks, setOpenTasks] = useState<Set<string>>(() => new Set())
+  function toggle(id: string) {
+    setOpenTasks(current => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
   return <div className={styles.groups}>
-    {groupUploadTasks(tasks).map(group => <section className={styles.group} key={group.key}>
-      <header className={styles.groupHeader}><h2>{group.label}</h2><span>{group.tasks.length} 项</span></header>
-      {group.tasks.map(task => <TaskCard key={task.id} task={task} />)}
+    {uploadSourceCards(tasks).map(({ source, count, schedulers }) => <section className={styles.sourceGroup} data-family={families[source as UploadSource]} key={source}>
+      <header className={styles.cardHeader}>
+        <div className={styles.sourceName}><h2><Tag size="large" color={sourceTones[source as UploadSource] ?? 'grey'}>{uploadSourceLabels[source] ?? '其他来源'}</Tag></h2><span>{count} 项</span></div>
+      </header>
+      {schedulers.map(group => <section key={group.key} className={styles.scheduler} aria-label={`调度池：${group.label}`}>
+        {impliedScheduler[source as UploadSource] !== group.key && <div className={styles.poolCaption}><Workflow size={13} aria-hidden="true" />{group.label}</div>}
+        {group.lanes.map(({ lane, tasks: rows }) => {
+          const Icon = laneIcons[lane]
+          return <section key={lane} className={styles.laneCard} data-lane={lane} aria-label={laneLabels[lane]}>
+            <div className={styles.laneHeading}>
+              <h3 className={styles.laneHeader} data-lane={lane}><Icon size={15} aria-hidden="true" />{laneLabels[lane]}<small>{rows.length}</small></h3>
+              {isQueueLane(lane) ? <><span>场次 / 稿件</span><span>投稿线路</span><span>创建时间</span></>
+                : source === 'clip' ? <small className={styles.columnHint}>来源场次 / 目标稿件</small>
+                : source === 'sync' ? <><small className={styles.columnHint}>分段动态</small><small className={styles.columnHint}>线路与传输</small></>
+                : source === 'manual' ? <><small className={styles.transferHeading}>文件 / 传输</small><small className={styles.issueHeading}>{lane === 'attention' ? '结果 / 异常' : '重试 / 异常'}</small></> : null}
+            </div>
+            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} />)}
+          </section>
+        })}
+      </section>)}
     </section>)}
   </div>
 }
