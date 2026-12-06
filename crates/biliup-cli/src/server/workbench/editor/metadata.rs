@@ -96,7 +96,14 @@ pub(super) async fn prepare(
         let source = &document.sources[media["id"].as_str().unwrap()];
         let mut probe = facts[path].clone();
         if let Some(ms) = source.duration_ms() {
-            probe["frames"] = json!((ms as f64 * fps / 1000.).floor().max(1.) as i64);
+            let span = ms as f64 * fps / 1000.;
+            let frames = if matches!(source, MediaSource::Recording(_)) {
+                // Count canvas frame starts inside the recording snapshot, as on import.
+                span.ceil()
+            } else {
+                span.floor()
+            };
+            probe["frames"] = json!(frames.max(1.) as i64);
         }
         media["probe"] = probe;
     }

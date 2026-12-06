@@ -169,6 +169,24 @@ async fn saves_history_and_rejects_stale_writes_and_deletes() {
 }
 
 #[tokio::test]
+async fn saved_recording_keeps_the_last_presentation_frame() {
+    let (_dir, pool, mut doc, _) = fixture().await;
+    // Ten seconds at 29.97 fps still includes the start of frame 299.
+    doc.project["canvas"]["fps"] = json!(29.97);
+    doc.project["media"][0]["probe"] = json!({"frames": 300});
+    let saved = save(&pool, None, doc).await.unwrap();
+    let reopened = get(&pool, saved.summary.id).await.unwrap();
+    assert_eq!(
+        reopened.document.project["media"][0]["probe"]["frames"],
+        300
+    );
+    assert_eq!(
+        reopened.document.project["tracks"][0]["items"][0]["duration"],
+        300
+    );
+}
+
+#[tokio::test]
 async fn concurrent_saves_have_one_winner() {
     let (_dir, pool, doc, _) = fixture().await;
     let first = save(&pool, None, doc).await.unwrap();
