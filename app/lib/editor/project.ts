@@ -69,6 +69,14 @@ export function msToFrame(ms: number, fps: Canvas['fps']): number {
   return Math.round(finiteTime(ms, '时间') * fps / 1000)
 }
 
+/**
+ * Count canvas frame starts inside the half-open recording snapshot.
+ * Keep this in sync with the frame count written on the server when saving.
+ */
+export function recordingFrames(durationMs: number, fps: Canvas['fps']): number {
+  return Math.max(1, Math.ceil(durationMs * fps / 1000))
+}
+
 /** Uploads are probed against the saved canvas; a local draft may already use another frame rate. */
 export function mediaForCanvas(media: Media, durationMs: number | null, canvas: Pick<Canvas, 'fps'>): Media {
   if (media.kind === 'image' || durationMs === null) return media
@@ -111,7 +119,7 @@ export function documentProblems(document: EditorDocument): Problem[] {
 export function projectFromSession(
   detail: SessionDetail,
   options: { canvas?: Canvas; markers?: Marker[]; range?: { inMs: number; outMs: number }; name?: string; probes?:Readonly<Record<string,MediaProbe>> } = {},
-): EditorDocument {
+): EditorDocument & { sources: Record<string, RecordingSource> } {
   validId(detail.id, '场次 ID')
   const canvas = options.canvas ?? DEFAULT_CANVAS
   const endMs = detail.segments.reduce((end, s) => Math.max(end, s.end_ms ?? s.start_ms), detail.duration_ms)
@@ -152,11 +160,14 @@ export function projectFromSession(
       fileName: segment.file_name, state: segment.state, hasDanmaku: segment.has_danmaku,
     }
     // Logical path, never an absolute filesystem path or a client-supplied URL.
-    const probe=options.probes?.[id]
+    const frames = recordingFrames(segmentEnd - segment.start_ms, fps)
+    const duration = end - start
+    // Keep the quantized timeline boundaries when a rounded source in-point would overrun.
+    const sourceIn = Math.min(msToFrame(from - segment.start_ms, fps), frames - duration)
     media.push({ id, kind: 'video', name: segment.file_name, path: `recordings/${id}.${segment.container}`,
-      probe:{...probe,frames:Math.max(1,Math.floor((segmentEnd-segment.start_ms)*fps/1000))} })
+      probe: { ...options.probes?.[id], frames } })
     items.push({ id: `clip-${owner}-${segment.id}`, type: 'clip', media: id, name: segment.file_name,
-      in: msToFrame(from - segment.start_ms, fps), duration: end - start,
+      in: sourceIn, duration,
       ...(start > previousEnd ? { gap: start - previousEnd } : {}),
     })
     previousEnd = end
