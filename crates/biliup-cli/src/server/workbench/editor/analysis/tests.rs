@@ -24,7 +24,11 @@ async fn analysis_queue_deduplicates_scopes_and_cancels_waiters() {
     let other = editor::save(&pool, None, doc).await.unwrap();
     let media = saved.document.sources.keys().next().unwrap();
     let jobs = Arc::new(Jobs::new(pool.clone(), dir.path().to_owned()));
-    let permit = crate::server::common::processing::transcode::acquire(&CancellationToken::new())
+    // Analysis waits behind an export in its own database, not behind a process-wide encoder permit.
+    sqlx::query("INSERT INTO editor_exports(project_id,revision,phase,job_json,document_json,options_json,created_at) VALUES(?,?,'queued','{}','{}','{}',1)")
+        .bind(other.summary.id)
+        .bind(other.summary.revision)
+        .execute(&pool)
         .await
         .unwrap();
     let first = jobs
@@ -110,7 +114,6 @@ async fn analysis_queue_deduplicates_scopes_and_cancels_waiters() {
             .unwrap()["result"]
             .is_null()
     );
-    drop(permit);
     use crate::server::infrastructure::permissions::{Permission, required_permission};
     assert_eq!(
         required_permission(

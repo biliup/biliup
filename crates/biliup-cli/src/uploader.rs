@@ -3,7 +3,7 @@ use crate::server::errors::{AppError, AppResult};
 use crate::upload_lock::UploadLock;
 use biliup::client::StatelessClient;
 use biliup::error::Kind;
-use biliup::uploader::bilibili::{BiliBili, Studio, Vid, Video};
+use biliup::uploader::bilibili::{Archive, ArchiveEdit, BiliBili, Studio, Vid, Video};
 use biliup::uploader::credential::{Credential, LoginInfo, save_login_info};
 use biliup::uploader::line::Probe;
 use biliup::uploader::util::SubmitOption;
@@ -314,43 +314,44 @@ pub async fn show(user_cookie: PathBuf, vid: Vid, proxy: Option<&str>) -> AppRes
     Ok(())
 }
 
-/// 定时稿件要改到的发布时间
-pub enum PublishTime {
-    /// 指定的10位时间戳
-    At(u32),
-    /// 比其余定时稿件中最晚的一个再晚一天
-    EndOfQueue,
+fn end_of_schedule(vid: &Vid, scheduled: &[Archive]) -> AppResult<u32> {
+    const DAY_SECONDS: u32 = 24 * 60 * 60;
+    let last = scheduled
+        .iter()
+        .filter(|archive| !vid.matches(archive))
+        .map(|archive| archive.dtime)
+        .max()
+        .ok_or_else(|| AppError::Custom("没有其他定时稿件，请使用 --dtime 指定发布时间".into()))?;
+    u32::try_from(last)
+        .ok()
+        .and_then(|t| t.checked_add(DAY_SECONDS))
+        .ok_or_else(|| AppError::Custom("队尾发布时间超出支持范围".into()).into())
 }
 
-/// 编辑已有稿件：只修改显式指定的字段，其余投稿信息与已有分P保持原样
+/// 编辑已有稿件，不使用新投稿的默认参数。
 pub async fn edit(
     user_cookie: PathBuf,
     vid: Vid,
-    publish_time: PublishTime,
+    mut changes: ArchiveEdit,
+    to_end: bool,
     proxy: Option<&str>,
 ) -> AppResult<()> {
-    const ONE_DAY: u64 = 24 * 60 * 60;
-
     let bilibili = login_by_cookies(user_cookie, proxy).await?;
-    let dtime = match publish_time {
-        PublishTime::At(dtime) => dtime,
-        PublishTime::EndOfQueue => {
-            let last = bilibili
-                .scheduled_archives()
-                .await
-                .change_context_lazy(|| AppError::Unknown)?
-                .into_iter()
-                .filter(|archive| !vid.matches(archive))
-                .map(|archive| archive.dtime)
-                .max()
-                .ok_or_else(|| {
-                    AppError::Custom("没有其他定时稿件，请使用 --dtime 指定发布时间".to_string())
-                })?;
-            u32::try_from(last + ONE_DAY).change_context_lazy(|| AppError::Unknown)?
-        }
-    };
+    if to_end {
+        let others = bilibili
+            .scheduled_archives()
+            .await
+            .change_context_lazy(|| AppError::Unknown)?;
+        changes.dtime = Some(end_of_schedule(&vid, &others)?);
+    }
+    if let Some(cover) = &mut changes.cover
+        && !cover.starts_with("https://")
+        && !cover.starts_with("http://")
+    {
+        *cover = upload_cover_file(cover, &bilibili).await?;
+    }
     bilibili
-        .reschedule(&vid, dtime, proxy)
+        .edit_archive(&vid, changes, proxy)
         .await
         .change_context_lazy(|| AppError::Unknown)?;
     Ok(())
@@ -462,20 +463,21 @@ pub(crate) async fn login_by_cookies(
     })
 }
 
+async fn upload_cover_file(path: &str, bili: &BiliBili) -> AppResult<String> {
+    let path = crate::cli::expand_path(PathBuf::from(path));
+    let bytes = std::fs::read(&path)
+        .change_context_lazy(|| AppError::Custom(format!("cover: {}", path.display())))?;
+    let url = bili
+        .cover_up(&bytes)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+    info!("{url}");
+    Ok(url)
+}
+
 pub async fn cover_up(studio: &mut Studio, bili: &BiliBili) -> AppResult<()> {
     if !studio.cover.is_empty() {
-        // 扩展路径中的 ~ 为用户主目录
-        let expanded = shellexpand::tilde(&studio.cover);
-        let cover_path = PathBuf::from(expanded.as_ref());
-
-        let url = bili
-            .cover_up(&std::fs::read(&cover_path).change_context_lazy(|| {
-                AppError::Custom(format!("cover: {}", cover_path.display()))
-            })?)
-            .await
-            .change_context_lazy(|| AppError::Unknown)?;
-        info!("{url}");
-        studio.cover = url;
+        studio.cover = upload_cover_file(&studio.cover, bili).await?;
     }
     Ok(())
 }
@@ -879,6 +881,30 @@ impl Stream for Progressbar {
             None => Poll::Ready(None),
             Some(s) => Poll::Ready(Some(Ok(s))),
         }
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn queue_tail_excludes_target_and_rejects_empty_or_overflowing_schedules() {
+        let make = |aid, dtime| Archive {
+            aid,
+            bvid: format!("BV{aid}"),
+            dtime,
+            ..Default::default()
+        };
+        let target = Vid::Bvid("BV1".into());
+        let scheduled = [
+            make(1, 1_900_200_000),
+            make(2, 1_900_100_000),
+            make(3, 1_900_000_000),
+        ];
+        assert_eq!(end_of_schedule(&target, &scheduled).unwrap(), 1_900_186_400);
+        assert!(end_of_schedule(&target, &scheduled[..1]).is_err());
+        assert!(end_of_schedule(&target, &[make(2, u32::MAX.into())]).is_err());
     }
 }
 

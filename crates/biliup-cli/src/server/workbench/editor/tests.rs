@@ -4,31 +4,35 @@ use crate::server::infrastructure::permissions::{Permission, required_permission
 use crate::server::workbench::{retention, store};
 use serde_json::json;
 
+// Imported images use metadata stored with the asset; saving these projects needs no encoder slot.
+async fn image_project_fixture() -> (
+    tempfile::TempDir,
+    ConnectionPool,
+    Document,
+    std::path::PathBuf,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+        .await
+        .unwrap();
+    let path = dir.path().join("image.png");
+    image::RgbImage::new(1, 1).save(&path).unwrap();
+    sqlx::query("INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at) VALUES('photo',?,'photo.png','image',NULL,?,1)")
+        .bind(path.to_string_lossy().as_ref()).bind(json!({"width":1,"height":1}).to_string()).execute(&pool).await.unwrap();
+    let doc = serde_json::from_value(json!({
+        "format":"biliup.editor/1", "origin":{"sessionId":null,"inMs":0,"outMs":0},
+        "sourceMarkers":[],"warnings":[],
+        "project":{"format":"biliup.timeline/1","name":"test","canvas":{"width":1920,"height":1080,"fps":30},
+            "media":[{"id":"file-photo","kind":"image","name":"Photo","path":"imports/file-photo"}],
+            "tracks":[{"id":"main","name":"主视频","kind":"video","role":"main","items":[{"id":"photo-clip","type":"clip","media":"file-photo","duration":900}]}]},
+        "sources":{"file-photo":{"kind":"file","assetId":"photo","fileName":"ignored"}}
+    })).unwrap();
+    (dir, pool, doc, path)
+}
+
 #[tokio::test]
 async fn imported_media_are_validated_without_a_recording_session() {
-    let (dir, pool, mut doc, _) = fixture().await;
-    let path = dir.path().join("image.png");
-    std::fs::write(&path, b"fixture").unwrap();
-    sqlx::query("INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at) VALUES('photo',?,'photo.png','image',NULL,'{}',1)")
-        .bind(path.to_string_lossy().as_ref()).execute(&pool).await.unwrap();
-    doc.origin = Origin {
-        session_id: None,
-        in_ms: 0,
-        out_ms: 0,
-    };
-    doc.sources = BTreeMap::from([(
-        "file-photo".into(),
-        MediaSource::File(FileSource {
-            kind: "file".into(),
-            asset_id: "photo".into(),
-            duration_ms: None,
-            file_name: "ignored".into(),
-        }),
-    )]);
-    doc.project["media"] =
-        json!([{"id":"file-photo","kind":"image","name":"Photo","path":"imports/file-photo"}]);
-    doc.project["tracks"][0]["items"] =
-        json!([{"id":"photo-clip","type":"clip","media":"file-photo","duration":900}]);
+    let (_dir, pool, mut doc, path) = image_project_fixture().await;
     let saved = save(&pool, None, doc.clone()).await.unwrap();
     assert_eq!(
         media::source(&pool, saved.summary.id, "file-photo")
@@ -178,7 +182,7 @@ async fn concurrent_saves_have_one_winner() {
 
 #[tokio::test]
 async fn project_listing_filters_before_cursor_and_delete_preserves_outputs() {
-    let (_dir, pool, mut doc, recording) = fixture().await;
+    let (_dir, pool, mut doc, asset) = image_project_fixture().await;
     let mut ids = Vec::new();
     for i in 0..23 {
         doc.project["name"] = json!(format!("Search%_Project {i}"));
@@ -232,7 +236,7 @@ async fn project_listing_filters_before_cursor_and_delete_preserves_outputs() {
             .unwrap(),
         1
     );
-    assert!(recording.exists());
+    assert!(asset.is_file());
 }
 
 #[tokio::test]

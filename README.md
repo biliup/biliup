@@ -260,6 +260,19 @@ Options:
   -h, --help                       Print help
   -V, --version                    Print version
 ```
+
+**编辑已有稿件**（AV / BV 号均可）：
+
+```shell
+biliup edit av123 --title "新的标题" --desc "新的简介" --tag "直播,回放"
+biliup edit av123 --cover "cover.jpg" --tid 171
+biliup edit av123 --desc ""                     # 显式清空简介
+biliup edit av123 --to-end --title "压轴回放"   # 同时改标题并排到定时队尾
+biliup edit av123 --dtime 1893456000             # 改到指定的 Unix 秒级时间戳
+```
+
+只更新传入的字段；不传 `--desc` 会保留原简介和 @ 提及，传入则替换为纯文本。已有分 P 不会重排或重新上传，追加分 P 仍用 `append`。普通资料编辑不要求稿件已定时；只有 `--dtime` 和 `--to-end` 要求稿件已定时且尚未发布。两者互斥，新发布时间须晚于当前时间 4 小时；`--to-end` 以**其他**定时稿件中最晚的时间加一天，无其他稿件时请用 `--dtime`。编辑可能触发重新审核。更多字段见 `biliup edit --help`。
+
 启动录制服务
 ```shell
 启动web服务，默认端口19159

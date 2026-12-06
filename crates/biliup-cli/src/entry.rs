@@ -20,8 +20,7 @@ use crate::downloader::{download, generate_json};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::fleet::FleetOptions;
 use crate::uploader::{
-    PublishTime, append, comments, edit, list, login, renew, reply, show, upload_by_command,
-    upload_by_config,
+    append, comments, edit, list, login, renew, reply, show, upload_by_command, upload_by_config,
 };
 
 pub const DEFAULT_LOG_FILTER: &str = "tower_http=debug,info";
@@ -201,13 +200,9 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
         Commands::Show { vid } => show(user_cookie, vid, proxy).await?,
         Commands::Edit {
             vid,
-            dtime,
-            to_end: _,
-        } => {
-            // clap 保证 --dtime 与 --to-end 二选一
-            let publish_time = dtime.map_or(PublishTime::EndOfQueue, PublishTime::At);
-            edit(user_cookie, vid, publish_time, proxy).await?
-        }
+            changes,
+            to_end,
+        } => edit(user_cookie, vid, changes, to_end, proxy).await?,
         Commands::Comments { vid, sort, pn, ps } => {
             comments(user_cookie, vid, sort, pn, ps, proxy).await?
         }

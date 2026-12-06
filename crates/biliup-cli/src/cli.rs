@@ -1,4 +1,4 @@
-use biliup::uploader::bilibili::{Studio, Vid};
+use biliup::uploader::bilibili::{ArchiveEdit, Studio, Vid};
 use biliup::uploader::util::SubmitOption;
 use clap::{Parser, Subcommand};
 
@@ -119,12 +119,15 @@ pub enum Commands {
         /// vid为稿件 av 或 bv 号
         vid: Vid,
 
-        /// 修改定时稿件的发布时间，距离提交大于4小时，格式为10位时间戳
-        #[arg(long, required_unless_present = "to_end", conflicts_with = "to_end")]
-        dtime: Option<u32>,
+        #[command(flatten)]
+        changes: ArchiveEdit,
 
         /// 把定时稿件排到定时队列末尾，即比其余定时稿件中最晚的一个再晚一天
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with = "dtime",
+            required_unless_present = "ArchiveEdit"
+        )]
         to_end: bool,
     },
     /// 查看视频评论
@@ -313,6 +316,43 @@ mod tests {
     use super::{Cli, Commands};
     use clap::Parser;
     use std::path::Path;
+
+    #[test]
+    fn edit_requires_changes_and_only_conflicts_on_schedule_choices() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["biliup", "edit", "av123"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        for args in [
+            &[][..],
+            &["--to-end", "--dtime", "2000000000", "--title", "标题"],
+            &["--no-reprint", "2"],
+        ] {
+            assert!(parse(args).is_err(), "accepted {args:?}");
+        }
+        for args in [
+            &["--to-end"][..],
+            &["--dtime", "2000000000"],
+            &["--desc", ""],
+            &["--title", "标题", "--to-end"],
+            &["--title", "标题", "--dtime", "2000000000"],
+        ] {
+            assert!(parse(args).is_ok(), "rejected {args:?}");
+        }
+        let cli = parse(&["--title", "新标题", "--hires", "0"]).unwrap();
+        let Commands::Edit {
+            changes, to_end, ..
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(changes.title.as_deref(), Some("新标题"));
+        assert_eq!(changes.lossless_music, Some(0));
+        assert!(changes.desc.is_none() && changes.dtime.is_none() && !to_end);
+    }
 
     #[test]
     fn download_rejects_sizes_that_would_silently_become_zero_or_overflow() {

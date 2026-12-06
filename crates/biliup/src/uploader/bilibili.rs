@@ -1,3 +1,7 @@
+#[path = "archive_edit.rs"]
+mod archive_edit;
+pub use archive_edit::ArchiveEdit;
+
 use crate::ReqwestClientBuilderExt;
 use crate::error::{Kind, Result};
 use crate::uploader::credential::LoginInfo;
@@ -639,6 +643,10 @@ impl BiliBili {
     }
 
     pub async fn edit_by_web(&self, studio: &Studio) -> Result<serde_json::Value> {
+        self.send_web_edit(studio).await
+    }
+
+    async fn send_web_edit(&self, studio: &impl Serialize) -> Result<Value> {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1036,28 +1044,15 @@ impl BiliBili {
         dtime: u32,
         proxy: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let now = unix_timestamp();
-        if u64::from(dtime) <= now + MIN_SCHEDULE_AHEAD.as_secs() {
-            return Err(Kind::Custom(format!(
-                "发布时间 {} 距离现在不足4小时",
-                format_timestamp(dtime.into())
-            )));
-        }
-
-        let mut studio = self.studio_data(vid, proxy).await?;
-        let current = studio
-            .dtime
-            .filter(|&current| u64::from(current) > now)
-            .ok_or_else(|| Kind::Custom(format!("稿件 {vid} 未定时或已发布，无法修改发布时间")))?;
-
-        info!(
-            "{}: {} -> {}",
-            studio.title,
-            format_timestamp(current.into()),
-            format_timestamp(dtime.into())
-        );
-        studio.dtime = Some(dtime);
-        self.edit_by_web(&studio).await
+        self.edit_archive(
+            vid,
+            ArchiveEdit {
+                dtime: Some(dtime),
+                ..Default::default()
+            },
+            proxy,
+        )
+        .await
     }
 
     /// Web 投稿请求用的 cookie jar。`Jar::add_cookie_str` 按单条 `Set-Cookie` 解析，
