@@ -24,6 +24,7 @@ jobs:
           npm install
           node --test npm/tests/*.test.cjs
           npm run build
+          node --test scripts/tests/recording-import.test.mjs
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
       # target/ 不再跨运行搬运，避免旧测试二进制/测试残留被复用；只有 master 写入缓存
