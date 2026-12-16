@@ -221,18 +221,23 @@ impl Douyin {
 
     /// Parse PushFrame.
     /// Fields: 1=seqId, 2=logId, 7=payloadType, 8=payload
-    fn parse_push_frame(data: &[u8]) -> Option<(u64, Vec<u8>, String)> {
+    fn parse_push_frame(data: &[u8]) -> Option<(Option<u64>, Vec<u8>)> {
         let mut reader = ProtoReader::new(data);
         let fields = reader.parse_all_strict()?;
 
-        let log_id = fields.get(&2)?.first()?.as_u64()?;
         let payload_type = match fields.get(&7).and_then(|v| v.first()) {
-            Some(value) => value.as_str()?.to_string(),
-            None => String::new(),
+            Some(value) => value.as_str()?,
+            None => "",
+        };
+        // Heartbeat replies can omit logId. Still validate and decode the payload.
+        let log_id = match fields.get(&2) {
+            Some(values) => Some(values.first()?.as_u64()?),
+            None if payload_type == "hb" => None,
+            None => return None,
         };
         let payload = value_bytes(fields.get(&8)?.first()?)?;
 
-        Some((log_id, payload, payload_type))
+        Some((log_id, payload))
     }
 
     /// Parse Response.
@@ -470,7 +475,7 @@ impl Platform for Douyin {
         let mut events = Vec::new();
         let mut ack_data = None;
 
-        let (log_id, payload, _payload_type) = Self::parse_push_frame(msg)
+        let (log_id, payload) = Self::parse_push_frame(msg)
             .ok_or_else(|| DanmakuError::Decode("invalid Douyin PushFrame".to_string()))?;
         let decompressed = Self::decompress_gzip(&payload)?;
         let Response {
@@ -481,6 +486,8 @@ impl Platform for Douyin {
             .ok_or_else(|| DanmakuError::Decode("invalid Douyin Response".to_string()))?;
 
         if need_ack {
+            let log_id = log_id
+                .ok_or_else(|| DanmakuError::Decode("missing Douyin logId for ACK".to_string()))?;
             ack_data = Some(Self::build_ack(log_id, &internal_ext));
         }
 
@@ -525,14 +532,19 @@ mod tests {
         response.write_bytes(1, &message.into_buffer());
         response.write_string(5, "internal_ext");
         response.write_varint_field(9, u64::from(need_ack));
+        wrap_response("msg", Some(42), response)
+    }
 
+    fn wrap_response(kind: &str, log_id: Option<u64>, response: ProtoWriter) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&response.into_buffer()).unwrap();
         let compressed = encoder.finish().unwrap();
 
         let mut push = ProtoWriter::new();
-        push.write_varint_field(2, 42);
-        push.write_string(7, "msg");
+        if let Some(id) = log_id {
+            push.write_varint_field(2, id);
+        }
+        push.write_string(7, kind);
         push.write_bytes(8, &compressed);
         push.into_buffer()
     }
@@ -631,8 +643,38 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_without_log_id_is_not_a_decode_error() {
+        let mut response = ProtoWriter::new();
+        response.write_varint_field(3, 1);
+        let result = Douyin::new()
+            .decode_message(&wrap_response("hb", None, response))
+            .unwrap();
+        assert!(result.events.is_empty());
+        assert!(result.ack.is_none());
+    }
+
+    #[test]
+    fn missing_log_id_is_still_an_error_for_messages_and_ack_requests() {
+        for (kind, need_ack) in [("msg", false), ("hb", true)] {
+            let mut response = ProtoWriter::new();
+            response.write_varint_field(9, u64::from(need_ack));
+            let frame = wrap_response(kind, None, response);
+            assert!(Douyin::new().decode_message(&frame).is_err());
+        }
+    }
+
+    #[test]
     fn malformed_push_frame_and_gzip_are_errors() {
         assert!(Douyin::new().decode_message(b"not protobuf").is_err());
+
+        let mut heartbeat = ProtoWriter::new();
+        heartbeat.write_string(7, "hb");
+        heartbeat.write_bytes(8, b"not gzip");
+        assert!(
+            Douyin::new()
+                .decode_message(&heartbeat.into_buffer())
+                .is_err()
+        );
 
         let mut push = ProtoWriter::new();
         push.write_varint_field(2, 42);
