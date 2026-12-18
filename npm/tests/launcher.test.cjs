@@ -43,26 +43,28 @@ test('forwards termination to the binary and waits for graceful shutdown', {
   skip: process.platform === 'win32',
   timeout: 10000,
 }, async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-launcher-'))
-  const marker = path.join(tmp, 'stopped')
-  const child = run('-e', `
-    process.on('SIGTERM', () => {
-      setTimeout(() => { require('fs').writeFileSync(process.argv[1], 'flushed');process.exit(0) }, 100)
-    })
-    console.log('ready')
-    setInterval(() => {}, 1000)
-  `, marker)
-  try {
-    await once(child.stdout, 'data')
-    const exited = once(child, 'exit')
-    child.kill('SIGTERM')
-    const [code, signal] = await exited
-    assert.equal(code, 0)
-    assert.equal(signal, null)
-    assert.equal(fs.readFileSync(marker, 'utf8'), 'flushed')
-  } finally {
-    child.kill('SIGKILL')
-    fs.rmSync(tmp, { recursive: true, force: true })
+  for (const forwardedSignal of ['SIGTERM', 'SIGINT']) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-launcher-'))
+    const marker = path.join(tmp, 'stopped')
+    const child = run('-e', `
+      process.on(${JSON.stringify(forwardedSignal)}, () => {
+        setTimeout(() => { require('fs').writeFileSync(process.argv[1], 'flushed');process.exit(0) }, 100)
+      })
+      console.log('ready')
+      setInterval(() => {}, 1000)
+    `, marker)
+    try {
+      await once(child.stdout, 'data')
+      const exited = once(child, 'exit')
+      child.kill(forwardedSignal)
+      const [code, signal] = await exited
+      assert.equal(code, 0)
+      assert.equal(signal, null)
+      assert.equal(fs.readFileSync(marker, 'utf8'), 'flushed')
+    } finally {
+      child.kill('SIGKILL')
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   }
 })
 
@@ -71,4 +73,88 @@ test('preserves a binary termination signal', { skip: process.platform === 'win3
   const [code, signal] = await once(child, 'exit')
   assert.equal(code, null)
   assert.equal(signal, 'SIGTERM')
+})
+
+test('on win32, swallows SIGINT without force-killing the binary and waits for graceful shutdown', {
+  timeout: 10000,
+}, async () => {
+  for (const expectedExitCode of [0, 130]) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-launcher-win32-'))
+    const preload = path.join(tmp, 'preload.cjs')
+    const childScript = path.join(tmp, 'child.cjs')
+    const marker = path.join(tmp, 'stopped')
+
+    fs.writeFileSync(preload, `'use strict'
+const childProcess = require('node:child_process')
+if (process.platform !== 'win32') {
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+}
+const origSpawn = childProcess.spawn
+const killCalls = []
+childProcess.spawn = function (...args) {
+  const child = origSpawn.apply(this, args)
+  const origKill = child.kill.bind(child)
+  child.kill = function (sig) {
+    killCalls.push(sig ?? null)
+    return origKill(sig)
+  }
+  return child
+}
+process.on('message', (msg) => {
+  if (msg === 'ctrl-c') {
+    const listeners = process.listenerCount('SIGINT')
+    process.emit('SIGINT', 'SIGINT')
+    process.send({ listeners, killCalls }, () => {
+      process.disconnect()
+    })
+  }
+})
+`)
+
+    fs.writeFileSync(childScript, `'use strict'
+const fs = require('node:fs')
+const marker = process.argv[2]
+const code = Number(process.argv[3])
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  if (chunk.includes('ctrl-c')) {
+    setTimeout(() => {
+      fs.writeFileSync(marker, 'flushed-gracefully')
+      process.exit(code)
+    }, 150)
+  }
+})
+console.log('ready')
+setInterval(() => {}, 1000)
+`)
+
+    const wrapper = spawn(
+      process.execPath,
+      ['--require', preload, launcher, childScript, marker, String(expectedExitCode)],
+      {
+        env: { ...process.env, BILIUP_BINARY_PATH: process.execPath },
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      },
+    )
+
+    try {
+      await once(wrapper.stdout, 'data')
+      const reportPromise = once(wrapper, 'message')
+      const exitPromise = once(wrapper, 'exit')
+      wrapper.send('ctrl-c')
+      wrapper.stdin.write('ctrl-c\n')
+
+      const [report] = await reportPromise
+      assert.equal(report.listeners, 1, 'launcher must register a SIGINT handler so Windows CTRL_C_EVENT does not kill Node early')
+      assert.deepEqual(report.killCalls, [], 'launcher must not call child.kill(SIGINT) on win32')
+
+      const [code, signal] = await exitPromise
+      assert.equal(code, expectedExitCode)
+      assert.equal(signal, null)
+      assert.equal(fs.readFileSync(marker, 'utf8'), 'flushed-gracefully')
+    } finally {
+      if (wrapper.exitCode === null) wrapper.kill('SIGKILL')
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
 })
