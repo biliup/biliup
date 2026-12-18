@@ -4,8 +4,11 @@ services:
     container_name: biliup
     restart: unless-stopped
     ports:
+      # 默认仅绑定宿主机回环地址（127.0.0.1:19159:19159），避免首次初始化前直接暴露到公网；
       # 可通过环境变量覆盖宿主机端口，例如 BILIUP_PORT=8080 docker compose up -d
-      - "${BILIUP_PORT:-19159}:19159"
+      # 如需局域网/远程访问，请确保保留下方 --auth 并在首次注册时使用启动日志输出的一次性 Setup Token，
+      # 再将端口映射改为 "19159:19159"（或设置 BILIUP_BIND=0.0.0.0）。
+      - "${BILIUP_BIND:-127.0.0.1}:${BILIUP_PORT:-19159}:19159"
     volumes:
       # 录播与数据保存目录，默认使用当前目录下的 data/
       - ${BILIUP_DATA:-./data}:/opt

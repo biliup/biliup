@@ -28,14 +28,19 @@ RUN set -eux; dir=crates/biliup-cli/assets/render-tools/fonts; mkdir -p "$dir"; 
 RUN cargo build --locked --release -p biliup-cli --bin biliup
 
 FROM python:3.13-slim-trixie AS biliup
-ENV TZ="Asia/Shanghai" LANG="C.UTF-8" LANGUAGE="C.UTF-8" LC_ALL="C.UTF-8"
+ENV TZ="Asia/Shanghai" \
+	LANG="C.UTF-8" \
+	LANGUAGE="C.UTF-8" \
+	LC_ALL="C.UTF-8" \
+	BILIUP_EDITOR_BROWSER="/usr/bin/chromium" \
+	BILIUP_EDITOR_BROWSER_NO_SANDBOX="1"
 RUN pip3 install --no-cache-dir "yt-dlp>=2025.7.21" "streamlink>=7.5.0"
 EXPOSE 19159/tcp
-VOLUME /opt
 COPY --from=binary-builder /biliup/target/release/biliup /usr/local/bin/biliup
 COPY --from=binary-builder /biliup/crates/biliup-cli/assets/render-tools /usr/local/bin/render-tools
+COPY --from=binary-builder /biliup/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN set -eux; \
-	packages="ca-certificates libssl3t64 libva-drm2"; \
+	packages="ca-certificates chromium gosu libssl3t64 libva-drm2"; \
 	if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
 		# 完整 iHD 驱动提供 Intel VAAPI 编码；Debian 仅在 x86 平台提供此包。
 		sed -i 's/Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources; \
@@ -43,7 +48,20 @@ RUN set -eux; \
 	fi; \
 	apt-get update; \
 	apt-get install -y --no-install-recommends $packages; \
-	rm -rf /var/lib/apt/lists/*
+	rm -rf /var/lib/apt/lists/*; \
+	mkdir -p /usr/local/share/fonts; \
+	ln -sfn /usr/local/bin/render-tools/fonts /usr/local/share/fonts/biliup; \
+	groupadd --gid 1000 biliup; \
+	useradd --uid 1000 --gid 1000 --create-home --home-dir /home/biliup --shell /usr/sbin/nologin biliup; \
+	for grp in video render; do \
+		if getent group "$grp" >/dev/null 2>&1; then \
+			usermod -aG "$grp" biliup; \
+		fi; \
+	done; \
+	mkdir -p /opt; \
+	chown biliup:biliup /opt; \
+	chmod 0755 /usr/local/bin/biliup /usr/local/bin/docker-entrypoint.sh; \
+	chmod -R a+rX /usr/local/bin/render-tools
 
 RUN set -eux; \
 	\
@@ -102,7 +120,7 @@ RUN set -eux; \
 			/usr/local/bin/ffplay; \
 		rm -rf \
 			ffmpeg*; \
-		chmod a+x /usr/local/* ; \
+		chmod a+rx /usr/local/bin/* ; \
 	fi; \
 	\
 	# Clean up \
@@ -116,9 +134,10 @@ RUN set -eux; \
 		/var/log/* \
 	;
 
+VOLUME /opt
 WORKDIR /opt
 
-ENTRYPOINT ["biliup"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # 容器内必须监听 0.0.0.0，否则宿主机的端口映射无法转发进容器。
 # CLI 默认的 127.0.0.1 只适用于直接在本机运行的场景。
 CMD ["server", "--bind", "0.0.0.0", "--auth"]
