@@ -177,9 +177,11 @@ export function validateProject(input: unknown, modules: Modules): Array<Problem
           }
         }
         // A shader effect (D213): its definition must still pass the checks both drawers rely on.
-        if (fx.module === SHADER && m) {
-          const p = (fx.params ?? {}) as { fields?: unknown; wgsl?: unknown; values?: unknown };
-          if (Array.isArray(p.fields) && typeof p.wgsl === "string") {
+        if (fx.module === SHADER) {
+          const p = (fx.params ?? {}) as { shader?: unknown; fields?: unknown; wgsl?: unknown; values?: unknown };
+          if (typeof p.shader !== "string" || !Array.isArray(p.fields) || typeof p.wgsl !== "string") {
+            if (!m?.params) errors.push(err("params", `${ipath}/effects/${fx.module}`, `${SHADER}: shader, fields and wgsl are required.`));
+          } else {
             const fields = p.fields as ReadonlyArray<ShaderParam>;
             for (const problem of [...shaderDefProblems({ params: fields, wgsl: p.wgsl }), ...shaderValueProblems(fields, (p.values && typeof p.values === "object" ? p.values : {}) as Record<string, unknown>)]) errors.push(err("params", `${ipath}/effects/${fx.module}`, `${SHADER}: ${problem}`));
           }

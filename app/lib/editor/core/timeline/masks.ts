@@ -17,6 +17,50 @@ export function mergeMaskRanges(intervals:ReadonlyArray<MaskInterval>):MaskInter
  return merged
 }
 
+/** Inclusive clip-local integer frame span `[first, last]` where `from_ms <= frame * 1000 / fps < to_ms`. */
+export function maskFrameSpan(span:MaskInterval,fps:number):[number,number]|undefined{
+ if(!(fps>0)||!Number.isFinite(fps)||!(span.to_ms>span.from_ms)||span.to_ms<=0)return undefined
+ const fromMs=Math.max(0,span.from_ms),toMs=span.to_ms
+ const fpsMilli=Math.round(fps*1000)
+ if(Number.isSafeInteger(fromMs)&&Number.isSafeInteger(toMs)&&fpsMilli>0&&Math.abs(fps*1000-fpsMilli)<1e-6){
+  const scale=1_000_000n,rate=BigInt(fpsMilli)
+  const first=Number((BigInt(fromMs)*rate+scale-1n)/scale)
+  const last=Number((BigInt(toMs)*rate-1n)/scale)
+  return first<=last?[first,last]:undefined
+ }
+ let first=Math.max(0,Math.floor((fromMs*fps)/1000))
+ while((first*1000)/fps<fromMs)first++
+ while(first>0&&((first-1)*1000)/fps>=fromMs)first--
+ let last=Math.floor((toMs*fps)/1000)
+ while(last>=0&&(last*1000)/fps>=toMs)last--
+ while(((last+1)*1000)/fps<toMs)last++
+ return last>=0&&first<=last?[first,last]:undefined
+}
+
+export function maskFrameRanges(intervals:ReadonlyArray<MaskInterval>,fps:number):Array<[number,number]>{
+ const spans=intervals
+  .flatMap(span=>{
+   const range=maskFrameSpan(span,fps)
+   return range?[range]:[]
+  })
+  .sort((a,b)=>a[0]-b[0]||a[1]-b[1])
+ const merged:Array<[number,number]>=[]
+ for(const [first,last] of spans){
+  const previous=merged.at(-1)
+  if(previous&&first<=previous[1]+1)previous[1]=Math.max(previous[1],last)
+  else merged.push([first,last])
+ }
+ return merged
+}
+
+export function isMaskActiveAt(intervals:ReadonlyArray<MaskInterval>,localSeconds:number,fps:number):boolean{
+ if(!intervals.length)return true
+ if(!Number.isFinite(localSeconds)||!(fps>0)||!Number.isFinite(fps))return false
+ const frame=Math.floor(localSeconds*fps+1e-7)
+ if(frame<0)return false
+ return maskFrameRanges(intervals,fps).some(([first,last])=>frame>=first&&frame<=last)
+}
+
 /** Crop and retime along with the picture, including a negative start when extending a clip. */
 export function sliceMaskEffects(item:Item,from:number,to:number,duration:number,fps:number):Item['effects']{
  if(!item.effects)return undefined

@@ -1,5 +1,5 @@
 import type {Item,Media} from '../../core/timeline/types'
-import {maskRegions,type EditorMaskRegion} from '../../core/timeline/masks'
+import {maskFrameRanges,maskRegions,type EditorMaskRegion} from '../../core/timeline/masks'
 import {n} from './num'
 
 export interface MaskLayer {
@@ -35,8 +35,15 @@ export function maskGraph(masks:MaskLayer,input:string,output:string,fps:number,
   const key=`${output}m${index}`
   const x=Math.floor(r.x*width),y=Math.floor(r.y*height)
   const w=Math.max(1,Math.min(width,Math.ceil((r.x+r.width)*width))-x),h=Math.max(1,Math.min(height,Math.ceil((r.y+r.height)*height))-y)
-  const at=`(t+${n((frame-masks.start)/fps)})`
-  const enabled=r.intervals.length?r.intervals.map(span=>`gte(${at},${n(span.from_ms/1000)})*lt(${at},${n(span.to_ms/1000)})`).join('+'):'1'
+ const offset=Math.round(frame-masks.start)
+ const enabled=r.intervals.length
+  ?maskFrameRanges(r.intervals,fps)
+    .flatMap(([first,last])=>{
+     const a=Math.max(0,first-offset),b=last-offset
+     return a<=b?[`between(n,${a},${b})`]:[]
+    })
+    .join('+')||'0'
+  :'1'
   if(r.effect_type==='solid'){
    if(!/^#[0-9a-f]{6}$/i.test(r.color))throw new Error('Mask colour must be a six-digit hex colour.')
    graph.push(`[${previous}]drawbox=x=${x}:y=${y}:w=${w}:h=${h}:color=${r.color}@${n(r.opacity)}:t=fill:enable='${enabled}'[${key}]`)

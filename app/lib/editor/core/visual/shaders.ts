@@ -29,6 +29,10 @@ export const MAX_SHADER_PARAMS = 16;
 /** At most this many `for` loops, each at most MAX_LOOP_STEPS steps, nested at most two deep. */
 export const MAX_LOOPS = 4;
 export const MAX_LOOP_STEPS = 64;
+export const MAX_SHADER_CALLS = 64;
+export const MAX_SHADER_SAMPLES = 64;
+const MAX_FOR_LITERAL = 4096;
+const BUDGET_CAP = 1_000_000;
 
 export type ShaderParamType = "number" | "color" | "bool";
 export type ShaderValue = number | string | boolean;
@@ -63,14 +67,50 @@ const KEY = /^[a-z][a-zA-Z0-9]{0,30}$/;
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+const WGSL_LINE_BREAK = /[\n\v\f\r\u0085\u2028\u2029]/;
+const WGSL_DIR_SPACE = /[\u200e\u200f]/;
+
+function hasUnclosedWgslComment(src: string): boolean {
+  let i = 0;
+  while (i < src.length) {
+    if (src.startsWith("//", i)) {
+      i += 2;
+      while (i < src.length && !WGSL_LINE_BREAK.test(src[i]!)) i++;
+      continue;
+    }
+    if (src.startsWith("/*", i)) {
+      let depth = 1;
+      i += 2;
+      while (i < src.length && depth > 0) {
+        if (src.startsWith("/*", i)) {
+          depth++;
+          i += 2;
+        } else if (src.startsWith("*/", i)) {
+          depth--;
+          i += 2;
+        } else i++;
+      }
+      if (depth > 0) return true;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 /** The WGSL without comments (line and nested block comments), as it is checked and compiled. */
 export function stripWgslComments(src: string): string {
   let out = "";
   let i = 0;
   while (i < src.length) {
     if (src.startsWith("//", i)) {
-      const end = src.indexOf("\n", i);
-      i = end < 0 ? src.length : end;
+      i += 2;
+      while (i < src.length && !WGSL_LINE_BREAK.test(src[i]!)) i++;
+      if (i < src.length) {
+        if (src.startsWith("\r\n", i)) i += 2;
+        else i++;
+        out += "\n";
+      }
       continue;
     }
     if (src.startsWith("/*", i)) {
@@ -88,7 +128,15 @@ export function stripWgslComments(src: string): string {
       out += " ";
       continue;
     }
-    out += src[i];
+    if (src.startsWith("\r\n", i)) {
+      out += "\n";
+      i += 2;
+      continue;
+    }
+    const ch = src[i]!;
+    if (WGSL_LINE_BREAK.test(ch)) out += "\n";
+    else if (WGSL_DIR_SPACE.test(ch)) out += " ";
+    else out += ch;
     i++;
   }
   return out;
@@ -121,14 +169,24 @@ export function shaderParamProblems(params: ReadonlyArray<ShaderParam>): Array<s
 /** The WGSL type of a param in Params (switches are f32 0 or 1: WGSL has no bool in uniforms). */
 export const wgslTypeOf = (type: ShaderParamType) => (type === "color" ? "vec3f" : "f32");
 
+const FOR_HEAD = /^for\s*\(\s*var\s+(\w+)\s*(?::\s*([iu]32)\s*)?=\s*(-?\d+)([iu])?\s*;\s*(\w+)\s*(<=?)\s*(-?\d+)([iu])?\s*;\s*(\w+)\s*(\+\+|\+=\s*1[iu]?)\s*\)/;
+
 /**
- * Problems with an effect's WGSL (comments already removed), one sentence each: the shape Biliup
+ * Problems with an effect's WGSL, one sentence each: the shape Biliup
  * calls, and the rules that keep it bounded and away from anything but its picture.
  */
-export function shaderWgslProblems(wgsl: string, params: ReadonlyArray<ShaderParam>): Array<string> {
+export function shaderWgslProblems(rawWgsl: string, params: ReadonlyArray<ShaderParam>): Array<string> {
   const problems: Array<string> = [];
+  if (hasUnclosedWgslComment(rawWgsl)) problems.push("The shader has an unclosed /* comment.");
+  const wgsl = stripWgslComments(rawWgsl);
   if (wgsl.length > MAX_SHADER_WGSL) problems.push(`The shader is ${Math.round(wgsl.length / 1024)} KB; at most ${MAX_SHADER_WGSL / 1024} KB.`);
-  const sig = params.length ? /\bfn\s+effect\s*\(\s*\w+\s*:\s*vec2<?f(?:32>)?\s*,\s*\w+\s*:\s*f32\s*,\s*\w+\s*:\s*vec2<?f(?:32>)?\s*,\s*\w+\s*:\s*Params\s*,?\s*\)\s*->\s*vec4<?f(?:32>)?/ : /\bfn\s+effect\s*\(\s*\w+\s*:\s*vec2<?f(?:32>)?\s*,\s*\w+\s*:\s*f32\s*,\s*\w+\s*:\s*vec2<?f(?:32>)?\s*,?\s*\)\s*->\s*vec4<?f(?:32>)?/;
+  const vec2 = String.raw`(?:vec2f|vec2\s*<\s*f32\s*>)`;
+  const vec4 = String.raw`(?:vec4f|vec4\s*<\s*f32\s*>)`;
+  const sig = new RegExp(
+    params.length
+      ? `\\bfn\\s+effect\\s*\\(\\s*\\w+\\s*:\\s*${vec2}\\s*,\\s*\\w+\\s*:\\s*f32\\s*,\\s*\\w+\\s*:\\s*${vec2}\\s*,\\s*\\w+\\s*:\\s*Params\\s*,?\\s*\\)\\s*->\\s*${vec4}`
+      : `\\bfn\\s+effect\\s*\\(\\s*\\w+\\s*:\\s*${vec2}\\s*,\\s*\\w+\\s*:\\s*f32\\s*,\\s*\\w+\\s*:\\s*${vec2}\\s*,?\\s*\\)\\s*->\\s*${vec4}`,
+  );
   if (!sig.test(wgsl)) problems.push(params.length ? "The shader needs fn effect(uv: vec2f, t: f32, size: vec2f, p: Params) -> vec4f." : "The shader needs fn effect(uv: vec2f, t: f32, size: vec2f) -> vec4f.");
   if (params.length) {
     const struct = /\bstruct\s+Params\s*\{([^}]*)\}/.exec(wgsl);
@@ -138,9 +196,9 @@ export function shaderWgslProblems(wgsl: string, params: ReadonlyArray<ShaderPar
         .split(",")
         .map((f) => f.trim())
         .filter(Boolean)
-        .map((f) => /^(\w+)\s*:\s*(\w+(?:<\w+>)?)$/.exec(f));
+        .map((f) => /^(\w+)\s*:\s*(\w+(?:\s*<\s*\w+\s*>)?)$/.exec(f));
       const want = params.map((p) => `${p.key}: ${wgslTypeOf(p.type)}`).join(", ");
-      const got = fields.map((m) => (m ? `${m[1]}: ${m[2]!.replace(/^vec3<f32>$/, "vec3f")}` : "?")).join(", ");
+      const got = fields.map((m) => (m ? `${m[1]}: ${m[2]!.replace(/\s+/g, "").replace(/^vec3<f32>$/, "vec3f")}` : "?")).join(", ");
       if (got !== want) problems.push(`struct Params must be { ${want} } in that order (numbers and switches f32, colours vec3f); it is { ${got} }.`);
     }
   }
@@ -154,27 +212,36 @@ export function shaderWgslProblems(wgsl: string, params: ReadonlyArray<ShaderPar
     [/\bptr\s*</, "pointers"],
     [/\boverride\b/, "override"],
     [/\bbiliup\w*/i, "names starting with biliup (Biliup's own)"],
-    [/\b(fn|var|let|const|struct|alias)\s+frame\b/, "its own frame (Biliup's)"],
+    [/\b(?:fn|var(?:\s*<[^>]*>)?|let|const|struct|alias)\s+frame\b/, "its own frame (Biliup's)"],
   ];
   for (const [re, what] of banned) if (re.test(wgsl)) problems.push(`Shaders can't use ${what}.`);
   // for loops: `for (var i = a; i < b; i++)` (or <=, i += 1) with literal bounds, at most
   // MAX_LOOP_STEPS steps, the counter never assigned in the body; at most MAX_LOOPS, two deep.
-  const fors = [...wgsl.matchAll(/\bfor\s*\(/g)];
+  const fors = [...wgsl.matchAll(/\bfor\b/g)];
   if (fors.length > MAX_LOOPS) problems.push(`A shader has at most ${MAX_LOOPS} for loops.`);
   for (const m of fors) {
-    const head = /^for\s*\(\s*var\s+(\w+)\s*(?::\s*[iu]32\s*)?=\s*(-?\d+)[iu]?\s*;\s*(\w+)\s*(<=?)\s*(-?\d+)[iu]?\s*;\s*(\w+)\s*(\+\+|\+=\s*1[iu]?)\s*\)/.exec(wgsl.slice(m.index));
-    if (!head || head[1] !== head[3] || head[1] !== head[6]) {
+    const head = FOR_HEAD.exec(wgsl.slice(m.index));
+    const from = head ? Number(head[3]) : NaN;
+    const to = head ? Number(head[7]) : NaN;
+    const unsigned = !!head && (head[2] === "u32" || head[4] === "u" || head[8] === "u");
+    const boundsOk = Number.isSafeInteger(from) && Number.isSafeInteger(to) && Math.abs(from) <= MAX_FOR_LITERAL && Math.abs(to) <= MAX_FOR_LITERAL && (!unsigned || (from >= 0 && to >= 0));
+    if (!head || head[1] !== head[5] || head[1] !== head[9] || !boundsOk) {
       problems.push("Each for loop must count a var up by one between two whole-number literals: for (var i = 0; i < 8; i++).");
       continue;
     }
-    const steps = Number(head[5]) - Number(head[2]) + (head[4] === "<=" ? 1 : 0);
+    const steps = to - from + (head[6] === "<=" ? 1 : 0);
     if (steps > MAX_LOOP_STEPS) problems.push(`A for loop runs ${steps} times; at most ${MAX_LOOP_STEPS}.`);
-    const counter = head[1]!;
     const body = wgsl.slice(m.index + head[0].length);
-    const assigned = new RegExp(`\\b${counter}\\s*(?:[-+*/%&|^]?=(?!=)|\\+\\+|--)`);
+    if (!/^\s*\{/.test(body)) {
+      problems.push("Each for loop needs a { ... } block.");
+      continue;
+    }
+    const counter = head[1]!;
+    const assigned = new RegExp(`\\b${counter}\\s*(?:[-+*/%&|^]?=(?!=)|<<=|>>=|\\+\\+|--)|(?:\\+\\+|--|&)\\s*\\b${counter}\\b`);
     if (assigned.test(body.slice(0, blockEnd(body)))) problems.push(`The for loop's counter ${counter} is changed inside the loop.`);
   }
-  if (loopDepth(wgsl) > 2) problems.push("Shaders nest for loops at most two deep.");
+  const budget = checkShaderCallBudget(wgsl, problems);
+  if (Math.max(loopDepth(wgsl), budget.maxLoopDepth) > 2) problems.push("Shaders nest for loops at most two deep.");
   return problems;
 }
 
@@ -196,8 +263,12 @@ function loopDepth(wgsl: string): number {
   const stack: Array<boolean> = [];
   let pendingFor = false;
   let loops = 0;
+  const forAt = /for\b/y;
   for (let i = 0; i < wgsl.length; i++) {
-    if (/\bfor\s*\(/y.test(wgsl.slice(i, i + 8)) && (i === 0 || !/\w/.test(wgsl[i - 1]!))) pendingFor = true;
+    if (i === 0 || !/\w/.test(wgsl[i - 1]!)) {
+      forAt.lastIndex = i;
+      if (forAt.test(wgsl)) pendingFor = true;
+    }
     const c = wgsl[i];
     if (c === "{") {
       stack.push(pendingFor);
@@ -210,9 +281,201 @@ function loopDepth(wgsl: string): number {
   return max;
 }
 
+function checkShaderCallBudget(wgsl: string, problems: Array<string>): { maxLoopDepth: number } {
+  let braceDepth = 0;
+  for (let i = 0; i < wgsl.length; i++) {
+    if (wgsl[i] === "{") braceDepth++;
+    else if (wgsl[i] === "}" && --braceDepth < 0) {
+      problems.push("The shader has unbalanced { ... } braces.");
+      return { maxLoopDepth: 0 };
+    }
+  }
+  if (braceDepth !== 0) {
+    problems.push("The shader has unbalanced { ... } braces.");
+    return { maxLoopDepth: 0 };
+  }
+
+  const decls = new Map<string, string>();
+  let lastFnEnd = 0;
+  for (const m of wgsl.matchAll(/\bfn\b/gu)) {
+    const start = m.index!;
+    if (start < lastFnEnd) {
+      problems.push("Functions can't be declared inside another function.");
+      return { maxLoopDepth: 0 };
+    }
+    const fnName = /^fn\s+([\p{ID_Start}_][\p{ID_Continue}]*)\s*\(/u.exec(wgsl.slice(start));
+    if (!fnName) {
+      problems.push("Every fn declaration needs arguments and a { ... } body.");
+      return { maxLoopDepth: 0 };
+    }
+    let paren = 0;
+    let closeParen = -1;
+    for (let j = start + fnName[0].length - 1; j < wgsl.length; j++) {
+      if (wgsl[j] === "(") paren++;
+      else if (wgsl[j] === ")" && --paren === 0) {
+        closeParen = j;
+        break;
+      }
+    }
+    const tail = closeParen < 0 ? null : /^\s*(?:->\s*([^{]+?)\s*)?\{/.exec(wgsl.slice(closeParen + 1));
+    if (!tail) {
+      problems.push("Every fn declaration needs arguments and a { ... } body.");
+      return { maxLoopDepth: 0 };
+    }
+    const open = closeParen + 1 + tail[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let j = open; j < wgsl.length; j++) {
+      if (wgsl[j] === "{") depth++;
+      else if (wgsl[j] === "}" && --depth === 0) {
+        close = j;
+        break;
+      }
+    }
+    if (close < 0) {
+      problems.push("The shader has unbalanced { ... } braces.");
+      return { maxLoopDepth: 0 };
+    }
+    const name = fnName[1]!;
+    if (decls.has(name)) {
+      problems.push(`Function "${name}" is declared more than once.`);
+      return { maxLoopDepth: 0 };
+    }
+    decls.set(name, wgsl.slice(open + 1, close));
+    lastFnEnd = close + 1;
+  }
+
+  type FnAnalysis = {
+    readonly directSamples: number;
+    readonly ownMaxLoopDepth: number;
+    readonly calls: ReadonlyArray<{ readonly callee: string; readonly mult: number; readonly callerLoopDepth: number }>;
+  };
+  const parsed = new Map<string, FnAnalysis>();
+  const identAt = /[\p{ID_Start}_][\p{ID_Continue}]*/uy;
+  const isIdentCont = /[\p{ID_Continue}]/u;
+
+  for (const [name, body] of decls) {
+    const loopStack: Array<number | undefined> = [];
+    let pendingLoop: number | undefined;
+    let mult = 1;
+    let curLoopDepth = 0;
+    let ownMaxLoopDepth = 0;
+    let directSamples = 0;
+    const calls: Array<{ callee: string; mult: number; callerLoopDepth: number }> = [];
+
+    const recompute = () => {
+      let m = 1;
+      let d = 0;
+      for (const s of loopStack) {
+        if (s !== undefined) {
+          d++;
+          m = Math.min(BUDGET_CAP, m * s);
+        }
+      }
+      mult = m;
+      curLoopDepth = d;
+      ownMaxLoopDepth = Math.max(ownMaxLoopDepth, d);
+    };
+
+    for (let i = 0; i < body.length; i++) {
+      const ch = body[i]!;
+      if (ch === "{") {
+        loopStack.push(pendingLoop);
+        pendingLoop = undefined;
+        recompute();
+        continue;
+      }
+      if (ch === "}") {
+        loopStack.pop();
+        recompute();
+        continue;
+      }
+      if (i > 0 && isIdentCont.test(body[i - 1]!)) continue;
+      let prev = i - 1;
+      while (prev >= 0 && /\s/.test(body[prev]!)) prev--;
+      if (prev >= 0 && body[prev] === ".") continue;
+
+      identAt.lastIndex = i;
+      const idMatch = identAt.exec(body);
+      if (!idMatch) continue;
+      const ident = idMatch[0];
+      if (ident === "for") {
+        const head = FOR_HEAD.exec(body.slice(i));
+        if (head && head[1] === head[5] && head[1] === head[9]) {
+          const steps = Number(head[7]) - Number(head[3]) + (head[6] === "<=" ? 1 : 0);
+          pendingLoop = Math.max(1, Math.min(MAX_LOOP_STEPS, Number.isFinite(steps) ? steps : MAX_LOOP_STEPS));
+          i += head[0].length - 1;
+          continue;
+        }
+        pendingLoop = MAX_LOOP_STEPS;
+      } else {
+        let k = i + ident.length;
+        while (k < body.length && /\s/.test(body[k]!)) k++;
+        if (body[k] === "(") {
+          if (ident === "frame" || /^texture(?:Sample|Load|Gather)/.test(ident)) {
+            directSamples = Math.min(BUDGET_CAP, directSamples + mult);
+          } else if (decls.has(ident)) {
+            calls.push({ callee: ident, mult, callerLoopDepth: curLoopDepth });
+          }
+        }
+      }
+      i += ident.length - 1;
+    }
+    parsed.set(name, { directSamples, ownMaxLoopDepth, calls });
+  }
+
+  type Summary = { readonly expandedCalls: number; readonly expandedSamples: number; readonly maxLoopDepth: number };
+  const state = new Map<string, 1 | 2>();
+  const memo = new Map<string, Summary>();
+  let cyclic = false;
+
+  const visit = (name: string): Summary => {
+    const st = state.get(name);
+    if (st === 2) return memo.get(name)!;
+    if (st === 1) {
+      cyclic = true;
+      return { expandedCalls: 0, expandedSamples: 0, maxLoopDepth: 0 };
+    }
+    state.set(name, 1);
+    const info = parsed.get(name)!;
+    let expandedCalls = 0;
+    let expandedSamples = info.directSamples;
+    let maxLoopDepth = info.ownMaxLoopDepth;
+    for (const call of info.calls) {
+      const sub = visit(call.callee);
+      expandedCalls = Math.min(BUDGET_CAP, expandedCalls + call.mult * (1 + sub.expandedCalls));
+      expandedSamples = Math.min(BUDGET_CAP, expandedSamples + call.mult * sub.expandedSamples);
+      if (sub.maxLoopDepth > 0) maxLoopDepth = Math.max(maxLoopDepth, call.callerLoopDepth + sub.maxLoopDepth);
+    }
+    const res = { expandedCalls, expandedSamples, maxLoopDepth };
+    state.set(name, 2);
+    memo.set(name, res);
+    return res;
+  };
+
+  for (const name of parsed.keys()) visit(name);
+
+  if (cyclic) {
+    problems.push("Shader functions can't call themselves or each other recursively.");
+    return { maxLoopDepth: 0 };
+  }
+  const summaries = [...memo.values()];
+  const maxCalls = Math.max(0, ...summaries.map((s) => s.expandedCalls));
+  if (maxCalls > MAX_SHADER_CALLS) {
+    problems.push(`The shader expands to ${maxCalls >= BUDGET_CAP ? `over ${MAX_SHADER_CALLS}` : maxCalls} helper calls per pixel; at most ${MAX_SHADER_CALLS}.`);
+  }
+  const maxSamples = Math.max(0, ...summaries.map((s) => s.expandedSamples));
+  if (maxSamples > MAX_SHADER_SAMPLES) {
+    problems.push(`The shader samples the frame ${maxSamples >= BUDGET_CAP ? `over ${MAX_SHADER_SAMPLES}` : maxSamples} times per pixel; at most ${MAX_SHADER_SAMPLES}.`);
+  }
+  return { maxLoopDepth: Math.max(0, ...summaries.map((s) => s.maxLoopDepth)) };
+}
+
 /** Every problem with a definition (params, then WGSL); empty when Biliup can draw it. */
 export function shaderDefProblems(def: Pick<ShaderDef, "params" | "wgsl">): Array<string> {
-  return [...shaderParamProblems(def.params), ...shaderWgslProblems(def.wgsl, def.params)];
+  const extra = hasUnclosedWgslComment(def.wgsl) ? ["The shader has an unclosed /* comment."] : [];
+  const wgsl = stripWgslComments(def.wgsl);
+  return [...shaderParamProblems(def.params), ...extra, ...shaderWgslProblems(wgsl, def.params)];
 }
 
 // ---- values ----
@@ -273,7 +536,8 @@ export function shaderEntry(def: ShaderDef, values: Readonly<Record<string, Shad
  */
 export function shaderModuleCode(def: Pick<ShaderDef, "params" | "wgsl">): string {
   const has = def.params.length > 0;
-  return `${def.wgsl}
+  const wgsl = stripWgslComments(def.wgsl).trim();
+  return `${wgsl}
 
 struct BiliupFrame { size: vec2f, t: f32, premultiplied: f32 }
 @group(0) @binding(0) var biliupSource: texture_2d<f32>;
