@@ -132,7 +132,7 @@ pub async fn ws_live_rates(
     Query(query): Query<LeaseQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !websocket_origin_allowed(&headers) {
+    if !websocket_origin_allowed(&headers, caller.subject.auth_enabled) {
         return (StatusCode::FORBIDDEN, "WebSocket Origin 不受信任").into_response();
     }
     let Some(permit) = acquire_rate_permit(rate_connection_limit().clone()) else {

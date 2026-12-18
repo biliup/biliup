@@ -9,8 +9,11 @@ use crate::server::fleet::Fleet;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use crate::server::infrastructure::users::Backend;
 use axum::Extension;
-use axum::http::HeaderValue;
-use axum::middleware::from_fn;
+use axum::Json;
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum_login::AuthManagerLayerBuilder;
 use error_stack::ResultExt;
@@ -83,7 +86,9 @@ impl ApplicationController {
             protected_routes = protected_routes.merge(fleet_routes);
         }
         protected_routes = fleet.guard(protected_routes);
-        let mut app = with_optional_auth(protected_routes, enable_login_guard);
+        let allow_dev_cors = dev_cors_enabled();
+        let mut app =
+            with_optional_auth_and_dev_cors(protected_routes, enable_login_guard, allow_dev_cors);
         if enable_login_guard {
             let key = server::api::replay_share::ShareKey::load(&service_register.pool)
                 .await
@@ -95,11 +100,16 @@ impl ApplicationController {
                 ))
                 .layer(Extension(key));
         }
-        app = app
-            .layer(Extension(fleet.capability()))
-            .layer(auth_layer) // 添加认证层
-            .layer(development_cors())
-            .fallback(static_handler); // 静态文件处理回退
+        app = app.layer(Extension(fleet.capability())).layer(auth_layer); // 添加认证层
+        if allow_dev_cors {
+            app = app.layer(development_cors());
+        }
+        app = app.fallback(static_handler); // 静态文件处理回退
+        if !enable_login_guard {
+            app = app.layer(from_fn(move |request, next| {
+                enforce_loopback_request_with(request, next, allow_dev_cors)
+            }));
+        }
 
         // 启动HTTP服务器
         let addr = listener.local_addr().change_context(AppError::Unknown)?;
@@ -143,9 +153,29 @@ impl ApplicationController {
     }
 }
 
+/// 是否启用本地开发前端（`:3000`）跨域白名单：仅在 Debug 构建或显式设置 `BILIUP_DEV_CORS` 时开启。
+pub(crate) fn dev_cors_enabled() -> bool {
+    dev_cors_enabled_with(
+        cfg!(debug_assertions),
+        std::env::var_os("BILIUP_DEV_CORS").as_deref(),
+    )
+}
+
+fn dev_cors_enabled_with(debug_assertions: bool, env_var: Option<&std::ffi::OsStr>) -> bool {
+    debug_assertions || env_var.is_some()
+}
+
 /// 开发前端与后端不同源时仍需保存并发送会话 Cookie。
 /// 带凭据的 CORS 不能使用通配 origin、methods 或 headers。
+/// 生产构建默认关闭，除非显式设置 `BILIUP_DEV_CORS`。
 fn development_cors() -> CorsLayer {
+    development_cors_with(dev_cors_enabled())
+}
+
+fn development_cors_with(enabled: bool) -> CorsLayer {
+    if !enabled {
+        return CorsLayer::new();
+    }
     CorsLayer::new()
         .allow_headers([http::header::CONTENT_TYPE])
         .expose_headers([
@@ -168,9 +198,155 @@ fn development_cors() -> CorsLayer {
         ])
 }
 
+pub(crate) fn parse_valid_host_authority(raw: &str) -> Option<http::uri::Authority> {
+    if raw.is_empty() || raw != raw.trim() || raw.contains('@') || raw.ends_with(':') {
+        return None;
+    }
+    let authority = raw.parse::<http::uri::Authority>().ok()?;
+    if authority.port().is_some() && authority.port_u16().is_none() {
+        return None;
+    }
+    Some(authority)
+}
+
+/// 校验 `Host` 头或 URI authority 是否为本机环回主机（`127.0.0.1`、`localhost`、`::1`、`[::1]`）。
+pub(crate) fn is_loopback_host(raw: &str) -> bool {
+    if raw.eq_ignore_ascii_case("::1") {
+        return true;
+    }
+    let Some(authority) = parse_valid_host_authority(raw) else {
+        return false;
+    };
+    let host = authority.host();
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
+        return true;
+    }
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .and_then(|inner| inner.parse::<std::net::Ipv6Addr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+
+/// 校验是否为 Tauri 桌面端 WebView 内置源（`tauri://localhost`、`http(s)://tauri.localhost`）。
+pub(crate) fn is_tauri_webview_origin(origin: &url::Url) -> bool {
+    if origin.port().is_some() {
+        return false;
+    }
+    match (origin.scheme(), origin.host_str()) {
+        ("tauri", Some(host)) => host.eq_ignore_ascii_case("localhost"),
+        ("http" | "https", Some(host)) => host.eq_ignore_ascii_case("tauri.localhost"),
+        _ => false,
+    }
+}
+
+/// 免密模式下校验 `Origin` 头：仅允许本机环回源或 Tauri WebView 源，且 `:3000` 受开发态 CORS 开关门控。
+pub(crate) fn is_loopback_or_tauri_origin(raw: &str, allow_dev_cors: bool) -> bool {
+    if raw.is_empty() || raw != raw.trim() || raw.ends_with('/') {
+        return false;
+    }
+    let Ok(origin) = url::Url::parse(raw) else {
+        return false;
+    };
+    if origin.username() != ""
+        || origin.password().is_some()
+        || !matches!(origin.path(), "" | "/")
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return false;
+    }
+    if is_tauri_webview_origin(&origin) {
+        return true;
+    }
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
+    let is_loopback = match origin.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    };
+    if !is_loopback {
+        return false;
+    }
+    if origin.port() == Some(3000) && !allow_dev_cors {
+        return false;
+    }
+    true
+}
+
+fn loopback_host_allowed(request: &Request) -> bool {
+    if let Some(authority) = request.uri().authority()
+        && !is_loopback_host(authority.as_str())
+    {
+        return false;
+    }
+    let mut hosts = request.headers().get_all(http::header::HOST).iter();
+    if let Some(first_host) = hosts.next() {
+        if hosts.next().is_some() {
+            return false;
+        }
+        let Ok(host_str) = first_host.to_str() else {
+            return false;
+        };
+        if !is_loopback_host(host_str) {
+            return false;
+        }
+    }
+    true
+}
+
+fn loopback_origin_allowed(headers: &http::HeaderMap, allow_dev_cors: bool) -> bool {
+    let mut origins = headers.get_all(http::header::ORIGIN).iter();
+    if let Some(first_origin) = origins.next() {
+        if origins.next().is_some() {
+            return false;
+        }
+        let Ok(origin_str) = first_origin.to_str() else {
+            return false;
+        };
+        if !is_loopback_or_tauri_origin(origin_str, allow_dev_cors) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn enforce_loopback_request_with(
+    request: Request,
+    next: Next,
+    allow_dev_cors: bool,
+) -> Response {
+    if !loopback_host_allowed(&request) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "message": "免密模式仅允许本机环回 Host 访问" })),
+        )
+            .into_response();
+    }
+    if !loopback_origin_allowed(request.headers(), allow_dev_cors) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "message": "免密模式拒绝不受信任的跨源请求" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 /// 业务路由统一挂访问控制层：`--auth` 开启时校验登录与权限点（默认拒绝），
-/// 关闭时视为超管。登录相关接口与 `/v1/me*` 在这层之外。
+/// 关闭时视为超管并强制校验环回 `Host`/`Origin`。登录相关接口与 `/v1/me*` 在这层之外。
+#[cfg_attr(not(test), allow(dead_code))]
 fn with_optional_auth(app: axum::Router<()>, enable_login_guard: bool) -> axum::Router<()> {
+    with_optional_auth_and_dev_cors(app, enable_login_guard, dev_cors_enabled())
+}
+
+fn with_optional_auth_and_dev_cors(
+    app: axum::Router<()>,
+    enable_login_guard: bool,
+    allow_dev_cors: bool,
+) -> axum::Router<()> {
     if enable_login_guard {
         app.merge(web_users::admin_router())
             .route_layer(from_fn(access::require_permission))
@@ -179,6 +355,9 @@ fn with_optional_auth(app: axum::Router<()>, enable_login_guard: bool) -> axum::
     } else {
         app.route_layer(from_fn(access::unrestricted))
             .merge(web_users::unrestricted_me_router())
+            .layer(from_fn(move |request, next| {
+                enforce_loopback_request_with(request, next, allow_dev_cors)
+            }))
     }
 }
 
@@ -228,7 +407,10 @@ async fn os_shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{development_cors, with_optional_auth};
+    use super::{
+        dev_cors_enabled_with, development_cors_with, with_optional_auth,
+        with_optional_auth_and_dev_cors,
+    };
     use crate::server::api::auth;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
     use crate::server::infrastructure::users::Backend;
@@ -245,7 +427,7 @@ mod tests {
     async fn development_cors_allows_credentialed_login_preflight() {
         let app = Router::new()
             .route("/v1/users/login", post(|| async { StatusCode::OK }))
-            .layer(development_cors());
+            .layer(development_cors_with(true));
         let response = app
             .oneshot(
                 Request::builder()
@@ -291,7 +473,7 @@ mod tests {
                     )]
                 }),
             )
-            .layer(development_cors());
+            .layer(development_cors_with(true));
         for origin in ["http://localhost:3000", "https://other.example"] {
             let response = app
                 .clone()
@@ -401,6 +583,242 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn development_cors_is_gated_behind_debug_or_env_var() {
+        assert!(!dev_cors_enabled_with(false, None));
+        assert!(dev_cors_enabled_with(
+            false,
+            Some(std::ffi::OsStr::new("1"))
+        ));
+        assert!(dev_cors_enabled_with(true, None));
+
+        let app = Router::new()
+            .route("/v1/users/login", post(|| async { StatusCode::OK }))
+            .layer(development_cors_with(false));
+
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1/users/login")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !preflight
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            !preflight
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+
+        let post_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/users/login")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        assert!(
+            !post_resp
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            !post_resp
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_mode_rejects_dns_rebound_hosts_and_allows_loopback() {
+        let protected = Router::new()
+            .route("/v1/streamers", post(|| async { StatusCode::OK }))
+            .route("/v1/configuration", get(|| async { StatusCode::OK }));
+        let app = with_optional_auth_and_dev_cors(protected, false, false);
+
+        for bad_host in [
+            "rebind.attacker.com:19159",
+            "rebind.attacker.com",
+            "localhost.attacker.com:19159",
+            "127.0.0.1.attacker.com:19159",
+            "127.0.0.2:19159",
+            "[::ffff:127.0.0.1]:19159",
+            "evil@localhost:19159",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/v1/configuration")
+                        .header(header::HOST, bad_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host={bad_host}");
+        }
+
+        // Non-loopback URI authority (e.g. HTTP/2 :authority) must also be rejected.
+        let uri_rebind = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("http://rebind.attacker.com:19159/v1/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uri_rebind.status(), StatusCode::FORBIDDEN);
+
+        for good_host in [
+            "127.0.0.1:19159",
+            "127.0.0.1",
+            "localhost:19159",
+            "LOCALHOST",
+            "[::1]:19159",
+            "[::1]",
+            "::1",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streamers")
+                        .header(header::HOST, good_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "host={good_host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_mode_validates_origin_and_gates_port_3000_on_dev_cors() {
+        let make_app = |allow_dev_cors: bool| {
+            let protected = Router::new().route("/v1/streamers", post(|| async { StatusCode::OK }));
+            with_optional_auth_and_dev_cors(protected, false, allow_dev_cors)
+        };
+        let prod_app = make_app(false);
+        let dev_app = make_app(true);
+
+        for bad_origin in [
+            "https://evil.com",
+            "http://rebind.attacker.com:19159",
+            "null",
+            "http://evil.tauri.localhost",
+            "tauri://evil.com",
+            "http://127.0.0.1:19159/extra-path",
+        ] {
+            let resp = prod_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streamers")
+                        .header(header::HOST, "127.0.0.1:19159")
+                        .header(header::ORIGIN, bad_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin={bad_origin}");
+        }
+
+        for good_origin in [
+            "http://127.0.0.1:19159",
+            "https://127.0.0.1",
+            "http://localhost:19159",
+            "https://localhost",
+            "http://[::1]:19159",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ] {
+            let resp = prod_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streamers")
+                        .header(header::HOST, "127.0.0.1:19159")
+                        .header(header::ORIGIN, good_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "origin={good_origin}");
+        }
+
+        for dev_origin in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            let prod_resp = prod_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streamers")
+                        .header(header::HOST, "127.0.0.1:19159")
+                        .header(header::ORIGIN, dev_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                prod_resp.status(),
+                StatusCode::FORBIDDEN,
+                "release must reject {dev_origin}"
+            );
+
+            let dev_resp = dev_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streamers")
+                        .header(header::HOST, "127.0.0.1:19159")
+                        .header(header::ORIGIN, dev_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dev_resp.status(),
+                StatusCode::OK,
+                "dev cors must allow {dev_origin}"
+            );
+        }
     }
 
     /// Direct HTTP access (the default deployment) must not mark the session

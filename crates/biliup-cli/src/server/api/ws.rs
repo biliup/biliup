@@ -29,7 +29,7 @@ pub async fn ws_logs(
     Query(query): Query<LogsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !websocket_origin_allowed(&headers) {
+    if !websocket_origin_allowed(&headers, caller.subject.auth_enabled) {
         return (StatusCode::FORBIDDEN, "WebSocket Origin 不受信任").into_response();
     }
     let limiter = LOG_CONNECTIONS
@@ -52,37 +52,81 @@ fn acquire_log_permit(limiter: Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     limiter.try_acquire_owned().ok()
 }
 
-/// WebSocket 握手的 Origin 校验：与 Host 同源，或是本地开发前端。日志与码率两个 WS 共用。
-pub(crate) fn websocket_origin_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
+/// WebSocket 握手的 Origin 校验：与 Host 同源，或是启用开发态 CORS 时的本地开发前端。
+/// 免密模式（`auth_enabled == false`）下同时强制要求环回 `Host` 与环回/Tauri `Origin`，防止 DNS Rebinding。
+/// 日志与码率两个 WS 共用。
+pub(crate) fn websocket_origin_allowed(headers: &HeaderMap, auth_enabled: bool) -> bool {
+    websocket_origin_allowed_with(
+        headers,
+        auth_enabled,
+        crate::server::app::dev_cors_enabled(),
+    )
+}
+
+fn websocket_origin_allowed_with(
+    headers: &HeaderMap,
+    auth_enabled: bool,
+    allow_dev_cors: bool,
+) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
         return false;
     };
-    let Ok(origin) = url::Url::parse(origin) else {
-        return false;
-    };
-    if !matches!(origin.scheme(), "http" | "https") {
+    if hosts.next().is_some() {
         return false;
     }
+    if !auth_enabled && !crate::server::app::is_loopback_host(host) {
+        return false;
+    }
+
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin_raw) = origins.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if origins.next().is_some()
+        || origin_raw.is_empty()
+        || origin_raw != origin_raw.trim()
+        || origin_raw.ends_with('/')
+    {
+        return false;
+    }
+    let Ok(origin) = url::Url::parse(origin_raw) else {
+        return false;
+    };
     if origin.username() != ""
         || origin.password().is_some()
-        || origin.path() != "/"
+        || !matches!(origin.path(), "" | "/")
         || origin.query().is_some()
         || origin.fragment().is_some()
     {
         return false;
     }
+    if !auth_enabled && crate::server::app::is_tauri_webview_origin(&origin) {
+        return true;
+    }
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
+    if !auth_enabled && !crate::server::app::is_loopback_or_tauri_origin(origin_raw, allow_dev_cors)
+    {
+        return false;
+    }
     let origin_authority = &origin[url::Position::BeforeHost..url::Position::AfterPort];
-    let host_matches = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|host| host.eq_ignore_ascii_case(origin_authority));
-    let trusted_dev_origin = matches!(
-        origin.as_str().trim_end_matches('/'),
-        "http://localhost:3000" | "http://127.0.0.1:3000" | "http://[::1]:3000"
-    );
+    let host_matches = host.eq_ignore_ascii_case(origin_authority)
+        || crate::server::app::parse_valid_host_authority(host).is_some_and(|authority| {
+            origin
+                .host_str()
+                .is_some_and(|oh| oh.eq_ignore_ascii_case(authority.host()))
+                && match authority.port_u16() {
+                    Some(port) => origin.port_or_known_default() == Some(port),
+                    None => authority.port().is_none() && origin.port().is_none(),
+                }
+        });
+    let trusted_dev_origin = allow_dev_cors
+        && matches!(
+            origin.as_str().trim_end_matches('/'),
+            "http://localhost:3000" | "http://127.0.0.1:3000" | "http://[::1]:3000"
+        );
     host_matches || trusted_dev_origin
 }
 
@@ -278,7 +322,7 @@ async fn send_new_lines_from_offset(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LOG_CONNECTIONS, acquire_log_permit, websocket_origin_allowed};
+    use super::{MAX_LOG_CONNECTIONS, acquire_log_permit, websocket_origin_allowed_with};
     use axum::http::{HeaderMap, HeaderValue, header};
     use std::sync::Arc;
     use tokio::sync::Semaphore;
@@ -294,27 +338,92 @@ mod tests {
 
     #[test]
     fn websocket_origin_must_match_host_or_trusted_dev_frontend() {
-        assert!(websocket_origin_allowed(&headers(
-            "example.test",
-            Some("https://example.test")
-        )));
-        assert!(websocket_origin_allowed(&headers(
-            "127.0.0.1:19159",
-            Some("http://localhost:3000")
-        )));
-        assert!(!websocket_origin_allowed(&headers(
-            "127.0.0.1:19159",
-            Some("https://attacker.example")
-        )));
-        assert!(!websocket_origin_allowed(&headers(
-            "example.test",
-            Some("https://example.test/not-an-origin")
-        )));
-        assert!(!websocket_origin_allowed(&headers(
-            "example.test",
-            Some("https://user@example.test")
-        )));
-        assert!(!websocket_origin_allowed(&headers("127.0.0.1:19159", None)));
+        assert!(websocket_origin_allowed_with(
+            &headers("example.test", Some("https://example.test")),
+            true,
+            false,
+        ));
+        assert!(websocket_origin_allowed_with(
+            &headers("127.0.0.1:19159", Some("http://localhost:3000")),
+            true,
+            true,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers("127.0.0.1:19159", Some("http://localhost:3000")),
+            true,
+            false,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers("127.0.0.1:19159", Some("https://attacker.example")),
+            true,
+            true,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers("example.test", Some("https://example.test/not-an-origin")),
+            true,
+            true,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers("example.test", Some("https://user@example.test")),
+            true,
+            true,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers("127.0.0.1:19159", None),
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn websocket_unauthenticated_mode_rejects_dns_rebinding_and_gates_dev_origin() {
+        // DNS-rebound Origin matching DNS-rebound Host must be rejected when auth == false.
+        assert!(!websocket_origin_allowed_with(
+            &headers("evil.com:19159", Some("http://evil.com:19159")),
+            false,
+            true,
+        ));
+        assert!(!websocket_origin_allowed_with(
+            &headers(
+                "rebind.attacker.example",
+                Some("http://rebind.attacker.example")
+            ),
+            false,
+            false,
+        ));
+
+        // Loopback same-origin and Tauri WebView origins are allowed when auth == false.
+        for (host, origin) in [
+            ("127.0.0.1:19159", "http://127.0.0.1:19159"),
+            ("localhost:19159", "http://localhost:19159"),
+            ("[::1]:19159", "http://[::1]:19159"),
+            ("127.0.0.1:19159", "tauri://localhost"),
+            ("127.0.0.1:19159", "http://tauri.localhost"),
+            ("127.0.0.1:19159", "https://tauri.localhost"),
+        ] {
+            assert!(
+                websocket_origin_allowed_with(&headers(host, Some(origin)), false, false),
+                "host={host} origin={origin}"
+            );
+        }
+
+        // Port 3000 dev origins are only allowed when dev CORS is enabled.
+        for dev_origin in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            assert!(!websocket_origin_allowed_with(
+                &headers("127.0.0.1:19159", Some(dev_origin)),
+                false,
+                false,
+            ));
+            assert!(websocket_origin_allowed_with(
+                &headers("127.0.0.1:19159", Some(dev_origin)),
+                false,
+                true,
+            ));
+        }
     }
 
     #[test]
