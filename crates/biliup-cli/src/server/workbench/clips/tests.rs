@@ -697,6 +697,82 @@ async fn recognizes_flv_that_carries_hevc_as_codec_12() {
     assert!(!export::legacy_hevc_flv(&dir.path().join("missing.flv")).await);
 }
 
+#[tokio::test]
+async fn cancelling_an_active_export_clears_exporting_state_and_restores_ready_when_file_exists() {
+    let (dir, pool, session) = setup().await;
+    let flv = build_flv(0, 100, 25, None);
+    let cut = flv.keyframes[2].1 as usize + 20;
+    let live_seg = write(dir.path(), "live.flv.part", &flv.bytes[..cut]);
+    add_segment(&pool, session, &live_seg, "recording", 0, None).await;
+
+    let exports = Arc::new(ClipExports::new(pool.clone(), dir.path().join("clips")));
+    let clip = insert(
+        &pool,
+        session,
+        &NewClip {
+            marker_id: None,
+            in_ms: 500,
+            out_ms: 1500,
+            title: "cancel-me".into(),
+            created_by: None,
+            created_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let exporting = begin_export(&pool, clip.id, Mode::Quick, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    exports.start(exporting);
+
+    for _ in 0..200 {
+        if exports
+            .progress(clip.id)
+            .is_some_and(|p| p.phase.contains("关键帧"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(exports.progress(clip.id).is_some());
+
+    let session_dir = exports.dir(session);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let half = session_dir.join(format!("{}.flv.part", clip.id));
+    std::fs::write(&half, b"partial").unwrap();
+
+    assert!(exports.cancel(clip.id).await);
+    assert!(exports.progress(clip.id).is_none());
+    assert!(!half.exists(), "取消导出后应清理半成品 .part 文件");
+
+    let cancelled = get(&pool, clip.id).await.unwrap().unwrap();
+    assert_eq!(cancelled.state, State::Failed);
+    assert_eq!(cancelled.error.as_deref(), Some(CANCELLED));
+    assert!(!exports.cancel(clip.id).await, "已不在导出中时返回 false");
+
+    // 若数据库中记录了已存在的导出产物但意外处于 exporting，取消/收敛应恢复为 ready 并保留产物
+    let ready_file = session_dir.join(format!("{}.flv", clip.id));
+    std::fs::write(&ready_file, b"ready-product").unwrap();
+    std::fs::write(&half, b"leftover-part").unwrap();
+    sqlx::query(
+        "UPDATE clips SET state = 'exporting', output_path = ?, output_bytes = 13, duration_ms = 1000
+         WHERE id = ?",
+    )
+    .bind(ready_file.to_string_lossy().as_ref())
+    .bind(clip.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(exports.cancel(clip.id).await);
+    assert!(ready_file.exists(), "已有导出产物必须保留");
+    assert!(!half.exists(), "残留 .part 半成品应被清理");
+    let restored = get(&pool, clip.id).await.unwrap().unwrap();
+    assert_eq!(restored.state, State::Ready);
+    assert_eq!(restored.error, None);
+}
+
 #[cfg(unix)]
 #[test]
 fn ffmpeg_failure_skips_loader_noise_and_names_interruptions() {

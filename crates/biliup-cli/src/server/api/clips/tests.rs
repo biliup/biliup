@@ -96,16 +96,20 @@ async fn fixture() -> Fixture {
     )
     .build();
     let clips = Arc::new(ClipExports::new(pool.clone(), dir.path().join("clips")));
-    let publisher = Arc::new(ClipPublisher::new(
+    let renders = Arc::new(crate::server::workbench::renders::RenderJobs::new(
         pool.clone(),
-        clips.clone(),
-        Arc::new(crate::server::workbench::clips::publish::queue::Offline),
+        dir.path().join("renders"),
     ));
-    let state = AppState {
-        renders: Arc::new(crate::server::workbench::renders::RenderJobs::new(
+    let publisher = Arc::new(
+        ClipPublisher::new(
             pool.clone(),
-            dir.path().join("renders"),
-        )),
+            clips.clone(),
+            Arc::new(crate::server::workbench::clips::publish::queue::Offline),
+        )
+        .with_renders(renders.clone()),
+    );
+    let state = AppState {
+        renders,
         pool: pool.clone(),
         publisher: publisher.clone(),
         clips,
@@ -748,4 +752,98 @@ async fn validation_and_live_cuts_need_a_recording_session() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn privacy_masked_sessions_block_quick_raw_export_and_unmasked_download() {
+    use crate::server::workbench::renders::{self, EffectType, MaskRegion, RenderRecipe};
+
+    let f = fixture().await;
+    let op = login(&f.app, "op", "operator-password").await;
+
+    // 先导出一个裸切片，随后为场次开启隐私遮挡
+    let created = json_of(
+        call(
+            &f.app,
+            Some(&op),
+            "POST",
+            &format!("/v1/sessions/{}/clips", f.ended),
+            Some(json!({ "in_ms": 1000, "out_ms": 3000, "export": "quick" })),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let cid = created["id"].as_i64().unwrap();
+    let ready = wait_exported(&f, &op, cid).await;
+    assert_eq!(ready["state"], "ready");
+
+    let masked = RenderRecipe {
+        regions: vec![MaskRegion {
+            id: "privacy".into(),
+            effect_type: EffectType::Solid,
+            x: 0.0,
+            y: 0.0,
+            width: 0.25,
+            height: 0.25,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    renders::store::save_recipe(&f.pool, f.ended, &masked, recorder::now_ms())
+        .await
+        .unwrap();
+
+    // 开启隐私遮挡后：旧裸切片禁止直接下载，新建/手动快速剪与去除遮挡区域的导出均被拦截
+    let dl = call(
+        &f.app,
+        Some(&op),
+        "GET",
+        &format!("/v1/clips/{cid}/download"),
+        None,
+    )
+    .await;
+    assert!(text_of(dl, StatusCode::CONFLICT).await.contains("画面遮挡"));
+
+    let quick_create = call(
+        &f.app,
+        Some(&op),
+        "POST",
+        &format!("/v1/sessions/{}/clips", f.ended),
+        Some(json!({ "in_ms": 500, "out_ms": 1500, "export": "quick" })),
+    )
+    .await;
+    assert!(
+        text_of(quick_create, StatusCode::BAD_REQUEST)
+            .await
+            .contains("不能使用快速剪")
+    );
+
+    let quick_export = call(
+        &f.app,
+        Some(&op),
+        "POST",
+        &format!("/v1/clips/{cid}/export"),
+        Some(json!({ "mode": "quick" })),
+    )
+    .await;
+    assert!(
+        text_of(quick_export, StatusCode::BAD_REQUEST)
+            .await
+            .contains("不能使用快速剪")
+    );
+
+    let stripped_export = call(
+        &f.app,
+        Some(&op),
+        "POST",
+        &format!("/v1/clips/{cid}/export"),
+        Some(json!({ "mode": "precise", "recipe": RenderRecipe::default() })),
+    )
+    .await;
+    assert!(
+        text_of(stripped_export, StatusCode::BAD_REQUEST)
+            .await
+            .contains("不能省略遮挡区域")
+    );
 }

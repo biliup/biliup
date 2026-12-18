@@ -120,6 +120,7 @@ pub struct Clip {
     pub cut_in_ms: Option<i64>,
     pub cut_out_ms: Option<i64>,
     pub mode: Option<Mode>,
+    pub active_render_id: Option<i64>,
     pub title: String,
     pub state: State,
     /// 相对服务工作目录：`clips/<场次>/<切片>.<扩展名>`。
@@ -155,6 +156,7 @@ impl Clip {
             mode: row
                 .try_get::<Option<&str>, _>("mode")?
                 .and_then(Mode::parse),
+            active_render_id: row.try_get("active_render_id")?,
             title: row.try_get("title")?,
             state: State::parse(row.try_get::<&str, _>("state")?),
             output_path: row.try_get("output_path")?,
@@ -185,9 +187,9 @@ impl Clip {
 }
 
 const COLUMNS: &str = "id, session_id, marker_id, in_ms, out_ms, cut_in_ms, cut_out_ms, mode, \
-     title, state, output_path, output_bytes, duration_ms, error, template_id, studio_override, \
-     archive_bvid, published_at, submit_state, submit_job, submit_started_at, created_by, \
-     created_at, updated_at";
+     active_render_id, title, state, output_path, output_bytes, duration_ms, error, template_id, \
+     studio_override, archive_bvid, published_at, submit_state, submit_job, submit_started_at, \
+     created_by, created_at, updated_at";
 
 /// 引用分段时用的名义。
 pub fn pin_owner(id: i64) -> String {
@@ -593,7 +595,8 @@ pub async fn finish_export(
     let session: Option<(i64, i64, i64)> = sqlx::query_as(
         "UPDATE clips SET state = 'ready', cut_in_ms = ?, cut_out_ms = ?, output_path = ?,
              output_bytes = ?, duration_ms = ?, error = NULL, updated_at = ?
-         WHERE id = ? AND state = 'exporting' RETURNING session_id, in_ms, out_ms",
+         WHERE id = ? AND state = 'exporting' AND active_render_id IS NULL
+         RETURNING session_id, in_ms, out_ms",
     )
     .bind(done.cut_in_ms)
     .bind(done.cut_out_ms)
@@ -628,7 +631,7 @@ pub async fn fail_export(
 ) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "UPDATE clips SET state = 'failed', error = ?, updated_at = ?
-         WHERE id = ? AND state = 'exporting'",
+         WHERE id = ? AND state = 'exporting' AND active_render_id IS NULL",
     )
     .bind(error)
     .bind(now)
@@ -638,6 +641,109 @@ pub async fn fail_export(
     Ok(done.rows_affected() > 0)
 }
 
+pub async fn restore_ready_export(pool: &ConnectionPool, id: i64, now: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE clips SET state = 'ready', error = NULL, updated_at = ?
+         WHERE id = ? AND state = 'exporting' AND active_render_id IS NULL AND output_path IS NOT NULL",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// 读取场次是否要求隐私遮挡合成配方（`render_recipes.regions` 非空）。
+/// 若配方解析/校验失败或合并关联场次存在未同步的遮挡配置，返回 `Err` 拒绝裸片导出。
+pub async fn session_mask_recipe(
+    pool: &ConnectionPool,
+    session_id: i64,
+    range: Option<(i64, i64)>,
+) -> Result<Option<super::renders::RenderRecipe>, String> {
+    let recipe = super::renders::store::recipe(pool, session_id)
+        .await
+        .map_err(|e| format!("读取场次遮挡设置出错：{e}"))?;
+    if !recipe.regions.is_empty() {
+        recipe
+            .validate()
+            .map_err(|e| format!("场次遮挡设置无效：{e}"))?;
+        return Ok(Some(recipe));
+    }
+
+    let segments = super::store::session_segments(pool, session_id)
+        .await
+        .map_err(|e| format!("读取场次分段出错：{e}"))?;
+    let mut checked = std::collections::BTreeSet::new();
+    for seg in &segments {
+        if let Some((in_ms, out_ms)) = range
+            && !(seg.start_ms < out_ms && seg.end_ms.is_none_or(|end| end > in_ms))
+        {
+            continue;
+        }
+        if seg.session_id != session_id && checked.insert(seg.session_id) {
+            let member_recipe = super::renders::store::recipe(pool, seg.session_id)
+                .await
+                .map_err(|e| format!("读取来源场次遮挡设置出错：{e}"))?;
+            if !member_recipe.regions.is_empty() {
+                return Err(
+                    "所选范围的来源场次配置了画面遮挡，请先在合并场次确认遮挡区域并合成导出".into(),
+                );
+            }
+        }
+    }
+
+    let groups: Vec<i64> = sqlx::query_scalar(
+        "SELECT group_session_id FROM session_group_members WHERE source_session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("查询所属合并场次出错：{e}"))?;
+    for group_id in groups {
+        let group_recipe = super::renders::store::recipe(pool, group_id)
+            .await
+            .map_err(|e| format!("读取合并场次遮挡设置出错：{e}"))?;
+        if !group_recipe.regions.is_empty() {
+            return Err("所属合并场次配置了画面遮挡，请先在合并场次执行合成导出".into());
+        }
+    }
+
+    Ok(None)
+}
+
+/// 检查切片现有产物是否由包含 `regions` 的合成任务生成（且选段一致），防止误用遮挡前的裸导出文件。
+pub async fn has_matching_masked_output(
+    pool: &ConnectionPool,
+    clip: &Clip,
+    regions: &[super::renders::MaskRegion],
+) -> Result<bool, String> {
+    let Some(output_path) = clip.output_path.as_deref() else {
+        return Ok(false);
+    };
+    let spec_json: Option<String> = sqlx::query_scalar(
+        "SELECT spec_json FROM render_jobs
+         WHERE clip_id = ? AND state = 'ready' AND output_path = ?
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(clip.id)
+    .bind(output_path)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("查询遮挡合成记录出错：{e}"))?;
+    let Some(spec_json) = spec_json else {
+        return Ok(false);
+    };
+    let spec: super::renders::RenderSpec =
+        serde_json::from_str(&spec_json).map_err(|e| format!("解析遮挡合成记录出错：{e}"))?;
+    Ok(!spec.recipe.regions.is_empty()
+        && regions
+            .iter()
+            .all(|required| spec.recipe.regions.contains(required))
+        && (spec.in_ms, spec.out_ms) == (clip.in_ms, clip.out_ms))
+}
+
+pub const CANCELLED: &str = "导出已取消";
+pub const ORPHANED_EXPORT: &str = "导出任务已中断，请重试";
 pub const INTERRUPTED: &str = "导出被服务重启打断，请重试";
 
 /// 启动时删掉 `root` 下各场次目录里上次写了一半的 `.part`。

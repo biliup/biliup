@@ -59,7 +59,9 @@ impl Progress {
 struct Job {
     token: u64,
     progress: Arc<Mutex<Progress>>,
-    abort: Option<AbortHandle>,
+    cancel: tokio_util::sync::CancellationToken,
+    abort: AbortHandle,
+    done: tokio::sync::watch::Receiver<bool>,
 }
 
 pub struct ClipExports {
@@ -202,40 +204,136 @@ impl ClipExports {
     pub fn start_with_quality(self: &Arc<Self>, clip: Clip, quality: QualityPreset) {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let progress = Arc::new(Mutex::new(Progress::phase("排队中")));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let id = clip.id;
-        lock(&self.jobs).insert(
+        let session_id = clip.session_id;
+        let worker_this = self.clone();
+        let worker_progress = progress.clone();
+        let worker = tokio::spawn(async move {
+            worker_this.run(clip, quality, worker_progress).await;
+        });
+        let abort = worker.abort_handle();
+        if let Some(previous) = lock(&self.jobs).insert(
             id,
             Job {
                 token,
-                progress: progress.clone(),
-                abort: None,
+                progress,
+                cancel: cancel.clone(),
+                abort,
+                done: done_rx,
             },
-        );
+        ) {
+            previous.cancel.cancel();
+            previous.abort.abort();
+        }
         let this = self.clone();
-        let handle = tokio::spawn(async move {
-            this.run(clip, quality, progress).await;
+        tokio::spawn(async move {
+            if let Err(err) = worker.await {
+                let message = if cancel.is_cancelled() || err.is_cancelled() {
+                    super::CANCELLED
+                } else {
+                    warn!(clip = id, error = %err, "切片导出任务异常退出");
+                    "导出任务异常退出，请重试"
+                };
+                this.reconcile_exporting(Some(session_id), id, message)
+                    .await;
+            }
             let mut jobs = lock(&this.jobs);
             if jobs.get(&id).is_some_and(|job| job.token == token) {
                 jobs.remove(&id);
             }
+            drop(jobs);
+            let _ = done_tx.send(true);
         });
-        if let Some(job) = lock(&self.jobs).get_mut(&id)
-            && job.token == token
-        {
-            job.abort = Some(handle.abort_handle());
+    }
+
+    /// 停掉切片的导出任务，清理半成品并回退数据库导出中状态；返回是否取消或清理了导出中状态。
+    pub async fn cancel(&self, id: i64) -> bool {
+        let active = lock(&self.jobs).get(&id).map(|job| {
+            job.cancel.cancel();
+            job.abort.abort();
+            job.done.clone()
+        });
+        if let Some(mut done) = active {
+            while !*done.borrow_and_update() {
+                if done.changed().await.is_err() {
+                    break;
+                }
+            }
+            return true;
+        }
+        self.reconcile_exporting(None, id, super::CANCELLED).await
+    }
+
+    /// 清理被取消、异常退出或遗留孤儿的 `exporting` 状态：
+    /// 若数据库记录已有落盘产物则恢复为 `ready`，否则清理半成品并回退为 `failed`。
+    pub(crate) async fn reconcile_exporting(
+        &self,
+        session_id: Option<i64>,
+        id: i64,
+        reason: &str,
+    ) -> bool {
+        let current = match super::get(&self.pool, id).await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!(clip = id, error = %e, "查询导出中断切片状态失败");
+                if let Some(sid) = session_id {
+                    self.remove_outputs(sid, id).await;
+                }
+                return false;
+            }
+        };
+        let Some(clip) = current else {
+            if let Some(sid) = session_id {
+                self.remove_outputs(sid, id).await;
+            }
+            return false;
+        };
+        if clip.state != super::State::Exporting || clip.active_render_id.is_some() {
+            return false;
+        }
+        let existing_ready = match clip.output_path.as_deref() {
+            Some(path) => tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()),
+            None => false,
+        };
+        let now = now_ms();
+        if existing_ready {
+            self.remove_part_outputs(clip.session_id, id).await;
+            match super::restore_ready_export(&self.pool, id, now).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    warn!(clip = id, error = %e, "恢复已有导出产物状态失败");
+                    false
+                }
+            }
+        } else {
+            self.remove_outputs(clip.session_id, id).await;
+            match super::fail_export(&self.pool, id, reason, now).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    warn!(clip = id, error = %e, "回退取消的导出状态失败");
+                    false
+                }
+            }
         }
     }
 
-    /// 停掉切片的导出任务（删切片时），返回之前是否在导出。
-    pub fn cancel(&self, id: i64) -> bool {
-        match lock(&self.jobs).remove(&id) {
-            Some(job) => {
-                if let Some(abort) = job.abort {
-                    abort.abort();
-                }
-                true
+    async fn remove_part_outputs(&self, session_id: i64, id: i64) {
+        let dir = self.dir(session_id);
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            return;
+        };
+        let prefix = format!("{id}.");
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with(&prefix)
+                && text.ends_with(".part")
+                && let Err(e) = tokio::fs::remove_file(entry.path()).await
+            {
+                warn!(path = %entry.path().display(), error = %e, "删除切片半成品文件失败");
             }
-            None => false,
         }
     }
 
