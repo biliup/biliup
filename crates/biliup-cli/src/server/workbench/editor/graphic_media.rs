@@ -125,7 +125,6 @@ struct Decoder {
     stdout: ChildStdout,
     next: usize,
     recent: VecDeque<(usize, Arc<Vec<u8>>)>,
-    _lifecycle: Option<RwLockReadGuard<'static, ()>>,
 }
 #[derive(Clone)]
 struct Info {
@@ -564,8 +563,10 @@ impl Frames {
                 .await?;
             let mut slot = tokio::select! {_ = cancel.cancelled()=>return Err("素材解码已取消".into()),s=lease.slot.lock()=>s};
             // Take ownership before awaiting stdout: cancellation cannot leave a half-read frame in the pool.
+            // Never store `MEDIA_LIFECYCLE` read guards inside cached idle decoders, or `sweep_once`'s
+            // periodic `write()` request will trigger write-preferring RwLock starvation for up to `IDLE`.
+            let _lifecycle = lifecycle;
             let mut decoder = slot.take();
-            let mut lifecycle = lifecycle;
             let mut target = n;
             let mut misses = 0;
             let raw = loop {
@@ -577,12 +578,7 @@ impl Frames {
                 if decoder.as_ref().is_none_or(|d| {
                     target < d.next || target - d.next > (3. * info.fps).ceil().max(30.) as usize
                 }) {
-                    if let Some(mut previous) = decoder.take()
-                        && lifecycle.is_none()
-                    {
-                        lifecycle = previous._lifecycle.take()
-                    }
-                    decoder = Some(start(path, info, width, height, target, lifecycle.take())?);
+                    decoder = Some(start(path, info, width, height, target)?);
                 }
                 let d = decoder.as_mut().unwrap();
                 let read = async {
@@ -612,11 +608,10 @@ impl Frames {
                     return Err("素材没有可读取的视频帧".into());
                 }
                 target = target.saturating_sub(info.fps.ceil() as usize);
-                if let Some(mut previous) = decoder.take() {
-                    lifecycle = previous._lifecycle.take();
-                }
+                decoder = None;
             };
             *slot = decoder;
+            drop(_lifecycle);
             Arc::new(Picture {
                 bytes: Arc::new(bmp(&raw.1, width, height)),
                 mime: "image/bmp",
@@ -635,7 +630,6 @@ fn start(
     width: u32,
     height: u32,
     from: usize,
-    lifecycle: Option<RwLockReadGuard<'static, ()>>,
 ) -> Result<Decoder, String> {
     let mut command = process();
     command.args(["-v", "error"]);
@@ -678,7 +672,6 @@ fn start(
         stdout,
         next: from,
         recent: VecDeque::new(),
-        _lifecycle: lifecycle,
     })
 }
 fn bmp(raw: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -699,4 +692,107 @@ fn bmp(raw: &[u8], width: u32, height: u32) -> Vec<u8> {
         bytes[54 + y * stride..54 + y * stride + row].copy_from_slice(&raw[y * row..y * row + row]);
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workbench::retention::MEDIA_LIFECYCLE;
+
+    #[tokio::test]
+    async fn idle_preview_decoder_does_not_hold_media_lifecycle_read_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("preview.mp4");
+        let ffmpeg_ok = std::process::Command::new(crate::tools::ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=32x32:r=5:d=2",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&video)
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        let frames = Arc::new(Frames::default());
+        if !ffmpeg_ok {
+            // 无外部 ffmpeg 时构造已探测的 Info 与常驻 Decoder，同样完整走完 picture() 的解码池分支
+            std::fs::write(&video, b"synthetic-video-header").unwrap();
+            let meta = std::fs::metadata(&video).unwrap();
+            let identity = format!(
+                "{}|{}|{}",
+                video.display(),
+                meta.len(),
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let cell = frames.info_cell(&identity).await;
+            let _ = cell.set(Info {
+                width: 32,
+                height: 32,
+                fps: 5.0,
+                frames: Some(10),
+                untagged: None,
+                times: Vec::new(),
+            });
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("__nonexistent_test_filter__")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let lease = frames
+                .lease(&format!("{identity}|32x32"), &CancellationToken::new())
+                .await
+                .unwrap();
+            let mut recent = VecDeque::new();
+            recent.push_back((1, Arc::new(vec![0x7Fu8; 32 * 32 * 3])));
+            *lease.slot.lock().await = Some(Decoder {
+                _child: child,
+                stdout,
+                next: 2,
+                recent,
+            });
+        }
+
+        let guard = MEDIA_LIFECYCLE.read().await;
+        let ask = Request {
+            id: "v1".into(),
+            t: 0.2,
+            w: Some(32),
+            h: Some(32),
+        };
+        let pic = frames
+            .picture(
+                &video,
+                "video",
+                &ask,
+                &CancellationToken::new(),
+                Some(guard),
+            )
+            .await
+            .unwrap();
+        assert_eq!((pic.width, pic.height), (32, 32));
+        assert!(
+            !frames.pool.lock().await.is_empty(),
+            "解码器应当驻留在空闲池中等待复用"
+        );
+        assert!(
+            MEDIA_LIFECYCLE.try_write().is_ok(),
+            "空闲解码器驻留期间不得持有 MEDIA_LIFECYCLE 读锁阻塞清理写锁"
+        );
+    }
 }

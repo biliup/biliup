@@ -207,6 +207,7 @@ async fn one<'q>(
 
 /// 插一条排队任务并引用整场素材；这一场已经有排队或运行中的任务时不插，返回 `None`。
 pub async fn insert(pool: &ConnectionPool, job: &NewJob) -> sqlx::Result<Option<Job>> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let sql = format!(
         "INSERT INTO auto_clip_jobs (session_id, trigger, not_before, reuse_transcript, created_by, created_at, estimate)
          VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING {COLUMNS}"
@@ -249,11 +250,25 @@ pub async fn schedule_auto(
     if let Some(job) = insert(pool, &job).await? {
         return Ok(Some(job));
     }
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let sql = format!(
         "UPDATE auto_clip_jobs SET not_before = MAX(not_before, ?)
          WHERE session_id = ? AND state = 'queued' AND trigger = 'auto' RETURNING {COLUMNS}"
     );
-    one(pool, sqlx::query(&sql).bind(not_before).bind(session_id)).await
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(&sql)
+        .bind(not_before)
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(Job::from_row)
+        .transpose()?;
+    if let Some(job) = &updated {
+        pin(&mut tx, job.id, job.session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(updated)
 }
 
 pub async fn get(pool: &ConnectionPool, id: i64) -> sqlx::Result<Option<Job>> {
@@ -480,6 +495,7 @@ pub async fn delete(pool: &ConnectionPool, id: i64) -> sqlx::Result<()> {
 /// 启动时：上次没跑完的任务回到排队，按 `stage` 与缓存续跑；排队中的任务都补上素材引用
 /// （引用入队前就排着的任务没有）。返回回到排队的条数。
 pub async fn recover(pool: &ConnectionPool) -> sqlx::Result<u64> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let mut tx = pool.begin().await?;
     let requeued =
         sqlx::query("UPDATE auto_clip_jobs SET state = 'queued' WHERE state = 'running'")
@@ -503,6 +519,7 @@ async fn pin(conn: &mut SqliteConnection, id: i64, session_id: i64) -> sqlx::Res
 
 /// 开跑时再引用一次整场（入队时已经引用过，这里是兜底），防止整场投稿后的删除在分析中途删掉素材。
 pub async fn pin_session(pool: &ConnectionPool, job: &Job) -> sqlx::Result<()> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let mut conn = pool.acquire().await?;
     pin(&mut conn, job.id, job.session_id).await
 }

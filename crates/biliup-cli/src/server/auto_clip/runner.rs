@@ -119,8 +119,9 @@ pub fn streamer_opted_in(streamer: &LiveStreamer) -> bool {
         == Some(true)
 }
 
-/// 下载任务收尾、写完 `ended_at` 之后调用。没打开或主播没开时立即返回，不碰数据库。
-pub fn session_finished(
+/// 下载任务收尾、写完 `ended_at` 之后调用。没打开或主播没开时立即返回，不碰数据库；
+/// 打开时先同步完成任务入队与分段引用（`segment_pins`），再放行后续上传清理，预估用量放到后台计算。
+pub async fn session_finished(
     pool: &ConnectionPool,
     config: &Config,
     streamer: &LiveStreamer,
@@ -129,27 +130,27 @@ pub fn session_finished(
     if !enabled(config) || !streamer_opted_in(streamer) {
         return;
     }
-    let pool = pool.clone();
     let merge_minutes = config.live_merge_minutes;
     let auto_clip = config.auto_clip.clone().unwrap_or_default();
-    tokio::spawn(async move {
-        match schedule_after_live(&pool, merge_minutes, session_id, now_ms()).await {
-            Ok(Some(job)) => {
-                info!(
-                    session = session_id,
-                    job = job.id,
-                    not_before = job.not_before,
-                    "自动切片：下播后排上任务，过了断流合并窗口再跑"
-                );
+    match schedule_after_live(pool, merge_minutes, session_id, now_ms()).await {
+        Ok(Some(job)) => {
+            info!(
+                session = session_id,
+                job = job.id,
+                not_before = job.not_before,
+                "自动切片：下播后排上任务，过了断流合并窗口再跑"
+            );
+            let pool = pool.clone();
+            tokio::spawn(async move {
                 if let Err(error) = store_estimate(&pool, &auto_clip, &job).await {
                     warn!(%error, session = session_id, "自动切片：预估用量失败");
                 }
-            }
-            Ok(None) => {}
-            Err(error) => warn!(%error, session = session_id, "自动切片：排任务失败"),
+            });
         }
-        kick();
-    });
+        Ok(None) => {}
+        Err(error) => warn!(%error, session = session_id, "自动切片：排任务失败"),
+    }
+    kick();
 }
 
 /// 排自动任务，`not_before` = 现在 + 断流合并窗口 + 1 分钟。

@@ -27,7 +27,7 @@ use crate::server::fleet::model::DesiredRoom;
 use crate::server::fleet::protocol::{Ack, DesiredState};
 use crate::server::fleet::reconcile::{FleetState, Reconciler};
 use crate::server::fleet::{FLEET_MIGRATOR, now_ms};
-use crate::server::infrastructure::connection_pool::ConnectionManager;
+use crate::server::infrastructure::connection_pool::{ConnectionManager, ConnectionPool};
 use crate::server::infrastructure::context::Context;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use biliup::downloader::live::LiveStream;
@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -185,6 +185,29 @@ pub struct Standby {
     /// 正在投的场次
     uploading: Mutex<HashSet<String>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// `ha-state.json` 快照序号与落盘互斥锁（在 `core` 锁之外执行同步 `fsync`，且跳过乱序旧快照）
+    state_seq: AtomicU64,
+    persisted_seq: Mutex<u64>,
+    /// 后台委托 `workbench::retention::remove` 清理备机副本的任务句柄
+    discards: Mutex<Vec<JoinHandle<()>>>,
+}
+
+enum PendingOut {
+    Send(HaMessage),
+    Upload(String),
+    Append {
+        id: String,
+        bvid: String,
+    },
+    Discard {
+        id: String,
+        segments: Vec<SavedSegment>,
+    },
+    Attention {
+        url: String,
+        remark: String,
+        message: String,
+    },
 }
 
 impl Standby {
@@ -213,11 +236,13 @@ impl Standby {
             link: Mutex::default(),
             uploading: Mutex::default(),
             tasks: Mutex::default(),
+            state_seq: AtomicU64::new(0),
+            persisted_seq: Mutex::new(0),
+            discards: Mutex::default(),
         });
         let ticking = tokio::spawn(tick_loop(Arc::downgrade(&standby)));
         standby.tasks.lock().unwrap().push(ticking);
-        standby.update(|_, _| ());
-        standby.persist(&standby.core.lock().unwrap(), true);
+        standby.update_with(true, |_, _| ());
         standby
     }
 
@@ -229,15 +254,23 @@ impl Standby {
         *self.link.lock().unwrap() = None;
     }
 
+    pub(crate) async fn wait_discards(&self) {
+        let handles: Vec<JoinHandle<()>> = self.discards.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
     /// 控制面解除了配对：停下，`ha-state.json` 去掉配对、场次留着备查。
     /// 录到一半的镜像房间只把录像留在本地（[`Plan::Keep`]），主机那边照常投
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.stop();
-        let core = self.core.lock().unwrap();
-        if let Err(e) = save(&self.path, &self.state(&core)) {
-            warn!(error = ?e, "could not write {}", self.path.display());
-        }
+        let (seq, state) = {
+            let core = self.core.lock().unwrap();
+            self.snapshot_locked(&core)
+        };
+        self.persist_snapshot(seq, &state);
     }
 
     pub(crate) fn retired(&self) -> bool {
@@ -254,43 +287,88 @@ impl Standby {
         }
     }
 
-    fn persist(&self, core: &StandbyCore, force: bool) {
-        if !force {
-            return;
-        }
-        if let Err(e) = save(&self.path, &self.state(core)) {
-            warn!(error = ?e, "could not write {}", self.path.display());
-        }
+    fn snapshot_locked(&self, core: &StandbyCore) -> (u64, HaState) {
+        let seq = self.state_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        (seq, self.state(core))
     }
 
-    /// 在核心上做一步，然后落盘（有变化时，在锁里写，提交前的「正在提交」标记一定先落盘）、执行它要做的事
+    fn persist_snapshot(&self, seq: u64, state: &HaState) {
+        let mut persisted = self.persisted_seq.lock().unwrap();
+        if seq <= *persisted {
+            return;
+        }
+        if let Err(e) = save(&self.path, state) {
+            warn!(error = ?e, "could not write {}", self.path.display());
+            return;
+        }
+        *persisted = seq;
+    }
+
+    /// 在核心上做一步，锁内仅克隆状态快照与待办指令，释放 `core` 锁后再执行同步落盘与异步清理
     fn update<R>(self: &Arc<Self>, f: impl FnOnce(&mut StandbyCore, i64) -> R) -> R {
-        let mut core = self.core.lock().unwrap();
-        let result = f(&mut core, now_ms());
-        let dirty = core.take_dirty();
-        self.persist(&core, dirty);
-        let outs = core.take();
+        self.update_with(false, f)
+    }
+
+    fn update_with<R>(
+        self: &Arc<Self>,
+        force_persist: bool,
+        f: impl FnOnce(&mut StandbyCore, i64) -> R,
+    ) -> R {
+        let (result, snapshot, pending) = {
+            let mut core = self.core.lock().unwrap();
+            let result = f(&mut core, now_ms());
+            let dirty = core.take_dirty();
+            let snapshot = (dirty || force_persist).then(|| self.snapshot_locked(&core));
+            let outs = core.take();
+            let mut pending = Vec::with_capacity(outs.len());
+            for out in outs {
+                match out {
+                    Out::Send(message) => pending.push(PendingOut::Send(message)),
+                    Out::Upload(id) => pending.push(PendingOut::Upload(id)),
+                    Out::Append { id, bvid } => pending.push(PendingOut::Append { id, bvid }),
+                    Out::Discard(id) => {
+                        if let Some(session) = core.session(&id) {
+                            pending.push(PendingOut::Discard {
+                                id,
+                                segments: session.unit.segments.clone(),
+                            });
+                        }
+                    }
+                    Out::Attention { id, message } => {
+                        if let Some(session) = core.session(&id) {
+                            pending.push(PendingOut::Attention {
+                                url: session.unit.url.clone(),
+                                remark: session.unit.remark.clone(),
+                                message,
+                            });
+                        }
+                    }
+                }
+            }
+            (result, snapshot, pending)
+        };
+        if let Some((seq, state)) = snapshot {
+            self.persist_snapshot(seq, &state);
+        }
         if self.retired() {
             return result;
         }
-        for out in outs {
+        for out in pending {
             match out {
-                Out::Send(message) => {
+                PendingOut::Send(message) => {
                     if let Some(link) = self.link.lock().unwrap().as_ref() {
                         link.ha(message);
                     }
                 }
-                Out::Upload(id) => self.spawn_upload(id),
-                Out::Append { id, bvid } => self.spawn_append(id, bvid),
-                Out::Discard(id) => {
-                    if let Some(session) = core.session(&id) {
-                        discard(session);
-                    }
-                }
-                Out::Attention { id, message } => {
-                    if let Some(session) = core.session(&id) {
-                        events::ha_attention(&session.unit.url, &session.unit.remark, &message);
-                    }
+                PendingOut::Upload(id) => self.spawn_upload(id),
+                PendingOut::Append { id, bvid } => self.spawn_append(id, bvid),
+                PendingOut::Discard { id, segments } => self.spawn_discard(id, segments),
+                PendingOut::Attention {
+                    url,
+                    remark,
+                    message,
+                } => {
+                    events::ha_attention(&url, &remark, &message);
                 }
             }
         }
@@ -299,8 +377,7 @@ impl Standby {
 
     pub(crate) fn assign(self: &Arc<Self>, assignment: HaAssignment) {
         *self.assignment.lock().unwrap() = assignment.clone();
-        self.update(|core, _| core.assign(&assignment));
-        self.persist(&self.core.lock().unwrap(), true);
+        self.update_with(true, |core, _| core.assign(&assignment));
     }
 
     /// 控制面当备机时改了模式或参数
@@ -588,6 +665,19 @@ impl Standby {
         self.spawn(id, async move { standby.run(job_id, Some(bvid)).await });
     }
 
+    fn spawn_discard(&self, id: String, segments: Vec<SavedSegment>) {
+        if segments.is_empty() {
+            return;
+        }
+        let pool = self.services.pool.clone();
+        let handle = tokio::spawn(async move {
+            discard_session(pool, id, segments).await;
+        });
+        let mut discards = self.discards.lock().unwrap();
+        discards.retain(|task| !task.is_finished());
+        discards.push(handle);
+    }
+
     /// 按场次里记下的开播信息与本机的房间重建上下文
     async fn context(&self, session: &Session) -> Result<Context, String> {
         let worker = self
@@ -730,15 +820,39 @@ fn upload_observation_source(append: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// 主机投成了：删掉备机这份录像（`delete_standby_copy`）
-fn discard(session: &Session) {
-    for segment in &session.unit.segments {
-        for path in std::iter::once(&segment.path).chain(segment.danmaku.as_ref()) {
-            match std::fs::remove_file(path) {
-                Ok(()) => info!(file = %path.display(), "HA：主机投成了，删掉备机这份"),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(file = %path.display(), error = %e, "HA：删不掉备机这份"),
+/// 主机投成了：通过工作台 `retention::remove` 异步回收备机副本（`delete_standby_copy`），
+/// 遵守 `pin_count`、`editor_sources`、`render_sources`、`retain_until` 保护并同步清理 `segments` 行与 `.idx`。
+async fn discard_session(pool: ConnectionPool, id: String, segments: Vec<SavedSegment>) {
+    let retention = crate::server::workbench::retention::Retention::without_delay(pool);
+    for segment in segments {
+        let mut batch: Vec<PathBuf> = Vec::with_capacity(2);
+        batch.push(segment.path);
+        if let Some(danmaku) = segment.danmaku
+            && danmaku.exists()
+        {
+            batch.push(danmaku);
+        }
+        let refs: Vec<&Path> = batch.iter().map(PathBuf::as_path).collect();
+        match crate::server::workbench::retention::remove(&retention, &refs).await {
+            Ok(disposals) => {
+                for (path, disposal) in batch.iter().zip(disposals) {
+                    match disposal {
+                        crate::server::workbench::retention::Disposal::Deleted
+                        | crate::server::workbench::retention::Disposal::Untracked => {
+                            info!(id, file = %path.display(), "HA：主机投成了，删掉备机这份");
+                        }
+                        crate::server::workbench::retention::Disposal::Deferred => {
+                            info!(
+                                id,
+                                file = %path.display(),
+                                "HA：主机投成了，备机这份仍有工作台引用，推迟删除"
+                            );
+                        }
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(id, file = %batch[0].display(), error = %e, "HA：删不掉备机这份"),
         }
     }
 }
@@ -1195,13 +1309,15 @@ impl NodeHa {
         if let Some(standby) = self.standby.take() {
             set_role(None);
             standby.stop();
+            standby.wait_discards().await;
         }
         if let Some(primary) = self.primary.take() {
             set_role(None);
             primary.stop_and_close().await;
         }
-        if self.retired.take().is_some() {
+        if let Some(retired) = self.retired.take() {
             set_role(None);
+            retired.wait_discards().await;
         }
     }
 }
@@ -1871,5 +1987,183 @@ mod tests {
         );
         ha.shutdown().await;
         assert!(crate::server::fleet::ha::standby().is_none());
+    }
+
+    /// 开启 `delete_standby_copy` 且主机投成后，备机 `Out::Discard` 委托 `workbench::retention::remove`：
+    /// 有工作台引用的分段推迟删除（保留视频、`.idx` 与弹幕，状态改 `pending_delete`），
+    /// 无引用的分段删除视频、`.idx` 与弹幕并标 `deleted`，不留 `finished` 僵尸行。
+    #[tokio::test]
+    async fn standby_discard_honors_workbench_retention_pins_and_cleans_unreferenced_rows() {
+        use crate::server::infrastructure::models::StreamerInfo;
+        use crate::server::workbench::{
+            index, retention,
+            store::{self, FinishedSegment, SegmentState},
+        };
+
+        let _guard = crate::server::fleet::ha::test_guard().await;
+        let f = Fixture::new().await;
+        let recording = f.dir.path().join("rec");
+        std::fs::create_dir_all(&recording).unwrap();
+
+        let assignment: HaAssignment = serde_json::from_value(json!({
+            "mode": 1,
+            "primary": 1,
+            "rooms": [7],
+            "params": { "delete_standby_copy": true }
+        }))
+        .unwrap();
+        let mut ha = f.resume(false).await;
+        let (link, _frames) = node_link();
+        assert!(ha.assign(Some(assignment), &[], &link).await.is_some());
+
+        let started_at = now_ms() - 10 * 60_000;
+        let info = StreamerInfo::new(
+            "房间7",
+            URL,
+            "直播标题",
+            chrono::DateTime::from_timestamp_millis(started_at).unwrap(),
+            "",
+        );
+        let streamer_id: i64 =
+            sqlx::query_scalar("SELECT id FROM livestreamers WHERE url = ? LIMIT 1")
+                .bind(URL)
+                .fetch_one(&f.services.pool)
+                .await
+                .unwrap();
+        let wb_session = store::open_session(&f.services.pool, streamer_id, &info, started_at, 0)
+            .await
+            .unwrap()
+            .id;
+
+        let make_tracked = |name: &str, start_ms: i64, end_ms: i64| {
+            let video = recording.join(name);
+            let xml = video.with_extension("xml");
+            let idx = index::index_path(&video);
+            std::fs::write(&video, vec![0u8; 512]).unwrap();
+            std::fs::write(&xml, b"<i></i>").unwrap();
+            std::fs::write(&idx, b"idx").unwrap();
+            let pool = f.services.pool.clone();
+            async move {
+                let path_str = crate::server::workbench::segment_path(&video)
+                    .to_string_lossy()
+                    .into_owned();
+                let idx_str = crate::server::workbench::segment_path(&idx)
+                    .to_string_lossy()
+                    .into_owned();
+                let seg_id =
+                    store::insert_segment(&pool, wb_session, &path_str, "flv", start_ms, 0)
+                        .await
+                        .unwrap();
+                store::finish_segment(
+                    &pool,
+                    seg_id,
+                    &FinishedSegment {
+                        path: path_str,
+                        state: SegmentState::Finished,
+                        end_ms,
+                        bytes: Some(512),
+                        index_path: Some(idx_str),
+                        danmaku_path: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let event = SegmentInfo::new(video.clone(), Some(xml.clone()), None, 0);
+                (seg_id, video, xml, idx, event)
+            }
+        };
+
+        let (pinned_id, pinned_video, pinned_xml, pinned_idx, ev1) =
+            make_tracked("pinned.flv", 0, 1_000).await;
+        let (free_id, free_video, free_xml, free_idx, ev2) =
+            make_tracked("free.flv", 1_000, 2_000).await;
+
+        let mut conn = f.services.pool.acquire().await.unwrap();
+        retention::pin(&mut conn, "clip:standby", wb_session, 100, 500)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let primary = key::primary_key(7, started_at);
+        ha.message(HaMessage::SessionStarted {
+            key: primary.clone(),
+            room: 7,
+            started_at,
+            at: started_at,
+        });
+        let worker = f
+            .services
+            .managers
+            .get_rooms()
+            .await
+            .into_iter()
+            .find(|w| w.live_streamer.url == URL)
+            .unwrap();
+        let date = chrono::DateTime::from_timestamp_millis(started_at).unwrap();
+        let stream = serde_json::from_value(json!({
+            "name": "n", "url": URL, "title": "直播标题", "date": date.to_rfc3339(),
+            "live_cover_url": "", "raw_stream_url": "http://127.0.0.1:9/x.flv",
+            "platform": "stuck", "stream_headers": {}, "suffix": "flv",
+            "danmaku": null, "downloader_hint": "StreamGears", "runtime_options": null,
+        }))
+        .unwrap();
+        let ctx = Context::new(wb_session, worker, f.services.pool.clone(), stream);
+
+        crate::server::fleet::ha::unit_started(&ctx);
+        let plan = crate::server::fleet::ha::upload_plan(&ctx).await.unwrap();
+        let upload_cfg = ctx.upload_config().clone().unwrap();
+        plan.run(futures::stream::iter(vec![ev1, ev2]), &ctx, &upload_cfg)
+            .await
+            .unwrap();
+        crate::server::fleet::ha::unit_ended(&ctx, UnitOutput { seen: 2, sent: 2 });
+
+        ha.message(HaMessage::Uploaded {
+            key: primary,
+            room: 7,
+            bvid: "BVP9999".into(),
+            from: started_at,
+            to: Some(started_at + 2_000),
+            yielded: false,
+        });
+
+        let standby = crate::server::fleet::ha::standby().unwrap();
+        standby.wait_discards().await;
+
+        let seg_state = |id: i64| {
+            let pool = f.services.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT state FROM segments WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert!(
+            pinned_video.exists() && pinned_xml.exists() && pinned_idx.exists(),
+            "被工作台引用的备机分段不能被强删"
+        );
+        assert_eq!(seg_state(pinned_id).await, "pending_delete");
+
+        assert!(
+            !free_video.exists() && !free_xml.exists() && !free_idx.exists(),
+            "无引用的备机分段及其 .idx / .xml 应被一并清理"
+        );
+        assert_eq!(seg_state(free_id).await, "deleted");
+
+        let mut conn = f.services.pool.acquire().await.unwrap();
+        assert!(retention::unpin(&mut conn, "clip:standby").await.unwrap());
+        drop(conn);
+        assert_eq!(
+            retention::sweep_pending(&f.services.pool, now_ms())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!pinned_video.exists() && !pinned_xml.exists() && !pinned_idx.exists());
+        assert_eq!(seg_state(pinned_id).await, "deleted");
+
+        ha.shutdown().await;
     }
 }
