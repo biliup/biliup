@@ -55,8 +55,47 @@ impl Default for XmlWriterConfig {
 fn is_xml_char(c: char) -> bool {
     matches!(
         c,
-        '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..
+        '\u{9}'
+            | '\u{A}'
+            | '\u{D}'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
     )
+}
+
+fn is_xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_xml_name_start_char) && chars.all(is_xml_name_char)
 }
 
 /// 去掉 XML 1.0 不允许出现的字符。quick-xml 只转义 `<>&'"`，其余控制字符
@@ -93,16 +132,7 @@ fn push_line_attribute(elem: &mut BytesStart<'_>, key: &str, value: &str) {
 }
 
 fn push_json_attribute(elem: &mut BytesStart<'_>, key: &str, json: &str) {
-    // These characters can occur in JSON strings but are forbidden in XML 1.0.
-    let json = if json.contains(['\u{fffe}', '\u{ffff}']) {
-        Cow::Owned(
-            json.replace('\u{fffe}', r"\ufffe")
-                .replace('\u{ffff}', r"\uffff"),
-        )
-    } else {
-        Cow::Borrowed(json)
-    };
-    push_line_attribute(elem, key, &json);
+    push_line_attribute(elem, key, json);
 }
 
 fn push_scalar_attributes(elem: &mut BytesStart<'_>, data: &Value) {
@@ -110,6 +140,9 @@ fn push_scalar_attributes(elem: &mut BytesStart<'_>, data: &Value) {
         return;
     };
     for (key, value) in fields {
+        if !is_xml_name(key) {
+            continue;
+        }
         match value {
             Value::String(text) => push_line_attribute(elem, key, text),
             Value::Number(number) => {
@@ -210,7 +243,7 @@ impl XmlWriter {
         elem.push_attribute(("timestamp", Utc::now().timestamp().to_string().as_str()));
         elem.push_attribute(("ts", self.elapsed().as_str()));
         if let Some((kind, _)) = detail {
-            elem.push_attribute(("type", *kind));
+            push_line_attribute(&mut elem, "type", kind);
         }
         self.push_notification_attributes(&mut elem, Some(notification));
         if let Some(items) = detail.and_then(|(_, data)| data["items"].as_array()) {
@@ -375,7 +408,7 @@ impl XmlWriter {
         elem.push_attribute(("price", msg.price.to_string().as_str()));
         elem.push_attribute(("type", "super_chat"));
         elem.push_attribute(("num", "1"));
-        elem.push_attribute(("giftname", "醒目留言"));
+        push_line_attribute(&mut elem, "giftname", "醒目留言");
 
         self.write_detail_element(elem, &msg.content, notification)
     }
@@ -558,5 +591,159 @@ mod tests {
         assert!(content.contains(r#"username="gifter""#));
         assert!(content.contains(r#"giftname="rose""#));
         assert!(content.contains(">rawdata</o>"));
+    }
+
+    #[test]
+    fn all_illegal_xml_1_0_codepoints_strip_cleanly_and_strict_reader_roundtrips() {
+        use crate::protocols::bilibili::ChatMetadata;
+        use quick_xml::Reader;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "danmaku-xml-full-range-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = XmlWriterConfig {
+            save_raw: true,
+            save_detail: true,
+            ..XmlWriterConfig::default()
+        };
+        let mut writer = XmlWriter::new(dir.join("danmaku.xml"), config).unwrap();
+
+        let mut all_controls = String::new();
+        for byte in 0x00u8..=0x1fu8 {
+            all_controls.push(char::from(byte));
+        }
+        all_controls.push('\u{FFFE}');
+        all_controls.push('\u{FFFF}');
+
+        let preserved = "\t\n\r<&\"'>&#0;&#1;中文😀👩‍👩‍👧‍👦\u{FFFD}\u{10FFFF}";
+        let noisy = format!("{all_controls}{preserved}");
+        // Only 0x09 (\t), 0x0A (\n), 0x0D (\r) survive from 0x00..=0x1F + U+FFFE/U+FFFF.
+        let expected_clean = format!("\t\n\r{preserved}");
+
+        let chat = ChatMessage::new(noisy.clone()).with_name(noisy.clone());
+        writer
+            .write_bilibili_notification(&Notification {
+                event: Some(DanmakuEvent::Chat(chat)),
+                detail: Some((
+                    "danmaku",
+                    json!({
+                        "emoji_1_text": noisy,
+                        "bad\u{0}key": "dropped",
+                        "bad space": "dropped",
+                    }),
+                )),
+                raw: Some(format!("{{\"raw\":\"{noisy}\"}}")),
+                chat_metadata: Some(ChatMetadata {
+                    mode: 1,
+                    size: 25,
+                    timestamp_ms: 1_700_000_000_000,
+                }),
+            })
+            .unwrap();
+
+        writer
+            .write_event(&DanmakuEvent::SuperChat(SuperChatMessage {
+                name: noisy.clone(),
+                uid: 42,
+                content: noisy.clone(),
+                price: 30,
+                timestamp: Utc::now(),
+            }))
+            .unwrap();
+
+        writer
+            .write_event(&DanmakuEvent::GuardBuy(GuardBuyMessage {
+                name: noisy.clone(),
+                uid: 43,
+                gift_name: noisy.clone(),
+                num: 1,
+                price: 198_000,
+                timestamp: Utc::now(),
+            }))
+            .unwrap();
+
+        writer
+            .write_bilibili_notification(&Notification {
+                event: None,
+                detail: Some((
+                    "gift\u{7}",
+                    json!({
+                        "username": noisy,
+                        "items": [{"giftname": noisy, "bad=key": "dropped", "num": 2}],
+                    }),
+                )),
+                raw: Some(noisy.clone()),
+                chat_metadata: None,
+            })
+            .unwrap();
+
+        let path = writer.finish().unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let bad: Vec<char> = content.chars().filter(|&c| !allowed_in_xml(c)).collect();
+        assert!(bad.is_empty(), "invalid XML chars {bad:?} in:\n{content}");
+
+        let mut reader = Reader::from_str(&content);
+        reader.config_mut().check_end_names = true;
+        let mut parsed_texts = Vec::new();
+        let mut parsed_attrs = Vec::new();
+        loop {
+            match reader.read_event().expect("strict XML parse must succeed") {
+                Event::Start(elem) | Event::Empty(elem) => {
+                    let tag = std::str::from_utf8(elem.name().as_ref())
+                        .unwrap()
+                        .to_owned();
+                    for attr in elem.attributes() {
+                        let attr = attr.expect("valid XML attribute");
+                        let key = std::str::from_utf8(attr.key.as_ref()).unwrap().to_owned();
+                        assert!(is_xml_name(&key), "invalid attribute name: {key:?}");
+                        let val = attr
+                            .unescape_value()
+                            .expect("valid attribute escape")
+                            .into_owned();
+                        assert!(val.chars().all(allowed_in_xml));
+                        parsed_attrs.push((tag.clone(), key, val));
+                    }
+                }
+                Event::Text(text) => {
+                    let unescaped = text.unescape().expect("valid text escape").into_owned();
+                    assert!(unescaped.chars().all(allowed_in_xml));
+                    if !unescaped.trim().is_empty() {
+                        parsed_texts.push(unescaped);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+
+        // Chat text and SuperChat text round-trip with \t, \n, \r, XML entities, and Emoji intact.
+        assert_eq!(parsed_texts[0], expected_clean);
+        assert_eq!(parsed_texts[1], expected_clean);
+        assert_eq!(
+            parsed_texts[2],
+            format!("{expected_clean}上了1个月{expected_clean}")
+        );
+
+        let find_attr = |tag: &str, key: &str| -> String {
+            parsed_attrs
+                .iter()
+                .find(|(t, k, _)| t == tag && k == key)
+                .map(|(_, _, v)| v.clone())
+                .unwrap_or_else(|| panic!("missing {tag}@{key}"))
+        };
+        assert_eq!(find_attr("d", "user"), expected_clean);
+        assert_eq!(find_attr("d", "emoji_1_text"), expected_clean);
+        assert_eq!(
+            find_attr("d", "raw"),
+            format!("{{\"raw\":\"{expected_clean}\"}}")
+        );
+        assert_eq!(find_attr("item", "giftname"), expected_clean);
+        assert!(!parsed_attrs.iter().any(|(_, k, _)| k.starts_with("bad")));
     }
 }

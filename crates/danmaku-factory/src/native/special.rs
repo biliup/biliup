@@ -63,6 +63,34 @@ fn coordinate(field: &str) -> Result<f32, ConvertError> {
     Ok(value)
 }
 
+fn normalize_text_newlines(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'n') => {
+                chars.next();
+                normalized.push('\n');
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\n');
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn sanitize_font_name(raw: &str) -> String {
+    dequote(raw)
+        .chars()
+        .filter(|&ch| super::escape::is_safe_special_font_char(ch))
+        .collect()
+}
+
 pub(crate) fn parse(payload: &str) -> Result<(SpecialDanmaku, String), ConvertError> {
     let mut remaining = payload;
     take_before(&mut remaining, '[');
@@ -84,7 +112,7 @@ pub(crate) fn parse(payload: &str) -> Result<(SpecialDanmaku, String), ConvertEr
     )?);
 
     take_before(&mut remaining, '"');
-    let text = take_before(&mut remaining, '"').replace("/n", "\n");
+    let text = normalize_text_newlines(take_before(&mut remaining, '"'));
     take_before(&mut remaining, ',');
 
     let rotation_z = int_prefix(dequote(take_before(&mut remaining, ',')))?;
@@ -99,7 +127,7 @@ pub(crate) fn parse(payload: &str) -> Result<(SpecialDanmaku, String), ConvertEr
     // Skip the historical boolean field, whose value was never interpreted.
     // The next pair of quotes selects the font, even in a partial payload.
     take_before(&mut remaining, '"');
-    let font_name = dequote(take_before(&mut remaining, '"')).to_owned();
+    let font_name = sanitize_font_name(take_before(&mut remaining, '"'));
 
     Ok((
         SpecialDanmaku {
@@ -264,5 +292,17 @@ mod tests {
                 "{payload}"
             );
         }
+    }
+
+    #[test]
+    fn special_newlines_and_dangerous_font_characters_are_sanitized() {
+        let payload = "[0,0,\"1-1\",1,\"a/nb\r\nc\rd\ne\",0,0,0,0,0,0,true,\"Arial\r\n,}{\\\\p1\",1]";
+        let (special, text) = parse(payload).unwrap();
+        assert_eq!(text, "a\nb\nc\nd\ne");
+        assert_eq!(special.font_name, "Arialp1");
+
+        let (empty_font, _) =
+            parse("[0,0,\"1-1\",1,\"x\",0,0,0,0,0,0,true,\"\r\n,{}\\\\\x07\",1]").unwrap();
+        assert_eq!(empty_font.font_name, "");
     }
 }

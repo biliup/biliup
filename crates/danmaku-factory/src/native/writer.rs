@@ -205,11 +205,9 @@ pub(crate) fn write(
                     "\\fade({start},{start},{end},0,0,{transition_start_ms},{transition_end_ms})"
                 )?,
             }
-            if !special.font_name.is_empty() {
-                write!(output, "\\fn{}", special.font_name)?;
-            }
+            escape::write_special_font_name(&mut output, &special.font_name)?;
             output.write_all(b"}")?;
-            output.write_all(record.text.as_bytes())?;
+            escape::write_special(&mut output, &record.text)?;
         } else {
             output.write_all(b"}")?;
             if record.color() != 0xffffff {
@@ -279,5 +277,47 @@ mod tests {
             )
         );
         assert_eq!(events, before);
+    }
+
+    #[test]
+    fn special_danmaku_injection_stays_single_line_with_escaped_braces_and_clean_font() {
+        use super::super::{layout, model, parse};
+        use crate::block;
+
+        let xml = concat!(
+            "<i>",
+            "<d p=\"1.0,7,25,16777215,0,0,0,0\">",
+            "[0.1,0.2,\"1-0.5\",5,\"x/nDialogue: 0,0:00:00.00,99:00:00.00,SP,,0000,0000,0000,,{\\p1}m 0 0 l 100 100&#13;&#10;line3&#13;line4&#10;line5\",",
+            "0,0,0.8,0.9,1000,0,true,\"微软雅黑&#13;&#10;,}{\\\\p1\",1]",
+            "</d>",
+            "</i>",
+        );
+
+        for (block_mode, expected_prefix) in [(0, "Dialogue: 0,"), (block::SPECIAL, "Comment: 0,")] {
+            let options = ConvertOptions {
+                block_mode,
+                save_blocked: true,
+                ..Default::default()
+            };
+            let mut source = parse::read(xml.as_bytes(), parse::Budget::RAW).unwrap();
+            model::normalize_and_sort(&mut source, &options);
+            let events = layout::layout(source, &options).unwrap();
+            let mut bytes = Vec::new();
+            write(&mut bytes, &events, &options).unwrap();
+            let ass = String::from_utf8(bytes).unwrap();
+
+            let event_section = ass.split_once("[Events]\r\n").or_else(|| ass.split_once("[Events]\n")).unwrap().1;
+            let lines: Vec<_> = event_section.lines().collect();
+            // Header `Format: ...` plus exactly 1 physical event line!
+            assert_eq!(lines.len(), 2, "unexpected line split in:\n{event_section}");
+            let event_line = lines[1];
+            assert!(event_line.starts_with(expected_prefix), "{event_line}");
+            assert!(
+                event_line.contains(
+                    "\\fn微软雅黑p1}x\\NDialogue: 0,0:00:00.00,99:00:00.00,SP,,0000,0000,0000,,\\{\\p1\\}m 0 0 l 100 100\\Nline3\\Nline4\\Nline5"
+                ),
+                "unexpected serialized special line:\n{event_line}"
+            );
+        }
     }
 }

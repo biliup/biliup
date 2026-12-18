@@ -45,7 +45,7 @@ def main():
             color=rng.choice([0xffffff,0,0x123456,0xff0000])
             body=rng.choice(['repeat','text '+str(index),'中文😀','a b {x} \\N','x'*rng.randint(1,80)])
             if mode==7:
-                body=f'[{rng.choice([0,0.1,0.5,100])},{rng.choice([0,0.2,200])},"{rng.choice(["1-1","1-0.5","0.2-0.8"])}",{rng.choice([0,0.014,3,4.5])},"special/ntext",{rng.choice([0,30,-45])},{rng.choice([0,60])},{rng.choice([0,0.8,100])},{rng.choice([0,0.9,200])},{rng.choice([0,500,1500])},{rng.choice([0,200])},true,"font",1]'
+                body=f'[{rng.choice([0,0.1,0.5,100])},{rng.choice([0,0.2,200])},"{rng.choice(["1-1","1-0.5","0.2-0.8"])}",{rng.choice([0,0.014,3,4.5])},"special text",{rng.choice([0,30,-45])},{rng.choice([0,60])},{rng.choice([0,0.8,100])},{rng.choice([0,0.9,200])},{rng.choice([0,500,1500])},{rng.choice([0,200])},true,"font",1]'
             records.append(f'<d p="{elapsed//1000}.{elapsed%1000:03},{mode},{size},{color},0,0,0,0">{escape(body)}</d>')
         xml=('<i>\n'+'\n'.join(records)+'\n</i>').encode()
         with tempfile.TemporaryDirectory(prefix='df-differential-') as work:
