@@ -73,6 +73,12 @@ impl ApplicationController {
         // 认证服务配置
         // 将会话层与后端结合，建立认证服务，将认证会话作为请求扩展提供
         let backend = Backend::new(service_register.pool.clone());
+        if enable_login_guard {
+            backend
+                .announce_setup_token_if_uninitialized()
+                .await
+                .change_context(AppError::Unknown)?;
+        }
         let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
 
         // 构建应用程序路由

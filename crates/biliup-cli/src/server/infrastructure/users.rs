@@ -2,14 +2,19 @@ use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::permissions::Role;
 use axum_login::{AuthUser, AuthnBackend, UserId};
 use password_auth::{generate_hash, verify_password};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task;
+
+pub const SETUP_TOKEN_ENV: &str = "BILIUP_SETUP_TOKEN";
 
 const MAX_CONCURRENT_PASSWORD_TASKS: usize = 4;
 static PASSWORD_TASKS: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -209,6 +214,118 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
+/// 首次管理员注册请求体（`POST /v1/users/register`）。
+#[derive(Clone, Deserialize)]
+pub struct RegisterCredentials {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub setup_token: Option<String>,
+}
+
+impl std::fmt::Debug for RegisterCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterCredentials")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("setup_token", &"[redacted]")
+            .finish()
+    }
+}
+
+fn random_32_bytes() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        bytes = rand::random::<[u8; 32]>();
+    }
+    bytes
+}
+
+fn generate_random_setup_token() -> String {
+    let bytes = random_32_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+struct ActiveSetupToken {
+    /// 启动阶段用于 `tracing::warn!` 输出或测试断言；一旦首次注册完成整个结构被置为 `None`。
+    token: String,
+    /// 使用每实例随机密钥 + `ring::hmac::verify` 做常量时间比对，既不泄露令牌内容也不泄露长度。
+    verify_key: hmac::Key,
+    expected_tag: hmac::Tag,
+}
+
+impl ActiveSetupToken {
+    fn new(token: String) -> Self {
+        let key_bytes = random_32_bytes();
+        let verify_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+        let expected_tag = hmac::sign(&verify_key, token.as_bytes());
+        Self {
+            token,
+            verify_key,
+            expected_tag,
+        }
+    }
+
+    fn matches_constant_time(&self, provided: &str) -> bool {
+        hmac::verify(
+            &self.verify_key,
+            provided.as_bytes(),
+            self.expected_tag.as_ref(),
+        )
+        .is_ok()
+    }
+}
+
+struct SetupTokenInner {
+    /// 尚未被首次注册消费前保留在内存中；管理员初始化完成后立即清空。
+    active: Option<ActiveSetupToken>,
+    /// 是否由非空环境变量 `BILIUP_SETUP_TOKEN` 显式指定。
+    explicit: bool,
+}
+
+struct SetupTokenState {
+    inner: Mutex<SetupTokenInner>,
+}
+
+impl SetupTokenState {
+    fn from_configured_env(configured: Option<&str>) -> Self {
+        let configured = configured.map(str::trim).filter(|value| !value.is_empty());
+        let (token, explicit) = match configured {
+            Some(token) => (token.to_owned(), true),
+            None => (generate_random_setup_token(), false),
+        };
+        Self {
+            inner: Mutex::new(SetupTokenInner {
+                active: Some(ActiveSetupToken::new(token)),
+                explicit,
+            }),
+        }
+    }
+
+    fn is_explicit(&self) -> bool {
+        self.inner.lock().unwrap().explicit
+    }
+
+    fn verify(&self, provided: Option<&str>) -> bool {
+        let Some(provided) = provided.map(str::trim).filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        let guard = self.inner.lock().unwrap();
+        let Some(active) = guard.active.as_ref() else {
+            return false;
+        };
+        active.matches_constant_time(provided)
+    }
+
+    fn consume(&self) {
+        self.inner.lock().unwrap().active = None;
+    }
+}
+
 #[derive(Default)]
 struct Attempts {
     failures: u32,
@@ -283,6 +400,8 @@ impl LoginLimiter {
 pub struct Backend {
     db: ConnectionPool,
     limiter: Arc<LoginLimiter>,
+    setup_token: Arc<SetupTokenState>,
+    bootstrap_lock: Arc<AsyncMutex<()>>,
 }
 
 impl std::fmt::Debug for Backend {
@@ -295,6 +414,8 @@ impl std::fmt::Debug for Backend {
 pub enum CreateUserError {
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("setup token is required or invalid")]
+    InvalidSetupToken,
     #[error("the username is already taken or the administrator has already been initialized")]
     AlreadyExists,
     #[error("database error")]
@@ -349,14 +470,66 @@ pub struct UserChanges {
 
 impl Backend {
     pub fn new(db: ConnectionPool) -> Self {
+        let configured = std::env::var(SETUP_TOKEN_ENV).ok();
+        Self::with_setup_token_env(db, configured.as_deref())
+    }
+
+    pub fn with_setup_token_env(db: ConnectionPool, configured_token: Option<&str>) -> Self {
         Self {
             db,
             limiter: Arc::new(LoginLimiter::default()),
+            setup_token: Arc::new(SetupTokenState::from_configured_env(configured_token)),
+            bootstrap_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
     pub fn pool(&self) -> &ConnectionPool {
         &self.db
+    }
+
+    /// 是否通过非空 `BILIUP_SETUP_TOKEN` 环境变量显式强制要求首次注册安装令牌。
+    pub fn setup_token_explicitly_configured(&self) -> bool {
+        self.setup_token.is_explicit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_setup_token(&self) -> Option<String> {
+        self.setup_token
+            .inner
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|active| active.token.clone())
+    }
+
+    /// 启动阶段（`--auth`）若尚未创建任何管理员，则在日志中输出一次性安装令牌提示；
+    /// 若管理员已存在，则立即清除内存中的初始令牌。
+    pub async fn announce_setup_token_if_uninitialized(&self) -> Result<(), sqlx::Error> {
+        if self.exists().await? {
+            self.setup_token.consume();
+            return Ok(());
+        }
+        let (token, explicit) = {
+            let guard = self.setup_token.inner.lock().unwrap();
+            (
+                guard.active.as_ref().map(|active| active.token.clone()),
+                guard.explicit,
+            )
+        };
+        if let Some(token) = token {
+            if explicit {
+                tracing::warn!(
+                    "尚未创建 Web 管理员账户；首次注册须提供环境变量 {SETUP_TOKEN_ENV} 配置的一次性安装令牌 (Setup Token)"
+                );
+            } else {
+                tracing::warn!(
+                    setup_token = %token,
+                    "尚未创建 Web 管理员账户；非本机环回或反向代理访问首次注册须提供一次性安装令牌 (Setup Token): {token}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 是否已有任何 Web 用户（`GET /v1/users/biliup` 据此决定登录页进不进注册模式）。
@@ -367,21 +540,49 @@ impl Backend {
         Ok(exists != 0)
     }
 
-    /// 首次注册：只在没有任何 Web 用户时可用，创建的是超管。
+    /// 首次注册（进程内本地调用入口）：仅在显式配置了 `BILIUP_SETUP_TOKEN` 时要求安装令牌。
     pub async fn bootstrap_admin(&self, creds: Credentials) -> Result<User, CreateUserError> {
+        self.register_admin(
+            RegisterCredentials {
+                username: creds.username,
+                password: creds.password,
+                setup_token: None,
+            },
+            self.setup_token_explicitly_configured(),
+        )
+        .await
+    }
+
+    /// 首次注册：只在没有任何 Web 用户时可用，创建的是超管。
+    /// 当 `require_setup_token` 为真时，必须提供与一次性 Setup Token 常量时间匹配的值，
+    /// 并在管理员成功落库后原子销毁该一次性令牌。
+    pub async fn register_admin(
+        &self,
+        creds: RegisterCredentials,
+        require_setup_token: bool,
+    ) -> Result<User, CreateUserError> {
+        // 公开接口：已初始化时直接拒绝，不白白消耗 Argon2 的 CPU。
+        if self.exists().await? {
+            self.setup_token.consume();
+            return Err(CreateUserError::AlreadyExists);
+        }
+        if require_setup_token && !self.setup_token.verify(creds.setup_token.as_deref()) {
+            return Err(CreateUserError::InvalidSetupToken);
+        }
+
         validate_username(&creds.username).map_err(CreateUserError::Invalid)?;
         validate_new_password(&creds.password).map_err(CreateUserError::Invalid)?;
 
-        // 公开接口：已初始化时直接拒绝，不白白消耗 Argon2 的 CPU。
+        let _bootstrap_guard = self.bootstrap_lock.lock().await;
         if self.exists().await? {
+            self.setup_token.consume();
             return Err(CreateUserError::AlreadyExists);
         }
+        if require_setup_token && !self.setup_token.verify(creds.setup_token.as_deref()) {
+            return Err(CreateUserError::InvalidSetupToken);
+        }
+
         let permit = acquire_password_task_permit().await;
-        // 排队等哈希线程期间别的请求可能已完成初始化；持有许可直到插入结束，
-        // 让后面排队的请求看到新建的用户而不是再算一遍哈希。
-        if self.exists().await? {
-            return Err(CreateUserError::AlreadyExists);
-        }
         let password = creds.password;
         let (password_hash, _permit) =
             task::spawn_blocking(move || (generate_hash(password), permit))
@@ -397,6 +598,7 @@ impl Backend {
         .bind(&password_hash)
         .fetch_optional(&self.db)
         .await?;
+        self.setup_token.consume();
         row.ok_or(CreateUserError::AlreadyExists)?
             .try_into()
             .map_err(CreateUserError::Database)
@@ -1224,5 +1426,138 @@ mod tests {
             limiter.record_failure(&format!("user-{index}"), now);
         }
         assert!(limiter.attempts.lock().unwrap().len() <= MAX_TRACKED_USERNAMES);
+    }
+
+    #[tokio::test]
+    async fn setup_token_is_generated_verified_and_consumed_once() {
+        let (_dir, backend) = backend().await;
+        assert!(!backend.setup_token_explicitly_configured());
+        let token = backend
+            .current_setup_token()
+            .expect("fresh backend must generate a one-time setup token");
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
+
+        assert!(matches!(
+            backend
+                .register_admin(
+                    RegisterCredentials {
+                        username: "owner".into(),
+                        password: "correct horse".into(),
+                        setup_token: None,
+                    },
+                    true,
+                )
+                .await,
+            Err(CreateUserError::InvalidSetupToken)
+        ));
+        assert!(matches!(
+            backend
+                .register_admin(
+                    RegisterCredentials {
+                        username: "owner".into(),
+                        password: "correct horse".into(),
+                        setup_token: Some("wrong-setup-token".into()),
+                    },
+                    true,
+                )
+                .await,
+            Err(CreateUserError::InvalidSetupToken)
+        ));
+
+        // Validation failure (short password) must not burn the valid setup token.
+        assert!(matches!(
+            backend
+                .register_admin(
+                    RegisterCredentials {
+                        username: "owner".into(),
+                        password: "short".into(),
+                        setup_token: Some(token.clone()),
+                    },
+                    true,
+                )
+                .await,
+            Err(CreateUserError::Invalid(_))
+        ));
+        assert_eq!(
+            backend.current_setup_token().as_deref(),
+            Some(token.as_str())
+        );
+
+        let admin = backend
+            .register_admin(
+                RegisterCredentials {
+                    username: "owner".into(),
+                    password: "correct horse".into(),
+                    setup_token: Some(format!("  {token}  ")),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.role, Role::Admin);
+        assert!(
+            backend.current_setup_token().is_none(),
+            "setup token must be consumed immediately upon initial admin creation"
+        );
+
+        // Even if the web_users table were emptied externally, the consumed token cannot be reused.
+        sqlx::query("DELETE FROM web_users")
+            .execute(backend.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            backend
+                .register_admin(
+                    RegisterCredentials {
+                        username: "owner2".into(),
+                        password: "correct horse".into(),
+                        setup_token: Some(token),
+                    },
+                    true,
+                )
+                .await,
+            Err(CreateUserError::InvalidSetupToken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_env_setup_token_is_enforced_even_for_local_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let empty_env_backend = Backend::with_setup_token_env(pool.clone(), Some("   "));
+        assert!(!empty_env_backend.setup_token_explicitly_configured());
+
+        let backend = Backend::with_setup_token_env(pool, Some("  preset-env-token\n"));
+        assert!(backend.setup_token_explicitly_configured());
+        assert_eq!(
+            backend.current_setup_token().as_deref(),
+            Some("preset-env-token")
+        );
+
+        assert!(matches!(
+            backend
+                .bootstrap_admin(credentials("owner", "a-long-password"))
+                .await,
+            Err(CreateUserError::InvalidSetupToken)
+        ));
+
+        let admin = backend
+            .register_admin(
+                RegisterCredentials {
+                    username: "owner".into(),
+                    password: "a-long-password".into(),
+                    setup_token: Some("preset-env-token".into()),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.role, Role::Admin);
+        assert!(backend.current_setup_token().is_none());
     }
 }

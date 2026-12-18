@@ -1,10 +1,124 @@
-use crate::server::infrastructure::users::{AuthSession, CreateUserError, Credentials};
+use crate::server::infrastructure::users::{
+    AuthSession, Backend, CreateUserError, Credentials, RegisterCredentials,
+};
 use axum::{
-    Router,
-    http::StatusCode,
+    Extension, Json, Router,
+    extract::ConnectInfo,
+    http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
     response::{IntoResponse, Redirect},
     routing::{get, post},
 };
+use std::net::{IpAddr, SocketAddr};
+
+const PROXY_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "cf-connecting-ip",
+    "true-client-ip",
+];
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+pub(crate) fn is_loopback_host(raw_host: &str) -> bool {
+    let raw_host = raw_host.trim();
+    if raw_host.is_empty()
+        || raw_host.contains('@')
+        || raw_host.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return false;
+    }
+    if let Ok(ip) = raw_host.parse::<IpAddr>() {
+        return is_loopback_ip(ip);
+    }
+    let Ok(authority) = raw_host.parse::<Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    if host.starts_with('[') || host.ends_with(']') {
+        host.strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .and_then(|value| value.parse::<IpAddr>().ok())
+            .is_some_and(is_loopback_ip)
+    } else {
+        host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+    }
+}
+
+fn is_loopback_url_header(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() == "tauri" {
+        return parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("localhost"));
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("tauri.localhost"))
+    {
+        return true;
+    }
+    let authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+    is_loopback_host(authority)
+}
+
+pub(crate) fn request_requires_setup_token(
+    backend: &Backend,
+    peer: Option<SocketAddr>,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> bool {
+    if backend.setup_token_explicitly_configured() {
+        return true;
+    }
+    if peer.is_some_and(|addr| !is_loopback_ip(addr.ip())) {
+        return true;
+    }
+    if PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        return true;
+    }
+
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    if let Some(first_host) = host_headers.next() {
+        if host_headers.next().is_some() {
+            return true;
+        }
+        let Ok(host_str) = first_host.to_str() else {
+            return true;
+        };
+        if !is_loopback_host(host_str) {
+            return true;
+        }
+    }
+
+    if let Some(authority) = uri.authority()
+        && !is_loopback_host(authority.as_str())
+    {
+        return true;
+    }
+
+    for header_name in [header::ORIGIN, header::REFERER] {
+        for value in headers.get_all(header_name) {
+            let Ok(raw) = value.to_str() else {
+                return true;
+            };
+            if !is_loopback_url_header(raw) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
 
 pub fn router() -> Router<()> {
     Router::new()
@@ -17,28 +131,47 @@ pub fn router() -> Router<()> {
 
 mod post {
     use super::*;
-    use axum::Json;
     use tracing::log::info;
 
-    /// Handler for the "POST /signup" endpoint.
+    /// Handler for the "POST /v1/users/register" endpoint.
     pub async fn signup(
         mut auth_session: AuthSession,
-        Json(creds): Json<Credentials>,
+        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        uri: Uri,
+        headers: HeaderMap,
+        Json(creds): Json<RegisterCredentials>,
     ) -> impl IntoResponse {
-        // TODO: we rely on `auth_session.user` and `auth_session.backend`, not sure
-        // if this is a good sample impl of signing up?
-
         // Disallow signing up when currently logged in.
         if auth_session.user.is_some() {
             return StatusCode::BAD_REQUEST.into_response();
         }
 
-        let user = match auth_session.backend.bootstrap_admin(creds).await {
+        let require_setup_token = request_requires_setup_token(
+            &auth_session.backend,
+            peer.map(|p| p.0.0),
+            &uri,
+            &headers,
+        );
+
+        let user = match auth_session
+            .backend
+            .register_admin(creds, require_setup_token)
+            .await
+        {
             Ok(user) => user,
             Err(CreateUserError::Invalid(reason)) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "message": reason })),
+                )
+                    .into_response();
+            }
+            Err(CreateUserError::InvalidSetupToken) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "message": "需要有效的一次性安装令牌（Setup Token），请查看服务端启动日志"
+                    })),
                 )
                     .into_response();
             }
@@ -112,15 +245,18 @@ mod tests {
     use super::router;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
     use crate::server::infrastructure::users::Backend;
-    use axum::body::Body;
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode, header};
     use axum_login::AuthManagerLayerBuilder;
+    use serde_json::{Value, json};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
     use tower_sessions::SessionManagerLayer;
     use tower_sessions_sqlx_store::SqliteStore;
 
-    #[tokio::test]
-    async fn invalid_login_is_an_explicit_error_not_a_followed_redirect() {
+    async fn test_app(configured_token: Option<&str>) -> (tempfile::TempDir, Backend, Router) {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("data.sqlite3");
         let pool = ConnectionManager::new_pool(db.to_str().unwrap())
@@ -128,12 +264,53 @@ mod tests {
             .unwrap();
         let session_store = SqliteStore::new(pool.clone());
         session_store.migrate().await.unwrap();
+        let backend = Backend::with_setup_token_env(pool, configured_token);
         let auth_layer = AuthManagerLayerBuilder::new(
-            Backend::new(pool),
+            backend.clone(),
             SessionManagerLayer::new(session_store).with_secure(false),
         )
         .build();
         let app = router().layer(auth_layer);
+        (dir, backend, app)
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        peer: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = match body {
+            Some(payload) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        if let Some(peer) = peer {
+            let addr: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(addr));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let set_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .map(|value| value.to_str().unwrap().to_string());
+        let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, set_cookie, json)
+    }
+
+    #[tokio::test]
+    async fn invalid_login_is_an_explicit_error_not_a_followed_redirect() {
+        let (_dir, _backend, app) = test_app(None).await;
 
         let response = app
             .oneshot(
@@ -149,6 +326,282 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_and_docker_bridge_registration_require_setup_token_and_consume_it() {
+        let (_dir, backend, app) = test_app(None).await;
+        let setup_token = backend.current_setup_token().unwrap();
+
+        // Docker bridge peer (172.17.0.1) even with `Host: localhost:19159` must require setup token.
+        let (status, _, body) = send_json(
+            &app,
+            "GET",
+            "/v1/users/biliup",
+            Some("172.17.0.1:41234"),
+            &[("host", "localhost:19159")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["setup_token_required"], json!(true));
+
+        // Missing token -> 403
+        let (status, cookie, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("172.17.0.1:41234"),
+            &[("host", "localhost:19159")],
+            Some(json!({ "username": "biliup", "password": "strong-password" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie.is_none());
+
+        // Wrong token from remote WAN peer -> 403
+        let (status, cookie, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("203.0.113.25:51234"),
+            &[("host", "203.0.113.25:19159")],
+            Some(json!({
+                "username": "biliup",
+                "password": "strong-password",
+                "setup_token": "invalid-token"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie.is_none());
+
+        // Valid token succeeds, logs in, and consumes the setup token.
+        let (status, cookie, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("203.0.113.25:51234"),
+            &[("host", "203.0.113.25:19159")],
+            Some(json!({
+                "username": "biliup",
+                "password": "strong-password",
+                "setup_token": setup_token
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.is_some());
+        assert!(backend.current_setup_token().is_none());
+
+        let (status, _, _) = send_json(
+            &app,
+            "GET",
+            "/v1/users/biliup",
+            Some("203.0.113.25:51234"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Second registration attempt returns 409 Conflict; even if DB users were cleared,
+        // the consumed setup token cannot be replayed (403 Forbidden).
+        let (status, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("203.0.113.25:51234"),
+            &[],
+            Some(json!({
+                "username": "attacker",
+                "password": "strong-password",
+                "setup_token": setup_token
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        sqlx::query("DELETE FROM web_users")
+            .execute(backend.pool())
+            .await
+            .unwrap();
+        let (status, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("203.0.113.25:51234"),
+            &[],
+            Some(json!({
+                "username": "attacker",
+                "password": "strong-password",
+                "setup_token": setup_token
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn proxied_and_non_loopback_host_requests_require_setup_token_even_from_loopback_peer() {
+        let (_dir, backend, app) = test_app(None).await;
+        let setup_token = backend.current_setup_token().unwrap();
+
+        let cases: &[&[(&str, &str)]] = &[
+            &[
+                ("host", "127.0.0.1:19159"),
+                ("x-forwarded-for", "198.51.100.8"),
+            ],
+            &[("host", "127.0.0.1:19159"), ("x-real-ip", "198.51.100.8")],
+            &[
+                ("host", "127.0.0.1:19159"),
+                ("forwarded", "for=198.51.100.8;proto=https"),
+            ],
+            &[("host", "biliup.example.com")],
+            &[("host", "rebind.attacker.example:19159")],
+            &[("host", "0.0.0.0:19159")],
+            &[
+                ("host", "127.0.0.1:19159"),
+                ("origin", "https://evil.example"),
+            ],
+        ];
+
+        for headers in cases {
+            let (status, _, body) = send_json(
+                &app,
+                "GET",
+                "/v1/users/biliup",
+                Some("127.0.0.1:50000"),
+                headers,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "headers={headers:?}");
+            assert_eq!(
+                body["setup_token_required"],
+                json!(true),
+                "headers={headers:?}"
+            );
+
+            let (status, _, _) = send_json(
+                &app,
+                "POST",
+                "/v1/users/register",
+                Some("127.0.0.1:50000"),
+                headers,
+                Some(json!({ "username": "biliup", "password": "strong-password" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "headers={headers:?}");
+        }
+
+        // Providing the valid setup token behind reverse proxy succeeds.
+        let (status, cookie, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("127.0.0.1:50000"),
+            &[
+                ("host", "biliup.example.com"),
+                ("x-forwarded-for", "198.51.100.8"),
+            ],
+            Some(json!({
+                "username": "biliup",
+                "password": "strong-password",
+                "setup_token": setup_token
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.is_some());
+    }
+
+    #[tokio::test]
+    async fn explicit_env_token_is_required_even_on_pure_loopback() {
+        let (_dir, _backend, app) = test_app(Some("custom-env-setup-token")).await;
+
+        let (status, _, body) = send_json(
+            &app,
+            "GET",
+            "/v1/users/biliup",
+            Some("127.0.0.1:50000"),
+            &[("host", "127.0.0.1:19159")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["setup_token_required"], json!(true));
+
+        let (status, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("127.0.0.1:50000"),
+            &[("host", "127.0.0.1:19159")],
+            Some(json!({ "username": "biliup", "password": "strong-password" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, cookie, _) = send_json(
+            &app,
+            "POST",
+            "/v1/users/register",
+            Some("127.0.0.1:50000"),
+            &[("host", "127.0.0.1:19159")],
+            Some(json!({
+                "username": "biliup",
+                "password": "strong-password",
+                "setup_token": "custom-env-setup-token"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.is_some());
+    }
+
+    #[tokio::test]
+    async fn pure_loopback_registration_succeeds_without_setup_token_when_env_unset() {
+        for (peer, headers) in [
+            (
+                Some("127.0.0.1:50000"),
+                vec![
+                    ("host", "127.0.0.1:19159"),
+                    ("origin", "http://127.0.0.1:19159"),
+                ],
+            ),
+            (
+                Some("[::1]:50000"),
+                vec![("host", "[::1]:19159"), ("origin", "http://[::1]:19159")],
+            ),
+            (
+                Some("[::ffff:127.0.0.1]:50000"),
+                vec![
+                    ("host", "localhost:19159"),
+                    ("origin", "http://localhost:19159"),
+                ],
+            ),
+            (None, vec![]),
+        ] {
+            let (_dir, backend, app) = test_app(None).await;
+            let (status, _, body) =
+                send_json(&app, "GET", "/v1/users/biliup", peer, &headers, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "peer={peer:?}");
+            assert_eq!(body["setup_token_required"], json!(false), "peer={peer:?}");
+
+            let (status, cookie, _) = send_json(
+                &app,
+                "POST",
+                "/v1/users/register",
+                peer,
+                &headers,
+                Some(json!({ "username": "biliup", "password": "strong-password" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "peer={peer:?}");
+            assert!(cookie.is_some(), "peer={peer:?}");
+            assert!(backend.current_setup_token().is_none(), "peer={peer:?}");
+        }
     }
 }
 
@@ -174,10 +627,29 @@ mod get {
         }
     }
 
-    pub async fn get_user(auth_session: AuthSession) -> impl IntoResponse {
+    pub async fn get_user(
+        auth_session: AuthSession,
+        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
         match auth_session.backend.exists().await {
             Ok(true) => StatusCode::OK.into_response(),
-            Ok(false) => StatusCode::NOT_FOUND.into_response(),
+            Ok(false) => {
+                let setup_token_required = request_requires_setup_token(
+                    &auth_session.backend,
+                    peer.map(|p| p.0.0),
+                    &uri,
+                    &headers,
+                );
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "setup_token_required": setup_token_required,
+                    })),
+                )
+                    .into_response()
+            }
             Err(e) => {
                 error!(error = ?e, "Error checking existing Web users");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
