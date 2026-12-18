@@ -2160,8 +2160,9 @@ async fn edit_remark(services: &ServiceRegister, url: &str, remark: &str) {
 async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
     use super::ha::member::member_for;
     use super::ha::pairing::{Designate, Pairing};
-    use crate::server::services::streamers::{add_streamer, delete_streamer, toggle_pause};
+    use crate::server::services::streamers::delete_streamer;
     use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
 
     let _role = super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2302,9 +2303,62 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
         }
     };
 
-    // 备机上改：控制面的房间与主机的行跟着变
-    edit_remark(&s, m, "备机改的").await;
-    member().scan().await;
+    // 经由真实 Fleet::guard（guard -> room_management -> ha::capture -> revoked::track）发 HTTP 请求
+    let node_app = |services: &ServiceRegister, managed: &ManagedHandle, file: &std::path::Path| {
+        super::Fleet::node_for_test(
+            services.clone(),
+            managed.clone(),
+            Some(revoked_for(file, services)),
+        )
+        .guard(crate::server::router::router(services.clone()))
+        .route_layer(axum::middleware::from_fn(
+            crate::server::api::access::unrestricted,
+        ))
+    };
+    let send_http = |app: &axum::Router, method: Method, uri: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let payload = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        }
+    };
+    let standby_app = node_app(&s, &standby_managed, &standby_file);
+
+    // 备机上经 HTTP 改：ha::capture 自动扫描排进队列，控制面的房间与主机的行跟着变
+    let mut row = row_by_url(&s, m).await.unwrap();
+    row.remark = "备机改的".into();
+    let (status, body) = send_http(
+        &standby_app,
+        Method::PUT,
+        "/v1/streamers",
+        serde_json::to_value(&row).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     converged(
         "a standby edit reaches the controller and the primary",
         "备机改的",
@@ -2324,7 +2378,7 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
         .unwrap();
     converged("a controller edit reaches the standby", "控制面改的").await;
 
-    // 备机暂停：控制面的房间跟着暂停
+    // 备机经 HTTP 暂停：控制面的房间跟着暂停
     let local_id = row_by_url(&s, m).await.unwrap().id;
     // 行先落库、监控任务后重建；重建前的 toggle_pause 找不到任务，什么也不做
     eventually(
@@ -2342,8 +2396,14 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
     )
     .await;
     landed(&member()).await;
-    toggle_pause(&s.managers, local_id).await.unwrap();
-    member().scan().await;
+    let (status, body) = send_http(
+        &standby_app,
+        Method::PUT,
+        &format!("/v1/streamers/{local_id}/pause"),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     eventually(
         "a standby pause reaches the controller",
         Duration::from_secs(20),
@@ -2370,15 +2430,17 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
     )
     .await;
 
-    // 备机新建主播：加入配对，控制面建房间分派给主机，备机认下自己那一行
+    // 备机经 HTTP 新建主播：ha::capture 自动调 join_room 加入配对，控制面建房间分派给主机，备机认下自己那一行
     let fresh = "https://stuck.example/fresh";
-    let created = add_streamer(
-        &s,
-        serde_json::from_value(serde_json::json!({ "url": fresh, "remark": "备机新建" })).unwrap(),
+    let (status, created_body) = send_http(
+        &standby_app,
+        Method::POST,
+        "/v1/streamers",
+        serde_json::json!({ "url": fresh, "remark": "备机新建" }),
     )
-    .await
-    .unwrap();
-    member().join_room(created.id).await;
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_body}");
+    let created_id = created_body["id"].as_i64().unwrap();
     eventually(
         "the new streamer becomes a fleet room",
         Duration::from_secs(30),
@@ -2395,7 +2457,7 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
                 });
                 fleet
                     && remark_on(&c, fresh).await.as_deref() == Some("备机新建")
-                    && paired_row(managed, created.id)
+                    && paired_row(managed, created_id)
             }
         },
     )
@@ -2410,12 +2472,16 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
         "备机不按控制面 id 再建一行"
     );
 
-    // 备机删掉：控制面的房间与主机的行跟着删
+    // 备机经 HTTP 删掉：控制面的房间与主机的行跟着删
     landed(&member()).await;
-    delete_streamer(&s.pool, &s.managers, created.id)
-        .await
-        .unwrap();
-    member().scan().await;
+    let (status, body) = send_http(
+        &standby_app,
+        Method::DELETE,
+        &format!("/v1/streamers/{created_id}"),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     eventually(
         "a standby delete reaches the controller",
         Duration::from_secs(30),
@@ -2603,10 +2669,28 @@ async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
         }
     }
 
-    // 普通节点：不参与同步，托管行照旧只读，也没收到凭据
+    // 普通节点：不参与同步，HTTP 新建与改托管行均 409，也没收到凭据
     let other_view = other_managed.read().unwrap().clone().unwrap();
     assert!(other_view.pair.is_none());
     assert_eq!(other_view.streamers.len(), 1);
+    let other_managed_id = *other_view.streamers.keys().next().unwrap();
+    let other_app = node_app(&other_services, &other_managed, &nodes[1].3);
+    let (status, _) = send_http(
+        &other_app,
+        Method::POST,
+        "/v1/streamers",
+        serde_json::json!({ "url": "https://stuck.example/other-new", "remark": "普通节点新建" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = send_http(
+        &other_app,
+        Method::DELETE,
+        &format!("/v1/streamers/{other_managed_id}"),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let other_data = nodes[1].3.parent().unwrap().to_path_buf();
     assert!(!super::ha::outbox::path_in(&other_data).exists());
     assert!(!other_data.join("5151.json").exists());

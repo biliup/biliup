@@ -80,9 +80,9 @@ impl Managed {
         };
         let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
         match (method.as_str(), segments.as_slice()) {
-            ("DELETE", ["v1", "upload", "streamers", template]) => template
-                .parse::<i64>()
-                .is_ok_and(|id| pair.templates.contains(&id)),
+            ("DELETE", ["v1", "upload", "streamers", template]) => {
+                parse_segment_id(template).is_some_and(|id| pair.templates.contains(&id))
+            }
             _ => false,
         }
     }
@@ -126,7 +126,6 @@ impl Managed {
     /// 这个请求是否会改动托管行
     fn blocks(&self, method: &Method, path: &str, body: &[u8]) -> bool {
         let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-        let id = |text: &str| text.parse::<i64>().ok();
         let json = || serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
         let field = |value: &Value, key: &str| value.get(key).and_then(Value::as_i64);
         match (method.as_str(), segments.as_slice()) {
@@ -144,43 +143,40 @@ impl Managed {
                 .is_some_and(|url| self.manages_url(url)),
             ("DELETE", ["v1", "streamers", streamer])
             | ("PUT", ["v1", "streamers", streamer, "pause"]) => {
-                id(streamer).is_some_and(|id| self.streamers.contains_key(&id))
+                parse_segment_id(streamer).is_some_and(|id| self.streamers.contains_key(&id))
             }
             ("POST", ["v1", "upload", "streamers"]) => {
                 field(&json(), "id").is_some_and(|id| self.templates.contains(&id))
             }
             ("DELETE", ["v1", "upload", "streamers", template]) => {
-                id(template).is_some_and(|id| self.templates.contains(&id))
+                parse_segment_id(template).is_some_and(|id| self.templates.contains(&id))
             }
             _ => false,
         }
     }
 }
 
-/// Only room-definition writes move to the controller. Reads, previews and live controls still work.
+fn parse_segment_id(text: &str) -> Option<i64> {
+    urlencoding::decode(text)
+        .ok()
+        .and_then(|decoded| decoded.parse::<i64>().ok())
+        .or_else(|| text.parse::<i64>().ok())
+}
+
+/// 集中式 Fleet 模式下，新建房间（`POST /v1/streamers`）统一走控制面「任务平台 → 房间」（`/v1/fleet/rooms`）。
+///
+/// 一主一备配对节点（H2，`Managed::pair` 存在）双向同步直播间，放行新建并由内层
+/// [`super::ha::capture::capture`] 自动纳入配对；已有行的修改、暂停与删除（`PUT /v1/streamers`、
+/// `PUT /v1/streamers/{id}/pause`、`DELETE /v1/streamers/{id}`）统一交由外层 [`guard`] 按行拦截，
+/// 使受管行保持 409 只读，而配对行、本机独立直播间与待确认恢复行照常可用。
 pub async fn room_management(
     State(mode): State<super::FleetCapability>,
     request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().trim_end_matches('/');
-    let writes_room = match (
-        request.method().as_str(),
-        path.strip_prefix("/v1/streamers"),
-    ) {
-        ("POST" | "PUT", Some("")) => true,
-        ("DELETE", Some(tail)) => tail
-            .strip_prefix('/')
-            .and_then(|v| v.parse::<i64>().ok())
-            .is_some(),
-        ("PUT", Some(tail)) => tail
-            .strip_prefix('/')
-            .and_then(|v| v.strip_suffix("/pause"))
-            .and_then(|v| v.parse::<i64>().ok())
-            .is_some(),
-        _ => false,
-    };
-    if writes_room {
+    let creates_room = *request.method() == Method::POST && path == "/v1/streamers";
+    if creates_room && !mode.is_paired_node() {
         match mode.rooms_managed().await {
             Ok(true) => {
                 return (
@@ -286,8 +282,10 @@ mod tests {
             serde_json::json!({ "url": "https://live.example/4", "upload_streamers_id": 5 })
         ));
         assert!(blocks(Method::DELETE, "/v1/streamers/3", Value::Null));
+        assert!(blocks(Method::DELETE, "/v1/streamers/%33", Value::Null));
         assert!(!blocks(Method::DELETE, "/v1/streamers/4", Value::Null));
         assert!(blocks(Method::PUT, "/v1/streamers/3/pause", Value::Null));
+        assert!(blocks(Method::PUT, "/v1/streamers/%33/pause", Value::Null));
         assert!(!blocks(Method::PUT, "/v1/streamers/4/pause", Value::Null));
         assert!(blocks(
             Method::POST,
@@ -302,6 +300,11 @@ mod tests {
         assert!(blocks(
             Method::DELETE,
             "/v1/upload/streamers/5",
+            Value::Null
+        ));
+        assert!(blocks(
+            Method::DELETE,
+            "/v1/upload/streamers/%35",
             Value::Null
         ));
         assert!(!blocks(
@@ -395,6 +398,8 @@ mod tests {
         let (code, body) = status(&app, Method::DELETE, "/v1/upload/streamers/9", "").await;
         assert_eq!(code, StatusCode::CONFLICT);
         assert!(body.contains("一主一备"), "{body}");
+        let (code, _) = status(&app, Method::DELETE, "/v1/upload/streamers/%39", "").await;
+        assert_eq!(code, StatusCode::CONFLICT);
         let (code, _) = status(&app, Method::PUT, "/v1/streamers", r#"{"id":3}"#).await;
         assert_eq!(code, StatusCode::CONFLICT, "不在配对里的托管行照旧 409");
         let (code, _) = status(&app, Method::DELETE, "/v1/upload/streamers/5", "").await;
@@ -497,5 +502,465 @@ mod tests {
         *handle.write().unwrap() = None;
         let (code, _) = status(&app, Method::PUT, "/v1/configuration", &body).await;
         assert_eq!(code, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn room_management_blocks_only_centralized_creation_and_defers_row_checks() {
+        use crate::server::fleet::{FLEET_MIGRATOR, FleetCapability, now_ms};
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use iroh::SecretKey;
+
+        let stack = |mode: FleetCapability, handle: ManagedHandle| {
+            Router::new()
+                .route("/v1/streamers", any(|body: String| async move { body }))
+                .route("/v1/streamers/", any(|body: String| async move { body }))
+                .route("/v1/streamers/{id}", any(|| async { "deleted" }))
+                .route("/v1/streamers/{id}/pause", put(|| async { "paused" }))
+                .layer(axum::middleware::from_fn_with_state(mode, room_management))
+                .layer(axum::middleware::from_fn_with_state(handle, guard))
+        };
+
+        // 1. 单机模式：全部放行
+        let standalone_handle: ManagedHandle = Arc::new(RwLock::new(None));
+        let app = stack(FleetCapability::default(), standalone_handle);
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/v1/streamers",
+                r#"{"url":"https://live.example/new"}"#,
+            ),
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":4,"url":"https://live.example/4"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/4/pause", ""),
+            (Method::DELETE, "/v1/streamers/4", ""),
+        ] {
+            let (code, _) = status(&app, method, uri, body).await;
+            assert_eq!(code, StatusCode::OK, "{uri}");
+        }
+
+        // 2. 集中式受管节点（非配对）：拦截 POST 新建与托管行改动，放行本机独立直播间编辑/暂停/删除
+        let node_handle: ManagedHandle = Arc::new(RwLock::new(Some(managed())));
+        let node_mode = FleetCapability {
+            controller: false,
+            pool: None,
+            node: Some(node_handle.clone()),
+            revoked: None,
+        };
+        let app = stack(node_mode, node_handle.clone());
+        let (code, body) = status(
+            &app,
+            Method::POST,
+            "/v1/streamers",
+            r#"{"url":"https://live.example/new"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(body.contains("Fleet 模式"), "{body}");
+        let (code, _) = status(
+            &app,
+            Method::POST,
+            "/v1/streamers/",
+            r#"{"url":"https://live.example/new"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        for (method, uri, body) in [
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":3,"url":"https://live.example/3"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/3/pause", ""),
+            (Method::DELETE, "/v1/streamers/3", ""),
+        ] {
+            let (code, text) = status(&app, method, uri, body).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{uri}");
+            assert!(text.contains("由控制面 192.168.1.2 管理"), "{text}");
+        }
+        for (method, uri, body) in [
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":4,"url":"https://live.example/4"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/4/pause", ""),
+            (Method::DELETE, "/v1/streamers/4", ""),
+        ] {
+            let (code, _) = status(&app, method, uri, body).await;
+            assert_eq!(code, StatusCode::OK, "本地独立行 {uri} 应放行");
+        }
+
+        // 3. H2 一主一备配对节点：放行 POST 新建与配对行/本地行增删改暂停，仍拦截非配对托管行
+        node_handle.write().unwrap().as_mut().unwrap().pair = Some(PairLocal {
+            streamers: BTreeSet::from([8]),
+            templates: BTreeSet::from([9]),
+        });
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/v1/streamers",
+                r#"{"url":"https://live.example/fresh"}"#,
+            ),
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":8,"url":"https://live.example/8"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/8/pause", ""),
+            (Method::DELETE, "/v1/streamers/8", ""),
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":4,"url":"https://live.example/4"}"#,
+            ),
+        ] {
+            let (code, _) = status(&app, method, uri, body).await;
+            assert_eq!(code, StatusCode::OK, "H2 备机 {uri} 应放行");
+        }
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/v1/streamers",
+                r#"{"url":"https://live.example/3"}"#,
+            ),
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":3,"url":"https://live.example/3"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/3/pause", ""),
+            (Method::DELETE, "/v1/streamers/3", ""),
+        ] {
+            let (code, _) = status(&app, method, uri, body).await;
+            assert_eq!(
+                code,
+                StatusCode::CONFLICT,
+                "H2 备机上的非配对托管行 {uri} 仍应 409"
+            );
+        }
+
+        // 4. 控制面进程：接入远端节点进入 Fleet 模式后拦截 POST /v1/streamers，但放行非托管本地行编辑/暂停/删除
+        let dir = tempfile::tempdir().unwrap();
+        let fleet_pool = ConnectionManager::new_pool_with(
+            dir.path().join("fleet.sqlite3").to_str().unwrap(),
+            &FLEET_MIGRATOR,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO fleet_nodes (name, endpoint_id, created_at) VALUES ('worker-1', ?, ?)",
+        )
+        .bind(SecretKey::generate().public().to_string())
+        .bind(now_ms())
+        .execute(&fleet_pool)
+        .await
+        .unwrap();
+        let ctrl_handle: ManagedHandle = Arc::new(RwLock::new(Some(Managed {
+            local: true,
+            ..managed()
+        })));
+        let ctrl_mode = FleetCapability {
+            controller: true,
+            pool: Some(fleet_pool.clone()),
+            node: Some(ctrl_handle.clone()),
+            revoked: None,
+        };
+        let ctrl_app = stack(ctrl_mode, ctrl_handle);
+        let (code, body) = status(
+            &ctrl_app,
+            Method::POST,
+            "/v1/streamers",
+            r#"{"url":"https://live.example/new"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(body.contains("Fleet 模式"), "{body}");
+        let (code, body) = status(
+            &ctrl_app,
+            Method::PUT,
+            "/v1/streamers",
+            r#"{"id":3,"url":"https://live.example/3"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(body.contains("分派到本机的 Fleet 房间"), "{body}");
+        for (method, uri, body) in [
+            (
+                Method::PUT,
+                "/v1/streamers",
+                r#"{"id":4,"url":"https://live.example/4"}"#,
+            ),
+            (Method::PUT, "/v1/streamers/4/pause", ""),
+            (Method::DELETE, "/v1/streamers/4", ""),
+        ] {
+            let (code, _) = status(&ctrl_app, method, uri, body).await;
+            assert_eq!(code, StatusCode::OK, "控制面非托管本地行 {uri} 应放行");
+        }
+        fleet_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn full_fleet_guard_router_captures_h2_standby_http_writes_and_protects_managed_rows() {
+        use crate::server::api::access;
+        use crate::server::fleet::Fleet;
+        use crate::server::fleet::ha::member::Member;
+        use crate::server::fleet::ha::member::tests::{services as test_services, stop_watch};
+        use crate::server::fleet::ha::sync::{ROOM, Side};
+        use crate::server::fleet::revoked::{REVOKED_FILE_NAME, Revoked};
+        use crate::server::infrastructure::context::WorkerStatus;
+        use crate::server::infrastructure::models::live_streamer::LiveStreamer;
+        use crate::server::services::streamers::add_streamer;
+        use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
+        use ormlite::Model;
+
+        struct TestStuckPlatform;
+
+        #[async_trait::async_trait]
+        impl LivePlugin for TestStuckPlatform {
+            fn name(&self) -> &'static str {
+                "stuck"
+            }
+
+            fn matches(&self, url: &str) -> bool {
+                url.starts_with("https://stuck.example/")
+            }
+
+            async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let services = test_services(dir.path()).await;
+        services
+            .managers
+            .add_plugin(Arc::new(TestStuckPlatform))
+            .await;
+
+        let managed_row = add_streamer(
+            &services,
+            serde_json::from_value(serde_json::json!({
+                "url": "https://stuck.example/managed",
+                "remark": "受管房间",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let local_row = add_streamer(
+            &services,
+            serde_json::from_value(serde_json::json!({
+                "url": "https://stuck.example/local",
+                "remark": "本地独立房间",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let revoked = Arc::new(Revoked::load(
+            dir.path().join(REVOKED_FILE_NAME),
+            services.clone(),
+        ));
+        let handle: ManagedHandle = Arc::new(RwLock::new(Some(Managed {
+            controller: "ctrl.local".into(),
+            local: false,
+            streamers: BTreeMap::from([(managed_row.id, managed_row.url.clone())]),
+            templates: BTreeSet::new(),
+            config: None,
+            pair: Some(PairLocal::default()),
+        })));
+        let fleet = Fleet::node_for_test(services.clone(), handle.clone(), Some(revoked.clone()));
+        let app = fleet
+            .guard(crate::server::router::router(services.clone()))
+            .route_layer(axum::middleware::from_fn(access::unrestricted));
+
+        let member = Member::start(
+            Side::Node,
+            dir.path(),
+            "peer-ctrl",
+            services.clone(),
+            Side::Controller,
+        )
+        .await;
+        stop_watch(&member);
+
+        // 1. H2 备机经真实 HTTP POST /v1/streamers 新建直播间 -> 200 OK 且经 ha::capture 自动纳入配对账本
+        let (code, body) = status(
+            &app,
+            Method::POST,
+            "/v1/streamers",
+            r#"{"url":"https://stuck.example/paired-new","remark":"备机新建"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let created: LiveStreamer = serde_json::from_str(&body).unwrap();
+        let room_key = member
+            .book()
+            .await
+            .key_of_local(ROOM, created.id)
+            .expect("ha::capture must register newly created streamer via join_room");
+        let after_create = member.book().await.get(&room_key).cloned().unwrap();
+        assert!(after_create.digest.is_some());
+        assert!(member.pending().await > 0);
+        handle
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .pair
+            .as_mut()
+            .unwrap()
+            .streamers
+            .insert(created.id);
+
+        // 2. H2 备机经真实 HTTP PUT /v1/streamers 编辑配对直播间 -> 200 OK 且同步账本摘要立即推进
+        let mut edited = created.clone();
+        edited.remark = "备机修改".into();
+        let (code, body) = status(
+            &app,
+            Method::PUT,
+            "/v1/streamers",
+            &serde_json::to_string(&edited).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let stored = LiveStreamer::select()
+            .where_("id = ?")
+            .bind(created.id)
+            .fetch_one(&services.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored.remark, "备机修改");
+        let after_edit = member.book().await.get(&room_key).cloned().unwrap();
+        assert_ne!(after_edit, after_create);
+
+        // 3. H2 备机经真实 HTTP PUT /v1/streamers/{id}/pause 暂停配对直播间 -> 200 OK 且同步账本立即推进
+        let (code, body) = status(
+            &app,
+            Method::PUT,
+            &format!("/v1/streamers/{}/pause", created.id),
+            "",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let worker = services.managers.get_room_by_id(created.id).await.unwrap();
+        assert!(matches!(
+            *worker.downloader_status.read().unwrap(),
+            WorkerStatus::Pause
+        ));
+        let after_pause = member.book().await.get(&room_key).cloned().unwrap();
+        assert_ne!(after_pause, after_edit);
+
+        // 4. H2 备机经真实 HTTP DELETE /v1/streamers/{id} 删除配对直播间 -> 200 OK 且同步账本记下删除墓碑
+        let (code, body) = status(
+            &app,
+            Method::DELETE,
+            &format!("/v1/streamers/{}", created.id),
+            "",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let after_delete = member.book().await.get(&room_key).cloned().unwrap();
+        assert!(
+            after_delete.digest.is_none(),
+            "deleted paired room must leave tombstone"
+        );
+
+        // 5. 非配对受管房间仍被外层 guard::guard 精确拦截返回 409
+        let (code, _) = status(
+            &app,
+            Method::DELETE,
+            &format!("/v1/streamers/{}", managed_row.id),
+            "",
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+
+        // 6. 切换为普通集中式 Fleet 节点（pair = None）：POST 新建与受管行 409，本地独立行编辑/暂停恢复/删除全部 200 OK
+        member.dissolve();
+        handle.write().unwrap().as_mut().unwrap().pair = None;
+        let (code, body) = status(
+            &app,
+            Method::POST,
+            "/v1/streamers",
+            r#"{"url":"https://stuck.example/central-new","remark":"集中式新建"}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(body.contains("Fleet 模式"), "{body}");
+
+        let mut managed_edit = managed_row.clone();
+        managed_edit.remark = "越权改受管行".into();
+        let (code, _) = status(
+            &app,
+            Method::PUT,
+            "/v1/streamers",
+            &serde_json::to_string(&managed_edit).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+
+        revoked
+            .record(
+                "ctrl.local",
+                false,
+                BTreeMap::from([(local_row.id, local_row.url.clone())]),
+                1,
+            )
+            .await;
+        assert!(revoked.contains(local_row.id));
+
+        let mut local_edit = LiveStreamer::select()
+            .where_("id = ?")
+            .bind(local_row.id)
+            .fetch_one(&services.pool)
+            .await
+            .unwrap();
+        local_edit.remark = "本地行已编辑".into();
+        let (code, body) = status(
+            &app,
+            Method::PUT,
+            "/v1/streamers",
+            &serde_json::to_string(&local_edit).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+
+        let (code, body) = status(
+            &app,
+            Method::PUT,
+            &format!("/v1/streamers/{}/pause", local_row.id),
+            "",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(
+            !revoked.contains(local_row.id),
+            "revoked::track must observe manual resume on non-managed local streamer"
+        );
+
+        let (code, body) = status(
+            &app,
+            Method::DELETE,
+            &format!("/v1/streamers/{}", local_row.id),
+            "",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(
+            LiveStreamer::select()
+                .where_("id = ?")
+                .bind(local_row.id)
+                .fetch_optional(&services.pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        services.cleanup().await;
     }
 }

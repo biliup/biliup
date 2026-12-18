@@ -27,7 +27,7 @@ fn touches_pair(method: &Method, path: &str) -> bool {
 }
 
 fn creates_streamer(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == "/v1/streamers"
+    *method == Method::POST && path.trim_end_matches('/') == "/v1/streamers"
 }
 
 pub async fn capture(
