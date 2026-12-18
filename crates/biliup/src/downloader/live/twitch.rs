@@ -1,7 +1,7 @@
 use super::{
     BatchCheckRequest, DanmakuSource, DownloaderHint, LiveError, LivePlugin, LiveRequest,
     LiveResult, LiveStatus, LiveStream, RuntimeOptions, StreamlinkOptions, StreamlinkPlatform,
-    YtDlpOptions, media_ext_from_url,
+    YtDlpOptions, media_ext_from_url, validate_external_http_url,
 };
 use crate::tools;
 use async_trait::async_trait;
@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{OnceLock, RwLock};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 use tracing::warn;
@@ -68,7 +69,7 @@ impl TwitchVideos {
     pub fn new() -> Self {
         Self {
             re: Regex::new(
-                r"https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[^/]+)/(?:videos|profile|clips)",
+                r"^https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[^/?#]+)/(?:videos|profile|clips)(?:[/?#]|$)",
             )
             .unwrap(),
         }
@@ -82,7 +83,7 @@ impl LivePlugin for TwitchVideos {
     }
 
     fn matches(&self, url: &str) -> bool {
-        self.re.is_match(url)
+        validate_external_http_url(url).is_ok() && self.re.is_match(url)
     }
 
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus> {
@@ -103,8 +104,10 @@ impl Default for Twitch {
 impl Twitch {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)")
-                .unwrap(),
+            re: Regex::new(
+                r"^https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)(?:[/?#]|$)",
+            )
+            .unwrap(),
         }
     }
 }
@@ -116,7 +119,7 @@ impl LivePlugin for Twitch {
     }
 
     fn matches(&self, url: &str) -> bool {
-        self.re.is_match(url)
+        validate_external_http_url(url).is_ok() && self.re.is_match(url)
     }
 
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus> {
@@ -176,6 +179,7 @@ impl LivePlugin for Twitch {
 
 impl Twitch {
     fn batch_channel_name(&self, url: &str) -> Option<String> {
+        validate_external_http_url(url).ok()?;
         self.re
             .captures(url)
             .and_then(|caps| caps.name("id"))
@@ -291,6 +295,7 @@ impl TwitchLive {
     }
 
     fn channel_name(&self, url: &str) -> LiveResult<String> {
+        validate_external_http_url(url)?;
         self.re
             .captures(url)
             .and_then(|caps| caps.name("id"))
@@ -366,6 +371,7 @@ impl TwitchVideosLive {
     }
 
     async fn check_stream(&self) -> LiveResult<LiveStatus> {
+        validate_external_http_url(&self.url)?;
         let Some(info) = self.extract_info(&self.url, true).await? else {
             return Ok(LiveStatus::Offline);
         };
@@ -374,7 +380,7 @@ impl TwitchVideosLive {
             return Ok(LiveStatus::Offline);
         };
         let entry = self.resolve_entry(entry).await?;
-        let selection = self.selection(&entry);
+        let selection = self.selection(&entry)?;
         let raw_stream_url = selection
             .download_url
             .clone()
@@ -417,30 +423,14 @@ impl TwitchVideosLive {
     /// 以 `--flat-playlist` 惰性枚举条目（对应 Python 版 process=False）；
     /// 为 false 时对单个条目做完整提取。
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        let url = validate_external_http_url(url)?;
         let mut auth_token = effective_auth_token(self.twitch_auth_token.as_deref());
         loop {
             let cookie_file = match auth_token.as_deref() {
                 Some(token) => write_cookie_file(token).await,
                 None => None,
             };
-            let mut command = tools::command("yt-dlp");
-            command
-                .stdin(Stdio::null())
-                .arg("--dump-single-json")
-                .arg("--skip-download")
-                .arg("--ignore-errors")
-                .arg("--extractor-retries")
-                .arg("0")
-                .arg("--no-warnings");
-            if flat {
-                command.arg("--flat-playlist");
-            } else {
-                command.arg("--no-playlist");
-            }
-            if let Some(cookie_file) = &cookie_file {
-                command.arg("--cookies").arg(cookie_file);
-            }
-            command.arg(url).kill_on_drop(true);
+            let mut command = Self::build_ytdlp_command(url, flat, cookie_file.as_deref())?;
 
             let output = command.output().await.map_err(|err| {
                 LiveError::custom(format!("运行 yt-dlp 获取 Twitch 视频信息失败: {err}"))
@@ -458,6 +448,35 @@ impl TwitchVideosLive {
             }
             return Ok(None);
         }
+    }
+
+    fn build_ytdlp_command(
+        url: &str,
+        flat: bool,
+        cookie_file: Option<&Path>,
+    ) -> LiveResult<Command> {
+        let url = validate_external_http_url(url)?;
+        let mut command = tools::command("yt-dlp");
+        command
+            .stdin(Stdio::null())
+            .arg("--dump-single-json")
+            .arg("--skip-download")
+            .arg("--ignore-errors")
+            .arg("--extractor-retries")
+            .arg("0")
+            .arg("--no-warnings");
+        if flat {
+            command.arg("--flat-playlist");
+        } else {
+            command.arg("--no-playlist");
+        }
+        if let Some(cookie_file) = cookie_file.filter(|path| !path.as_os_str().is_empty()) {
+            let mut arg = std::ffi::OsString::from("--cookies=");
+            arg.push(cookie_file.as_os_str());
+            command.arg(arg);
+        }
+        command.arg("--").arg(url).kill_on_drop(true);
+        Ok(command)
     }
 
     /// auth_token 可用时生成 Netscape cookie 文件，返回其路径传给 yt-dlp --cookies。
@@ -494,18 +513,22 @@ impl TwitchVideosLive {
     }
 
     async fn resolve_entry(&self, entry: &Value) -> LiveResult<Value> {
-        let url = string_field(entry, &["url", "webpage_url"]).unwrap_or_else(|| self.url.clone());
+        let url = match string_field(entry, &["url", "webpage_url"]) {
+            Some(url) => validate_external_http_url(&url)?.to_string(),
+            None => validate_external_http_url(&self.url)?.to_string(),
+        };
         Ok(self
             .extract_info(&url, false)
             .await?
             .unwrap_or_else(|| entry.clone()))
     }
 
-    fn selection(&self, entry: &Value) -> TwitchVideosSelection {
-        let webpage_url = string_field(entry, &["webpage_url", "original_url", "url"])
-            .unwrap_or_else(|| self.url.clone());
-        let download_url = string_field(entry, &["webpage_url", "original_url", "url"])
-            .or_else(|| Some(webpage_url.clone()));
+    fn selection(&self, entry: &Value) -> LiveResult<TwitchVideosSelection> {
+        let webpage_url = match string_field(entry, &["webpage_url", "original_url", "url"]) {
+            Some(url) => validate_external_http_url(&url)?.to_string(),
+            None => validate_external_http_url(&self.url)?.to_string(),
+        };
+        let download_url = Some(webpage_url.clone());
         let title =
             string_field(entry, &["fulltitle", "title"]).unwrap_or_else(|| self.name.clone());
         let thumbnail = entry
@@ -514,17 +537,20 @@ impl TwitchVideosLive {
             .and_then(|thumbnails| thumbnails.last())
             .and_then(|thumbnail| thumbnail.get("url"))
             .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
+            .filter(|url| validate_external_http_url(url).is_ok())
             .map(str::to_string)
-            .or_else(|| string_field(entry, &["thumbnail"]))
+            .or_else(|| {
+                string_field(entry, &["thumbnail"])
+                    .filter(|url| validate_external_http_url(url).is_ok())
+            })
             .unwrap_or_default();
 
-        TwitchVideosSelection {
+        Ok(TwitchVideosSelection {
             webpage_url,
             download_url,
             title,
             thumbnail,
-        }
+        })
     }
 }
 
@@ -832,5 +858,110 @@ mod tests {
             effective_auth_token(Some("token-y")),
             Some("token-y".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn matches_and_rejects_malicious_twitch_urls() {
+        use crate::downloader::live::{LiveCredentials, LiveOptions};
+
+        let twitch = Twitch::new();
+        let twitch_videos = TwitchVideos::new();
+
+        assert!(twitch.matches("https://www.twitch.tv/shroud"));
+        assert!(twitch.matches("https://m.twitch.tv/shroud?sr=a"));
+        assert!(twitch_videos.matches("https://www.twitch.tv/shroud/videos"));
+        assert!(twitch_videos.matches("https://www.twitch.tv/shroud/clips?range=7d"));
+        assert_eq!(
+            twitch.batch_channel_name("https://www.twitch.tv/Shroud"),
+            Some("shroud".to_string())
+        );
+
+        for malicious in [
+            "--exec=id https://www.twitch.tv/shroud/videos",
+            "--exec=id https://www.twitch.tv/shroud",
+            "--exec=id https://example.com",
+            "-o /tmp/pwn https://www.twitch.tv/shroud",
+            "https://evil.example/?u=https://www.twitch.tv/shroud/videos",
+            "https://www.twitch.tv/shroud/videos --exec=id",
+            "https://www.twitch.tv/shroud\n--exec=id",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !twitch.matches(malicious),
+                "Twitch::matches must reject {malicious:?}"
+            );
+            assert!(
+                !twitch_videos.matches(malicious),
+                "TwitchVideos::matches must reject {malicious:?}"
+            );
+            assert_eq!(twitch.batch_channel_name(malicious), None);
+
+            let req = LiveRequest {
+                client: Client::new(),
+                url: malicious.to_string(),
+                name: "test".to_string(),
+                options: LiveOptions::default(),
+                credentials: LiveCredentials::default(),
+            };
+            assert!(twitch.check_stream(req.clone()).await.is_err());
+            assert!(twitch_videos.check_stream(req).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malicious_playlist_entry_and_selection_urls() {
+        use crate::downloader::live::{LiveCredentials, LiveOptions};
+
+        let live = TwitchVideosLive::new(LiveRequest {
+            client: Client::new(),
+            url: "https://www.twitch.tv/shroud/videos".to_string(),
+            name: "shroud".to_string(),
+            options: LiveOptions::default(),
+            credentials: LiveCredentials::default(),
+        });
+
+        for bad_entry in [
+            json!({"_type": "url", "id": "v1", "url": "--exec=calc"}),
+            json!({"_type": "url", "id": "v2", "webpage_url": "file:///etc/passwd"}),
+            json!({"_type": "url", "id": "v3", "url": "--exec=id https://example.com"}),
+            json!({"_type": "video", "id": "v4", "webpage_url": "-o/tmp/pwn"}),
+        ] {
+            assert!(
+                live.resolve_entry(&bad_entry).await.is_err(),
+                "resolve_entry must reject {bad_entry}"
+            );
+            assert!(
+                live.selection(&bad_entry).is_err(),
+                "selection must reject {bad_entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn ytdlp_command_places_double_dash_before_url_and_binds_cookie_flag() {
+        let url = "https://www.twitch.tv/shroud/videos";
+        let cookie = Path::new("--exec=calc");
+
+        for (flat, expected_flag) in [(true, "--flat-playlist"), (false, "--no-playlist")] {
+            let cmd = TwitchVideosLive::build_ytdlp_command(url, flat, Some(cookie)).unwrap();
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let dash_pos = args.iter().position(|arg| arg == "--").unwrap();
+            assert_eq!(&args[dash_pos..], &["--", url]);
+            assert!(args[..dash_pos].iter().any(|arg| arg == expected_flag));
+            assert!(
+                args[..dash_pos]
+                    .iter()
+                    .any(|arg| arg == "--cookies=--exec=calc")
+            );
+        }
+
+        for invalid in ["--exec=id https://example.com", "-v", "file:///etc/passwd"] {
+            assert!(TwitchVideosLive::build_ytdlp_command(invalid, true, None).is_err());
+            assert!(TwitchVideosLive::build_ytdlp_command(invalid, false, None).is_err());
+        }
     }
 }
