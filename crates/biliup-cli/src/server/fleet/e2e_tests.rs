@@ -3494,5 +3494,6 @@ async fn rows_adopted_from_the_standby_go_back_to_it_when_the_pair_is_dissolved(
     controller.shutdown().await;
 }
 
+mod ha_fencing;
 mod handback_actions;
 mod split_frame;

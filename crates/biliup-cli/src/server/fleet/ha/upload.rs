@@ -13,7 +13,7 @@
 //! 代替 B 站；发布构建里没有这个模块，只有真实实现。
 
 use super::agent::Standby;
-use super::primary::{Begin, Primary, Resume};
+use super::primary::{Begin, Primary, Resume, Submit};
 use super::wire::SkipReason;
 use crate::server::common::upload::{
     UploadContext, build_studio, edit_to_bilibili, execute_postprocessor,
@@ -157,6 +157,12 @@ pub(crate) enum Submitted {
     Fenced,
 }
 
+enum PrimaryOutcome {
+    Done { bvid: String, paths: Vec<PathBuf> },
+    Fenced,
+    Stopped,
+}
+
 async fn run_primary<S>(
     primary: &Arc<Primary>,
     key: &str,
@@ -168,24 +174,43 @@ where
     S: Stream<Item = SegmentInfo>,
 {
     primary.wait_gate().await;
-    if primary.upload_begin(key) == Begin::Skip {
-        let kept = drain(rx).await;
-        info!(key, kept, "HA：这一场由备机负责，主机不投，录像留在本地");
-        finish_unsubmitted("这一场由备机负责，主机未执行投稿");
-        return Ok(());
+    match primary.wait_begin(key).await {
+        Begin::Proceed => {}
+        Begin::Skip => {
+            let kept = drain(rx).await;
+            info!(key, kept, "HA：这一场由备机负责，主机不投，录像留在本地");
+            finish_unsubmitted("这一场由备机负责，主机未执行投稿");
+            return Ok(());
+        }
+        Begin::TimedOut => {
+            let kept = drain(rx).await;
+            let reason = "与备机失联超过 manual_timeout，无法确认备机是否已代投，主机停止自动提交";
+            warn!(key, kept, "HA：{reason}，录像留在本地");
+            primary.upload_failed(key, reason);
+            return crate::server::common::webhook::on_failure(
+                ctx,
+                Err(AppError::Custom(reason.into()).into()),
+            )
+            .await;
+        }
+        Begin::Hold => unreachable!("wait_begin resolves Hold"),
     }
     info!(key, "HA：主机开始投这一场");
     let reporter = Reporter::spawn(primary.clone(), key.to_string());
     let result = upload_and_submit(primary, key, rx, ctx, upload_config, &reporter.bytes).await;
     drop(reporter);
     match result {
-        Ok(Submitted::Done { bvid, paths }) => {
+        Ok(PrimaryOutcome::Done { bvid, paths }) => {
             primary.uploaded(key, &bvid);
             execute_postprocessor(paths, ctx).await
         }
-        Ok(Submitted::Fenced) => {
+        Ok(PrimaryOutcome::Fenced) => {
             primary.upload_fenced(key);
             finish_unsubmitted("提交前已由备机接手，主机未投稿");
+            Ok(())
+        }
+        Ok(PrimaryOutcome::Stopped) => {
+            finish_unsubmitted("主机已停止，未执行最终提交");
             Ok(())
         }
         Err(e) => {
@@ -202,7 +227,7 @@ async fn upload_and_submit<S>(
     ctx: &Context,
     upload_config: &UploadStreamer,
     bytes: &AtomicU64,
-) -> AppResult<Submitted>
+) -> AppResult<PrimaryOutcome>
 where
     S: Stream<Item = SegmentInfo>,
 {
@@ -213,8 +238,17 @@ where
     if uploaded.videos.is_empty() {
         return Err(AppError::Custom("没有一个分段上传成功".into()).into());
     }
-    if !primary.may_submit(key) {
-        return Ok(Submitted::Fenced);
+    match primary.wait_submit(key).await {
+        Submit::Proceed => {}
+        Submit::Fenced => return Ok(PrimaryOutcome::Fenced),
+        Submit::Stopped => return Ok(PrimaryOutcome::Stopped),
+        Submit::TimedOut => {
+            return Err(AppError::Custom(
+                "与备机失联超过 manual_timeout，无法确认备机是否已代投，主机停止自动提交".into(),
+            )
+            .into());
+        }
+        Submit::Hold => unreachable!("wait_submit resolves Hold"),
     }
     let bvid = session.submit(ctx, upload_config, uploaded.videos).await?;
     crate::server::common::upload::remember_parts(
@@ -227,7 +261,7 @@ where
             .map(|(i, p)| (p, Some(i as i64 + 1))),
     )
     .await;
-    Ok(Submitted::Done {
+    Ok(PrimaryOutcome::Done {
         bvid,
         paths: uploaded.paths,
     })
