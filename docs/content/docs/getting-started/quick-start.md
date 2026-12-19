@@ -1,8 +1,8 @@
 +++
 title = "Quick Start"
-description = "One page summary of how to start a new AdiDoks project."
+description = "One-page summary of how to install and run biliup."
 date = 2021-05-01T08:20:00+00:00
-updated = 2021-05-01T08:20:00+00:00
+updated = 2026-12-16T00:00:00+00:00
 draft = false
 weight = 20
 sort_by = "weight"
@@ -10,86 +10,97 @@ template = "docs/page.html"
 
 [extra]
 language_code = "en-US"
-lead = "One page summary of how to start a new biliup project."
+lead = "Install and start the biliup live-stream recording, editing, and Bilibili upload service."
 toc = true
 top = false
 +++
 
 ## Requirements
 
-Before using the biliup, you need to install the [python](https://www.python.org/) ≥ 3.8.
+`biliup` ships as a standalone native Rust application with an embedded WebUI and built-in `mesio` / `stream-gears` downloaders — **Python is not required** to run the server or CLI.
 
-## Run the biliup Directly
+> **Note:** The PyPI `biliup` package (`pip install biliup`) only provides `stream_gears` Python library bindings and does not include the `biliup` CLI or Web server.
 
-```bash
-pipx install biliup
-biliup
-```
+Optional external tools:
+- **FFmpeg**: required when using the `ffmpeg` downloader, video masking, danmaku burn-in, remuxing, or frame-accurate clipping (already bundled in the Windows Desktop installer and official Docker image).
+- **yt-dlp** / **streamlink**: required for platforms such as YouTube, niconico, or generic `http(s)` extractor fallback (already bundled in the official Docker image).
 
-Visit `http://127.0.0.1:19159/` in the browser.
+## Run biliup Directly
 
-## Installation
-
-Just earlier we showed you how to run the biliup directly. Now we start to
-install the biliup with config step by step.
-
-### Step 1: Create a new directory
+### Option 1: npm (`@biliup/cli`)
 
 ```bash
-mkdir biliup
-cd biliup
+npx @biliup/cli server --auth
+# or install globally:
+npm i -g @biliup/cli
+biliup server --auth
 ```
 
-### Step 2: Install biliup
+### Option 2: GitHub Releases (Desktop & Native CLI)
 
-Download this theme to your PATH directory:
+- **Windows Desktop**: Download `biliup_*_x64-setup.exe` (or `.msi`) from [GitHub Releases](https://github.com/biliup/biliup/releases/latest) and launch it directly.
+- **Linux / macOS / Windows CLI**: Download the matching `biliupR-*` archive from [GitHub Releases](https://github.com/biliup/biliup/releases/latest), extract `biliup` together with the `render-tools/` directory, and start the server:
 
 ```bash
-pip install biliup
+mkdir -p biliup-work && cd biliup-work
+biliup server --auth
 ```
 
-Or install by docker:
+Visit `http://127.0.0.1:19159/` in your browser and set the initial `biliup` administrator password on first visit.
+
+> By default `biliup server` binds to `127.0.0.1:19159` (loopback only). To access the WebUI from another machine on a trusted LAN, pass `--bind 0.0.0.0 --auth`:
+>
+> ```bash
+> biliup server --bind 0.0.0.0 --auth
+> ```
+
+### Option 3: Docker / Docker Compose
+
+Using `docker compose` (with the repository [`docker-compose.yml`](https://github.com/biliup/biliup/blob/master/docker-compose.yml)):
 
 ```bash
-docker pull ghcr.io/biliup/caution:latest
+docker compose up -d
 ```
 
-### Step 3: Configuration
+Or with `docker run` (the container entrypoint runs `biliup server --bind 0.0.0.0 --auth` by default):
 
-Create config in your `config.toml` in the biliup derectory:
+```bash
+docker run -d --name biliup \
+  --restart unless-stopped \
+  -p 19159:19159 \
+  -v "$(pwd)/data:/opt" \
+  ghcr.io/biliup/caution:latest
+```
+
+Open `http://<your-ip>:19159/` immediately after starting the container to register the `biliup` administrator password. Recordings and `data/data.sqlite3` are persisted in the mounted `/opt` volume.
+
+## Configuration
+
+You can log into Bilibili, create upload templates, and add live rooms directly in the WebUI (`data/data.sqlite3`), or pass an optional [`config.toml`](https://github.com/biliup/biliup/tree/master/public/config.toml) / [`config.yaml`](https://github.com/biliup/biliup/tree/master/public/config.yaml) file via `--config`:
 
 ```toml
-# 以下为必填项
-[streamers."1xx直播录像"] # 设置直播间1
+# config.toml
+[streamers."1xx直播录像"]
 url = ["https://www.twitch.tv/1xx"]
 tags = ["biliup"]
 
-# 设置直播间2
 [streamers."2xx直播录像"]
 url = ["https://www.twitch.tv/2xx"]
-tags = ["biliup"]   
-```
-
-Or use the `config.yaml` from the github directory to your project's
-root directory:
-
-```bash
-vim config.yaml
+tags = ["biliup"]
 ```
 
 ```yaml
+# config.yaml
 streamers:
-    xxx直播录像:
-        url:
-            - https://www.twitch.tv/xxx
-        tags: biliup
+  xxx直播录像:
+    url:
+      - https://www.twitch.tv/xxx
+    tags:
+      - biliup
 ```
 
-
-### Step 4: Run the project
-
-Just run `biliup start` in the root path of the project:
+Start the server with the configuration file:
 
 ```bash
-biliup start
+biliup server --auth --config ./config.toml
 ```
