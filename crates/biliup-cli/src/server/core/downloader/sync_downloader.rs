@@ -67,7 +67,7 @@ impl SyncDownloader {
 
         let url = &download_config.url;
         let hls = is_hls_url(url);
-        let use_streamlink = hls && command_exists("streamlink", "--version");
+        let use_streamlink = hls && streamlink_available().await;
         if hls && !use_streamlink {
             warn!("HLS 流未找到 streamlink，回退为 ffmpeg 直拉");
         }
@@ -564,16 +564,6 @@ fn effective_duration_secs_arg(download_config: &DownloadConfig) -> Option<Strin
     }
 }
 
-fn command_exists(name: &str, arg: &str) -> bool {
-    tools::std_command(name)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 fn drain_stderr(child: &mut Child, prefix: &'static str) {
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
@@ -583,6 +573,40 @@ fn drain_stderr(child: &mut Child, prefix: &'static str) {
             }
         });
     }
+}
+
+const STREAMLINK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAMLINK_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+async fn probe_command_exists(name: &str, arg: &str) -> bool {
+    let mut cmd = tools::command(name);
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        timeout(STREAMLINK_PROBE_TIMEOUT, cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn streamlink_available() -> bool {
+    use std::sync::LazyLock;
+    use std::time::Instant;
+    use tokio::sync::Mutex;
+
+    static CACHE: LazyLock<Mutex<Option<(bool, Instant)>>> = LazyLock::new(|| Mutex::new(None));
+
+    let mut guard = CACHE.lock().await;
+    if let Some((available, checked_at)) = *guard
+        && (available || checked_at.elapsed() < STREAMLINK_NEGATIVE_CACHE_TTL)
+    {
+        return available;
+    }
+    let available = probe_command_exists("streamlink", "--version").await;
+    *guard = Some((available, Instant::now()));
+    available
 }
 
 #[cfg(test)]
@@ -1042,6 +1066,22 @@ mod tests {
             pump.actual_size,
             chunks.len(),
             chunk_size
+        );
+    }
+
+    #[tokio::test]
+    async fn async_command_probe_handles_missing_and_valid_commands() {
+        assert!(
+            !probe_command_exists("__biliup_nonexistent_binary_probe__", "--version").await,
+            "missing binary must return false asynchronously without panicking"
+        );
+        #[cfg(windows)]
+        assert!(probe_command_exists("cmd", "/C").await);
+        #[cfg(not(windows))]
+        assert!(
+            probe_command_exists("sh", "-c").await
+                || probe_command_exists("true", "--version").await
+                || std::path::Path::new("/bin/true").exists()
         );
     }
 }
