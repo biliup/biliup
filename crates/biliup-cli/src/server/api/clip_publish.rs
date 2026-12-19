@@ -576,12 +576,35 @@ pub struct CoverRequest {
     pub live: bool,
 }
 
-async fn write_cover(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) async fn write_cover(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_COVER_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    let part = path.with_extension("jpg.part");
-    tokio::fs::write(&part, bytes).await?;
+    let seq = NEXT_COVER_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = path.with_extension(format!("{}.{seq}.jpg.part", std::process::id()));
+    if let Err(err) = tokio::fs::write(&part, bytes).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(err);
+    }
+    for attempt in 0..5u8 {
+        match tokio::fs::rename(&part, path).await {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 4
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32))) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)))
+                    .await;
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(err);
+            }
+        }
+    }
     tokio::fs::rename(&part, path).await
 }
 
@@ -900,14 +923,16 @@ pub async fn get_clip_cover(
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let kind = image_type(&bytes).unwrap_or("application/octet-stream");
-            (
-                [
-                    (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
-                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-                ],
-                bytes,
+            crate::server::api::renders::sandbox_media_response(
+                (
+                    [
+                        (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
+                        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
             )
-                .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "这个切片没有自己的封面").into_response(),
     }

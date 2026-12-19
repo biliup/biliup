@@ -742,7 +742,7 @@ pub async fn download_clip(
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
-    response
+    crate::server::api::renders::sandbox_media_response(response)
 }
 
 #[cfg(test)]

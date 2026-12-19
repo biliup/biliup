@@ -1104,3 +1104,229 @@ async fn global_render_list_enforces_permissions_and_validates_pagination() {
     assert_eq!(filtered["jobs"][0]["id"], job_ids[0].1);
     assert_eq!(filtered["jobs"][0]["session_id"], f.ended);
 }
+
+#[tokio::test]
+async fn inline_media_routes_emit_sandbox_csp_and_nosniff_headers() {
+    let f = fixture().await;
+
+    // 1. Render asset (`GET /v1/render-assets/{aid}`)
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let uploaded = json_of(
+        call(
+            &f.app,
+            Some(&f.op),
+            "POST",
+            &format!("/v1/sessions/{}/render-assets", f.ended),
+            Some("image/png"),
+            png_bytes.to_vec(),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let aid = uploaded["id"].as_i64().unwrap();
+    let asset_resp = call(
+        &f.app,
+        Some(&f.viewer),
+        "GET",
+        &format!("/v1/render-assets/{aid}"),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert_eq!(
+        asset_resp.headers()[header::CONTENT_SECURITY_POLICY],
+        INLINE_MEDIA_CSP
+    );
+    assert_eq!(
+        asset_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+
+    // 2. Render output (`GET /v1/renders/{jid}/download`)
+    let out_file = f.jobs.root().join("ready-output.mp4");
+    std::fs::write(&out_file, b"mp4-bytes").unwrap();
+    let spec = RenderSpec {
+        session_id: f.ended,
+        clip_id: None,
+        output_name: None,
+        in_ms: 0,
+        out_ms: 1000,
+        recipe: RenderRecipe::default(),
+        sources: vec![],
+        assets: vec![],
+        font_path: None,
+    };
+    let job = store::insert(&f.pool, &spec, recorder::now_ms())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE render_jobs SET state='ready', output_path=? WHERE id=?")
+        .bind(out_file.to_str().unwrap())
+        .bind(job.view.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let render_resp = call(
+        &f.app,
+        Some(&f.viewer),
+        "GET",
+        &format!("/v1/renders/{}/download", job.view.id),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(render_resp.status(), StatusCode::OK);
+    assert_eq!(
+        render_resp.headers()[header::CONTENT_SECURITY_POLICY],
+        INLINE_MEDIA_CSP
+    );
+    assert_eq!(
+        render_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+
+    // 3. Clip inline download (`GET /v1/clips/{cid}/download?inline=true`)
+    let clip_file = f.dir.path().join("clips").join("clip-1.mp4");
+    std::fs::create_dir_all(clip_file.parent().unwrap()).unwrap();
+    std::fs::write(&clip_file, b"clip-mp4").unwrap();
+    let clip_id: i64 = sqlx::query_scalar(
+        "INSERT INTO clips(session_id,in_ms,out_ms,title,state,output_path,created_at,updated_at)
+         VALUES(?,0,1000,'c','ready',?,1,1) RETURNING id",
+    )
+    .bind(f.ended)
+    .bind(clip_file.to_str().unwrap())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let clip_exports = Arc::new(crate::server::workbench::clips::export::ClipExports::new(
+        f.pool.clone(),
+        f.dir.path().join("clips"),
+    ));
+    let clip_resp = crate::server::api::clips::download_clip(
+        State(f.pool.clone()),
+        State(clip_exports),
+        Path(clip_id),
+        Query(crate::server::api::clips::DownloadQuery {
+            inline: true,
+            format: crate::server::api::clips::DownloadFormat::Source,
+        }),
+        HttpRequest::builder()
+            .uri(format!("/v1/clips/{clip_id}/download?inline=true"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(clip_resp.status(), StatusCode::OK);
+    assert_eq!(
+        clip_resp.headers()[header::CONTENT_SECURITY_POLICY],
+        INLINE_MEDIA_CSP
+    );
+    assert_eq!(
+        clip_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+
+    // 4. Static media route (`GET /static/{path}`)
+    let rec_file = f.dir.path().join("sample.mp4");
+    std::fs::write(&rec_file, b"static-mp4").unwrap();
+    let cfg = Arc::new(std::sync::RwLock::new(crate::server::config::Config {
+        recording_dir: Some(f.dir.path().to_string_lossy().into_owned()),
+        ..crate::server::config::Config::default()
+    }));
+    let static_resp = crate::server::router::using_serve_file_from_a_route(
+        State(cfg),
+        Path("sample.mp4".into()),
+        HttpRequest::builder()
+            .uri("/static/sample.mp4")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(static_resp.status(), StatusCode::OK);
+    assert_eq!(
+        static_resp.headers()[header::CONTENT_SECURITY_POLICY],
+        INLINE_MEDIA_CSP
+    );
+    assert_eq!(
+        static_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+}
+
+#[tokio::test]
+async fn preview_render_enforces_acquire_timeout_render_timeout_and_disconnect_cancellation() {
+    let slots = Semaphore::new(2);
+    let p1 = slots.acquire().await.unwrap();
+    let p2 = slots.acquire().await.unwrap();
+
+    // 1. Semaphore saturated -> bounded acquire timeout returns 503 Service Unavailable
+    let busy = run_preview_guarded(
+        &slots,
+        std::time::Duration::from_millis(30),
+        std::time::Duration::from_secs(1),
+        |_cancel| async { Ok::<_, Response>(()) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop((p1, p2));
+    assert_eq!(slots.available_permits(), 2);
+
+    // 2. Slow render execution -> bounded render timeout cancels token & returns 504 Gateway Timeout
+    let observed_timeout_token = Arc::new(std::sync::Mutex::new(None::<CancellationToken>));
+    let observed_clone = observed_timeout_token.clone();
+    let timed_out = run_preview_guarded(
+        &slots,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(30),
+        move |cancel| async move {
+            *observed_clone.lock().unwrap() = Some(cancel.clone());
+            cancel.cancelled().await;
+            Ok::<_, Response>(())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        observed_timeout_token
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_cancelled()
+    );
+    assert_eq!(slots.available_permits(), 2);
+
+    // 3. HTTP client disconnect (dropping in-flight future) -> cancels token via drop guard & frees slot
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<CancellationToken>();
+    let mut fut = Box::pin(run_preview_guarded(
+        &slots,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        move |cancel| async move {
+            let _ = entered_tx.send(cancel.clone());
+            std::future::pending::<Result<(), Response>>().await
+        },
+    ));
+    let token = tokio::select! {
+        res = &mut fut => panic!("preview future should stay pending: {:?}", res.err().map(|r| r.status())),
+        tok = entered_rx => tok.unwrap(),
+    };
+    assert!(!token.is_cancelled());
+    assert_eq!(slots.available_permits(), 1);
+
+    drop(fut);
+    assert!(
+        token.is_cancelled(),
+        "dropping disconnected preview future must cancel work"
+    );
+    assert_eq!(slots.available_permits(), 2);
+}

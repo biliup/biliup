@@ -39,21 +39,24 @@ pub async fn graphic_write(
 ) -> Response {
     response(editor::graphics::write(&pool, project, input).await)
 }
+fn resolve_graphic_document(mut graphic: Value, raw: bool) -> Result<Value, Error> {
+    if !raw {
+        let html = graphic
+            .get("html")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("图形缺少有效的 html 字段".into()))?;
+        graphic["html"] = json!(editor::graphics::resolve(html).map_err(Error::Invalid)?);
+    }
+    Ok(graphic)
+}
 pub async fn graphic_read(
     State(pool): State<ConnectionPool>,
     Path((project, name)): Path<(i64, String)>,
     Query(query): Query<GraphicQuery>,
 ) -> Response {
     let result = async {
-        let mut graphic =
-            editor::graphics::read(&pool, project, &format!("graphics/{name}")).await?;
-        if !query.raw {
-            graphic["html"] = json!(
-                editor::graphics::resolve(graphic["html"].as_str().unwrap())
-                    .map_err(Error::Invalid)?
-            )
-        }
-        Ok::<_, Error>(graphic)
+        let graphic = editor::graphics::read(&pool, project, &format!("graphics/{name}")).await?;
+        resolve_graphic_document(graphic, query.raw)
     }
     .await;
     response(result)
@@ -365,7 +368,7 @@ pub async fn export_download(
                     .unwrap(),
                 );
             }
-            response
+            crate::server::api::renders::sandbox_media_response(response)
         }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
@@ -659,7 +662,9 @@ pub async fn library_sound(
         .oneshot(request)
         .await
     {
-        Ok(response) => response.into_response(),
+        Ok(response) => {
+            crate::server::api::renders::sandbox_media_response(response.into_response())
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
@@ -1305,4 +1310,164 @@ pub async fn import_media(
         )
         .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::api::renders::INLINE_MEDIA_CSP;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+
+    #[test]
+    fn resolve_graphic_document_rejects_missing_or_non_string_html_without_panicking() {
+        for bad in [
+            json!({}),
+            json!({"html": null}),
+            json!({"html": 42}),
+            json!({"html": ["<div>"]}),
+            json!("not-an-object"),
+        ] {
+            let err = resolve_graphic_document(bad.clone(), false).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{bad:?} -> {err:?}");
+            let resp = response::<Value>(Err(err));
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let raw_doc = json!({"name": "broken", "html": null});
+        assert_eq!(
+            resolve_graphic_document(raw_doc.clone(), true).unwrap(),
+            raw_doc
+        );
+
+        let valid = resolve_graphic_document(
+            json!({"name": "card", "html": "<!doctype html><html><body>ok</body></html>"}),
+            false,
+        )
+        .unwrap();
+        assert!(valid["html"].as_str().is_some_and(|s| s.contains("ok")));
+    }
+
+    #[tokio::test]
+    async fn export_download_and_library_sound_emit_sandbox_csp_and_nosniff() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("data.sqlite3").to_str().unwrap())
+            .await
+            .unwrap();
+        let jobs = Arc::new(RenderJobs::new(pool.clone(), dir.path().join("renders")));
+        jobs.initialize().await.unwrap();
+
+        let doc = json!({
+            "format": "biliup.editor.v1",
+            "project": {"canvas": {"fps": 30}},
+            "sources": {},
+            "origin": {"sessionId": null, "inMs": 0, "outMs": 1000},
+            "sourceMarkers": [],
+            "warnings": []
+        })
+        .to_string();
+        let project_id: i64 = sqlx::query_scalar(
+            "INSERT INTO editor_projects(session_id,name,revision,document_json,created_at,updated_at)
+             VALUES(NULL,'proj',1,?,1,1) RETURNING id",
+        )
+        .bind(&doc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO editor_revisions(project_id,revision,document_json,created_at) VALUES(?,1,?,1)",
+        )
+        .bind(project_id)
+        .bind(&doc)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO editor_history_cursor(project_id,head_revision) VALUES(?,1)")
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let export_dir = jobs.root().join("editor-exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let export_id: i64 = sqlx::query_scalar(
+            "INSERT INTO editor_exports(project_id,revision,phase,job_json,document_json,options_json,created_at)
+             VALUES(?,1,'done','{\"output\":\"final.mp4\"}',?,'{}',1) RETURNING id",
+        )
+        .bind(project_id)
+        .bind(&doc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        std::fs::write(export_dir.join(format!("{export_id}.mp4")), b"fake-mp4").unwrap();
+
+        let export_resp = export_download(
+            State(jobs.clone()),
+            Path((project_id, export_id)),
+            Query(ExportDownloadQuery {
+                attachment: false,
+                subtitles: false,
+            }),
+            HttpRequest::builder()
+                .uri(format!(
+                    "/v1/editor/projects/{project_id}/exports/{export_id}/download"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        assert_eq!(
+            export_resp.headers()[header::CONTENT_SECURITY_POLICY],
+            INLINE_MEDIA_CSP
+        );
+        assert_eq!(
+            export_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+
+        let audio_path = dir.path().join("sfx.mp3");
+        std::fs::write(&audio_path, b"ID3-fake-audio").unwrap();
+        sqlx::query(
+            "INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at)
+             VALUES('a1',?,'sfx.mp3','audio',1000,'{\"channels\":2}',1)",
+        )
+        .bind(audio_path.to_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO editor_sound_folders(id,name,updated_at) VALUES('f1','SFX',1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO editor_sound_files(folder_id,asset_id,name,relative_name,bytes)
+             VALUES('f1','a1','Boom','sfx.mp3',14)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let sound_resp = library_sound(
+            State(pool),
+            Path((project_id, "f1:a1".into(), "file".into())),
+            HttpRequest::builder()
+                .uri(format!(
+                    "/v1/editor/projects/{project_id}/library/sounds/f1:a1/file"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sound_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sound_resp.headers()[header::CONTENT_SECURITY_POLICY],
+            INLINE_MEDIA_CSP
+        );
+        assert_eq!(
+            sound_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+    }
 }

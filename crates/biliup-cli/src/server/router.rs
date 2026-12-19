@@ -384,7 +384,7 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
     response
 }
 
-async fn using_serve_file_from_a_route(
+pub(crate) async fn using_serve_file_from_a_route(
     axum::extract::State(config): axum::extract::State<
         std::sync::Arc<std::sync::RwLock<crate::server::config::Config>>,
     >,
@@ -402,7 +402,9 @@ async fn using_serve_file_from_a_route(
         Err(StaticPathError::NotFound) => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    ServeFile::new(path).oneshot(request).await.into_response()
+    crate::server::api::renders::sandbox_media_response(
+        ServeFile::new(path).oneshot(request).await.into_response(),
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
