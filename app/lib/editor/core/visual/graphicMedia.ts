@@ -25,6 +25,8 @@ export const GRAPHIC_MEDIA_SCHEME = "biliup-media";
 export const GRAPHIC_MEDIA_MAX_EDGE = 1920;
 /** The longest a media moment may be (seconds). */
 const MAX_T = 24 * 3600;
+/** Bounded timeout (ms) for a sandboxed graphic's postMessage media request to its host. */
+export const GRAPHIC_MEDIA_TIMEOUT_MS = 10_000;
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 // A marker in the author's HTML: biliup:media/<id>, optionally #t=<seconds>.
@@ -99,9 +101,11 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
   const MARK = ${MARKER.toString()};
   const BLANK = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
   const KEEP = 24;
+  const ASK_BOUND = ${GRAPHIC_MEDIA_TIMEOUT_MS};
   const waiting = new Map();
   const fulls = new WeakMap();
   let seq = 0;
+  let unloaded = false;
   // Pictures asked of the host and not answered yet (the rasteriser asks when a frame is late).
   let pending = 0;
   // The preview (an iframe): its parent answers. The export: the rasteriser's own scheme.
@@ -110,6 +114,7 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
     if (e.source !== parent || !d || d.biliup !== "media-reply" || !waiting.has(d.seq)) return;
     const w = waiting.get(d.seq);
     waiting.delete(d.seq);
+    clearTimeout(w.timer);
     if (d.blob instanceof Blob) {
       // A proxy's picture (asked while playing): given at the exact one's size.
       const f = d.full;
@@ -125,10 +130,21 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
     return p;
   };
   const ask = (id, t, w, h, preview) => {
+    if (unloaded) return Promise.reject(new Error("the graphic was unloaded"));
     if (parent !== window) return new Promise((done, fail) => {
       const s = ++seq;
-      waiting.set(s, { done, fail });
-      parent.postMessage({ biliup: "media", seq: s, id, t, w, h, ...(preview ? { p: true } : {}) }, "*");
+      const timer = setTimeout(() => {
+        if (!waiting.delete(s)) return;
+        fail(new Error("the media request timed out"));
+      }, ASK_BOUND);
+      waiting.set(s, { done, fail, timer });
+      try {
+        parent.postMessage({ biliup: "media", seq: s, id, t, w, h, ...(preview ? { p: true } : {}) }, "*");
+      } catch (err) {
+        clearTimeout(timer);
+        waiting.delete(s);
+        fail(err instanceof Error ? err : new Error(String(err)));
+      }
     });
     const q = "t=" + t + (w ? "&w=" + w : "") + (h ? "&h=" + h : "");
     return fetch("${GRAPHIC_MEDIA_SCHEME}://media/" + encodeURIComponent(id) + "?" + q).then((r) => (r.ok ? r.blob() : r.text().then((m) => Promise.reject(new Error(m || "the media couldn't be loaded")))));
@@ -158,11 +174,11 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
     const p = load(job.id, job.s, job.w, job.h, true);
     p.then(job.done, job.fail);
     let freed = false;
-    const timer = setTimeout(() => free(), PACE_BOUND);
     const free = () => {
       if (freed) return;
       freed = true;
-      clearTimeout(timer);
+      clearTimeout(r.timer);
+      r.timer = undefined;
       r.busy = false;
       const n = r.next;
       r.next = undefined;
@@ -171,8 +187,31 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
         issue(r, n);
       }
     };
+    r.timer = setTimeout(free, PACE_BOUND);
     p.then(free, free);
   };
+  const dropWaiting = (reason) => {
+    unloaded = true;
+    for (const [s, w] of waiting) {
+      waiting.delete(s);
+      clearTimeout(w.timer);
+      w.fail(new Error(reason));
+    }
+    for (const r of runs.values()) {
+      clearTimeout(r.timer);
+      r.timer = undefined;
+      r.busy = false;
+      const n = r.next;
+      r.next = undefined;
+      if (n) {
+        n.entry.job = undefined;
+        n.fail(new Error(reason));
+      }
+    }
+    runs.clear();
+  };
+  addEventListener("pagehide", () => dropWaiting("the graphic was unloaded"));
+  addEventListener("unload", () => dropWaiting("the graphic was unloaded"));
   const size = (v) => (typeof v === "number" && v >= 1 ? Math.min(8192, Math.round(v)) : 0);
   // A blob's ImageBitmap; a proxy's picture scaled up to the exact one's size on the GPU (an
   // OffscreenCanvas: createImageBitmap's own resize runs on the CPU and halved the preview's frame rate).
@@ -238,7 +277,11 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
       const preview = parent !== window;
       const paced = playing && preview;
       const e = entry(id, t, opts, paced);
-      const bitmap = (e.bitmap ??= e.blob.then(picture).then((v) => (e.value = v)));
+      const bitmap = (e.bitmap ??= (() => {
+        const next = e.blob.then(picture).then((v) => (e.value = v));
+        next.catch(() => {});
+        return next;
+      })());
       if (!(paced || (warming && preview)) || e.value) return bitmap;
       const near = nearest(e);
       if (!near) return bitmap;
@@ -273,6 +316,7 @@ export const GRAPHIC_MEDIA_BOOT = `(() => {
   let holds = [];
   window.__biliupMedia = {
     stats: () => ({ pending }),
+    dispose: () => dropWaiting("the graphic was unloaded"),
     /** Before a render: whether the preview is playing (nearest pictures, paced asks) or not (exact ones). */
     begin: (o) => {
       playing = !!(o && o.playing);
