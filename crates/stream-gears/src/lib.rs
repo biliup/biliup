@@ -15,7 +15,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info};
@@ -46,6 +46,112 @@ fn new_runtime() -> PyResult<tokio::runtime::Runtime> {
 fn parse_json_arg(name: &str, value: &str) -> PyResult<serde_json::Value> {
     serde_json::from_str(value)
         .map_err(|e| PyValueError::new_err(format!("{name} is not valid JSON: {e}")))
+}
+
+fn validate_proxy(proxy: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(proxy) = proxy else {
+        return Ok(None);
+    };
+    let url =
+        reqwest::Url::parse(proxy).map_err(|e| format!("invalid proxy URL {proxy:?}: {e}"))?;
+    match url.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        scheme => {
+            return Err(format!(
+                "invalid proxy URL {proxy:?}: unsupported scheme {scheme:?}"
+            ));
+        }
+    }
+    if url.host_str().is_none() {
+        return Err(format!("invalid proxy URL {proxy:?}: missing host"));
+    }
+    let parsed =
+        reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL {proxy:?}: {e}"))?;
+    reqwest::Client::builder()
+        .proxy(parsed)
+        .build()
+        .map_err(|e| format!("invalid proxy URL {proxy:?}: {e}"))?;
+    Ok(Some(proxy))
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+fn catch_panic_with_reason<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(f))
+        .map_err(|payload| panic_payload_message(payload.as_ref()).to_string())
+}
+
+fn catch_ffi_panic<T>(context: &str, f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    match catch_panic_with_reason(f) {
+        Ok(result) => result,
+        Err(reason) => Err(StreamGearsError::new_err(format!("{context}: {reason}"))),
+    }
+}
+
+fn open_log_file_with_fallback(
+    primary_dir: Option<&Path>,
+    fallback_dir: &Path,
+    file_name: &str,
+) -> Option<std::fs::File> {
+    let primary_path = match primary_dir {
+        Some(dir) => dir.join(file_name),
+        None => PathBuf::from(file_name),
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(primary_path)
+        .or_else(|_| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(fallback_dir.join(file_name))
+        })
+        .ok()
+}
+
+fn with_log_subscriber_in<R>(
+    primary_dir: Option<&Path>,
+    fallback_dir: &Path,
+    file_name: &str,
+    f: impl FnOnce() -> R,
+) -> R {
+    let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ));
+    let formatting_layer = tracing_subscriber::FmtSubscriber::builder()
+        .with_writer(std::io::stderr)
+        .with_timer(local_time.clone())
+        .finish();
+    let (file_layer, _guard) =
+        match open_log_file_with_fallback(primary_dir, fallback_dir, file_name) {
+            Some(file) => {
+                let (non_blocking, guard) = tracing_appender::non_blocking(file);
+                (
+                    Some(
+                        tracing_subscriber::fmt::layer()
+                            .with_ansi(false)
+                            .with_timer(local_time)
+                            .with_writer(non_blocking),
+                    ),
+                    Some(guard),
+                )
+            }
+            None => (None, None),
+        };
+    let collector = formatting_layer.with(file_layer);
+    tracing::subscriber::with_default(collector, f)
+}
+
+fn with_log_subscriber<R>(file_name: &str, f: impl FnOnce() -> R) -> R {
+    let fallback_dir = std::env::temp_dir();
+    with_log_subscriber_in(None, &fallback_dir, file_name, f)
 }
 
 /// 从 mapping 里按键、从其它对象上按属性取字段；字段不存在时返回 `None`。
@@ -87,6 +193,7 @@ pub async fn download_with_hook(
     file_name_hook: CallbackFn<'_>,
     proxy: Option<&str>,
 ) -> PyResult<()> {
+    let proxy = validate_proxy(proxy).map_err(PyValueError::new_err)?;
     let client = StatelessClient::new(headers, proxy);
     let response = client
         .retryable(url)
@@ -219,6 +326,7 @@ fn download_with_callback(
             callback_fn.bind(py).get_type().name()?
         )));
     }
+    let proxy_ref = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     let callback_error: Arc<Mutex<Option<PyErr>>> = Arc::default();
     let file_name_hook = file_name_callback_fn.map(|callback_fn| -> CallbackFn {
         let callback_error = Arc::clone(&callback_error);
@@ -235,64 +343,27 @@ fn download_with_callback(
     });
 
     let result = py.detach(|| {
-        let map = construct_headers(&header_map).map_err(StreamGearsError::new_err)?;
-        // 输出到控制台中
-        // use of deprecated function `time::util::local_offset::set_soundness`: no longer needed; TZ is refreshed manually
-        // unsafe {
-        //     time::util::local_offset::set_soundness(time::util::local_offset::Soundness::Unsound);
-        // }
-        let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second]"
-        ));
-        let formatting_layer = tracing_subscriber::FmtSubscriber::builder()
-            // will be written to stdout.
-            // builds the subscriber.
-            .with_timer(local_time.clone())
-            .finish();
-        let file_appender = tracing_appender::rolling::never("", "download.log");
-        let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_timer(local_time)
-            .with_writer(non_blocking);
+        catch_ffi_panic(&format!("download from {url} failed"), || {
+            let map = construct_headers(&header_map).map_err(StreamGearsError::new_err)?;
+            let segmentable = match (segment.time, segment.size) {
+                (Some(time), Some(size)) => {
+                    Segmentable::new(Some(Duration::from_secs(time)), Some(size))
+                }
+                (Some(time), None) => Segmentable::new(Some(Duration::from_secs(time)), None),
+                (None, Some(size)) => Segmentable::new(None, Some(size)),
+                (None, None) => Segmentable::default(),
+            };
 
-        let segmentable = match (segment.time, segment.size) {
-            (Some(time), Some(size)) => {
-                // 已支持同时创建时间和大小
-                Segmentable::new(Some(Duration::from_secs(time)), Some(size))
-            }
-            (Some(time), None) => Segmentable::new(Some(Duration::from_secs(time)), None),
-            (None, Some(size)) => Segmentable::new(None, Some(size)),
-            (None, None) => {
-                // 如果都没有，使用默认值
-                Segmentable::default()
-            }
-        };
-
-        let collector = formatting_layer.with(file_layer);
-        tracing::subscriber::with_default(collector, || -> PyResult<()> {
-            let rt = new_runtime()?;
-            // `httpflv::parse_flv` 遇到畸形的 tag 数据仍会 `expect` panic；不在这里拦下，
-            // Python 侧收到的是 `except Exception` 接不住的 PanicException。
-            panic::catch_unwind(AssertUnwindSafe(|| {
+            with_log_subscriber("download.log", || -> PyResult<()> {
+                let rt = new_runtime()?;
                 rt.block_on(download_with_hook(
                     url,
                     map,
                     file_name,
                     segmentable,
                     file_name_hook.unwrap_or(Box::new(|_| {})),
-                    proxy.as_deref(),
+                    proxy_ref,
                 ))
-            }))
-            .unwrap_or_else(|payload| {
-                let reason = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic");
-                Err(StreamGearsError::new_err(format!(
-                    "download from {url} failed: {reason}"
-                )))
             })
         })
     });
@@ -316,11 +387,14 @@ fn download_with_callback(
 #[pyfunction]
 #[pyo3(signature = (file, proxy=None))]
 fn login_by_cookies(py: Python<'_>, file: String, proxy: Option<String>) -> PyResult<bool> {
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::login_by_cookies(&file, proxy.as_deref()))
-            .map(|_| true)
-            .map_err(stream_gears_err)
+        catch_ffi_panic("login_by_cookies failed", || {
+            new_runtime()?
+                .block_on(login::login_by_cookies(&file, proxy))
+                .map(|_| true)
+                .map_err(stream_gears_err)
+        })
     })
 }
 
@@ -332,11 +406,14 @@ fn send_sms(
     phone: u64,
     proxy: Option<String>,
 ) -> PyResult<String> {
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::send_sms(country_code, phone, proxy.as_deref()))
-            .map(|res| res.to_string())
-            .map_err(stream_gears_err)
+        catch_ffi_panic("send_sms failed", || {
+            new_runtime()?
+                .block_on(login::send_sms(country_code, phone, proxy))
+                .map(|res| res.to_string())
+                .map_err(stream_gears_err)
+        })
     })
 }
 
@@ -353,21 +430,27 @@ fn login_by_sms(
     file: PathBuf,
 ) -> PyResult<bool> {
     let ret = parse_json_arg("ret", &ret)?;
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::login_by_sms(code, ret, proxy.as_deref(), &file))
-            .map_err(stream_gears_err)
+        catch_ffi_panic("login_by_sms failed", || {
+            new_runtime()?
+                .block_on(login::login_by_sms(code, ret, proxy, &file))
+                .map_err(stream_gears_err)
+        })
     })
 }
 
 #[pyfunction]
 #[pyo3(signature = (proxy=None))]
 fn get_qrcode(py: Python<'_>, proxy: Option<String>) -> PyResult<String> {
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::get_qrcode(proxy.as_deref()))
-            .map(|res| res.to_string())
-            .map_err(stream_gears_err)
+        catch_ffi_panic("get_qrcode failed", || {
+            new_runtime()?
+                .block_on(login::get_qrcode(proxy))
+                .map(|res| res.to_string())
+                .map_err(stream_gears_err)
+        })
     })
 }
 
@@ -381,16 +464,19 @@ fn login_by_qrcode(
     file: Option<PathBuf>,
 ) -> PyResult<String> {
     let ret = parse_json_arg("ret", &ret)?;
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        let rt = new_runtime()?;
-        let info = rt
-            .block_on(Credential::new(proxy.as_deref()).login_by_qrcode(ret))
-            .map_err(stream_gears_err)?;
-        if let Some(file) = &file {
-            rt.block_on(save_login_info(file, &info))
+        catch_ffi_panic("login_by_qrcode failed", || {
+            let rt = new_runtime()?;
+            let info = rt
+                .block_on(Credential::new(proxy).login_by_qrcode(ret))
                 .map_err(stream_gears_err)?;
-        }
-        serde_json::to_string_pretty(&info).map_err(stream_gears_err)
+            if let Some(file) = &file {
+                rt.block_on(save_login_info(file, &info))
+                    .map_err(stream_gears_err)?;
+            }
+            serde_json::to_string_pretty(&info).map_err(stream_gears_err)
+        })
     })
 }
 
@@ -404,15 +490,15 @@ fn login_by_web_cookies(
     proxy: Option<String>,
     file: PathBuf,
 ) -> PyResult<bool> {
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::login_by_web_cookies(
-                &sess_data,
-                &bili_jct,
-                proxy.as_deref(),
-                &file,
-            ))
-            .map_err(stream_gears_err)
+        catch_ffi_panic("login_by_web_cookies failed", || {
+            new_runtime()?
+                .block_on(login::login_by_web_cookies(
+                    &sess_data, &bili_jct, proxy, &file,
+                ))
+                .map_err(stream_gears_err)
+        })
     })
 }
 
@@ -426,15 +512,18 @@ fn login_by_web_qrcode(
     proxy: Option<String>,
     file: PathBuf,
 ) -> PyResult<bool> {
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        new_runtime()?
-            .block_on(login::login_by_web_qrcode(
-                &sess_data,
-                &dede_user_id,
-                proxy.as_deref(),
-                &file,
-            ))
-            .map_err(stream_gears_err)
+        catch_ffi_panic("login_by_web_qrcode failed", || {
+            new_runtime()?
+                .block_on(login::login_by_web_qrcode(
+                    &sess_data,
+                    &dede_user_id,
+                    proxy,
+                    &file,
+                ))
+                .map_err(stream_gears_err)
+        })
     })
 }
 
@@ -475,71 +564,42 @@ fn upload(
     let extra_fields = parse_extra_fields(extra_fields.as_deref()).map_err(|e| {
         PyValueError::new_err(format!("extra_fields is not a valid JSON object: {e}"))
     })?;
+    let submit = uploader::parse_submit_option(submit.as_deref()).map_err(PyValueError::new_err)?;
+    let proxy = validate_proxy(proxy.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        // 输出到控制台中
-        // use of deprecated function `time::util::local_offset::set_soundness`: no longer needed; TZ is refreshed manually
-        // unsafe {
-        //     time::util::local_offset::set_soundness(time::util::local_offset::Soundness::Unsound);
-        // }
-        let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second]"
-        ));
-        let formatting_layer = tracing_subscriber::FmtSubscriber::builder()
-            // will be written to stdout.
-            // builds the subscriber.
-            .with_timer(local_time.clone())
-            .finish();
-        let file_appender = tracing_appender::rolling::never("", "upload.log");
-        let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_timer(local_time)
-            .with_writer(non_blocking);
+        catch_ffi_panic("upload failed", || {
+            let rt = new_runtime()?;
+            with_log_subscriber("upload.log", || -> PyResult<()> {
+                let studio_pre = StudioPre::builder()
+                    .video_path(video_path)
+                    .cookie_file(cookie_file)
+                    .maybe_line(line)
+                    .limit(limit)
+                    .title(title)
+                    .tid(tid)
+                    .maybe_tid_v2(tid_v2)
+                    .tag(tag)
+                    .copyright(copyright)
+                    .source(source)
+                    .desc(desc)
+                    .dynamic(dynamic)
+                    .cover(cover)
+                    .maybe_dtime(dtime)
+                    .dolby(dolby)
+                    .lossless_music(lossless_music)
+                    .no_reprint(no_reprint)
+                    .charging_pay(charging_pay)
+                    .up_close_reply(up_close_reply)
+                    .up_selection_reply(up_selection_reply)
+                    .up_close_danmu(up_close_danmu)
+                    .desc_v2_credit(desc_v2)
+                    .extra_fields(extra_fields)
+                    .build();
 
-        let collector = formatting_layer.with(file_layer);
-
-        tracing::subscriber::with_default(collector, || -> PyResult<()> {
-            let studio_pre = StudioPre::builder()
-                .video_path(video_path)
-                .cookie_file(cookie_file)
-                .maybe_line(line)
-                .limit(limit)
-                .title(title)
-                .tid(tid)
-                .maybe_tid_v2(tid_v2)
-                .tag(tag)
-                .copyright(copyright)
-                .source(source)
-                .desc(desc)
-                .dynamic(dynamic)
-                .cover(cover)
-                .maybe_dtime(dtime)
-                .dolby(dolby)
-                .lossless_music(lossless_music)
-                .no_reprint(no_reprint)
-                .charging_pay(charging_pay)
-                .up_close_reply(up_close_reply)
-                .up_selection_reply(up_selection_reply)
-                .up_close_danmu(up_close_danmu)
-                .desc_v2_credit(desc_v2)
-                .extra_fields(extra_fields)
-                .build();
-
-            // let submit = match submit {
-            //     Some(value) => SubmitOption::from_str(&value, true).unwrap(),
-            //     None => SubmitOption::App,
-            // };
-
-            rt.block_on(uploader::upload(
-                studio_pre,
-                submit.as_deref(),
-                proxy.as_deref(),
-            ))
-            .map(|_| ())
-            .map_err(stream_gears_err)
+                rt.block_on(uploader::upload(studio_pre, submit, proxy))
+                    .map(|_| ())
+                    .map_err(stream_gears_err)
+            })
         })
     })
 }
@@ -579,8 +639,26 @@ fn parse_extra_fields(s: Option<&str>) -> serde_json::Result<HashMap<String, ser
 
 #[cfg(test)]
 mod tests {
-    use super::parse_extra_fields;
+    use super::{
+        catch_panic_with_reason, open_log_file_with_fallback, parse_extra_fields, validate_proxy,
+        with_log_subscriber_in,
+    };
     use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stream_gears_{prefix}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn missing_or_blank_extra_fields_are_empty() {
@@ -602,5 +680,68 @@ mod tests {
         for input in [r#"{"a":1,}"#, "{", "[1, 2]", "null", "1", r#""a""#] {
             assert!(parse_extra_fields(Some(input)).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn validate_proxy_accepts_valid_and_rejects_malformed_urls_without_panicking() {
+        assert_eq!(validate_proxy(None).unwrap(), None);
+        for valid in [
+            "http://127.0.0.1:8080",
+            "https://user:pass@proxy.example.com:8443",
+        ] {
+            assert_eq!(validate_proxy(Some(valid)).unwrap(), Some(valid));
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "://bad",
+            "http://",
+            "127.0.0.1:8080",
+            "ftp://127.0.0.1:21",
+            "http://[::1",
+            "http://127.0.0.1:99999",
+        ] {
+            assert!(validate_proxy(Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn catch_panic_extracts_str_and_string_payloads() {
+        let err1 = catch_panic_with_reason::<()>(|| panic!("static boom")).unwrap_err();
+        assert_eq!(err1, "static boom");
+
+        let err2 = catch_panic_with_reason::<()>(|| panic!("owned {}", 42)).unwrap_err();
+        assert_eq!(err2, "owned 42");
+    }
+
+    #[test]
+    fn log_subscriber_falls_back_cleanly_when_log_paths_are_unwritable() {
+        let primary = unique_test_dir("primary");
+        let fallback = unique_test_dir("fallback");
+
+        // Block primary `download.log` by creating a directory with the same name.
+        std::fs::create_dir_all(primary.join("download.log")).unwrap();
+        assert!(
+            open_log_file_with_fallback(Some(&primary), &fallback, "download.log").is_some(),
+            "should fall back to temp_dir when primary path cannot be opened"
+        );
+        assert!(fallback.join("download.log").is_file());
+
+        // Block BOTH primary and fallback `upload.log` so file appender is completely unavailable.
+        std::fs::create_dir_all(primary.join("upload.log")).unwrap();
+        std::fs::create_dir_all(fallback.join("upload.log")).unwrap();
+        assert!(open_log_file_with_fallback(Some(&primary), &fallback, "upload.log").is_none());
+
+        // Subscriber initialization must still succeed via stderr fallback without panicking.
+        let value = with_log_subscriber_in(Some(&primary), &fallback, "upload.log", || {
+            tracing::info!("fallback log smoke test");
+            7u32
+        });
+        assert_eq!(value, 7);
+
+        let _ = std::fs::remove_dir_all(&primary);
+        let _ = std::fs::remove_dir_all(&fallback);
     }
 }
