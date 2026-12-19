@@ -32,7 +32,10 @@ function textBox(item: Item, project: Parameters<typeof textPlacement>[1]) {
   const width = w ?? Math.min(longest * size * em, project.canvas.width - x);
   // Lines wrap in a given width: count the wrapped lines.
   const count = w ? lines.reduce((n, l) => n + Math.max(1, Math.ceil((l.length * size * em) / Math.max(1, w))), 0) : lines.length;
-  return { x, y, w: width, h: count * size * lineHeight, size, given: w !== undefined, align: item.style?.align ?? look.align ?? "left", lineHeight };
+  const h = count * size * lineHeight;
+  const anchor = item.anchor as string | undefined;
+  const top = anchor === "bottom" ? y - h : anchor === "center" ? y - h / 2 : y;
+  return { x, y: top, w: width, h, size, given: w !== undefined, align: item.style?.align ?? look.align ?? "left", lineHeight };
 }
 
 export const LAYOUT_RULES: ReadonlyArray<CheckRule> = [

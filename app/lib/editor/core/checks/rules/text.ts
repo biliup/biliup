@@ -270,8 +270,11 @@ export const TEXT_RULES: ReadonlyArray<CheckRule> = [
         const look = textLook(p.item.style?.preset);
         const align = p.item.style?.align ?? look.align ?? "left";
         const lines = (p.item.text ?? "").split("\n").length;
-        const bottom = y + lines * size * (p.item.style?.lineHeight ?? look.lineHeight);
-        const sides = [x < m && (align === "left" || w === undefined) ? "left" : "", y < m ? "top" : "", w !== undefined && x + w > width - m && align === "right" ? "right" : "", bottom > height - m ? "bottom" : ""].filter(Boolean);
+        const boxHeight = lines * size * (p.item.style?.lineHeight ?? look.lineHeight);
+        const anchor = p.item.anchor as string | undefined;
+        const top = anchor === "bottom" ? y - boxHeight : anchor === "center" ? y - boxHeight / 2 : y;
+        const bottom = top + boxHeight;
+        const sides = [x < m && (align === "left" || w === undefined) ? "left" : "", top < m ? "top" : "", w !== undefined && x + w > width - m && align === "right" ? "right" : "", bottom > height - m ? "bottom" : ""].filter(Boolean);
         if (!sides.length) return [];
         return [
           {
