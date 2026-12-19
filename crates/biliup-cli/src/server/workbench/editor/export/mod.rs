@@ -454,7 +454,10 @@ pub async fn render_graphics(
                     let from = temp.path().join(format!("{name}-s{state}.png"));
                     let to = temp.path().join(format!("{name}-{frame:08}.png"));
                     if tokio::fs::hard_link(&from, &to).await.is_err() {
-                        tokio::fs::copy(from, to).await.map_err(|e| e.to_string())?;
+                        if let Err(error) = tokio::fs::copy(&from, &to).await {
+                            let _ = tokio::fs::remove_file(&to).await;
+                            return Err(error.to_string());
+                        }
                     }
                 }
                 rasters.insert(
@@ -625,7 +628,7 @@ pub async fn render_graphics(
                 .await
                 .map_err(|e| e.to_string())?;
             let destination = output.with_extension(&subtitles.format);
-            tokio::fs::hard_link(staged, &destination)
+            persist_export_file(&staged, &destination)
                 .await
                 .map_err(|e| e.to_string())?;
             Some(destination)
@@ -633,7 +636,7 @@ pub async fn render_graphics(
             None
         };
         // Never replace a recording or a previous result. Every job owns a unique destination.
-        if let Err(error) = tokio::fs::hard_link(&encoded, output).await {
+        if let Err(error) = persist_export_file(&encoded, output).await {
             if let Some(path) = sidecar {
                 let _ = tokio::fs::remove_file(path).await;
             }
@@ -654,6 +657,97 @@ pub async fn render_graphics(
     .await;
     browser.close().await;
     result
+}
+
+async fn persist_export_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    persist_export_file_with(src, dst, |from, to| tokio::fs::hard_link(from, to)).await
+}
+
+async fn persist_export_file_with<F, Fut>(
+    src: &Path,
+    dst: &Path,
+    hard_link_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(std::path::PathBuf, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    match hard_link_fn(src.to_path_buf(), dst.to_path_buf()).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => {
+            if tokio::fs::symlink_metadata(dst).await.is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "导出目标文件已存在",
+                ));
+            }
+            // Enforce atomic exclusive creation before copying so exFAT / SMB / cross-device
+            // fallbacks preserve `hard_link`'s strict no-clobber guarantee.
+            let mut reader = tokio::fs::File::open(src).await?;
+            let mut writer = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)
+                .await?;
+            if let Err(copy_err) = async {
+                tokio::io::copy(&mut reader, &mut writer).await?;
+                tokio::io::AsyncWriteExt::flush(&mut writer).await
+            }
+            .await
+            {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dst).await;
+                return Err(copy_err);
+            }
+            drop(writer);
+            drop(reader);
+            let _ = tokio::fs::remove_file(src).await;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persist_export_file_falls_back_to_copy_and_remove_without_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Simulated exFAT / SMB / cross-device `hard_link` failure falls back to copy + remove_file(src).
+        let src = dir.path().join("staged-output.mp4");
+        let dst = dir.path().join("final-output.mp4");
+        tokio::fs::write(&src, b"encoded-mp4-payload")
+            .await
+            .unwrap();
+        persist_export_file_with(&src, &dst, |_, _| async {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"encoded-mp4-payload");
+        assert!(
+            !src.exists(),
+            "fallback must remove staged source file after copying"
+        );
+
+        // 2. Existing destination is NEVER overwritten, even on fallback path.
+        let src2 = dir.path().join("staged-2.mp4");
+        tokio::fs::write(&src2, b"new-payload").await.unwrap();
+        let err = persist_export_file_with(&src2, &dst, |_, _| async {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"encoded-mp4-payload");
+        assert!(
+            src2.exists(),
+            "source remains intact when destination exists"
+        );
+    }
 }
 
 #[cfg(test)]
