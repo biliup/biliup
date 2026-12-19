@@ -25,14 +25,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
-use tracing::{debug, warn};
+use tracing::{debug, error};
 
 /// 「剪下刚才 N 秒」最长多少（毫秒）。
 pub const MAX_LAST_MS: i64 = 600_000;
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    warn!(%error, "切片接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    error!(error = %error, "切片接口出错");
+    (StatusCode::INTERNAL_SERVER_ERROR, "切片接口出错").into_response()
 }
 
 fn bad_request(message: impl Into<String>) -> Response {

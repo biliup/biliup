@@ -14,11 +14,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, error};
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    warn!(%error, "标记接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    error!(error = %error, "标记接口出错");
+    (StatusCode::INTERNAL_SERVER_ERROR, "标记接口出错").into_response()
 }
 
 fn bad_request(message: String) -> Response {
@@ -781,5 +781,30 @@ mod tests {
             StatusCode::NOT_FOUND,
             "别的场次的标记删不到"
         );
+    }
+
+    #[tokio::test]
+    async fn database_failure_returns_generic_500_without_leaking_schema() {
+        let f = fixture().await;
+        let admin = login(&f.app, "biliup", "admin-password").await;
+        sqlx::query("DROP TABLE markers")
+            .execute(f.backend.pool())
+            .await
+            .unwrap();
+        let body = text_of(
+            call(
+                &f.app,
+                Some(&admin),
+                "GET",
+                &format!("/v1/sessions/{}/markers", f.ended),
+                None,
+            )
+            .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(body, "标记接口出错");
+        assert!(!body.contains("no such table"));
+        assert!(!body.contains("markers"));
     }
 }

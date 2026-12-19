@@ -6,8 +6,9 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,17 +18,22 @@ use tokio::task;
 pub const SETUP_TOKEN_ENV: &str = "BILIUP_SETUP_TOKEN";
 
 const MAX_CONCURRENT_PASSWORD_TASKS: usize = 4;
+pub const MAX_CONCURRENT_LOGIN_REQUESTS: usize = 16;
 static PASSWORD_TASKS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 pub const MIN_PASSWORD_BYTES: usize = 8;
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 pub const MAX_USERNAME_CHARS: usize = 32;
 
-/// 同一用户名连续失败这么多次后锁定 [`LOGIN_LOCK`]。
+/// 同一 `(客户端 IP, 用户名)` 连续失败这么多次后锁定 [`LOGIN_LOCK`]。
 const MAX_LOGIN_FAILURES: u32 = 5;
+/// 同一客户端 IP 跨用户名累计失败这么多次后锁定 [`LOGIN_LOCK`]，防止单 IP 横向喷洒口令。
+const MAX_IP_LOGIN_FAILURES: u32 = 20;
 const LOGIN_LOCK: Duration = Duration::from_secs(30);
-/// 限流表只在内存里；按用户名计数意味着攻击者可以用随机用户名撑大它，超过这个量就清掉未锁定的项。
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+/// 限流表只在内存里；带严格 LRU 上界，任意数量外部 IP 也不能无界增长内存。
 const MAX_TRACKED_USERNAMES: usize = 4096;
+const MAX_TRACKED_IPS: usize = 4096;
 
 async fn acquire_password_task_permit() -> OwnedSemaphorePermit {
     PASSWORD_TASKS
@@ -326,73 +332,272 @@ impl SetupTokenState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct Attempts {
     failures: u32,
+    last_failure: Option<Instant>,
     locked_until: Option<Instant>,
 }
 
-/// 按用户名的登录限流：连续失败 5 次锁 30 秒。锁定期间一律按密码错误处理，不暴露锁定状态。
-#[derive(Default)]
+impl Default for Attempts {
+    fn default() -> Self {
+        Self {
+            failures: 0,
+            last_failure: None,
+            locked_until: None,
+        }
+    }
+}
+
+impl Attempts {
+    fn is_expired(&self, now: Instant) -> bool {
+        match self.locked_until {
+            Some(until) => until <= now,
+            None => self
+                .last_failure
+                .is_none_or(|last| now.saturating_duration_since(last) > LOGIN_FAILURE_WINDOW),
+        }
+    }
+}
+
+/// 固定容量的 LRU 表：先淘汰已过期的记录，仍满时淘汰最久未触碰的记录，保证内存严格有界。
+struct BoundedLru<K, V> {
+    capacity: usize,
+    next_seq: u64,
+    entries: HashMap<K, (V, u64)>,
+    order: BTreeMap<u64, K>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> BoundedLru<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            next_seq: 0,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn touch_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let seq = self.touch_seq();
+        let entry = self.entries.get_mut(key).expect("checked above");
+        let old_seq = std::mem::replace(&mut entry.1, seq);
+        self.order.remove(&old_seq);
+        self.order.insert(seq, key.clone());
+        Some(&mut entry.0)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let (value, seq) = self.entries.remove(key)?;
+        self.order.remove(&seq);
+        Some(value)
+    }
+
+    fn get_or_insert_default(&mut self, key: K, is_expired: impl Fn(&V) -> bool) -> &mut V
+    where
+        V: Default,
+    {
+        if self.entries.contains_key(&key) {
+            return self.get_mut(&key).expect("checked above");
+        }
+        if self.entries.len() >= self.capacity {
+            let expired_seqs: Vec<u64> = self
+                .entries
+                .iter()
+                .filter_map(|(_, (v, seq))| is_expired(v).then_some(*seq))
+                .collect();
+            for seq in expired_seqs {
+                if let Some(old_key) = self.order.remove(&seq) {
+                    self.entries.remove(&old_key);
+                }
+            }
+            while self.entries.len() >= self.capacity {
+                let Some((_, oldest_key)) = self.order.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let seq = self.touch_seq();
+        self.order.insert(seq, key.clone());
+        &mut self
+            .entries
+            .entry(key)
+            .or_insert_with(|| (V::default(), seq))
+            .0
+    }
+}
+
+struct LoginLimiterInner {
+    by_ip_user: BoundedLru<(IpAddr, String), Attempts>,
+    by_ip: BoundedLru<IpAddr, Attempts>,
+}
+
+/// 按 `(客户端 IP, 用户名)` 与单 IP 聚合双维度登录限流：
+/// - 同一 IP 对同一用户名连续失败 5 次锁 30 秒（外部 IP 无法锁死合法管理员自己的 IP）；
+/// - 同一 IP 跨用户名累计失败 20 次锁 30 秒（拦截单 IP 横向口令喷洒）；
+/// - 两张表均采用有界 LRU，任意海量随机 IP 或用户名也不会无界撑大内存。
 struct LoginLimiter {
-    attempts: Mutex<HashMap<String, Attempts>>,
+    inner: Mutex<LoginLimiterInner>,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(LoginLimiterInner {
+                by_ip_user: BoundedLru::new(MAX_TRACKED_USERNAMES),
+                by_ip: BoundedLru::new(MAX_TRACKED_IPS),
+            }),
+        }
+    }
 }
 
 impl LoginLimiter {
-    fn key(username: &str) -> String {
-        username.to_lowercase()
+    fn canonical_ip(client_ip: Option<IpAddr>) -> IpAddr {
+        client_ip
+            .map(|ip| ip.to_canonical())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    }
+
+    fn key(client_ip: Option<IpAddr>, username: &str) -> (IpAddr, String) {
+        (Self::canonical_ip(client_ip), username.to_lowercase())
     }
 
     #[cfg(test)]
-    fn is_locked(&self, username: &str, now: Instant) -> bool {
-        Self::locked(&mut self.attempts.lock().unwrap(), username, now)
+    fn is_locked(&self, client_ip: Option<IpAddr>, username: &str, now: Instant) -> bool {
+        self.retry_after(client_ip, username, now).is_some()
     }
 
     #[cfg(test)]
-    fn record_failure(&self, username: &str, now: Instant) {
-        Self::count(&mut self.attempts.lock().unwrap(), username, now);
+    fn record_failure(&self, client_ip: Option<IpAddr>, username: &str, now: Instant) {
+        let mut guard = self.inner.lock().unwrap();
+        let ip = Self::canonical_ip(client_ip);
+        let key = Self::key(client_ip, username);
+        Self::count(&mut guard.by_ip_user, key, MAX_LOGIN_FAILURES, now);
+        Self::count(&mut guard.by_ip, ip, MAX_IP_LOGIN_FAILURES, now);
     }
 
-    /// 开始一次登录尝试：锁定中返回 `false`（按密码错误处理）。否则先把这次尝试按失败记账再放行，
+    fn retry_after(
+        &self,
+        client_ip: Option<IpAddr>,
+        username: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut guard = self.inner.lock().unwrap();
+        let ip = Self::canonical_ip(client_ip);
+        let key = Self::key(client_ip, username);
+        let user_wait = Self::locked_remaining(&mut guard.by_ip_user, &key, now);
+        let ip_wait = Self::locked_remaining(&mut guard.by_ip, &ip, now);
+        match (user_wait, ip_wait) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// 开始一次登录尝试：锁定中返回 `Err(retry_after)`。否则先把这次尝试按失败记账再放行，
     /// 成功由 [`Self::record_success`] 清零。检查与记账在同一把锁里：还在校验密码的尝试也算数，
     /// 并发涌来的一批猜测里只有前 [`MAX_LOGIN_FAILURES`] 个能真正去校验，限流不会被并发绕过。
-    fn begin_attempt(&self, username: &str, now: Instant) -> bool {
-        let mut attempts = self.attempts.lock().unwrap();
-        if Self::locked(&mut attempts, username, now) {
-            return false;
+    fn begin_attempt(
+        &self,
+        client_ip: Option<IpAddr>,
+        username: &str,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        let mut guard = self.inner.lock().unwrap();
+        let ip = Self::canonical_ip(client_ip);
+        let key = Self::key(client_ip, username);
+        let user_wait = Self::locked_remaining(&mut guard.by_ip_user, &key, now);
+        let ip_wait = Self::locked_remaining(&mut guard.by_ip, &ip, now);
+        if let Some(wait) = user_wait.into_iter().chain(ip_wait).max() {
+            return Err(wait);
         }
-        Self::count(&mut attempts, username, now);
-        true
+        Self::count(&mut guard.by_ip_user, key, MAX_LOGIN_FAILURES, now);
+        Self::count(&mut guard.by_ip, ip, MAX_IP_LOGIN_FAILURES, now);
+        Ok(())
     }
 
-    fn locked(attempts: &mut HashMap<String, Attempts>, username: &str, now: Instant) -> bool {
-        let Some(entry) = attempts.get_mut(&Self::key(username)) else {
-            return false;
-        };
+    fn locked_remaining<K: Clone + Eq + std::hash::Hash>(
+        map: &mut BoundedLru<K, Attempts>,
+        key: &K,
+        now: Instant,
+    ) -> Option<Duration> {
+        let entry = map.get_mut(key)?;
         match entry.locked_until {
-            Some(until) if until > now => true,
+            Some(until) if until > now => Some(until.duration_since(now)),
             Some(_) => {
                 *entry = Attempts::default();
-                false
+                None
             }
-            None => false,
+            None => {
+                if entry
+                    .last_failure
+                    .is_some_and(|last| now.saturating_duration_since(last) > LOGIN_FAILURE_WINDOW)
+                {
+                    *entry = Attempts::default();
+                }
+                None
+            }
         }
     }
 
-    fn count(attempts: &mut HashMap<String, Attempts>, username: &str, now: Instant) {
-        if attempts.len() >= MAX_TRACKED_USERNAMES {
-            attempts.retain(|_, entry| entry.locked_until.is_some_and(|until| until > now));
+    fn count<K: Clone + Eq + std::hash::Hash>(
+        map: &mut BoundedLru<K, Attempts>,
+        key: K,
+        threshold: u32,
+        now: Instant,
+    ) {
+        let entry = map.get_or_insert_default(key, |item| item.is_expired(now));
+        if entry.locked_until.is_none()
+            && entry
+                .last_failure
+                .is_some_and(|last| now.saturating_duration_since(last) > LOGIN_FAILURE_WINDOW)
+        {
+            *entry = Attempts::default();
         }
-        let entry = attempts.entry(Self::key(username)).or_default();
-        entry.failures += 1;
-        if entry.failures >= MAX_LOGIN_FAILURES {
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure = Some(now);
+        if entry.failures >= threshold {
             entry.locked_until = Some(now + LOGIN_LOCK);
         }
     }
 
-    fn record_success(&self, username: &str) {
-        self.attempts.lock().unwrap().remove(&Self::key(username));
+    fn record_success(&self, client_ip: Option<IpAddr>, username: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        let ip = Self::canonical_ip(client_ip);
+        let key = Self::key(client_ip, username);
+        guard.by_ip_user.remove(&key);
+        if let Some(ip_entry) = guard.by_ip.get_mut(&ip)
+            && ip_entry.locked_until.is_none()
+        {
+            ip_entry.failures = ip_entry.failures.saturating_sub(1);
+            if ip_entry.failures == 0 {
+                guard.by_ip.remove(&ip);
+            }
+        }
     }
+}
+
+/// 登录认证结果（供 HTTP 登录接口区分密码错误与防爆破限流）。
+#[derive(Debug)]
+pub enum AuthOutcome {
+    Authenticated(User),
+    InvalidCredentials,
+    RateLimited { retry_after: Duration },
 }
 
 /// 认证后端
@@ -400,6 +605,7 @@ impl LoginLimiter {
 pub struct Backend {
     db: ConnectionPool,
     limiter: Arc<LoginLimiter>,
+    login_slots: Arc<Semaphore>,
     setup_token: Arc<SetupTokenState>,
     bootstrap_lock: Arc<AsyncMutex<()>>,
 }
@@ -478,9 +684,15 @@ impl Backend {
         Self {
             db,
             limiter: Arc::new(LoginLimiter::default()),
+            login_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGIN_REQUESTS)),
             setup_token: Arc::new(SetupTokenState::from_configured_env(configured_token)),
             bootstrap_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    /// 获取单次 HTTP 登录在途并发槽位；满载时立即拒绝，避免洪泛请求在 Argon2/SQLite 前堆积。
+    pub fn try_acquire_login_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.login_slots.clone().try_acquire_owned().ok()
     }
 
     pub fn pool(&self) -> &ConnectionPool {
@@ -797,26 +1009,31 @@ impl Backend {
         };
         self.update_user(user.id, changes).await
     }
-}
-
-impl AuthnBackend for Backend {
-    type User = User;
-    type Credentials = Credentials;
-    type Error = Error;
-
-    async fn authenticate(
+    /// 带客户端 IP 限流与 Argon2 并发信号量保护的登录校验。
+    pub async fn authenticate_from_ip(
         &self,
-        creds: Self::Credentials,
-    ) -> Result<Option<Self::User>, Self::Error> {
+        creds: Credentials,
+        client_ip: Option<IpAddr>,
+    ) -> Result<AuthOutcome, Error> {
+        let client_ip = client_ip.map(|ip| ip.to_canonical());
         if creds.username.is_empty()
             || creds.username.chars().count() > MAX_USERNAME_CHARS
             || creds.password.is_empty()
             || creds.password.len() > MAX_PASSWORD_BYTES
         {
-            return Ok(None);
+            if let Some(retry_after) =
+                self.limiter
+                    .retry_after(client_ip, &creds.username, Instant::now())
+            {
+                return Ok(AuthOutcome::RateLimited { retry_after });
+            }
+            return Ok(AuthOutcome::InvalidCredentials);
         }
-        if !self.limiter.begin_attempt(&creds.username, Instant::now()) {
-            return Ok(None);
+        if let Err(retry_after) =
+            self.limiter
+                .begin_attempt(client_ip, &creds.username, Instant::now())
+        {
+            return Ok(AuthOutcome::RateLimited { retry_after });
         }
         let user = self
             .find_by_username(&creds.username)
@@ -829,14 +1046,30 @@ impl AuthnBackend for Backend {
         let matches = password_matches(creds.password, hash).await?;
         // 失败在 begin_attempt 里已经记过账
         let Some(user) = user.filter(|_| matches) else {
-            return Ok(None);
+            return Ok(AuthOutcome::InvalidCredentials);
         };
-        self.limiter.record_success(&creds.username);
+        self.limiter.record_success(client_ip, &creds.username);
         sqlx::query("UPDATE web_users SET last_login_at = unixepoch() WHERE id = ?")
             .bind(user.id)
             .execute(&self.db)
             .await?;
-        Ok(Some(user))
+        Ok(AuthOutcome::Authenticated(user))
+    }
+}
+
+impl AuthnBackend for Backend {
+    type User = User;
+    type Credentials = Credentials;
+    type Error = Error;
+
+    async fn authenticate(
+        &self,
+        creds: Self::Credentials,
+    ) -> Result<Option<Self::User>, Self::Error> {
+        match self.authenticate_from_ip(creds, None).await? {
+            AuthOutcome::Authenticated(user) => Ok(Some(user)),
+            AuthOutcome::InvalidCredentials | AuthOutcome::RateLimited { .. } => Ok(None),
+        }
     }
 
     /// axum-login 每个请求都会调一次：禁用、删除、改角色都即时生效。
@@ -1363,14 +1596,82 @@ mod tests {
 
         // 锁到期后恢复
         let limiter = LoginLimiter::default();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
         let start = Instant::now();
         for _ in 0..MAX_LOGIN_FAILURES {
-            limiter.record_failure("x", start);
+            limiter.record_failure(Some(ip), "x", start);
         }
-        assert!(limiter.is_locked("X", start));
-        assert!(!limiter.is_locked("x", start + LOGIN_LOCK + Duration::from_secs(1)));
-        limiter.record_failure("x", start + LOGIN_LOCK + Duration::from_secs(1));
-        assert!(!limiter.is_locked("x", start + LOGIN_LOCK + Duration::from_secs(1)));
+        assert!(limiter.is_locked(Some(ip), "X", start));
+        assert!(!limiter.is_locked(Some(ip), "x", start + LOGIN_LOCK + Duration::from_secs(1)));
+        limiter.record_failure(Some(ip), "x", start + LOGIN_LOCK + Duration::from_secs(1));
+        assert!(!limiter.is_locked(Some(ip), "x", start + LOGIN_LOCK + Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn external_ip_failures_cannot_lock_out_admin_from_another_ip() {
+        let (_dir, backend) = backend().await;
+        backend
+            .bootstrap_admin(credentials("biliup", "password-1"))
+            .await
+            .unwrap();
+
+        let attacker_v4: IpAddr = "203.0.113.55".parse().unwrap();
+        let attacker_mapped: IpAddr = "::ffff:203.0.113.55".parse().unwrap();
+        let admin_ip: IpAddr = "198.51.100.7".parse().unwrap();
+
+        // 外部攻击者连续猜错 5 次后自身（含 IPv4-mapped IPv6 等价表示）进入限流
+        for _ in 0..MAX_LOGIN_FAILURES {
+            let outcome = backend
+                .authenticate_from_ip(credentials("biliup", "wrong-pass"), Some(attacker_v4))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, AuthOutcome::InvalidCredentials));
+        }
+        let mapped_outcome = backend
+            .authenticate_from_ip(credentials("biliup", "password-1"), Some(attacker_mapped))
+            .await
+            .unwrap();
+        assert!(
+            matches!(mapped_outcome, AuthOutcome::RateLimited { .. }),
+            "同一 IP 的 IPv4-mapped IPv6 形式也必须共享限流计数"
+        );
+
+        // 真实管理员从自己的 IP 登录完全不受外部错误请求干扰
+        let admin_outcome = backend
+            .authenticate_from_ip(credentials("biliup", "password-1"), Some(admin_ip))
+            .await
+            .unwrap();
+        assert!(
+            matches!(admin_outcome, AuthOutcome::Authenticated(user) if user.username == "biliup")
+        );
+    }
+
+    #[test]
+    fn single_ip_username_spray_locks_that_ip_only() {
+        let limiter = LoginLimiter::default();
+        let start = Instant::now();
+        let spray_ip: IpAddr = "203.0.113.99".parse().unwrap();
+        let clean_ip: IpAddr = "198.51.100.42".parse().unwrap();
+
+        for i in 0..MAX_IP_LOGIN_FAILURES {
+            assert!(
+                limiter
+                    .begin_attempt(Some(spray_ip), &format!("victim-{i}"), start)
+                    .is_ok()
+            );
+        }
+        assert!(
+            limiter
+                .begin_attempt(Some(spray_ip), "another-victim", start)
+                .is_err(),
+            "单 IP 跨用户名累计失败达阈值后必须封禁该 IP"
+        );
+        assert!(
+            limiter
+                .begin_attempt(Some(clean_ip), "another-victim", start)
+                .is_ok(),
+            "其它正常 IP 不受喷洒 IP 影响"
+        );
     }
 
     /// 限流不能被并发绕过：一批同时到达的猜测都在第一次失败落账之前过了锁定检查，就会全部真的去
@@ -1419,13 +1720,18 @@ mod tests {
     }
 
     #[test]
-    fn the_limiter_table_is_bounded() {
+    fn the_limiter_table_is_bounded_even_when_all_entries_are_locked() {
         let limiter = LoginLimiter::default();
         let now = Instant::now();
         for index in 0..(MAX_TRACKED_USERNAMES * 2) {
-            limiter.record_failure(&format!("user-{index}"), now);
+            let ip = IpAddr::V4(Ipv4Addr::from(index as u32 + 1));
+            for _ in 0..MAX_LOGIN_FAILURES {
+                limiter.record_failure(Some(ip), &format!("user-{index}"), now);
+            }
         }
-        assert!(limiter.attempts.lock().unwrap().len() <= MAX_TRACKED_USERNAMES);
+        let guard = limiter.inner.lock().unwrap();
+        assert!(guard.by_ip_user.len() <= MAX_TRACKED_USERNAMES);
+        assert!(guard.by_ip.len() <= MAX_TRACKED_IPS);
     }
 
     #[tokio::test]
