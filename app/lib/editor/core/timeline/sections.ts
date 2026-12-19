@@ -7,12 +7,13 @@
 import { keyDbAt } from "@/app/lib/editor/core/audio/audio";
 import { captionCards } from "@/app/lib/editor/core/text/captions";
 import { KEY_PROPS, keyAt } from "@/app/lib/editor/core/visual/box";
+import { RECORDING_MASK, type EditorMaskRegion } from "@/app/lib/editor/core/timeline/masks";
 import { layout } from "@/app/lib/editor/core/timeline/timeline";
-import type { Item, Op, Problem, Project, Section } from "@/app/lib/editor/core/timeline/types";
+import type { Item, ModuleUse, Op, Problem, Project, Section } from "@/app/lib/editor/core/timeline/types";
 
 // Fields that say nothing about what plays (names, ids, grouping, the item's own lock) or that the
 // content descriptor below gives in timeline frames instead (where it starts, how long, its in point).
-const NOT_CONTENT = new Set(["id", "name", "group", "linkedTo", "locked", "start", "gap", "duration", "in", "keys", "gainKeys", "fadeIn", "fadeOut", "transitionIn", "animation"]);
+const NOT_CONTENT = new Set(["id", "name", "group", "linkedTo", "locked", "start", "gap", "duration", "in", "effects", "keys", "gainKeys", "fadeIn", "fadeOut", "transitionIn", "animation"]);
 // Captions: their words, corrections and card breaks are compared as the cards they make in the section.
 const NOT_CAPTION_CONTENT = new Set([...NOT_CONTENT, "words", "edits", "breaks"]);
 
@@ -40,6 +41,69 @@ function keyedValues(project: Project, item: Item, start: number, a: number, b: 
   return { box, other, gain };
 }
 
+function mergeFrameSpans(spans: ReadonlyArray<readonly [number, number]>): Array<[number, number]> {
+  const sorted = spans.filter(([u, v]) => v > u).slice().sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [u, v] of sorted) {
+    const prev = merged.at(-1);
+    if (prev && u <= prev[1]) prev[1] = Math.max(prev[1], v);
+    else merged.push([u, v]);
+  }
+  return merged;
+}
+
+/**
+ * Effects active inside timeline frames [a, b). Timed `effect.biliup-mask` intervals are stored
+ * in milliseconds from the clip's own start, so map them to timeline frames and clip to [a, b):
+ * edits or splits outside the locked section keep the exact same descriptor inside it.
+ */
+function effectsIn(project: Project, item: Item, start: number, a: number, b: number): ReadonlyArray<unknown> | undefined {
+  if (!item.effects?.length || b <= a) return undefined;
+  const fps = project.canvas.fps;
+  const out: Array<unknown> = [];
+  for (const fx of item.effects as ReadonlyArray<ModuleUse>) {
+    if (fx.module !== RECORDING_MASK) {
+      out.push(fx);
+      continue;
+    }
+    if (fx.bypass) continue;
+    const raw = Array.isArray(fx.params?.regions) ? (fx.params.regions as ReadonlyArray<EditorMaskRegion>) : [];
+    const regions = raw.flatMap((r) => {
+      if (!r || typeof r !== "object") return [];
+      if (typeof r.opacity === "number" && r.opacity <= 0) return [];
+      const intervals = Array.isArray(r.intervals) ? r.intervals : [];
+      const frames = intervals.length
+        ? mergeFrameSpans(
+            intervals
+              .filter((s) => s && s.to_ms > s.from_ms)
+              .map((s): [number, number] => {
+                const u0 = start + Math.round((s.from_ms * fps) / 1000);
+                const v0 = Math.max(u0 + 1, start + Math.round((s.to_ms * fps) / 1000));
+                return [Math.max(a, u0), Math.min(b, v0)];
+              }),
+          )
+        : [[a, b] as [number, number]];
+      if (!frames.length) return [];
+      return [
+        {
+          effect_type: r.effect_type,
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          ...(r.effect_type !== "image" && r.effect_type !== "solid" ? { strength: r.strength } : {}),
+          ...(r.effect_type === "solid" ? { color: r.color } : {}),
+          opacity: r.opacity,
+          ...(r.effect_type === "image" && r.image ? { image: r.image } : {}),
+          frames,
+        },
+      ];
+    });
+    if (regions.length) out.push({ module: RECORDING_MASK, regions });
+  }
+  return out.length ? out : undefined;
+}
+
 /**
  * What one item plays inside [from, to): its fields that change the picture or the sound, the part
  * of it in the section in timeline frames and the media frame it plays there, and its keys, fades,
@@ -53,12 +117,14 @@ function itemContent(project: Project, item: Item, track: string, start: number,
   const b = Math.min(start + item.duration, to);
   const media = item.media ? project.media.find((m) => m.id === item.media) : undefined;
   const timed = item.type === "graphic" || (media ? media.kind !== "image" : item.in !== undefined);
+  const effects = effectsIn(project, item, start, a, b);
   return {
     track,
     from: a,
     to: b,
     ...(timed ? { src: Math.round(((item.in ?? 0) + (a - start) * (item.speed ?? 1)) * 1000) / 1000 } : {}),
     rest,
+    ...(effects ? { effects } : {}),
     ...(item.type === "captions" ? { cards: cardsIn(project, item, from, to) } : {}),
     keys: keyedValues(project, item, start, a, b),
     // A fade, a move in or out and a transition only matter where they reach into the section.

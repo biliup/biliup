@@ -32,9 +32,16 @@ export interface MakeCaptionsRequest {
 
 export type MakeCaptionsPlan = { readonly ops: Array<Op>; readonly itemId: string; readonly summary: string; readonly remade: boolean; readonly words: number; readonly fixesDropped: number } | { readonly problem: string };
 
-function freeId(project: Pick<Project, "media" | "tracks">, base: string, taken: ReadonlySet<string>) {
-  const ids = new Set([...taken, ...project.media.map((m) => m.id), ...project.tracks.flatMap((t) => [t.id, ...t.items.map((i) => i.id)])]);
-  for (let n = 1; ; n++) if (!ids.has(`${base}-${n}`)) return `${base}-${n}`;
+function projectIds(project: Pick<Project, "media" | "tracks"> & Partial<Pick<Project, "scenes">>) {
+  return new Set([...project.media.map((m) => m.id), ...project.tracks.flatMap((t) => [t.id, ...t.items.map((i) => i.id)]), ...(project.scenes ?? []).map((s) => s.id)]);
+}
+
+function freeId(project: Pick<Project, "media" | "tracks"> & Partial<Pick<Project, "scenes">>, base: string, taken: ReadonlySet<string>) {
+  const ids = projectIds(project);
+  for (let n = 1; ; n++) {
+    const id = `${base}-${n}`;
+    if (!ids.has(id) && !taken.has(id)) return id;
+  }
 }
 
 /** The main track's length in frames (what new captions cover). */
@@ -47,7 +54,7 @@ const mainLength = (project: Pick<Project, "tracks">) => mainEnd(project);
  * fresh words, the window refitted to the main track, mode / look / lines as asked, and the
  * corrections and breaks kept where words can be matched unambiguously. One edit.
  */
-export function planMakeCaptions(project: Pick<Project, "canvas" | "theme" | "tracks" | "media">, req: MakeCaptionsRequest): MakeCaptionsPlan {
+export function planMakeCaptions(project: Pick<Project, "canvas" | "theme" | "tracks" | "media"> & Partial<Pick<Project, "scenes">>, req: MakeCaptionsRequest): MakeCaptionsPlan {
   const media = project.media.find((m) => m.id === req.media);
   if (!media) return { problem: `There's no media "${req.media}".` };
   if (media.kind === "image" || !(media.kind === "audio" || media.probe?.hasAudio)) return { problem: `${media.name} has no sound, so there's nothing to caption.` };
@@ -98,7 +105,7 @@ export function planMakeCaptions(project: Pick<Project, "canvas" | "theme" | "tr
   }
   const taken = new Set<string>();
   if (req.id !== undefined) {
-    if (project.media.some((m) => m.id === req.id) || project.tracks.some((tr) => tr.id === req.id || tr.items.some((i) => i.id === req.id))) return { problem: `The id "${req.id}" is already used in this project.` };
+    if (projectIds(project).has(req.id)) return { problem: `The id "${req.id}" is already used in this project.` };
     taken.add(req.id);
   }
   const trackId = freeId(project, "captions-track", taken);

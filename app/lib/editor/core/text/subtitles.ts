@@ -313,7 +313,7 @@ const markupSafe = (text: string) => text.replace(/`/g, "'").replace(/\*\*+/g, "
  * soft subtitle track: stack the active texts and retain each cue's start and end. Each
  * sits with its last line where a caption's last line sits (the text.caption look). One edit.
  */
-export function planImportSubtitles(project: Pick<Project, "canvas" | "theme" | "tracks" | "media">, cues: ReadonlyArray<ParsedCue>, name: string, offset = 0): ImportSubtitlesPlan {
+export function planImportSubtitles(project: Pick<Project, "canvas" | "theme" | "tracks" | "media"> & Partial<Pick<Project, "scenes">>, cues: ReadonlyArray<ParsedCue>, name: string, offset = 0): ImportSubtitlesPlan {
   if(!Number.isSafeInteger(offset)||offset<0)return {problem:'Subtitle placement must be a non-negative timeline frame.'};
   const fps = project.canvas.fps;
   const mainLength = mainEnd(project);
@@ -342,7 +342,7 @@ export function planImportSubtitles(project: Pick<Project, "canvas" | "theme" | 
     if (bytes > 2 * 1024 * 1024) return {problem:'Overlapping subtitles produce too much text. Import a smaller section.'};
     frames.push(cue);
   }
-  const ids = new Set([...project.media.map((m) => m.id), ...project.tracks.flatMap((t) => [t.id, ...t.items.map((i) => i.id)])]);
+  const ids = new Set([...project.media.map((m) => m.id), ...project.tracks.flatMap((t) => [t.id, ...t.items.map((i) => i.id)]), ...(project.scenes ?? []).map((s) => s.id)]);
   const nextIds = new Map<string, number>();
   const fresh = (base: string) => {
     for (let n = nextIds.get(base) ?? 1; ; n++) {
