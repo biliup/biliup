@@ -68,6 +68,15 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesio_media_proxy: Option<MediaProxy>,
 
+    /// 外部下载器（如 yt-dlp / ytarchive）代理地址。缺省时回退 `mesio_media_proxy`。
+    #[patch(attribute(serde(
+        default,
+        deserialize_with = "deserialize_option_patch",
+        skip_serializing_if = "Option::is_none"
+    )))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+
     /// 普通录像目录。与数据库和配置目录无关；节点级设置。
     #[patch(skip)]
     #[serde(default)]
@@ -716,6 +725,14 @@ impl Config {
         )
     }
 
+    pub fn effective_proxy(&self) -> Option<&str> {
+        self.proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.mesio_media_proxy.as_ref().map(MediaProxy::as_str))
+    }
+
     /// Validate new masking settings before persisting. The processor also checks
     /// imported/legacy settings so invalid config never bypasses masking.
     pub fn validate_mosaic(&self) -> Result<(), String> {
@@ -765,6 +782,20 @@ impl Config {
         Ok(())
     }
 
+    /// 修复历史数据库中可能残留的 0 容量线程池配置，返回是否发生了修正。
+    pub fn clamp_zero_pool_sizes(&mut self) -> bool {
+        let mut changed = false;
+        if self.pool1_size == 0 {
+            self.pool1_size = default_pool1_size();
+            changed = true;
+        }
+        if self.pool2_size == 0 {
+            self.pool2_size = default_pool2_size();
+            changed = true;
+        }
+        changed
+    }
+
     pub fn normalize_segment_limits(&mut self) {
         if let Some(value) = self.segment_time.as_deref() {
             let trimmed = value.trim();
@@ -804,12 +835,57 @@ impl Config {
         };
         config.normalize_segment_limits();
         config.validate_segment_limits()?;
+        config
+            .validate_pool_sizes()
+            .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
+        config
+            .validate_mosaic()
+            .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
         Ok(config)
     }
 
     /// 从指定路径加载配置文件，如果不存在则创建默认配置
     pub fn load_or_create<P: AsRef<Path>>(path: P) -> AppResult<Self> {
-        Self::load(path)
+        let path = path.as_ref();
+        if path.exists() {
+            return Self::load(path);
+        }
+
+        let default_config = Self::default();
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let serialized = match extension.as_deref() {
+            Some("toml") => {
+                let value = toml::Value::try_from(&default_config)
+                    .change_context(AppError::Unknown)
+                    .attach_with(|| format!("serialize default toml config {}", path.display()))?;
+                toml::to_string_pretty(&value)
+                    .change_context(AppError::Unknown)
+                    .attach_with(|| format!("format default toml config {}", path.display()))?
+            }
+            Some("yaml") | Some("yml") => serde_yaml::to_string(&default_config)
+                .change_context(AppError::Unknown)
+                .attach_with(|| format!("serialize default yaml config {}", path.display()))?,
+            _ => bail!(AppError::Custom(format!(
+                "unsupported config file extension: {}",
+                path.display()
+            ))),
+        };
+
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)
+                .change_context(AppError::Unknown)
+                .attach_with(|| format!("create config directory {}", parent.display()))?;
+        }
+        fs::write(path, serialized)
+            .change_context(AppError::Unknown)
+            .attach_with(|| format!("write default config {}", path.display()))?;
+        Ok(default_config)
     }
 }
 
@@ -1238,5 +1314,54 @@ streamers:
 
         let empty: Config = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(empty.sync_save_dir, None);
+    }
+
+    #[test]
+    fn load_rejects_zero_pool_sizes_and_invalid_mosaic_config() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let zero_pool1 = dir.path().join("pool1.toml");
+        fs::write(&zero_pool1, "pool1_size = 0\n").unwrap();
+        assert!(Config::load(&zero_pool1).is_err());
+
+        let zero_pool2 = dir.path().join("pool2.yaml");
+        fs::write(&zero_pool2, "pool2_size: 0\n").unwrap();
+        assert!(Config::load(&zero_pool2).is_err());
+
+        let bad_mosaic = dir.path().join("mosaic.yaml");
+        fs::write(
+            &bad_mosaic,
+            "mosaic_config:\n  enabled: true\n  mode: not_a_valid_mode\n",
+        )
+        .unwrap();
+        assert!(Config::load(&bad_mosaic).is_err());
+    }
+
+    #[test]
+    fn load_or_create_persists_default_toml_and_yaml_and_keeps_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let toml_path = dir.path().join("nested/config.toml");
+        let created_toml = Config::load_or_create(&toml_path).unwrap();
+        assert!(toml_path.is_file());
+        assert_eq!(created_toml, Config::default());
+        assert_eq!(Config::load(&toml_path).unwrap(), Config::default());
+
+        let yaml_path = dir.path().join("config.yaml");
+        let created_yaml = Config::load_or_create(&yaml_path).unwrap();
+        assert!(yaml_path.is_file());
+        assert_eq!(created_yaml, Config::default());
+        assert_eq!(Config::load(&yaml_path).unwrap(), Config::default());
+
+        // Existing valid config is loaded rather than overwritten.
+        fs::write(&toml_path, "pool1_size = 9\npool2_size = 4\n").unwrap();
+        let loaded_existing = Config::load_or_create(&toml_path).unwrap();
+        assert_eq!(loaded_existing.pool1_size, 9);
+        assert_eq!(loaded_existing.pool2_size, 4);
+
+        // Unsupported extension fails without creating a file.
+        let bad_ext = dir.path().join("config.txt");
+        assert!(Config::load_or_create(&bad_ext).is_err());
+        assert!(!bad_ext.exists());
     }
 }

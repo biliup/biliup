@@ -76,6 +76,8 @@ struct BilibiliLive {
     danmaku_detail: bool,
     room_id: Option<u64>,
     wbi_signer: WbiSigner,
+    force_source: bool,
+    replace_cn01: Vec<String>,
 }
 
 impl BilibiliLive {
@@ -103,6 +105,8 @@ impl BilibiliLive {
             danmaku_raw: options.danmaku_raw,
             danmaku_detail: options.danmaku_detail,
             room_id: None,
+            force_source: options.force_source,
+            replace_cn01: options.replace_cn01,
         }
     }
 
@@ -564,13 +568,46 @@ impl BilibiliLive {
             })
             .unwrap_or(group[0]);
 
-        if !self.cdn_fallback {
-            return Ok(selected.url.clone());
+        let mut active_url = selected.url.clone();
+        let mut verified_healthy: Option<String> = None;
+
+        // 替换 cn-gotcha01 节点（在强制获取真原画之前生效）
+        if !self.replace_cn01.is_empty() && is_cn01_candidate(selected, &active_url) {
+            for sid in expand_cn01_replacements(&self.replace_cn01) {
+                let Some(replaced) = replace_cn01_stream_url(&active_url, &sid) else {
+                    continue;
+                };
+                if let Some(healthy) = self.check_url_healthy(&replaced).await {
+                    active_url = replaced;
+                    verified_healthy = Some(healthy);
+                    break;
+                }
+            }
         }
-        if let Some(url) = self.check_url_healthy(&selected.url).await {
+
+        // 强制原画：移除 _bluray 等二压后缀并探测可用性（不处理 4K qn=20000）
+        if self.force_source
+            && selected.qn >= 10000
+            && selected.qn != 20000
+            && let Some(forced) = rewrite_force_source_url(&active_url)
+            && let Some(healthy) = self.check_url_healthy(&forced).await
+        {
+            return Ok(healthy);
+        }
+
+        if let Some(healthy) = verified_healthy {
+            return Ok(healthy);
+        }
+        if !self.cdn_fallback {
+            return Ok(active_url);
+        }
+        if let Some(url) = self.check_url_healthy(&active_url).await {
             return Ok(url);
         }
         for candidate in &group {
+            if std::ptr::eq(*candidate, selected) {
+                continue;
+            }
             if let Some(url) = self.check_url_healthy(&candidate.url).await {
                 return Ok(url);
             }
@@ -678,6 +715,137 @@ struct BiliStreamCandidate {
     qn: u32,
     cdn: String,
     url: String,
+}
+
+fn is_cn01_candidate(candidate: &BiliStreamCandidate, url: &str) -> bool {
+    candidate.cdn.contains("cn-gotcha01") || url.contains("cn-gotcha01")
+}
+
+fn expand_cn01_replacements(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .flat_map(|entry| entry.split(','))
+        .map(|item| item.trim().trim_end_matches('/'))
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn replace_cn01_stream_url(stream_url: &str, replacement: &str) -> Option<String> {
+    let parsed = Url::parse(stream_url).ok()?;
+    let target_origin = if replacement.starts_with("http://") || replacement.starts_with("https://")
+    {
+        Url::parse(replacement).ok()?
+    } else if replacement.contains('.') || replacement.contains(':') {
+        Url::parse(&format!("{}://{replacement}", parsed.scheme())).ok()?
+    } else {
+        Url::parse(&format!("https://{replacement}.bilivideo.com")).ok()?
+    };
+
+    let host = target_origin.host_str()?;
+    let mut updated = parsed;
+    updated.set_scheme(target_origin.scheme()).ok()?;
+    updated.set_host(Some(host)).ok()?;
+    updated.set_port(target_origin.port()).ok()?;
+    Some(updated.to_string())
+}
+
+fn rewrite_force_source_url(stream_url: &str) -> Option<String> {
+    let (before_fragment, fragment) = match stream_url.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (stream_url, None),
+    };
+    let (base_part, query_part) = match before_fragment.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (before_fragment, None),
+    };
+
+    let query_suffix = query_part.and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).find_map(|(k, v)| {
+            (k == "suffix" && !v.trim().is_empty()).then(|| v.trim().to_string())
+        })
+    });
+    if let Some(suffix) = query_suffix.as_deref()
+        && matches!(
+            suffix.to_ascii_lowercase().as_str(),
+            "origin" | "uhd" | "maxhevc"
+        )
+    {
+        return None;
+    }
+
+    let new_base = strip_stream_quality_suffix(base_part, query_suffix.as_deref())?;
+    let new_query = query_part.map(truncate_sk_query_param);
+
+    let mut out = new_base;
+    if let Some(query) = new_query {
+        out.push('?');
+        out.push_str(&query);
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Some(out)
+}
+
+fn strip_stream_quality_suffix(base_url: &str, explicit_suffix: Option<&str>) -> Option<String> {
+    let mut segments: Vec<&str> = base_url.split('/').collect();
+    let stream_idx = segments.iter().position(|seg| seg.starts_with("live_"))?;
+    let seg = segments[stream_idx];
+    let (stem, ext) = match seg.split_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (seg, None),
+    };
+
+    let suffix_to_strip = match explicit_suffix {
+        Some(sfx) => sfx,
+        None => {
+            let parts: Vec<&str> = stem.split('_').collect();
+            if parts.len() < 4 {
+                return None;
+            }
+            let tag = *parts.last()?;
+            if tag.is_empty()
+                || tag.chars().all(|ch| ch.is_ascii_digit())
+                || matches!(
+                    tag.to_ascii_lowercase().as_str(),
+                    "origin" | "uhd" | "maxhevc"
+                )
+            {
+                return None;
+            }
+            tag
+        }
+    };
+
+    let needle = format!("_{suffix_to_strip}");
+    let stripped_stem = stem.strip_suffix(&needle).map(str::to_string).or_else(|| {
+        stem.contains(&needle)
+            .then(|| stem.replacen(&needle, "", 1))
+    })?;
+    if stripped_stem == stem {
+        return None;
+    }
+
+    let rebuilt_seg = match ext {
+        Some(ext) => format!("{stripped_stem}.{ext}"),
+        None => stripped_stem,
+    };
+    let mut out_segments: Vec<String> = segments.drain(..).map(str::to_string).collect();
+    out_segments[stream_idx] = rebuilt_seg;
+    Some(out_segments.join("/"))
+}
+
+fn truncate_sk_query_param(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some(("sk", value)) if value.len() > 32 => format!("sk={}", &value[..32]),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn parse_codec_urls(codec: &Value) -> Option<Vec<BiliStreamCandidate>> {
@@ -892,6 +1060,8 @@ mod tests {
             danmaku_detail: false,
             room_id: None,
             wbi_signer: WbiSigner::new(),
+            force_source: false,
+            replace_cn01: Vec::new(),
         };
         let play_info = serde_json::json!({
             "data": {"playurl_info": {"playurl": {"stream": [{
@@ -927,6 +1097,126 @@ mod tests {
             .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].url, "https://cdn.example/live.flv?cdn=test");
+    }
+
+    #[test]
+    fn force_source_and_cn01_url_rewrites_handle_bluray_flv_and_hls_urls() {
+        let hls = "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890_bluray/index.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=0123456789abcdef0123456789abcdef99999999";
+        let replaced = replace_cn01_stream_url(hls, "cn-tj-ct-01-01").unwrap();
+        assert_eq!(
+            replaced,
+            "https://cn-tj-ct-01-01.bilivideo.com/live-bvc/678901/live_12345_67890_bluray/index.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=0123456789abcdef0123456789abcdef99999999"
+        );
+
+        let forced_hls = rewrite_force_source_url(&replaced).unwrap();
+        assert_eq!(
+            forced_hls,
+            "https://cn-tj-ct-01-01.bilivideo.com/live-bvc/678901/live_12345_67890/index.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=0123456789abcdef0123456789abcdef"
+        );
+
+        let flv = "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890_bluray.flv?cdn=cn-gotcha01&expires=1700000000";
+        assert_eq!(
+            rewrite_force_source_url(flv).as_deref(),
+            Some(
+                "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890.flv?cdn=cn-gotcha01&expires=1700000000"
+            )
+        );
+
+        let already_origin = "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890/index.m3u8?cdn=cn-gotcha01&suffix=origin&sk=0123456789abcdef0123456789abcdef99999999";
+        assert!(rewrite_force_source_url(already_origin).is_none());
+        let bare_origin = "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890.flv?cdn=cn-gotcha01";
+        assert!(rewrite_force_source_url(bare_origin).is_none());
+    }
+
+    #[tokio::test]
+    async fn select_stream_url_applies_cn01_replacement_then_force_source_with_fallback() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_srv = tokio::spawn(async move {
+            let app = Router::new().fallback(|| async { StatusCode::NOT_FOUND });
+            let _ = axum::serve(dead_listener, app).await;
+        });
+
+        let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let healthy_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/live-bvc/10/live_100_200_bluray.flv",
+                    get(|| async { StatusCode::OK }),
+                )
+                .route(
+                    "/live-bvc/10/live_100_200.flv",
+                    get(|| async { StatusCode::OK }),
+                );
+            let _ = axum::serve(healthy_listener, app).await;
+        });
+
+        let candidate = BiliStreamCandidate {
+            qn: 10000,
+            cdn: "cn-gotcha01".to_string(),
+            url: format!(
+                "http://{dead_addr}/live-bvc/10/live_100_200_bluray.flv?cdn=cn-gotcha01&suffix=bluray&sk=0123456789abcdef0123456789abcdefdeadbeef"
+            ),
+        };
+
+        let mut req = LiveRequest {
+            client: Client::new(),
+            url: "https://live.bilibili.com/100".to_string(),
+            name: "bili-test".to_string(),
+            options: Default::default(),
+            credentials: Default::default(),
+        };
+        req.options.bilibili.force_source = true;
+        req.options.bilibili.replace_cn01 =
+            vec![format!("http://{dead_addr}, http://{healthy_addr}")];
+
+        let live = BilibiliLive::new(req, WbiSigner::new());
+        let selected = live
+            .select_stream_url(std::slice::from_ref(&candidate))
+            .await
+            .unwrap();
+        assert_eq!(
+            selected,
+            format!(
+                "http://{healthy_addr}/live-bvc/10/live_100_200.flv?cdn=cn-gotcha01&suffix=bluray&sk=0123456789abcdef0123456789abcdef"
+            )
+        );
+
+        // When forced origin returns 404, keeps the healthy cn01-replaced _bluray URL.
+        let bluray_only_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bluray_only_addr = bluray_only_listener.local_addr().unwrap();
+        let bluray_only_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/live-bvc/10/live_100_200_bluray.flv",
+                get(|| async { StatusCode::OK }),
+            );
+            let _ = axum::serve(bluray_only_listener, app).await;
+        });
+
+        let mut req2 = LiveRequest {
+            client: Client::new(),
+            url: "https://live.bilibili.com/100".to_string(),
+            name: "bili-test-2".to_string(),
+            options: Default::default(),
+            credentials: Default::default(),
+        };
+        req2.options.bilibili.force_source = true;
+        req2.options.bilibili.replace_cn01 = vec![format!("http://{bluray_only_addr}")];
+        let live2 = BilibiliLive::new(req2, WbiSigner::new());
+        let fallback_selected = live2.select_stream_url(&[candidate]).await.unwrap();
+        assert_eq!(
+            fallback_selected,
+            format!(
+                "http://{bluray_only_addr}/live-bvc/10/live_100_200_bluray.flv?cdn=cn-gotcha01&suffix=bluray&sk=0123456789abcdef0123456789abcdefdeadbeef"
+            )
+        );
+
+        dead_srv.abort();
+        healthy_srv.abort();
+        bluray_only_srv.abort();
     }
 
     /// 头像与房间信息来自同一次 getInfoByRoom 响应，字段缺失时留空而不是报错

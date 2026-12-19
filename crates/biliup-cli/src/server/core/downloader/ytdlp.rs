@@ -59,6 +59,7 @@ pub struct DownloadConfig {
     // 可执行文件名
     pub ytdlp_bin: String,
     pub ytarchive_bin: String,
+    pub ffmpeg_location: Option<PathBuf>,
 
     // 附加自定义参数
     pub extra_ytdlp_args: Vec<String>,
@@ -88,6 +89,7 @@ impl Default for DownloadConfig {
             yta_threads: 3,
             ytdlp_bin: "yt-dlp".into(),
             ytarchive_bin: "ytarchive".into(),
+            ffmpeg_location: None,
             extra_ytdlp_args: vec![],
             extra_yta_args: vec![],
         }
@@ -107,6 +109,15 @@ impl YouTubeDownloader {
         }
     }
 
+    pub(crate) fn proxy(&self) -> Option<&str> {
+        self.cfg.proxy.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_ytdlp_args(&self) -> &[String] {
+        &self.cfg.extra_ytdlp_args
+    }
+
     pub async fn download<'a>(
         &self,
         mut callback: Box<dyn FnMut(SegmentEvent) + Send + Sync + 'a>,
@@ -119,6 +130,12 @@ impl YouTubeDownloader {
             &runtime_cfg.output_dir,
             &["mp4", "flv", "ts", "mkv", "webm"],
         );
+        if cfg.proxy.is_none() {
+            cfg.proxy = runtime_cfg
+                .mesio_media_proxy
+                .as_ref()
+                .map(|proxy| proxy.as_str().to_string());
+        }
         cfg.working_dir = runtime_cfg.output_dir;
 
         let downloader = Self {
@@ -200,6 +217,15 @@ impl YouTubeDownloader {
             .arg(format!("home:{}", self.cfg.working_dir.display()))
             .arg("--format")
             .arg(format_str);
+        if !has_ffmpeg_location_arg(&self.cfg.extra_ytdlp_args)
+            && let Some(ffmpeg_loc) = self
+                .cfg
+                .ffmpeg_location
+                .clone()
+                .or_else(resolve_ffmpeg_location)
+        {
+            cmd.arg("--ffmpeg-location").arg(ffmpeg_loc);
+        }
         if let Some(cookie) = &self.cfg.cookies_file {
             cmd.arg("--cookies").arg(cookie);
         }
@@ -341,6 +367,7 @@ impl YouTubeDownloader {
 
     fn spawn_cover_download(&self) -> Option<tokio::task::JoinHandle<AppResult<()>>> {
         let url = self.cfg.cover_url.clone()?;
+        let proxy = self.cfg.proxy.clone();
 
         let filename = self.cfg.filename.clone();
         let working_dir = self.cfg.working_dir.clone();
@@ -348,10 +375,13 @@ impl YouTubeDownloader {
         let handle = tokio::spawn(async move {
             fs::create_dir_all(&working_dir).await.ok();
 
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .change_context(AppError::Unknown)?;
+            let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+            if let Some(proxy_url) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                && let Ok(reqwest_proxy) = reqwest::Proxy::all(proxy_url)
+            {
+                builder = builder.proxy(reqwest_proxy);
+            }
+            let client = builder.build().change_context(AppError::Unknown)?;
 
             let resp = client
                 .get(&url)
@@ -393,6 +423,58 @@ impl YouTubeDownloader {
 }
 
 // JSON lines preserve Unicode, spaces and embedded newlines in paths.
+fn has_ffmpeg_location_arg(extra_args: &[String]) -> bool {
+    extra_args
+        .iter()
+        .any(|arg| arg == "--ffmpeg-location" || arg.starts_with("--ffmpeg-location="))
+}
+
+fn resolve_ffmpeg_location() -> Option<PathBuf> {
+    resolve_ffmpeg_location_with(tools::locate_ffmpeg(), std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_ffmpeg_location_with(
+    located: (PathBuf, tools::FfmpegSource),
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let (program, source) = located;
+    match source {
+        tools::FfmpegSource::Config | tools::FfmpegSource::Bundled => {
+            if program.is_file() || program.is_dir() {
+                return Some(program);
+            }
+            if cfg!(windows) && program.extension().is_none() {
+                let with_exe = program.with_extension("exe");
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
+            if program.components().count() == 1
+                && let Some(name) = program.to_str()
+            {
+                return find_binary_in_path(name, path_var);
+            }
+            None
+        }
+        tools::FfmpegSource::Path => find_binary_in_path("ffmpeg", path_var),
+    }
+}
+
+fn find_binary_in_path(program: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let candidates: Vec<String> = if cfg!(windows) {
+        if program.to_ascii_lowercase().ends_with(".exe") {
+            vec![program.to_string()]
+        } else {
+            vec![format!("{program}.exe"), program.to_string()]
+        }
+    } else {
+        vec![program.to_string()]
+    };
+    std::env::split_paths(path_var?)
+        .flat_map(|dir| candidates.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
 fn completed_paths(reported: &str) -> AppResult<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for line in reported.lines().filter(|line| !line.trim().is_empty()) {
@@ -468,6 +550,136 @@ mod tests {
         assert!(
             completed_paths("").unwrap().is_empty(),
             "archive hits must not reuse old files"
+        );
+    }
+
+    #[test]
+    fn resolve_ffmpeg_location_handles_config_bundled_and_path_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let ffmpeg_bin = bin_dir.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        std::fs::write(&ffmpeg_bin, b"fake-ffmpeg").unwrap();
+
+        assert_eq!(
+            resolve_ffmpeg_location_with((ffmpeg_bin.clone(), tools::FfmpegSource::Config), None),
+            Some(ffmpeg_bin.clone())
+        );
+        assert_eq!(
+            resolve_ffmpeg_location_with((ffmpeg_bin.clone(), tools::FfmpegSource::Bundled), None),
+            Some(ffmpeg_bin.clone())
+        );
+
+        let path_var = std::env::join_paths([bin_dir.as_path()]).unwrap();
+        assert_eq!(
+            resolve_ffmpeg_location_with(
+                (PathBuf::from("ffmpeg"), tools::FfmpegSource::Path),
+                Some(&path_var)
+            ),
+            Some(ffmpeg_bin)
+        );
+        assert_eq!(
+            resolve_ffmpeg_location_with(
+                (PathBuf::from("ffmpeg"), tools::FfmpegSource::Path),
+                Some(std::ffi::OsStr::new(""))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_ffmpeg_location_with(
+                (
+                    dir.path().join("missing-ffmpeg"),
+                    tools::FfmpegSource::Config
+                ),
+                None
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ytdlp_receives_ffmpeg_location_and_runtime_proxy() {
+        use crate::server::config::MediaProxy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.txt");
+        let fake_ffmpeg = dir.path().join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        fs::write(&fake_ffmpeg, b"ffmpeg-stub").await.unwrap();
+
+        let script = dir.path().join(if cfg!(windows) {
+            "yt-dlp.cmd"
+        } else {
+            "yt-dlp"
+        });
+        #[cfg(windows)]
+        let source = format!(
+            "@echo off\r\n:loop\r\nif \"%~1\"==\"\" exit /b 0\r\necho %~1>>\"{}\"\r\nshift\r\ngoto loop\r\n",
+            args_log.display()
+        );
+        #[cfg(not(windows))]
+        let source = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> \"{}\"\ndone\nexit 0\n",
+            args_log.display()
+        );
+        fs::write(&script, source).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+        }
+
+        let downloader = YouTubeDownloader::new(DownloadConfig {
+            ytdlp_bin: script.to_string_lossy().into_owned(),
+            webpage_url: "https://example.invalid/watch?v=123".into(),
+            ffmpeg_location: Some(fake_ffmpeg.clone()),
+            download_archive: None,
+            ..Default::default()
+        });
+        let runtime_cfg = RuntimeDownloadConfig {
+            output_dir: dir.path().join("out"),
+            suffix: "mp4".into(),
+            mesio_media_proxy: Some(
+                MediaProxy::try_from("http://127.0.0.1:7890".to_string()).unwrap(),
+            ),
+            ..Default::default()
+        };
+
+        downloader
+            .download(Box::new(|_| {}), runtime_cfg)
+            .await
+            .unwrap();
+
+        let recorded: Vec<String> = fs::read_to_string(&args_log)
+            .await
+            .unwrap()
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        let ff_pos = recorded
+            .iter()
+            .position(|a| a == "--ffmpeg-location")
+            .expect("--ffmpeg-location should be passed to yt-dlp");
+        assert_eq!(
+            recorded.get(ff_pos + 1).map(String::as_str),
+            Some(fake_ffmpeg.to_string_lossy().as_ref())
+        );
+        let proxy_pos = recorded
+            .iter()
+            .position(|a| a == "--proxy")
+            .expect("--proxy should be passed to yt-dlp");
+        assert_eq!(
+            recorded.get(proxy_pos + 1).map(String::as_str),
+            Some("http://127.0.0.1:7890")
         );
     }
 
