@@ -21,6 +21,10 @@ interface Bar {
 }
 
 let layer: HTMLDivElement | undefined;
+let mounts = 0;
+let mountedRoot: HTMLElement | undefined;
+let mountedController: AbortController | undefined;
+let mountedTimer: ReturnType<typeof setInterval> | undefined;
 const bars = new Map<string, Bar>();
 const ids = new WeakMap<HTMLElement, number>();
 let nextId = 1;
@@ -40,7 +44,9 @@ function scrolls(el: HTMLElement, axis: Axis) {
 
 /** The nearest area from `start` up that scrolls along `axis`. */
 function scroller(start: Element | null, axis: Axis): HTMLElement | undefined {
-  for (let el = start instanceof HTMLElement ? start : start?.parentElement; el && el !== editorRoot() && el !== editorRoot(); el = el.parentElement) {
+  const boundRoot = mountedRoot;
+  if (!boundRoot) return undefined;
+  for (let el = start instanceof HTMLElement ? start : start?.parentElement; el && el !== boundRoot; el = el.parentElement) {
     if (el.closest("[data-scrollbars=off]")) return undefined;
     if (scrolls(el, axis)) return el;
   }
@@ -116,6 +122,7 @@ function wire(bar: Bar) {
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    const pointerId = e.pointerId;
     const rect = track.getBoundingClientRect();
     const t = thumb.getBoundingClientRect();
     const along = (ev: PointerEvent) => (axis === "y" ? ev.clientY : ev.clientX);
@@ -125,13 +132,16 @@ function wire(bar: Bar) {
     track.dataset.held = "true";
     const p0 = along(e);
     const s0 = axis === "y" ? el.scrollTop : el.scrollLeft;
-    thumb.setPointerCapture(e.pointerId);
+    let done = false;
     const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
       const v = s0 + ((along(ev) - p0) / room) * max;
       if (axis === "y") el.scrollTop = v;
       else el.scrollLeft = v;
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
+      if (done || (ev.pointerId !== undefined && ev.pointerId !== pointerId)) return;
+      done = true;
       bar.held = false;
       delete track.dataset.held;
       delete thumb.dataset.armed;
@@ -139,11 +149,18 @@ function wire(bar: Bar) {
       thumb.removeEventListener("pointermove", move);
       thumb.removeEventListener("pointerup", up);
       thumb.removeEventListener("pointercancel", up);
+      thumb.removeEventListener("lostpointercapture", up);
       hide(bar);
     };
     thumb.addEventListener("pointermove", move);
     thumb.addEventListener("pointerup", up);
     thumb.addEventListener("pointercancel", up);
+    thumb.addEventListener("lostpointercapture", up);
+    try {
+      thumb.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic events or already-released pointers still clean up via pointerup/cancel.
+    }
   });
 }
 
@@ -186,64 +203,94 @@ let hoverFrame = 0;
 let lastPoint = { x: -1, y: -1 };
 let lastHover: Element | null = null;
 
-/** Installs the overlay scrollbars for the whole page (once). */
-export function installScrollbars() {
-  if (layer) return;
+function teardownScrollbars() {
+  mountedController?.abort();
+  mountedController = undefined;
+  if (mountedTimer !== undefined) {
+    clearInterval(mountedTimer);
+    mountedTimer = undefined;
+  }
+  clearTimeout(armTimer);
+  armTimer = undefined;
+  arming = undefined;
+  cancelAnimationFrame(hoverFrame);
+  hoverFrame = 0;
+  lastHover = null;
+  for (const bar of bars.values()) {
+    clearTimeout(bar.timer);
+    bar.track.remove();
+  }
+  bars.clear();
+  layer?.remove();
+  layer = undefined;
+  mountedRoot?.classList.remove("overlay-scrollbars");
+  mountedRoot = undefined;
+}
+
+/** Installs the overlay scrollbars for the editor root (reference-counted across overlapping workspace transitions). */
+export function installScrollbars(): () => void {
   const root = editorRoot();
-  const controller = new AbortController();
-  editorRoot().classList.add("overlay-scrollbars");
-  layer = document.createElement("div");
-  layer.className = "overlay-scrollbars-layer";
-  editorRoot().append(layer);
-  root.addEventListener(
-    "scroll",
-    (e) => {
-      const el = e.target;
-      if (!(el instanceof HTMLElement)) return;
-      // An area that opts out (the rail, D263) gets no bar while it scrolls either.
-      if (el.closest("[data-scrollbars=off]")) return;
-      if (scrolls(el, "y")) show(el, "y");
-      if (scrolls(el, "x")) show(el, "x");
-    },
-    { capture: true, signal: controller.signal },
-  );
-  // Over an area that scrolls: its bars show (and stay while the pointer is there).
-  root.addEventListener(
-    "pointermove",
-    (e) => {
-      if (e.buttons) return;
-      arm(e.clientX, e.clientY);
-      lastHover = e.target as Element | null;
-      lastPoint = { x: e.clientX, y: e.clientY };
-      if (hoverFrame) return;
-      hoverFrame = requestAnimationFrame(() => {
-        hoverFrame = 0;
-        if (lastHover?.closest?.(".overlay-scrollbar")) return;
-        const y = scroller(lastHover, "y");
-        const x = scroller(lastHover, "x");
-        if (y) show(y, "y");
-        if (x) show(x, "x");
-        // A bar that just showed under a resting pointer can arm too.
-        arm(lastPoint.x, lastPoint.y);
-      });
-    },
-    { passive: true, signal: controller.signal },
-  );
-  const replace = () => {
-    for (const bar of bars.values()) if (bar.track.dataset.visible === "true") place(bar);
-  };
-  window.addEventListener("resize", replace, { signal: controller.signal });
-  // Bars of areas that left the page (the screen changed) go at once.
-  const timer = setInterval(() => {
-    for (const bar of bars.values()) if (!bar.el.isConnected) {
-      bar.held = bar.hovered = false;
-      hide(bar, true);
-    }
-  }, 500);
+  mounts++;
+  if (!layer || mountedRoot !== root) {
+    if (layer) teardownScrollbars();
+    mountedRoot = root;
+    const controller = new AbortController();
+    mountedController = controller;
+    root.classList.add("overlay-scrollbars");
+    layer = document.createElement("div");
+    layer.className = "overlay-scrollbars-layer";
+    root.append(layer);
+    root.addEventListener(
+      "scroll",
+      (e) => {
+        const el = e.target;
+        if (!(el instanceof HTMLElement)) return;
+        // An area that opts out (the rail, D263) gets no bar while it scrolls either.
+        if (el.closest("[data-scrollbars=off]")) return;
+        if (scrolls(el, "y")) show(el, "y");
+        if (scrolls(el, "x")) show(el, "x");
+      },
+      { capture: true, signal: controller.signal },
+    );
+    // Over an area that scrolls: its bars show (and stay while the pointer is there).
+    root.addEventListener(
+      "pointermove",
+      (e) => {
+        if (e.buttons) return;
+        arm(e.clientX, e.clientY);
+        lastHover = e.target as Element | null;
+        lastPoint = { x: e.clientX, y: e.clientY };
+        if (hoverFrame) return;
+        hoverFrame = requestAnimationFrame(() => {
+          hoverFrame = 0;
+          if (lastHover?.closest?.(".overlay-scrollbar")) return;
+          const y = scroller(lastHover, "y");
+          const x = scroller(lastHover, "x");
+          if (y) show(y, "y");
+          if (x) show(x, "x");
+          // A bar that just showed under a resting pointer can arm too.
+          arm(lastPoint.x, lastPoint.y);
+        });
+      },
+      { passive: true, signal: controller.signal },
+    );
+    const replace = () => {
+      for (const bar of bars.values()) if (bar.track.dataset.visible === "true") place(bar);
+    };
+    window.addEventListener("resize", replace, { signal: controller.signal });
+    // Bars of areas that left the page (the screen changed) go at once.
+    mountedTimer = setInterval(() => {
+      for (const bar of bars.values()) if (!bar.el.isConnected) {
+        bar.held = bar.hovered = false;
+        hide(bar, true);
+      }
+    }, 500);
+  }
+  let released = false;
   return () => {
-    controller.abort(); clearInterval(timer); clearTimeout(armTimer); cancelAnimationFrame(hoverFrame);
-    for (const bar of bars.values()) clearTimeout(bar.timer);
-    bars.clear(); layer?.remove(); layer = undefined; hoverFrame = 0; lastHover = null;
-    root.classList.remove('overlay-scrollbars');
+    if (released) return;
+    released = true;
+    if (--mounts > 0) return;
+    teardownScrollbars();
   };
 }

@@ -95,7 +95,7 @@ export function Composer({ project, online, blocked, turns, running, provider }:
   const input = useRef<HTMLTextAreaElement>(null);
   const backdrop = useRef<HTMLDivElement>(null);
   const [caret, setCaret] = useState(0);
-  const [pick, setPick] = useState(0);
+  const [pickState, setPickState] = useState({ key: "", index: 0 });
   // The @query position the user closed the picker at (Esc), until the text changes.
   const [dismissed, setDismissed] = useState<number | undefined>(undefined);
   const history = useRef<{ at: number; saved: string }>({ at: -1, saved: "" });
@@ -142,7 +142,15 @@ export function Composer({ project, online, blocked, turns, running, provider }:
   const slashAt = slash ? caret - slash[1]!.length - 1 : -1;
   const skillMatches = useMemo(() => (slash ? slashItems(slash[1]!, brand?.skills ?? [], templates ?? [], entry => entry.builtin ? editorText(entry.name) : entry.name) : []), [brand?.skills, templates, slash?.[1], language]);
   const skillOpen = !!slash && dismissed !== slashAt && skillMatches.length > 0 && !blocked;
-  useEffect(() => setPick(0), [query?.[1], slash?.[1]]);
+  const pickKey = `${query?.[1] ?? ""}\0${slash?.[1] ?? ""}`;
+  const pick = pickState.key === pickKey ? pickState.index : 0;
+  const setPick = (next: number | ((prev: number) => number)) =>
+    setPickState((prev) => {
+      const current = prev.key === pickKey ? prev.index : 0;
+      return { key: pickKey, index: typeof next === "function" ? next(current) : next };
+    });
+  const activePick = matches.length > 0 ? Math.max(0, Math.min(pick, matches.length - 1)) : 0;
+  const activeSkillPick = skillMatches.length > 0 ? Math.max(0, Math.min(pick, skillMatches.length - 1)) : 0;
 
   const setDraft = (text: string, next?: ReadonlyArray<AgentMention>) => {
     if (text !== draft) setDismissed(undefined);
@@ -237,8 +245,8 @@ export function Composer({ project, online, blocked, turns, running, provider }:
               <button
                 key={`${c.kind}:${c.id}`}
                 role="option"
-                aria-selected={i === pick}
-                className={`mention-option ${i === pick ? "active" : ""}`}
+                aria-selected={i === activePick}
+                className={`mention-option ${i === activePick ? "active" : ""}`}
                 data-testid="mention-option"
                 data-kind={c.kind}
                 onMouseDown={(e) => {
@@ -266,8 +274,8 @@ export function Composer({ project, online, blocked, turns, running, provider }:
               )}
               <button
                 role="option"
-                aria-selected={i === pick}
-                className={`mention-option ${i === pick ? "active" : ""}`}
+                aria-selected={i === activeSkillPick}
+                className={`mention-option ${i === activeSkillPick ? "active" : ""}`}
                 data-testid={x.kind === "template" ? "template-option" : "skill-option"}
                 {...(x.kind === "template" ? { "data-template": x.id } : { "data-skill": x.id })}
                 title={x.builtin ? editorText(x.description) : x.description}
@@ -338,12 +346,13 @@ export function Composer({ project, online, blocked, turns, running, provider }:
             if (skillOpen) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
-                setPick((p) => (p + (e.key === "ArrowDown" ? 1 : skillMatches.length - 1)) % skillMatches.length);
+                setPick((p) => (Math.max(0, Math.min(p, skillMatches.length - 1)) + (e.key === "ArrowDown" ? 1 : skillMatches.length - 1)) % skillMatches.length);
                 return;
               }
               if (e.key === "Enter" || e.key === "Tab") {
                 e.preventDefault();
-                chooseSkill(skillMatches[Math.min(pick, skillMatches.length - 1)]!);
+                const picked = skillMatches[Math.max(0, Math.min(pick, skillMatches.length - 1))];
+                if (picked) chooseSkill(picked);
                 return;
               }
               if (e.key === "Escape") {
@@ -355,12 +364,13 @@ export function Composer({ project, online, blocked, turns, running, provider }:
             if (pickerOpen) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
-                setPick((p) => (p + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
+                setPick((p) => (Math.max(0, Math.min(p, matches.length - 1)) + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
                 return;
               }
               if (e.key === "Enter" || e.key === "Tab") {
                 e.preventDefault();
-                choose(matches[pick]!);
+                const picked = matches[Math.max(0, Math.min(pick, matches.length - 1))];
+                if (picked) choose(picked);
                 return;
               }
               if (e.key === "Escape") {
