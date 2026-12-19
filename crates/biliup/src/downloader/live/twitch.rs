@@ -6,13 +6,14 @@ use super::{
 use crate::tools;
 use async_trait::async_trait;
 use chrono::Utc;
+use libsm::sm3::hash::Sm3Hash;
 use regex::Regex;
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -28,29 +29,84 @@ const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
 /// 单次 GQL 批量请求的最大操作数（对齐 twitch.py TwitchUtils.post_gql limit=30）
 const GQL_BATCH_LIMIT: usize = 30;
+const MAX_INVALID_AUTH_TOKENS: usize = 256;
+const ENV_DOWNLOAD_ARCHIVE: &str = "BILIUP_DOWNLOAD_ARCHIVE";
+const ENV_ARCHIVE_DIR: &str = "BILIUP_ARCHIVE_DIR";
 
-/// Twitch 已失效的 auth_token（Twitch 与 TwitchVideos 共享，进程内长期记忆）。
-/// 对应 Python 版 TwitchUtils._invalid_auth_token 类级属性。
-static INVALID_AUTH_TOKEN: RwLock<Option<String>> = RwLock::new(None);
+struct InvalidAuthTokenSet {
+    order: VecDeque<[u8; 32]>,
+    set: HashSet<[u8; 32]>,
+    cap: usize,
+}
+
+impl InvalidAuthTokenSet {
+    fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            order: VecDeque::with_capacity(cap),
+            set: HashSet::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn contains(&self, auth_token: &str) -> bool {
+        let digest = sm3_digest(auth_token.as_bytes());
+        self.set.contains(&digest)
+    }
+
+    fn insert(&mut self, auth_token: &str) -> bool {
+        let digest = sm3_digest(auth_token.as_bytes());
+        if self.set.contains(&digest) {
+            if let Some(pos) = self.order.iter().position(|item| item == &digest) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(digest);
+            return false;
+        }
+        if self.order.len() >= self.cap
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.order.push_back(digest);
+        self.set.insert(digest);
+        true
+    }
+}
+
+fn sm3_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sm3Hash::new(bytes);
+    hash.get_hash()
+}
+
+/// Twitch 已失效的 auth_token 摘要集合（Twitch 与 TwitchVideos 共享，有界 LRU 防多失效账号抖动）。
+static INVALID_AUTH_TOKENS: OnceLock<RwLock<InvalidAuthTokenSet>> = OnceLock::new();
 static TWITCH_COOKIE_NONCE: OnceLock<u64> = OnceLock::new();
 static TWITCH_COOKIE_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn invalid_auth_tokens() -> &'static RwLock<InvalidAuthTokenSet> {
+    INVALID_AUTH_TOKENS
+        .get_or_init(|| RwLock::new(InvalidAuthTokenSet::with_capacity(MAX_INVALID_AUTH_TOKENS)))
+}
 
 /// 返回可用的 auth_token：未配置、为空或已被记为失效时返回 None。
 fn effective_auth_token(auth_token: Option<&str>) -> Option<String> {
     let auth_token = auth_token.filter(|token| !token.is_empty())?;
-    let invalid = INVALID_AUTH_TOKEN
+    let invalid = invalid_auth_tokens()
         .read()
         .unwrap_or_else(|err| err.into_inner());
-    (invalid.as_deref() != Some(auth_token)).then(|| auth_token.to_string())
+    (!invalid.contains(auth_token)).then(|| auth_token.to_string())
 }
 
-/// 将 auth_token 记为失效，后续请求跳过；仅首次记录时告警。
+/// 将 auth_token 记为失效，后续请求跳过；每个失效 token 首次记录时告警。
 fn mark_auth_token_invalid(auth_token: &str) {
-    let mut invalid = INVALID_AUTH_TOKEN
+    if auth_token.is_empty() {
+        return;
+    }
+    let mut invalid = invalid_auth_tokens()
         .write()
         .unwrap_or_else(|err| err.into_inner());
-    if invalid.as_deref() != Some(auth_token) {
-        *invalid = Some(auth_token.to_string());
+    if invalid.insert(auth_token) {
         warn!("Twitch Cookie已失效请及时更换，后续操作将忽略Twitch Cookie");
     }
 }
@@ -105,7 +161,7 @@ impl Twitch {
     pub fn new() -> Self {
         Self {
             re: Regex::new(
-                r"^https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)(?:[/?#]|$)",
+                r"^https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)/?(?:[?#]|$)",
             )
             .unwrap(),
         }
@@ -385,6 +441,7 @@ impl TwitchVideosLive {
             .download_url
             .clone()
             .unwrap_or_else(|| selection.webpage_url.clone());
+        let download_archive = self.prepare_download_archive_path().await;
 
         Ok(LiveStatus::Live {
             stream: Box::new(LiveStream {
@@ -412,7 +469,7 @@ impl TwitchVideosLive {
                     prefer_acodec: None,
                     max_filesize: None,
                     max_height: None,
-                    download_archive: Some(PathBuf::from("archive.txt")),
+                    download_archive: Some(download_archive),
                     extra_ytdlp_args: Vec::new(),
                 })),
             }),
@@ -486,13 +543,30 @@ impl TwitchVideosLive {
     }
 
     async fn archive_ids(&self) -> HashSet<String> {
-        fs::read_to_string("archive.txt")
-            .await
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.split_whitespace().last())
-            .map(str::to_string)
-            .collect()
+        let explicit_file = env_non_empty_path(ENV_DOWNLOAD_ARCHIVE);
+        let archive_dir = env_non_empty_path(ENV_ARCHIVE_DIR);
+        let paths = archive_read_paths(
+            "twitch",
+            &self.url,
+            &self.name,
+            explicit_file.as_deref(),
+            archive_dir.as_deref(),
+            Some(Path::new("archive.txt")),
+        );
+        read_archive_ids_from_paths(&paths).await
+    }
+
+    async fn prepare_download_archive_path(&self) -> PathBuf {
+        let explicit_file = env_non_empty_path(ENV_DOWNLOAD_ARCHIVE);
+        let archive_dir = env_non_empty_path(ENV_ARCHIVE_DIR);
+        let preferred = resolve_scoped_archive_path(
+            "twitch",
+            &self.url,
+            &self.name,
+            explicit_file.as_deref(),
+            archive_dir.as_deref(),
+        );
+        ensure_archive_path_writable(preferred, "twitch", &self.url, &self.name).await
     }
 
     fn select_entry<'a>(
@@ -772,6 +846,161 @@ async fn write_cookie_file(auth_token: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+fn env_non_empty_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+}
+
+fn canonical_archive_key(platform: &str, raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        let normalized_path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(if normalized_path.is_empty() {
+            "/"
+        } else {
+            &normalized_path
+        });
+        format!("{platform}:{parsed}")
+    } else {
+        format!("{platform}:{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn archive_slug(raw_url: &str, streamer_name: &str) -> String {
+    let source = if !streamer_name.trim().is_empty() {
+        streamer_name.trim()
+    } else {
+        raw_url.trim()
+    };
+    source
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn hex16_sm3(input: &str) -> String {
+    let digest = sm3_digest(input.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn scoped_archive_filename(platform: &str, raw_url: &str, streamer_name: &str) -> String {
+    let hash = hex16_sm3(&canonical_archive_key(platform, raw_url));
+    let slug = archive_slug(raw_url, streamer_name);
+    if slug.is_empty() {
+        format!("{platform}-{hash}.txt")
+    } else {
+        format!("{platform}-{slug}-{hash}.txt")
+    }
+}
+
+fn resolve_scoped_archive_path(
+    platform: &str,
+    raw_url: &str,
+    streamer_name: &str,
+    explicit_file: Option<&Path>,
+    archive_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(file) = explicit_file {
+        return file.to_path_buf();
+    }
+    let base_dir = archive_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("data").join("archives"));
+    base_dir.join(scoped_archive_filename(platform, raw_url, streamer_name))
+}
+
+fn fallback_temp_archive_path(platform: &str, raw_url: &str, streamer_name: &str) -> PathBuf {
+    let cwd_key = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir_hash = hex16_sm3(&cwd_key);
+    std::env::temp_dir()
+        .join(format!("biliup-archives-{dir_hash}"))
+        .join(scoped_archive_filename(platform, raw_url, streamer_name))
+}
+
+fn archive_read_paths(
+    platform: &str,
+    raw_url: &str,
+    streamer_name: &str,
+    explicit_file: Option<&Path>,
+    archive_dir: Option<&Path>,
+    legacy_cwd_archive: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let primary =
+        resolve_scoped_archive_path(platform, raw_url, streamer_name, explicit_file, archive_dir);
+    paths.push(primary);
+    let temp_fallback = fallback_temp_archive_path(platform, raw_url, streamer_name);
+    if !paths.contains(&temp_fallback) {
+        paths.push(temp_fallback);
+    }
+    if let Some(dir) = archive_dir {
+        let dir_legacy = dir.join("archive.txt");
+        if !paths.contains(&dir_legacy) {
+            paths.push(dir_legacy);
+        }
+    }
+    if let Some(legacy) = legacy_cwd_archive
+        && !paths.iter().any(|existing| existing == legacy)
+    {
+        paths.push(legacy.to_path_buf());
+    }
+    paths
+}
+
+async fn ensure_archive_path_writable(
+    preferred: PathBuf,
+    platform: &str,
+    raw_url: &str,
+    streamer_name: &str,
+) -> PathBuf {
+    let parent_ok = match preferred.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => fs::create_dir_all(parent).await.is_ok(),
+        _ => true,
+    };
+    if parent_ok {
+        return preferred;
+    }
+    let fallback = fallback_temp_archive_path(platform, raw_url, streamer_name);
+    if let Some(parent) = fallback.parent() {
+        let _ = fs::create_dir_all(parent).await;
+    }
+    warn!(
+        preferred = %preferred.display(),
+        fallback = %fallback.display(),
+        "无法创建归档目录，回退至临时归档目录"
+    );
+    fallback
+}
+
+async fn read_archive_ids_from_paths(paths: &[PathBuf]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for path in paths {
+        if let Ok(content) = fs::read_to_string(path).await {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(id) = trimmed.split_whitespace().last() {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +1087,121 @@ mod tests {
             effective_auth_token(Some("token-y")),
             Some("token-y".to_string())
         );
+        // 第二个 token 也失效时，两个失效 token 均保持失效状态，绝不互相覆盖抖动
+        mark_auth_token_invalid("token-y");
+        assert_eq!(effective_auth_token(Some("token-x")), None);
+        assert_eq!(effective_auth_token(Some("token-y")), None);
+        assert_eq!(
+            effective_auth_token(Some("token-z")),
+            Some("token-z".to_string())
+        );
+    }
+
+    #[test]
+    fn bounded_invalid_token_set_evicts_lru_without_oscillation() {
+        let mut set = InvalidAuthTokenSet::with_capacity(2);
+        assert!(set.insert("expired-a"));
+        assert!(set.insert("expired-b"));
+        // 重复标记返回 false（避免重复刷屏告警），同时更新近用顺序
+        assert!(!set.insert("expired-a"));
+        assert!(set.contains("expired-a"));
+        assert!(set.contains("expired-b"));
+
+        // 超出上限时淘汰最久未使用的 expired-b，保留刚访问过的 expired-a 与新加入的 expired-c
+        assert!(set.insert("expired-c"));
+        assert!(set.contains("expired-a"));
+        assert!(set.contains("expired-c"));
+        assert!(!set.contains("expired-b"));
+    }
+
+    #[test]
+    fn twitch_url_regexes_are_start_anchored() {
+        let live = Twitch::new();
+        let videos = TwitchVideos::new();
+
+        assert!(live.matches("https://www.twitch.tv/shroud"));
+        assert!(live.matches("https://www.twitch.tv/shroud/"));
+        assert!(live.matches("https://m.twitch.tv/shroud?sr=a"));
+        assert!(live.matches("https://go.twitch.tv/shroud/?foo=1#chat"));
+        assert!(!live.matches("https://www.twitch.tv/shroud/videos"));
+        assert!(!live.matches("https://www.twitch.tv/shroud/clips"));
+        assert!(!live.matches("https://www.twitch.tv/shroud/profile"));
+        assert!(!live.matches("https://example.com/?u=https://www.twitch.tv/shroud"));
+
+        assert!(videos.matches("https://www.twitch.tv/shroud/videos"));
+        assert!(videos.matches("https://www.twitch.tv/shroud/profile/"));
+        assert!(videos.matches("https://www.twitch.tv/shroud/clips?filter=clips"));
+        assert!(!videos.matches("https://example.com/?u=https://www.twitch.tv/shroud/videos"));
+    }
+
+    #[tokio::test]
+    async fn scoped_archive_paths_isolate_channels_and_preserve_legacy_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_dir = temp.path().join("archives");
+        let legacy = temp.path().join("legacy_archive.txt");
+        fs::write(&legacy, "twitch v10001\n# comment\n")
+            .await
+            .unwrap();
+
+        let ch_a = resolve_scoped_archive_path(
+            "twitch",
+            "https://www.twitch.tv/alice/videos",
+            "alice",
+            None,
+            Some(&archive_dir),
+        );
+        let ch_b = resolve_scoped_archive_path(
+            "twitch",
+            "https://www.twitch.tv/bob/videos",
+            "bob",
+            None,
+            Some(&archive_dir),
+        );
+        assert_ne!(ch_a, ch_b);
+        assert_eq!(
+            ch_a,
+            resolve_scoped_archive_path(
+                "twitch",
+                "https://WWW.TWITCH.TV/alice/videos/",
+                "alice",
+                None,
+                Some(&archive_dir),
+            )
+        );
+
+        let writable_a = ensure_archive_path_writable(
+            ch_a.clone(),
+            "twitch",
+            "https://www.twitch.tv/alice/videos",
+            "alice",
+        )
+        .await;
+        assert_eq!(writable_a, ch_a);
+        fs::write(&writable_a, "twitch v20002\n").await.unwrap();
+
+        let paths_a = archive_read_paths(
+            "twitch",
+            "https://www.twitch.tv/alice/videos",
+            "alice",
+            None,
+            Some(&archive_dir),
+            Some(&legacy),
+        );
+        let ids_a = read_archive_ids_from_paths(&paths_a).await;
+        assert!(archive_contains(&ids_a, "10001"));
+        assert!(archive_contains(&ids_a, "v20002"));
+
+        let paths_b = archive_read_paths(
+            "twitch",
+            "https://www.twitch.tv/bob/videos",
+            "bob",
+            None,
+            Some(&archive_dir),
+            Some(&legacy),
+        );
+        let ids_b = read_archive_ids_from_paths(&paths_b).await;
+        assert!(archive_contains(&ids_b, "10001"));
+        assert!(!archive_contains(&ids_b, "v20002"));
     }
 
     #[tokio::test]
