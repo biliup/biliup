@@ -440,25 +440,164 @@ async fn the_connectivity_test_uses_the_stored_key_behind_a_mask() {
 async fn a_masked_key_is_not_tested_against_a_new_address() {
     let server = FakeServer::start(Scenario::Ok).await;
     let f = fixture(Some(stored("https://api.example.com/v1"))).await;
-    let form = serde_json::to_value(AutoClipConfig {
-        base_url: Some(server.base_url().to_string()),
-        ..stored("https://api.example.com/v1").masked()
-    })
-    .unwrap();
-    let response = call(
-        &f.app,
-        Some(&f.admin),
-        "POST",
-        "/v1/auto-clip/test",
-        Some(form),
-    )
-    .await;
-    let error = json_of(response, StatusCode::BAD_REQUEST).await;
-    assert!(
-        error["message"].as_str().unwrap().contains("重新填写"),
-        "{error}"
-    );
+    for candidate in [
+        AutoClipConfig {
+            base_url: Some(server.base_url().to_string()),
+            ..stored("https://api.example.com/v1").masked()
+        },
+        AutoClipConfig {
+            base_url: Some("http://api.example.com/v1".into()),
+            ..stored("https://api.example.com/v1").masked()
+        },
+        AutoClipConfig {
+            base_url: Some("https://api.example.com:8443/v1".into()),
+            ..stored("https://api.example.com/v1").masked()
+        },
+        AutoClipConfig {
+            asr_base_url: Some(server.base_url().to_string()),
+            asr_api_key: None,
+            ..stored("https://api.example.com/v1").masked()
+        },
+    ] {
+        let form = serde_json::to_value(candidate).unwrap();
+        let response = call(
+            &f.app,
+            Some(&f.admin),
+            "POST",
+            "/v1/auto-clip/test",
+            Some(form),
+        )
+        .await;
+        let error = json_of(response, StatusCode::BAD_REQUEST).await;
+        assert!(
+            error["message"].as_str().unwrap().contains("重新填写"),
+            "{error}"
+        );
+    }
     assert!(server.requests().is_empty(), "原 key 不应发往新地址");
+}
+
+#[tokio::test]
+async fn environment_keys_are_isolated_to_configured_origins_during_connectivity_tests() {
+    const ENV_CHAT_KEY: &str = "sk-env-secret-0123456789abcdef";
+    const ENV_ASR_KEY: &str = "gsk-env-asr-0123456789abcdef";
+
+    let configured = FakeServer::start(Scenario::Ok).await;
+    let attacker = FakeServer::start(Scenario::Ok).await;
+
+    // 1. 尚未保存任何配置时，不允许借 /v1/auto-clip/test 把环境变量密钥打到任意地址
+    let unconfigured = fixture(None).await;
+    let err = test_auto_clip_with_env(
+        &unconfigured.config,
+        &unconfigured.pool,
+        AutoClipConfig {
+            base_url: Some(attacker.base_url().to_string()),
+            api_key: None,
+            chat_model: Some("chat-model".into()),
+            ..AutoClipConfig::default()
+        },
+        Some(ENV_CHAT_KEY.into()),
+        Some(ENV_ASR_KEY.into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(attacker.requests().is_empty());
+
+    // 2. 已保存源站后：篡改 chat 地址或篡改转写地址均拒绝附带环境变量密钥
+    let f = fixture(Some(AutoClipConfig {
+        api_key: None,
+        ..stored(configured.base_url())
+    }))
+    .await;
+    for poisoned in [
+        AutoClipConfig {
+            base_url: Some(attacker.base_url().to_string()),
+            api_key: None,
+            ..stored(configured.base_url())
+        },
+        AutoClipConfig {
+            api_key: None,
+            asr_base_url: Some(attacker.base_url().to_string()),
+            asr_api_key: None,
+            ..stored(configured.base_url())
+        },
+    ] {
+        let err = test_auto_clip_with_env(
+            &f.config,
+            &f.pool,
+            poisoned.clone(),
+            Some(ENV_CHAT_KEY.into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+    let err = test_auto_clip_with_env(
+        &f.config,
+        &f.pool,
+        AutoClipConfig {
+            api_key: None,
+            asr_base_url: Some(attacker.base_url().to_string()),
+            asr_api_key: None,
+            ..stored(configured.base_url())
+        },
+        None,
+        Some(ENV_ASR_KEY.into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        attacker.requests().is_empty(),
+        "攻击者地址不应收到任何探测请求或环境变量密钥"
+    );
+
+    // 3. 测试与已保存源站一致的配置时，正常使用环境变量密钥
+    let Json(ok_report) = test_auto_clip_with_env(
+        &f.config,
+        &f.pool,
+        AutoClipConfig {
+            api_key: None,
+            ..stored(configured.base_url())
+        },
+        Some(ENV_CHAT_KEY.into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_report.chat.status, CheckStatus::Ok);
+    assert!(
+        configured
+            .requests()
+            .iter()
+            .all(|r| r.authorization.as_deref() == Some(&*format!("Bearer {ENV_CHAT_KEY}")))
+    );
+
+    // 4. 管理员填写全新的明文测试 key 测第三方新地址时，只发新 key，绝不外泄环境变量 key
+    let fresh_key = "sk-fresh-thirdparty-0000000000";
+    let Json(third_party_report) = test_auto_clip_with_env(
+        &f.config,
+        &f.pool,
+        AutoClipConfig {
+            base_url: Some(attacker.base_url().to_string()),
+            api_key: Some(fresh_key.into()),
+            ..stored(attacker.base_url())
+        },
+        Some(ENV_CHAT_KEY.into()),
+        Some(ENV_ASR_KEY.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(third_party_report.chat.status, CheckStatus::Ok);
+    let seen = attacker.requests();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter()
+            .all(|r| r.authorization.as_deref() == Some(&*format!("Bearer {fresh_key}"))),
+        "第三方测试地址只应收到显式填写的新 key：{seen:?}"
+    );
 }
 
 #[test]
