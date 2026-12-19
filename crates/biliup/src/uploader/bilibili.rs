@@ -726,26 +726,16 @@ impl BiliBili {
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
             .timeout(Duration::new(60, 0))
             .build()?
-            .get(format!(
-                "https://member.bilibili.com/x/client/archive/view?access_key={}&{vid}",
-                self.login_info.token_info.access_token
+            .get("https://member.bilibili.com/x/client/archive/view")
+            .query(&video_data_query(
+                &self.login_info.token_info.access_token,
+                vid,
             ))
             .send()
             .await?
             .json()
             .await?;
-        match res {
-            res @ ResponseData {
-                code: _,
-                data: None,
-                ..
-            } => Err(Kind::Custom(format!("{res:?}"))),
-            ResponseData {
-                code: _,
-                data: Some(v),
-                ..
-            } => Ok(v),
-        }
+        extract_video_data(res)
     }
 
     pub async fn studio_data(&self, vid: &Vid, proxy: Option<&str>) -> Result<Studio> {
@@ -777,13 +767,17 @@ impl BiliBili {
             .await?)
     }
 
-    async fn aid_from_vid(&self, vid: &Vid) -> Result<u64> {
+    async fn aid_from_vid_with_client(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        vid: &Vid,
+    ) -> Result<u64> {
         match vid {
             Vid::Aid(aid) => Ok(*aid),
             Vid::Bvid(bvid) => {
-                let res: ResponseData = self
-                    .client
-                    .get("https://api.bilibili.com/x/web-interface/view")
+                let res: ResponseData = client
+                    .get(format!("{base_url}/x/web-interface/view"))
                     .query(&[("bvid", bvid)])
                     .send()
                     .await?
@@ -802,6 +796,27 @@ impl BiliBili {
         }
     }
 
+    fn client_for_url_and_proxy(
+        &self,
+        target_url: &str,
+        proxy: Option<&str>,
+    ) -> Result<reqwest::Client> {
+        let Some(proxy) = proxy else {
+            return Ok(self.client.clone());
+        };
+        let parsed_url = reqwest::Url::parse(target_url)
+            .and_then(|u| u.join("/"))
+            .map_err(|e| Kind::Custom(format!("invalid request URL {target_url}: {e}")))?;
+        let mut builder = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
+            .proxy(reqwest::Proxy::all(proxy)?)
+            .timeout(Duration::from_secs(60));
+        if let Ok(jar) = self.web_cookie_jar(&parsed_url) {
+            builder = builder.cookie_provider(std::sync::Arc::new(jar));
+        }
+        Ok(builder.build()?)
+    }
+
     /// 获取视频评论列表
     pub async fn comments(
         &self,
@@ -809,12 +824,28 @@ impl BiliBili {
         sort: u8,
         pn: u32,
         ps: u32,
-        _proxy: Option<&str>,
+        proxy: Option<&str>,
     ) -> Result<ReplyList> {
-        let oid = self.aid_from_vid(vid).await?;
-        let res: ResponseData<ReplyList> = self
-            .client
-            .get("https://api.bilibili.com/x/v2/reply")
+        self.comments_at("https://api.bilibili.com", vid, sort, pn, ps, proxy)
+            .await
+    }
+
+    async fn comments_at(
+        &self,
+        base_url: &str,
+        vid: &Vid,
+        sort: u8,
+        pn: u32,
+        ps: u32,
+        proxy: Option<&str>,
+    ) -> Result<ReplyList> {
+        let url = format!("{base_url}/x/v2/reply");
+        let client = self.client_for_url_and_proxy(&url, proxy)?;
+        let oid = self
+            .aid_from_vid_with_client(&client, base_url, vid)
+            .await?;
+        let res: ResponseData<ReplyList> = client
+            .get(&url)
             .query(&[
                 ("type", "1".to_string()),
                 ("oid", oid.to_string()),
@@ -843,19 +874,35 @@ impl BiliBili {
         vid: &Vid,
         rpid: u64,
         message: &str,
-        _proxy: Option<&str>,
+        proxy: Option<&str>,
     ) -> Result<Value> {
-        let oid = self.aid_from_vid(vid).await?;
-        let res: ResponseData = self
-            .client
-            .post("https://api.bilibili.com/x/v2/reply/add")
+        self.reply_comment_at("https://api.bilibili.com", vid, rpid, message, proxy)
+            .await
+    }
+
+    async fn reply_comment_at(
+        &self,
+        base_url: &str,
+        vid: &Vid,
+        rpid: u64,
+        message: &str,
+        proxy: Option<&str>,
+    ) -> Result<Value> {
+        let url = format!("{base_url}/x/v2/reply/add");
+        let csrf = self.get_csrf()?.to_string();
+        let client = self.client_for_url_and_proxy(&url, proxy)?;
+        let oid = self
+            .aid_from_vid_with_client(&client, base_url, vid)
+            .await?;
+        let res: ResponseData = client
+            .post(&url)
             .form(&[
                 ("type", "1".to_string()),
                 ("oid", oid.to_string()),
                 ("root", rpid.to_string()),
                 ("parent", rpid.to_string()),
                 ("message", message.to_string()),
-                ("csrf", self.get_csrf()?.to_string()),
+                ("csrf", csrf),
             ])
             .send()
             .await?
@@ -883,9 +930,35 @@ impl BiliBili {
     }
 
     pub async fn recommend_tag(&self, subtype_id: u16, title: &str, key: &str) -> Result<Value> {
+        self.recommend_tag_at(
+            "https://member.bilibili.com/x/vupre/web/tag/recommend",
+            subtype_id,
+            title,
+            key,
+        )
+        .await
+    }
+
+    async fn recommend_tag_at(
+        &self,
+        url: &str,
+        subtype_id: u16,
+        title: &str,
+        key: &str,
+    ) -> Result<Value> {
+        let subtype_id = subtype_id.to_string();
         let result: ResponseData = self
             .client
-            .get(format!("https://member.bilibili.com/x/vupre/web/tag/recommend?upload_id=&subtype_id={subtype_id}&title={title}&filename={key}&description=&cover_url=&t="))
+            .get(url)
+            .query(&[
+                ("upload_id", ""),
+                ("subtype_id", subtype_id.as_str()),
+                ("title", title),
+                ("filename", key),
+                ("description", ""),
+                ("cover_url", ""),
+                ("t", ""),
+            ])
             .send()
             .await?
             .json()
@@ -914,9 +987,14 @@ impl BiliBili {
     }
 
     pub async fn cover_up(&self, input: &[u8]) -> Result<String> {
+        self.cover_up_at("https://member.bilibili.com/x/vu/web/cover/up", input)
+            .await
+    }
+
+    async fn cover_up_at(&self, url: &str, input: &[u8]) -> Result<String> {
         let response = self
             .client
-            .post("https://member.bilibili.com/x/vu/web/cover/up")
+            .post(url)
             .form(&json!({
                 "cover": format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, input)),
                 "csrf": self.get_csrf()?
@@ -929,15 +1007,13 @@ impl BiliBili {
             response.json().await?
         };
 
-        if let ResponseData {
-            code: _,
-            data: Some(value),
-            ..
-        } = res
-        {
-            Ok(value["url"].as_str().ok_or("cover_up error")?.into())
-        } else {
-            Err(Kind::Custom(format!("{res:?}")))
+        match res {
+            ResponseData {
+                code: 0,
+                data: Some(value),
+                ..
+            } => Ok(value["url"].as_str().ok_or("cover_up error")?.into()),
+            res => Err(Kind::Custom(format!("{res:?}"))),
         }
     }
 
@@ -1077,6 +1153,25 @@ impl BiliBili {
 
 /// 定时发布时间距离提交的最小间隔
 pub const MIN_SCHEDULE_AHEAD: Duration = Duration::from_secs(4 * 60 * 60);
+
+fn video_data_query(access_key: &str, vid: &Vid) -> [(&'static str, String); 2] {
+    let vid_param = match vid {
+        Vid::Aid(aid) => ("aid", aid.to_string()),
+        Vid::Bvid(bvid) => ("bvid", bvid.clone()),
+    };
+    [("access_key", access_key.to_string()), vid_param]
+}
+
+fn extract_video_data(res: ResponseData) -> Result<Value> {
+    match res {
+        ResponseData {
+            code: 0,
+            data: Some(v),
+            ..
+        } => Ok(v),
+        res => Err(Kind::Custom(format!("{res:?}"))),
+    }
+}
 
 fn unix_timestamp() -> u64 {
     std::time::SystemTime::now()
@@ -1283,6 +1378,316 @@ mod vid_and_cookie_tests {
             assert!(header.contains(expected), "{expected} missing in {header}");
         }
         assert!(!header.contains("broken"), "{header}");
+    }
+
+    fn test_bili() -> BiliBili {
+        BiliBili {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            login_info: serde_json::from_value(json!({
+                "cookie_info": {"cookies": [
+                    {"name": "SESSDATA", "value": "sess_tok"},
+                    {"name": "bili_jct", "value": "csrf_tok"},
+                    {"name": "DedeUserID", "value": "42"}
+                ]},
+                "sso": [],
+                "token_info": {
+                    "access_token": "tok&special=1#frag",
+                    "expires_in": 3600,
+                    "mid": 42,
+                    "refresh_token": "ref"
+                },
+                "platform": null
+            }))
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recommend_tag_url_encodes_special_chars_in_title_and_filename() {
+        let bili = test_bili();
+        let title = "Rust & C# 100% 教程? #1 + 番外";
+        let filename = "n240101_a&b#c%20+d.mp4";
+        let expected_title = title.to_string();
+        let expected_filename = filename.to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/x/vupre/web/tag/recommend",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let expected_title = expected_title.clone();
+                    let expected_filename = expected_filename.clone();
+                    async move {
+                        assert_eq!(params.get("subtype_id").map(String::as_str), Some("171"));
+                        assert_eq!(params.get("title"), Some(&expected_title));
+                        assert_eq!(params.get("filename"), Some(&expected_filename));
+                        assert_eq!(params.get("upload_id").map(String::as_str), Some(""));
+                        axum::Json(json!({
+                            "code": 0,
+                            "message": "0",
+                            "data": [{"tag": "rust"}]
+                        }))
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let tags = bili
+            .recommend_tag_at(
+                &format!("http://{addr}/x/vupre/web/tag/recommend"),
+                171,
+                title,
+                filename,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tags, json!([{"tag": "rust"}]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn video_data_and_cover_up_reject_nonzero_code_even_with_data() {
+        use super::{ResponseData, extract_video_data, video_data_query};
+
+        let query = video_data_query("ak&x=1", &Vid::Bvid("BV1ip4y1x7Gi".into()));
+        let encoded = serde_urlencoded::to_string(&query).unwrap();
+        assert_eq!(encoded, "access_key=ak%26x%3D1&bvid=BV1ip4y1x7Gi");
+
+        let err = extract_video_data(ResponseData {
+            code: -400,
+            data: Some(json!({"archive": {"bvid": "BV1fake"}})),
+            message: "请求错误".into(),
+            ttl: Some(1),
+        })
+        .expect_err("nonzero code in video_data must fail");
+        assert!(err.to_string().contains("-400"));
+
+        let ok = extract_video_data(ResponseData {
+            code: 0,
+            data: Some(json!({"archive": {"bvid": "BV1ok"}})),
+            message: "0".into(),
+            ttl: Some(1),
+        })
+        .unwrap();
+        assert_eq!(ok["archive"]["bvid"], "BV1ok");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/cover_fail",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "code": -101,
+                        "message": "账号未登录",
+                        "data": {"url": "https://archive.biliimg.com/bfs/archive/should_not_use.jpg"}
+                    }))
+                }),
+            )
+            .route(
+                "/cover_ok",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "message": "0",
+                        "data": {"url": "https://archive.biliimg.com/bfs/archive/ok.jpg"}
+                    }))
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let bili = test_bili();
+        let cover_err = bili
+            .cover_up_at(&format!("http://{addr}/cover_fail"), b"jpeg-bytes")
+            .await
+            .expect_err("cover_up must reject nonzero code even when data.url exists");
+        assert!(cover_err.to_string().contains("-101"));
+
+        let cover_url = bili
+            .cover_up_at(&format!("http://{addr}/cover_ok"), b"jpeg-bytes")
+            .await
+            .unwrap();
+        assert_eq!(cover_url, "https://archive.biliimg.com/bfs/archive/ok.jpg");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn comments_and_reply_comment_honor_proxy_and_forward_cookies() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bili = test_bili();
+
+        // 1. Public entrypoints (`https://api.bilibili.com`) must connect through the configured proxy
+        //    both for `Vid::Bvid` (`aid_from_vid`) and `Vid::Aid` (`reply_comment`), and reject bad proxy URLs safely.
+        assert!(
+            bili.comments(&Vid::Aid(100), 0, 1, 20, Some("not a valid proxy"))
+                .await
+                .is_err()
+        );
+        assert!(
+            bili.reply_comment(&Vid::Aid(100), 1, "hi", Some("not a valid proxy"))
+                .await
+                .is_err()
+        );
+
+        let connect_hits = Arc::new(AtomicUsize::new(0));
+        let connect_hits_srv = connect_hits.clone();
+        let connect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect_addr = connect_listener.local_addr().unwrap();
+        let connect_proxy = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = connect_listener.accept().await {
+                let hits = connect_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("CONNECT api.bilibili.com:443") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let connect_proxy_url = format!("http://{connect_addr}");
+        let _ = bili
+            .comments(
+                &Vid::Bvid("BV1ip4y1x7Gi".into()),
+                0,
+                1,
+                20,
+                Some(&connect_proxy_url),
+            )
+            .await;
+        assert_eq!(connect_hits.load(Ordering::SeqCst), 1);
+        let _ = bili
+            .reply_comment(&Vid::Aid(100), 99, "hello", Some(&connect_proxy_url))
+            .await;
+        assert_eq!(connect_hits.load(Ordering::SeqCst), 2);
+        connect_proxy.abort();
+
+        // 2. End-to-end HTTP proxy forwarding test: `http://api.example.com` is routed via `proxy`,
+        //    proving every call (`aid_from_vid`, `comments`, `reply_comment`) went via `proxy` with cookies.
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_view = proxy_hits.clone();
+        let proxy_hits_list = proxy_hits.clone();
+        let proxy_hits_add = proxy_hits.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/x/web-interface/view",
+                axum::routing::get(
+                    move |headers: axum::http::HeaderMap,
+                          axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let hits = proxy_hits_view.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let cookie = headers
+                                .get(axum::http::header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(cookie.contains("SESSDATA=sess_tok"), "cookie={cookie}");
+                            assert_eq!(q.get("bvid").map(String::as_str), Some("BV1ip4y1x7Gi"));
+                            axum::Json(json!({"code": 0, "message": "0", "data": {"aid": 777}}))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/x/v2/reply",
+                axum::routing::get(
+                    move |headers: axum::http::HeaderMap,
+                          axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let hits = proxy_hits_list.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let cookie = headers
+                                .get(axum::http::header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(cookie.contains("SESSDATA=sess_tok"), "cookie={cookie}");
+                            assert_eq!(q.get("oid").map(String::as_str), Some("777"));
+                            axum::Json(json!({
+                                "code": 0,
+                                "message": "0",
+                                "data": {
+                                    "page": {"count": 1, "num": 1, "size": 20},
+                                    "replies": []
+                                }
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/x/v2/reply/add",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap,
+                          axum::Form(form): axum::Form<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let hits = proxy_hits_add.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let cookie = headers
+                                .get(axum::http::header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(cookie.contains("SESSDATA=sess_tok"), "cookie={cookie}");
+                            assert!(cookie.contains("bili_jct=csrf_tok"), "cookie={cookie}");
+                            assert_eq!(form.get("oid").map(String::as_str), Some("777"));
+                            assert_eq!(form.get("root").map(String::as_str), Some("888"));
+                            assert_eq!(form.get("csrf").map(String::as_str), Some("csrf_tok"));
+                            assert_eq!(form.get("message").map(String::as_str), Some("收到!"));
+                            axum::Json(json!({"code": 0, "message": "0", "data": {"rpid": 999}}))
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let bvid = Vid::Bvid("BV1ip4y1x7Gi".into());
+        let list = bili
+            .comments_at("http://api.example.com", &bvid, 0, 1, 20, Some(&proxy_url))
+            .await
+            .unwrap();
+        assert_eq!(list.page.count, Some(1));
+
+        let added = bili
+            .reply_comment_at(
+                "http://api.example.com",
+                &bvid,
+                888,
+                "收到!",
+                Some(&proxy_url),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["rpid"], 999);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 4);
+        server.abort();
     }
 }
 
