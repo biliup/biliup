@@ -2,12 +2,32 @@ name: Desktop (Windows)
 
 on:
   release:
-    types: [created]
-  # 手动触发只构建，安装包作为 artifact 上传，不碰 Release
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: '要构建并上传桌面安装包的 Release tag，如 v1.3.8'
+        required: true
+        type: string
+  # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 时上传至对应 Release
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：要对齐校验（或上传）的 Release tag，如 v1.3.8'
+        required: false
+        type: string
+      upload_release:
+        description: '将构建出的安装包上传到指定 tag 的已有 Release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-publish-${{ github.event.release.tag_name || inputs.tag || github.sha }}
+  cancel-in-progress: false
 
 env:
   # BtbN win64 GPL 静态构建 zip 的 SHA-256。tag 与版本号取自 Dockerfile（与 Docker 镜像同一构建），
@@ -16,11 +36,15 @@ env:
 
 jobs:
   build:
+    name: Build installers
+    if: github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)
     permissions:
-      contents: write
+      contents: read
     runs-on: 'windows-latest'
     steps:
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
     # 随包字体不进仓库：按固定 SHA-256 取回，再由 Tauri 打进安装包
     - name: Fetch render fonts
       shell: bash
@@ -34,10 +58,47 @@ jobs:
     - uses: actions/setup-node@v7
       with:
         node-version: lts/*
+    - name: Verify package versions
+      shell: bash
+      env:
+        EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      run: |
+        node -e '
+          const fs = require("node:fs");
+          const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+          const workspaceToml = fs.readFileSync("Cargo.toml", "utf8");
+          const wsVer = workspaceToml.split(/^\[workspace\.package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          const desktopToml = fs.readFileSync("tauri-app/src-tauri/Cargo.toml", "utf8");
+          const desktopCargoVer = desktopToml.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          const desktopPkgVer = readJson("tauri-app/package.json").version;
+          const tauriConfVer = readJson("tauri-app/src-tauri/tauri.conf.json").version;
+          const rootWebPkgVer = readJson("package.json").version;
+          const npmPkg = readJson("npm/biliup/package.json");
+          if (!wsVer || wsVer !== desktopCargoVer || wsVer !== desktopPkgVer || wsVer !== tauriConfVer) {
+            throw new Error(`Version mismatch: Cargo.toml=${wsVer}, tauri-app/src-tauri/Cargo.toml=${desktopCargoVer}, tauri-app/package.json=${desktopPkgVer}, tauri.conf.json=${tauriConfVer}`);
+          }
+          if (!/^\d+\.\d+\.\d+/.test(rootWebPkgVer || "")) {
+            throw new Error(`Invalid version in package.json: ${rootWebPkgVer}`);
+          }
+          const npmAllowed = new Set(["0.0.0", wsVer]);
+          if (!npmAllowed.has(npmPkg.version)) {
+            throw new Error(`npm/biliup/package.json version (${npmPkg.version}) must be 0.0.0 template or match Cargo.toml (${wsVer})`);
+          }
+          for (const [dep, ver] of Object.entries(npmPkg.optionalDependencies || {})) {
+            if (ver !== npmPkg.version) {
+              throw new Error(`npm/biliup/package.json optionalDependencies[${dep}]=${ver} does not match ${npmPkg.version}`);
+            }
+          }
+          const expectedTag = process.env.EXPECTED_TAG;
+          if (expectedTag && `v${wsVer}` !== expectedTag) {
+            throw new Error(`Release tag ${expectedTag} does not match Cargo.toml version ${wsVer}`);
+          }
+          console.log(`Verified aligned version ${wsVer}${expectedTag ? ` for tag ${expectedTag}` : ""}`);
+        '
     # biliup-cli 通过 rust-embed 把 out/ 编进桌面程序
     - name: Build frontend
       run: |
-        npm install
+        npm ci
         npm run build
     # 只取 ffmpeg.exe 和许可文本，由 tauri.ffmpeg.conf.json 作为资源打进安装包（安装目录下的 ffmpeg\）。
     # 随包 README.txt 保留本次构建的 FFmpeg 源码与 BtbN 构建脚本链接。
@@ -79,46 +140,60 @@ jobs:
         ls -l "$dest"
         rm ffmpeg.zip
     - name: install Rust stable
-      uses: dtolnay/rust-toolchain@stable
-    - uses: Swatinem/rust-cache@v2
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: tauri-app/src-tauri -> target
     - name: install Tauri CLI
       working-directory: tauri-app
       run: npm ci
-    - name: Build and upload to the release
-      if: github.event_name == 'release'
-      uses: tauri-apps/tauri-action@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build
+      uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
       with:
-        # 用 releaseId 而不是 tagName：v1 找到已发布的 Release 时会用 releaseName/releaseBody 覆盖它的标题和正文
-        releaseId: ${{ github.event.release.id }}
         projectPath: tauri-app
-        args: --config src-tauri/tauri.ffmpeg.conf.json
-    - name: Add download notes to the release
-      if: github.event_name == 'release'
+        args: --config src-tauri/tauri.ffmpeg.conf.json -- --locked
+    - uses: actions/upload-artifact@v7
+      with:
+        name: biliup-desktop-windows
+        if-no-files-found: error
+        path: |
+          tauri-app/src-tauri/target/release/bundle/nsis/*.exe
+          tauri-app/src-tauri/target/release/bundle/msi/*.msi
+
+  publish:
+    name: Upload to release
+    needs: build
+    if: >-
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+      github.event_name == 'workflow_call' ||
+      (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.release.tag_name || inputs.tag }}
+    - uses: actions/download-artifact@v7
+      with:
+        name: biliup-desktop-windows
+        path: installers
+    - name: Upload installers and update release notes
       shell: bash
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        TAG: ${{ github.event.release.tag_name }}
       run: |
+        shopt -s nullglob
+        files=(installers/*.exe installers/*.msi)
+        if [ "${#files[@]}" -eq 0 ]; then
+          echo "::error::No desktop installer artifacts found in installers/"
+          exit 1
+        fi
+        gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
         body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
         if ! grep -q 'biliup-desktop-notes' <<<"$body"; then
           printf '%s\n\n' "$body" > notes.md
           cat .github/desktop-release-notes.md >> notes.md
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
         fi
-    - name: Build
-      if: github.event_name != 'release'
-      uses: tauri-apps/tauri-action@v1
-      with:
-        projectPath: tauri-app
-        args: --config src-tauri/tauri.ffmpeg.conf.json
-    - uses: actions/upload-artifact@v7
-      if: github.event_name != 'release'
-      with:
-        name: biliup-desktop-windows
-        path: |
-          tauri-app/src-tauri/target/release/bundle/nsis/*.exe
-          tauri-app/src-tauri/target/release/bundle/msi/*.msi
