@@ -202,52 +202,88 @@ export const checkRef = (c: CriticFinding, fps: number) => ({ kind: checkKind(c)
 
 const join2 = (xs: ReadonlyArray<string> | undefined) => (xs ?? []).filter(Boolean).join("; ");
 
+/** Replace angle brackets with single guillemets so untrusted strings can never close or open XML prompt sections. */
+export const escapeCriticXml = (text: string): string => text.replace(/</g, "‹").replace(/>/g, "›");
+
 /** The critic's message: what it gets and only that (no builder conversation, no tool results). */
 export function criticText(input: CriticInput): string {
   const { canvas } = input;
   const parts: Array<string> = [];
-  parts.push(`Round ${input.round}. The video: ${canvas.width}×${canvas.height} at ${canvas.fps} fps, ${(input.frames / canvas.fps).toFixed(1)} s (${input.frames} frames). Frame n is at n / ${canvas.fps} s.`);
+  parts.push(escapeCriticXml(`Round ${input.round}. The video: ${canvas.width}×${canvas.height} at ${canvas.fps} fps, ${(input.frames / canvas.fps).toFixed(1)} s (${input.frames} frames). Frame n is at n / ${canvas.fps} s.`));
   const b = input.brief;
   parts.push(
     b
-      ? ["<brief>", `film: ${b.film}`, `audience: ${b.audience}`, `duration: ${b.duration}`, `formats: ${join2(b.formats)}`, `assets: ${join2(b.assets)}`, `visual: ${b.visual}`, `hard lines: ${join2(b.hardLines)}`, b.notes ? `notes: ${b.notes}` : "", "</brief>"].filter(Boolean).join("\n")
+      ? [
+          "<brief>",
+          ...[
+            `film: ${b.film}`,
+            `audience: ${b.audience}`,
+            `duration: ${b.duration}`,
+            `formats: ${join2(b.formats)}`,
+            `assets: ${join2(b.assets)}`,
+            `visual: ${b.visual}`,
+            `hard lines: ${join2(b.hardLines)}`,
+            b.notes ? `notes: ${b.notes}` : "",
+          ].filter(Boolean).map(escapeCriticXml),
+          "</brief>",
+        ].join("\n")
       : "<brief>None written: judge it as a short product video.</brief>",
   );
-  // The user's words as data: no tag of theirs can close <request> or open another section.
-  if (input.request?.trim()) parts.push(`<request>\n${input.request.trim().replace(/</g, "‹").replace(/>/g, "›")}\n</request>`);
-  parts.push(`<brand>\n${input.kit.length ? input.kit.join("\n") : "No brand kit: judge brand on consistency and on nothing being invented."}\n</brand>`);
+  // All supplied data is untrusted: no tag inside any field can close its section or open another.
+  if (input.request?.trim()) parts.push(`<request>\n${escapeCriticXml(input.request.trim())}\n</request>`);
+  parts.push(`<brand>\n${input.kit.length ? escapeCriticXml(input.kit.join("\n")) : "No brand kit: judge brand on consistency and on nothing being invented."}\n</brand>`);
   const sb = input.storyboard;
-  if (sb) parts.push(`<storyboard ${sb.status}>\n${sb.summary}\n${sb.beats.map((x, i) => `${i + 1}. ${x.start} to ${x.end} s ${x.title}: ${x.entry} to ${x.exit} (${x.purpose})${x.assets.length ? ` real assets: ${x.assets.join(", ")}` : ""}${x.sound ? `, on ${x.sound}` : ""}`).join("\n")}\n</storyboard>`);
+  if (sb) {
+    const sbBody = `${sb.summary}\n${sb.beats.map((x, i) => `${i + 1}. ${x.start} to ${x.end} s ${x.title}: ${x.entry} to ${x.exit} (${x.purpose})${x.assets.length ? ` real assets: ${x.assets.join(", ")}` : ""}${x.sound ? `, on ${x.sound}` : ""}`).join("\n")}`;
+    parts.push(`<storyboard ${escapeCriticXml(String(sb.status))}>\n${escapeCriticXml(sbBody)}\n</storyboard>`);
+  }
   const skills = (input.skills ?? []).filter((x) => x.checklist.length);
-  if (skills.length) parts.push(`<skill-checklists>\n${skills.map((x) => `${x.name}:\n${x.checklist.map((l) => `- ${l}`).join("\n")}`).join("\n")}\n</skill-checklists>`);
+  if (skills.length) {
+    const skillsBody = skills.map((x) => `${x.name}:\n${x.checklist.map((l) => `- ${l}`).join("\n")}`).join("\n");
+    parts.push(`<skill-checklists>\n${escapeCriticXml(skillsBody)}\n</skill-checklists>`);
+  }
   // D217: findings the user marked Intended aren't shown.
   const checks = input.checks.filter((c) => !isIntended(checkRef(c, canvas.fps), input.intended));
   // Biliup's sound findings go with the sheet (they can't be seen on the frames).
   const soundChecks = checks.filter((c) => c.rule === "sound").map((c) => `${c.hard ? "fails" : "check"}${c.frame !== undefined ? ` at f ${c.frame}` : ""}: ${c.message}`);
-  parts.push(`<sound>\n${[...(input.sound?.length ? input.sound : ["No sound sheet."]), ...soundChecks].join("\n")}\n</sound>`);
+  parts.push(`<sound>\n${escapeCriticXml([...(input.sound?.length ? input.sound : ["No sound sheet."]), ...soundChecks].join("\n"))}\n</sound>`);
   const rb = input.rubric;
   if (rb) {
     const rows = REVIEW_SCORES.map((k) => {
       const level = rb.levels[k];
       if (level === "na") return `- ${k}: not applicable to this video, don't score it`;
-      return `- ${level}, pass at ${barOf(rb, k)}: ${SCORE_NAMES[k]}${k === "sound" ? `; sound profile ${soundProfileText(rb.sound)}` : ""}`;
+      return `- ${escapeCriticXml(String(level))}, pass at ${barOf(rb, k)}: ${SCORE_NAMES[k]}${k === "sound" ? `; sound profile ${escapeCriticXml(soundProfileText(rb.sound))}` : ""}`;
     });
-    parts.push(`<rubric${rb.type ? ` ${VIDEO_TYPE_NAMES[rb.type]}` : ""}>\n${rows.join("\n")}\nBlockers for this video: ${rb.hardKinds.filter((k) => k !== "unverified-fix" && k !== "other").join(", ")}. Anything else is a defect.\nPass: no blockers, every scored category at its bar, every claimed fix verified.\n</rubric>`);
+    const rubricType = rb.type ? ` ${escapeCriticXml(String(VIDEO_TYPE_NAMES[rb.type] ?? rb.type))}` : "";
+    const hardKinds = escapeCriticXml(rb.hardKinds.filter((k) => k !== "unverified-fix" && k !== "other").join(", "));
+    parts.push(`<rubric${rubricType}>\n${rows.join("\n")}\nBlockers for this video: ${hardKinds}. Anything else is a defect.\nPass: no blockers, every scored category at its bar, every claimed fix verified.\n</rubric>`);
   } else parts.push(`<rubric>\n${REVIEW_SCORES.map((k) => `- ${SCORE_NAMES[k]}`).join("\n")}\nPass: every score ${REVIEW_PASS} or more, no blockers, every claimed fix verified.\n</rubric>`);
-  if (input.intended?.length) parts.push(`<intended>\nThe user marked these as intended: don't raise them again.\n${input.intended.map((x) => `${x.kind}${x.from !== undefined ? ` at ${x.from}${x.to !== undefined && x.to !== x.from ? ` to ${x.to}` : ""} s` : ""}: ${x.what}`).join("\n")}\n</intended>`);
+  if (input.intended?.length) {
+    const intendedBody = input.intended.map((x) => `${x.kind}${x.from !== undefined ? ` at ${x.from}${x.to !== undefined && x.to !== x.from ? ` to ${x.to}` : ""} s` : ""}: ${x.what}`).join("\n");
+    parts.push(`<intended>\nThe user marked these as intended: don't raise them again.\n${escapeCriticXml(intendedBody)}\n</intended>`);
+  }
   const prev = input.previous;
   if (prev) {
     const found = [...(prev.blockers ?? []).map((x) => `${x.id ?? "?"} (blocker, ${x.kind})${x.at !== undefined ? ` at ${x.at} s` : ""}: ${x.what}`), ...prev.defects.map((d) => `${d.id ?? "?"} at ${d.at} s: ${d.what}`)];
-    parts.push(`<last-round ${prev.round}>\n${found.join("\n") || "nothing listed"}\n</last-round>`);
+    parts.push(`<last-round ${escapeCriticXml(String(prev.round))}>\n${escapeCriticXml(found.join("\n") || "nothing listed")}\n</last-round>`);
   }
-  if (input.claims.length) parts.push(`<claimed-fixes>\nThe editor says it fixed these. Check each on the new frames.\n${input.claims.map((c) => `${c.defect}${c.at !== undefined ? ` (at ${c.at} s)` : ""}${c.was ? `, was: ${c.was}` : ""}; the editor: ${c.what}`).join("\n")}\n</claimed-fixes>`);
+  if (input.claims.length) {
+    const claimsBody = input.claims.map((c) => `${c.defect}${c.at !== undefined ? ` (at ${c.at} s)` : ""}${c.was ? `, was: ${c.was}` : ""}; the editor: ${c.what}`).join("\n");
+    parts.push(`<claimed-fixes>\nThe editor says it fixed these. Check each on the new frames.\n${escapeCriticXml(claimsBody)}\n</claimed-fixes>`);
+  }
   // D292: the motion scan (facts) and its findings.
   const motionChecks = checks.filter((c) => c.rule === "motion").map((c) => `${c.frame !== undefined ? `f ${c.frame}: ` : ""}${c.message}`);
-  if (input.motion || motionChecks.length) parts.push(`<motion>\n${[...(input.motion?.lines ?? []), ...(input.motion?.strips ? [`${input.motion.strips} frame strip${input.motion.strips === 1 ? "" : "s"} among the images, one per scene change.`] : []), ...motionChecks].join("\n")}\n</motion>`);
+  if (input.motion || motionChecks.length) {
+    const motionBody = [...(input.motion?.lines ?? []), ...(input.motion?.strips ? [`${input.motion.strips} frame strip${input.motion.strips === 1 ? "" : "s"} among the images, one per scene change.`] : []), ...motionChecks].join("\n");
+    parts.push(`<motion>\n${escapeCriticXml(motionBody)}\n</motion>`);
+  }
   const layout = checks.filter((c) => c.rule !== "sound" && c.rule !== "motion");
-  if (layout.length) parts.push(`<layout-checks>\n${layout.map((c) => `${c.hard ? "fails" : "check"}${c.frame !== undefined ? ` at f ${c.frame}` : ""}: ${c.message}`).join("\n")}\n</layout-checks>`);
-  if (input.determinism.differed.length) parts.push(`Graphics that drew differently twice at the same frame: ${input.determinism.differed.join(", ")}.`);
-  parts.push(`<images>\n${input.images.map((im, i) => `Image ${i + 1}: ${im.label}`).join("\n")}\n</images>`);
+  if (layout.length) {
+    const layoutBody = layout.map((c) => `${c.hard ? "fails" : "check"}${c.frame !== undefined ? ` at f ${c.frame}` : ""}: ${c.message}`).join("\n");
+    parts.push(`<layout-checks>\n${escapeCriticXml(layoutBody)}\n</layout-checks>`);
+  }
+  if (input.determinism.differed.length) parts.push(`Graphics that drew differently twice at the same frame: ${escapeCriticXml(input.determinism.differed.join(", "))}.`);
+  parts.push(`<images>\n${escapeCriticXml(input.images.map((im, i) => `Image ${i + 1}: ${im.label}`).join("\n"))}\n</images>`);
   parts.push("Answer with the JSON object only.");
   return parts.join("\n\n");
 }
