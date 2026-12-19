@@ -1,23 +1,35 @@
 'use client'
 
 import React, {useState, useRef} from 'react';
-import {Nav, Avatar, Form, Checkbox, Button, Toast} from '@douyinfe/semi-ui';
-import { IconSemiLogo, IconFeishuLogo, IconHelpCircle, IconBell } from '@douyinfe/semi-icons';
+import {Form, Checkbox, Button, Toast, Banner} from '@douyinfe/semi-ui';
 import styles from './index.module.scss';
 import {apiFetch} from "../../lib/api-streamer";
 import {resolveLoginDestination} from "../../lib/login-redirect";
 import useSWR from "swr";
 
-const fetcher = (url) => apiFetch(url).then(res => {
-    if (!res.ok) {
-        throw new Error('not found');
+const fetcher = async (url) => {
+    const res = await apiFetch(url);
+    if (res.status === 404) {
+        const payload = await res.json().catch(() => ({}));
+        return {
+            initialized: false,
+            setupTokenRequired: Boolean(payload?.setup_token_required),
+        };
     }
-    return res;
-});
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    return {
+        initialized: true,
+        setupTokenRequired: false,
+    };
+};
 
 const Component = () => {
     const [username, setUsername] = useState('biliup');
     const [password, setPassword] = useState('');
+    const [setupToken, setSetupToken] = useState('');
+    const [forceSetupToken, setForceSetupToken] = useState(false);
     const [remember, setRemember] = useState(false);
     const [loading, setLoading] = useState(false);
     const formApi = useRef(null);
@@ -29,8 +41,9 @@ const Component = () => {
         shouldRetryOnError: false
     });
 
-    // 判断是否为注册模式
-    const isRegisterMode = error?.message === 'not found';
+    // 仅当接口明确返回 404 时进入首次注册模式；5xx 或网络错误保持登录模式，避免误导
+    const isRegisterMode = data?.initialized === false;
+    const setupTokenRequired = isRegisterMode && (Boolean(data?.setupTokenRequired) || forceSetupToken);
 
     // 处理表单提交
     const handleSubmit = async () => {
@@ -38,8 +51,12 @@ const Component = () => {
             Toast.error('请填写用户名和密码');
             return;
         }
+        if (setupTokenRequired && !setupToken.trim()) {
+            Toast.error('请输入一次性安装令牌');
+            return;
+        }
 
-        // 提交前执行表单规则校验（注册模式下包含确认密码一致性），
+        // 提交前执行表单规则校验（注册模式下包含确认密码一致性与安装令牌），
         // 校验失败时 Semi 会在对应字段下方展示错误信息
         try {
             await formApi.current?.validate();
@@ -51,16 +68,24 @@ const Component = () => {
 
         try {
             const endpoint = isRegisterMode ? '/v1/users/register' : '/v1/users/login';
+            const trimmedSetupToken = setupToken.trim();
+            const payload = isRegisterMode
+                ? {
+                    username: username.trim(),
+                    password,
+                    ...(trimmedSetupToken && { setup_token: trimmedSetupToken }),
+                }
+                : {
+                    username: username.trim(),
+                    password,
+                    ...(remember && { remember }),
+                };
             const response = await apiFetch(endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({
-                    username: username.trim(),
-                    password,
-                    ...(remember && { remember })
-                }),
+                body: JSON.stringify(payload),
             });
 
             if (response.ok) {
@@ -76,7 +101,10 @@ const Component = () => {
                 }
                 window.location.assign('/');
             } else {
-                const result = await response.json();
+                if (isRegisterMode && response.status === 403) {
+                    setForceSetupToken(true);
+                }
+                const result = await response.json().catch(() => ({}));
                 Toast.error(result.message || (isRegisterMode ? '注册失败' : '登录失败'));
             }
         } catch (err) {
@@ -126,6 +154,15 @@ const Component = () => {
                         </div>
                     </div>
                     <div className={styles.form}>
+                        {error && (
+                            <Banner
+                                type="warning"
+                                fullMode={false}
+                                closeIcon={null}
+                                description="无法获取账户初始化状态，请检查服务端连接后刷新页面重试"
+                                style={{ alignSelf: 'stretch' }}
+                            />
+                        )}
                         <Form className={styles.inputs} getFormApi={(api) => (formApi.current = api)}>
                             <Form.Input
                                 label={{ text: "用户名" }}
@@ -155,12 +192,32 @@ const Component = () => {
                                     type="password"
                                     placeholder="再次输入密码"
                                     fieldStyle={{ padding: 0 }}
-                                        className={styles.formField}
+                                    className={styles.formField}
                                     rules={[
                                         { required: true, message: '请再次输入密码' },
                                         {
                                             validator: (rule, value) => value === password,
                                             message: '两次密码输入不一致'
+                                        }
+                                    ]}
+                                />
+                            )}
+                            {setupTokenRequired && (
+                                <Form.Input
+                                    label={{ text: "一次性安装令牌" }}
+                                    field="setupToken"
+                                    mode="password"
+                                    placeholder="输入服务端启动日志中的 Setup Token"
+                                    autoComplete="off"
+                                    extraText="请查看服务端启动日志或环境变量 BILIUP_SETUP_TOKEN"
+                                    fieldStyle={{ padding: 0 }}
+                                    className={styles.formField}
+                                    onChange={setSetupToken}
+                                    rules={[
+                                        { required: true, message: '请输入一次性安装令牌' },
+                                        {
+                                            validator: (_rule, value) => Boolean(value && value.trim()),
+                                            message: '请输入一次性安装令牌'
                                         }
                                     ]}
                                 />
