@@ -93,13 +93,24 @@ function formOf(over: StudioOverride | undefined): Form {
   }
 }
 
-function dtimeProblem(form: Form, now: number): string | null {
+export function dtimeProblem(
+  form: Pick<Form, 'dtimeMode' | 'dtimeAt'>,
+  now: number = Date.now()
+): string | null {
   if (form.dtimeMode !== 'at') return null
   if (!form.dtimeAt) return '选一个定时发布的时间'
   const ms = form.dtimeAt.getTime() - now
   if (ms < DTIME_MIN_HOURS * 3_600_000) return `定时发布要在 ${DTIME_MIN_HOURS} 小时之后`
   if (ms > DTIME_MAX_DAYS * 86_400_000) return `定时发布最多在 ${DTIME_MAX_DAYS} 天之内`
   return null
+}
+
+export function isDisabledDtimeDate(
+  date: Date | null | undefined,
+  now: number = Date.now()
+): boolean {
+  if (!date) return false
+  return date.getTime() < now - 86_400_000 || date.getTime() > now + DTIME_MAX_DAYS * 86_400_000
 }
 
 function overrideOf(form: Form): StudioOverride {
@@ -298,16 +309,43 @@ function DrawerBody({
   /** 服务端说有切片的投稿结果未知（打开抽屉后才变成这样） */
   const [serverUnknown, setServerUnknown] = useState<string | null>(null)
   const [result, setResult] = useState<Enqueued | null>(null)
-  const [openedAt] = useState(() => Date.now())
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const fileRef = useRef<HTMLInputElement>(null)
-  const patch = (p: Partial<Form>) => setForm((f) => ({ ...f, ...p }))
+  const patch = (p: Partial<Form>) => {
+    setForm((f) => ({ ...f, ...p }))
+    setNowMs(Date.now())
+  }
+
+  useEffect(() => {
+    if (form.dtimeMode !== 'at' || result !== null) return
+    const syncClock = () => setNowMs(Date.now())
+    const interval = window.setInterval(syncClock, 15_000)
+    let expiryTimer: number | undefined
+    if (form.dtimeAt) {
+      const remainingMs = form.dtimeAt.getTime() - DTIME_MIN_HOURS * 3_600_000 - Date.now()
+      if (remainingMs > 0) {
+        expiryTimer = window.setTimeout(syncClock, Math.min(remainingMs + 50, 2_147_483_647))
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncClock()
+    }
+    window.addEventListener('focus', syncClock)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(interval)
+      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer)
+      window.removeEventListener('focus', syncClock)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [form.dtimeMode, form.dtimeAt, result])
 
   const { data: templates } = useSWR<StudioEntity[]>('/v1/upload/streamers', fetcher)
   const { typeTree, isError: typeTreeError } = useTypeTree()
   const queue = usePublishQueue(sessionId, canSubmit || can('file.view'))
 
   const tooMany = target.clips.length > (combine ? MAX_PARTS : MAX_BATCH)
-  const problem = dtimeProblem(form, openedAt)
+  const problem = !perClip ? dtimeProblem(form, nowMs) : null
   const body: PublishBody = useMemo(() => {
     const b: PublishBody = { clip_ids: target.clips.map((c) => c.id) }
     if (target.batch) b.combine = combine
@@ -403,6 +441,13 @@ function DrawerBody({
     localReason ?? (previewLoading ? null : (blocking ?? (preview.error ? `预览失败：${preview.error}` : null)))
 
   const publish = async () => {
+    const submitNow = Date.now()
+    setNowMs(submitNow)
+    const liveProblem = !perClip ? dtimeProblem(form, submitNow) : null
+    if (liveProblem) {
+      Toast.warning({ content: liveProblem, duration: 4 })
+      return
+    }
     setPublishing(true)
     const confirm = mustConfirm && confirmed ? { confirm_unknown: true } : {}
     try {
@@ -431,6 +476,13 @@ function DrawerBody({
   }
 
   const save = async () => {
+    const saveNow = Date.now()
+    setNowMs(saveNow)
+    const liveProblem = !perClip ? dtimeProblem(form, saveNow) : null
+    if (liveProblem) {
+      Toast.warning({ content: liveProblem, duration: 4 })
+      return
+    }
     setSaving(true)
     try {
       await updateClip(first, { template_id: templateId ?? null, studio_override: overrideOf(form) })
@@ -782,10 +834,7 @@ function DrawerBody({
                   type="dateTime"
                   value={form.dtimeAt ?? undefined}
                   onChange={(d) => patch({ dtimeAt: d instanceof Date ? d : null })}
-                  disabledDate={(d) =>
-                    !!d &&
-                    (d.getTime() < openedAt - 86_400_000 || d.getTime() > openedAt + DTIME_MAX_DAYS * 86_400_000)
-                  }
+                  disabledDate={(d) => isDisabledDtimeDate(d, nowMs)}
                   format="yyyy-MM-dd HH:mm"
                   placeholder={`${DTIME_MIN_HOURS} 小时之后、${DTIME_MAX_DAYS} 天之内`}
                   style={{ width: '100%', marginTop: 6 }}

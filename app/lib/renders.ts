@@ -1,5 +1,6 @@
 'use client'
-import useSWR, { mutate } from 'swr'
+import { useState } from 'react'
+import useSWR, { mutate, type SWRConfiguration } from 'swr'
 import { API_BASE, fetcher } from './api-streamer'
 import { send, sendJson } from './clips'
 
@@ -76,16 +77,50 @@ export function useRenderSettings(session: number | null) {
 export function useRenderAssets(session: number | null) {
   return useSWR<{ assets: RenderAsset[] }>(session === null ? null : assetsUrl(session), fetcher, { revalidateOnFocus: false })
 }
+export function isRenderJobActive(job: Pick<RenderJob, 'state'>): boolean {
+  return job.state === 'queued' || job.state === 'running'
+}
+export function renderJobsPollInterval(
+  data: { jobs: RenderJob[] } | undefined,
+  error?: unknown
+): number {
+  if (error || !data || data.jobs.length === 0) return 0
+  return data.jobs.some(isRenderJobActive) ? 2000 : 0
+}
+export function renderGpusPollInterval(
+  data: RenderGpuSnapshot | undefined,
+  error?: unknown
+): number {
+  if (error || !data || data.devices.length === 0) return 0
+  return 2000
+}
+function useAdaptiveSWR<T>(
+  key: string | null,
+  interval: (data: T | undefined, error: unknown) => number,
+  config?: SWRConfiguration<T>
+) {
+  const [ms, setMs] = useState(0)
+  const swr = useSWR<T>(key, fetcher, { ...config, refreshInterval: ms, refreshWhenHidden: false })
+  const wanted = interval(swr.data, swr.error)
+  if (wanted !== ms) setMs(wanted)
+  return swr
+}
 export function useRenderJobs(session: number | null) {
-  return useSWR<{ jobs: RenderJob[] }>(session === null ? null : jobsUrl(session), fetcher, { refreshInterval: 2000 })
+  return useAdaptiveSWR<{ jobs: RenderJob[] }>(session === null ? null : jobsUrl(session), renderJobsPollInterval)
 }
 export function useAllRenderJobs(filters: { state?: string; session_id?: string; limit?: number; offset?: number }, allowed = true) {
-  return useSWR<{ jobs: RenderJob[]; total: number; limit: number; offset: number }>(allowed ? allJobsUrl(filters) : null, fetcher,
-    { refreshInterval: 2000, revalidateOnFocus: false })
+  return useAdaptiveSWR<{ jobs: RenderJob[]; total: number; limit: number; offset: number }>(
+    allowed ? allJobsUrl(filters) : null,
+    renderJobsPollInterval,
+    { revalidateOnFocus: false }
+  )
 }
 export function useRenderGpus(allowed: boolean) {
-  return useSWR<RenderGpuSnapshot>(allowed ? '/v1/render-gpus' : null, fetcher,
-    { refreshInterval: 2000, revalidateOnFocus: false, shouldRetryOnError: false })
+  return useAdaptiveSWR<RenderGpuSnapshot>(
+    allowed ? '/v1/render-gpus' : null,
+    renderGpusPollInterval,
+    { revalidateOnFocus: false, shouldRetryOnError: false }
+  )
 }
 export function useRenderCapabilities(allowed: boolean) {
   return useSWR<{ tools: RenderCapabilities; font_urls: string[] }>(allowed ? '/v1/render-tools' : null, fetcher,

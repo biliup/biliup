@@ -171,12 +171,12 @@ export default function LogViewer() {
       <RuntimeHeader active="logs" actions={actions}/>
       <div className={dc.content}>
         <div className={dc.card} style={{ padding: 16 }}>
-          <Tabs type="line" activeKey={activeTab} onChange={handleTabChange}>
+          <Tabs type="line" keepDOM={false} activeKey={activeTab} onChange={handleTabChange}>
             <TabPane tab="主程序运行日志" itemKey="ds_update">
-              <LogContent logs={logs} isLoading={isLoading} />
+              {activeTab === 'ds_update' ? <LogContent logs={logs} isLoading={isLoading} /> : null}
             </TabPane>
             <TabPane tab="biliup下载和上传日志" itemKey="download">
-              <LogContent logs={logs} isLoading={isLoading} />
+              {activeTab === 'download' ? <LogContent logs={logs} isLoading={isLoading} /> : null}
             </TabPane>
           </Tabs>
         </div>

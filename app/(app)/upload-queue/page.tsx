@@ -10,7 +10,11 @@ import { useMe } from '@/app/lib/use-me'
 import {
   fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, uploadSourceLabels, type UploadQueueSummary,
 } from '@/app/lib/upload-queue'
-import { UploadTaskList } from '@/app/ui/upload-queue/UploadTaskList'
+import {
+  UploadTaskList,
+  uploadQueuePollInterval,
+  uploadTaskPollInterval,
+} from '@/app/ui/upload-queue/UploadTaskList'
 import styles from '@/app/ui/upload-queue/upload-queue.module.scss'
 import dc from '@/app/ui/data-card.module.scss'
 
@@ -26,17 +30,26 @@ function UploadQueueContent() {
   const [source, setSource] = useState('')
   const [state, setState] = useState('')
   const [offset, setOffset] = useState(0)
+  const [queuePollMs, setQueuePollMs] = useState(0)
+  const [focusPollMs, setFocusPollMs] = useState(0)
   const queue = useSWR(canView && !focusedTask ? ['upload-queue', source, state, offset] as const : null,
     ([, source, state, offset]) => fetchUploadQueue({ source, state, limit: PAGE_SIZE, offset }),
-    { refreshInterval: 1000, dedupingInterval: 800 })
+    { refreshInterval: queuePollMs, refreshWhenHidden: false, dedupingInterval: 800 })
   const focus = useSWR(canView && focusedTask ? ['upload-task', focusedTask] as const : null,
-    ([, id]) => fetchUploadQueueTask(id), { refreshInterval: 1000, dedupingInterval: 800 })
+    ([, id]) => fetchUploadQueueTask(id),
+    { refreshInterval: focusPollMs, refreshWhenHidden: false, dedupingInterval: 800 })
+  const wantedQueuePollMs = uploadQueuePollInterval(queue.data, queue.error)
+  if (wantedQueuePollMs !== queuePollMs) setQueuePollMs(wantedQueuePollMs)
+  const wantedFocusPollMs = uploadTaskPollInterval(focus.data, focus.error)
+  if (wantedFocusPollMs !== focusPollMs) setFocusPollMs(wantedFocusPollMs)
   const { error: connectionError, isLoading: loading, mutate } = focusedTask ? focus : queue
   const data = focusedTask ? focus.data : queue.data
   const changeSource = (value: string) => { setSource(value); setOffset(0) }
   const changeState = (value: string) => { setState(value); setOffset(0) }
   const tasks = focusedTask ? (focus.data ? [focus.data] : []) : queue.data?.tasks ?? []
   const total = focusedTask ? tasks.length : queue.data?.total ?? 0
+  const maxOffset = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE
+  if (!focusedTask && queue.data && offset > maxOffset) setOffset(maxOffset)
 
   return <>
     <PageHeader icon={<IconCloudStroked size="large" />} title="上传队列" />
