@@ -20,6 +20,9 @@ use crate::protocols::{ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, 
 
 /// User agent for Twitcasting requests.
 const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const EVENT_PUBSUB_URL: &str = "https://twitcasting.tv/eventpubsuburl.php";
+const PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PREFLIGHT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Response from eventpubsuburl.php
 #[derive(Debug, Deserialize)]
@@ -48,13 +51,32 @@ struct UserInfo {
 /// Twitcasting JSON protocol implementation.
 pub struct Twitcasting {
     client: reqwest::Client,
+    pubsub_url: String,
 }
 
 impl Twitcasting {
     /// Create a new Twitcasting protocol handler.
     pub fn new() -> Self {
+        Self::with_timeouts(
+            EVENT_PUBSUB_URL,
+            PREFLIGHT_CONNECT_TIMEOUT,
+            PREFLIGHT_REQUEST_TIMEOUT,
+        )
+    }
+
+    fn with_timeouts(
+        pubsub_url: impl Into<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
+            pubsub_url: pubsub_url.into(),
         }
     }
 
@@ -99,10 +121,9 @@ impl Platform for Twitcasting {
         // Request WebSocket URL
         let resp: EventPubSubResponse = self
             .client
-            .post("https://twitcasting.tv/eventpubsuburl.php")
+            .post(&self.pubsub_url)
             .headers(Self::default_headers())
             .form(&[("movie_id", movie_id.as_str()), ("password", password)])
-            .timeout(Duration::from_secs(5))
             .send()
             .await?
             .json()
@@ -184,5 +205,34 @@ mod tests {
 
         let result = twitcasting.decode_message(msg).unwrap();
         assert_eq!(result.events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn preflight_http_client_enforces_timeout_on_stalled_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let twitcasting = Twitcasting::with_timeouts(
+            format!("http://{addr}/eventpubsuburl.php"),
+            Duration::from_millis(100),
+            Duration::from_millis(150),
+        );
+        let mut context = PlatformContext::new();
+        context.movie_id = Some("999".to_string());
+
+        let err = twitcasting
+            .get_connection_info("https://twitcasting.tv/test", &context)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DanmakuError::Http(_)),
+            "unexpected error: {err:?}"
+        );
+        server.abort();
     }
 }

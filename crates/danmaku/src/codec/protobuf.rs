@@ -3,14 +3,20 @@
 //! This implements just enough protobuf parsing to decode Douyin's
 //! PushFrame, Response, and ChatMessage structures.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// Maximum nesting depth when skipping deprecated Protobuf group fields (`wire_type` 3/4).
+pub const MAX_GROUP_DEPTH: usize = 32;
+
 /// Protobuf wire types.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireType {
     Varint = 0,
     Fixed64 = 1,
     LengthDelimited = 2,
+    StartGroup = 3,
+    EndGroup = 4,
     Fixed32 = 5,
 }
 
@@ -20,6 +26,8 @@ impl WireType {
             0 => Some(WireType::Varint),
             1 => Some(WireType::Fixed64),
             2 => Some(WireType::LengthDelimited),
+            3 => Some(WireType::StartGroup),
+            4 => Some(WireType::EndGroup),
             5 => Some(WireType::Fixed32),
             _ => None,
         }
@@ -56,6 +64,34 @@ impl ProtoValue {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             ProtoValue::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// View any length-delimited field (`String` or `Bytes`) as raw bytes without cloning.
+    pub fn as_raw_bytes(&self) -> Option<&[u8]> {
+        match self {
+            ProtoValue::Bytes(b) => Some(b.as_slice()),
+            ProtoValue::String(s) => Some(s.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// View any length-delimited field as `&str` if it is valid UTF-8, even when it
+    /// contains control characters such as `U+007F` that caused classification as `Bytes`.
+    pub fn as_utf8_str(&self) -> Option<&str> {
+        match self {
+            ProtoValue::String(s) => Some(s.as_str()),
+            ProtoValue::Bytes(b) => std::str::from_utf8(b).ok(),
+            _ => None,
+        }
+    }
+
+    /// Decode any length-delimited field as UTF-8 lossily (`U+FFFD` replacement on invalid bytes).
+    pub fn to_string_lossy(&self) -> Option<Cow<'_, str>> {
+        match self {
+            ProtoValue::String(s) => Some(Cow::Borrowed(s.as_str())),
+            ProtoValue::Bytes(b) => Some(String::from_utf8_lossy(b)),
             _ => None,
         }
     }
@@ -171,6 +207,50 @@ impl<'a> ProtoReader<'a> {
         Some(v)
     }
 
+    /// Skip a deprecated Protobuf group (`StartGroup` .. `EndGroup`) with bounded nesting depth.
+    /// When `expected_field_num` is `Some(group_num)`, the closing `EndGroup` tag must match `group_num`.
+    fn skip_group(&mut self, expected_field_num: Option<u32>, depth: usize) -> bool {
+        if depth >= MAX_GROUP_DEPTH {
+            return false;
+        }
+        while !self.is_empty() {
+            let Some((field_num, wire_type)) = self.read_tag() else {
+                return false;
+            };
+            match wire_type {
+                WireType::EndGroup => {
+                    return expected_field_num.is_none_or(|expected| field_num == expected);
+                }
+                WireType::StartGroup => {
+                    if !self.skip_group(Some(field_num), depth + 1) {
+                        return false;
+                    }
+                }
+                other => {
+                    if !self.skip_field(other) {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Classify owned length-delimited bytes without redundant allocations or retaining slab capacity.
+    fn classify_length_delimited(mut bytes: Vec<u8>) -> ProtoValue {
+        bytes.shrink_to_fit();
+        match String::from_utf8(bytes) {
+            Ok(s)
+                if s.chars()
+                    .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t') =>
+            {
+                ProtoValue::String(s)
+            }
+            Ok(s) => ProtoValue::Bytes(s.into_bytes()),
+            Err(err) => ProtoValue::Bytes(err.into_bytes()),
+        }
+    }
+
     /// Skip a field value based on wire type.
     pub fn skip_field(&mut self, wire_type: WireType) -> bool {
         match wire_type {
@@ -203,6 +283,8 @@ impl<'a> ProtoReader<'a> {
                 }
                 false
             }
+            WireType::StartGroup => self.skip_group(None, 0),
+            WireType::EndGroup => false,
         }
     }
 
@@ -217,21 +299,21 @@ impl<'a> ProtoReader<'a> {
                     WireType::Fixed64 => self.read_fixed64().map(ProtoValue::Fixed64),
                     WireType::Fixed32 => self.read_fixed32().map(ProtoValue::Fixed32),
                     WireType::LengthDelimited => {
-                        self.read_bytes().map(|b| {
-                            // Try to interpret as string if valid UTF-8
-                            if let Ok(s) = String::from_utf8(b.clone())
-                                && s.chars()
-                                    .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
-                            {
-                                return ProtoValue::String(s);
-                            }
-                            ProtoValue::Bytes(b)
-                        })
+                        self.read_bytes().map(Self::classify_length_delimited)
                     }
+                    WireType::StartGroup => {
+                        if !self.skip_group(Some(field_num), 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    WireType::EndGroup => break,
                 };
 
                 if let Some(v) = value {
                     fields.entry(field_num).or_default().push(v);
+                } else {
+                    break;
                 }
             } else {
                 break;
@@ -258,17 +340,14 @@ impl<'a> ProtoReader<'a> {
                 WireType::Varint => ProtoValue::Varint(self.read_varint()?),
                 WireType::Fixed64 => ProtoValue::Fixed64(self.read_fixed64()?),
                 WireType::Fixed32 => ProtoValue::Fixed32(self.read_fixed32()?),
-                WireType::LengthDelimited => {
-                    let bytes = self.read_bytes()?;
-                    if let Ok(s) = String::from_utf8(bytes.clone())
-                        && s.chars()
-                            .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
-                    {
-                        ProtoValue::String(s)
-                    } else {
-                        ProtoValue::Bytes(bytes)
+                WireType::LengthDelimited => Self::classify_length_delimited(self.read_bytes()?),
+                WireType::StartGroup => {
+                    if !self.skip_group(Some(field_num), 0) {
+                        return None;
                     }
+                    continue;
                 }
+                WireType::EndGroup => return None,
             };
 
             fields.entry(field_num).or_default().push(value);
@@ -403,5 +482,74 @@ mod tests {
         assert!(ProtoReader::new(&data).parse_all_strict().is_none());
         assert!(ProtoReader::new(&data[1..]).read_bytes().is_none());
         assert!(!ProtoReader::new(&data[1..]).skip_field(WireType::LengthDelimited));
+    }
+
+    #[test]
+    fn deprecated_group_wire_types_are_skipped_with_bounded_depth() {
+        // Field 1 = "before", Field 4 = StartGroup { Field 2 = 99, Nested Field 5 = StartGroup { Field 1 = "inner" } EndGroup(5) } EndGroup(4), Field 3 = "after"
+        let mut writer = ProtoWriter::new();
+        writer.write_string(1, "before");
+        writer.write_tag(4, WireType::StartGroup);
+        writer.write_varint_field(2, 99);
+        writer.write_tag(5, WireType::StartGroup);
+        writer.write_string(1, "inner");
+        writer.write_tag(5, WireType::EndGroup);
+        writer.write_tag(4, WireType::EndGroup);
+        writer.write_string(3, "after");
+
+        let fields = ProtoReader::new(writer.get_buffer())
+            .parse_all_strict()
+            .expect("valid group should be skipped without failing strict parse");
+        assert_eq!(fields[&1][0].as_str(), Some("before"));
+        assert_eq!(fields[&3][0].as_str(), Some("after"));
+        assert!(!fields.contains_key(&4));
+
+        // Mismatched EndGroup field number must fail strict parsing.
+        let mut mismatched = ProtoWriter::new();
+        mismatched.write_tag(4, WireType::StartGroup);
+        mismatched.write_varint_field(1, 1);
+        mismatched.write_tag(5, WireType::EndGroup);
+        assert!(
+            ProtoReader::new(mismatched.get_buffer())
+                .parse_all_strict()
+                .is_none()
+        );
+
+        // Unmatched top-level EndGroup must fail strict parsing.
+        let mut lone_end = ProtoWriter::new();
+        lone_end.write_tag(4, WireType::EndGroup);
+        assert!(
+            ProtoReader::new(lone_end.get_buffer())
+                .parse_all_strict()
+                .is_none()
+        );
+
+        // Excessive nesting (> MAX_GROUP_DEPTH) must be rejected without stack overflow.
+        let mut deep = ProtoWriter::new();
+        for _ in 0..=MAX_GROUP_DEPTH {
+            deep.write_tag(1, WireType::StartGroup);
+        }
+        for _ in 0..=MAX_GROUP_DEPTH {
+            deep.write_tag(1, WireType::EndGroup);
+        }
+        assert!(
+            ProtoReader::new(deep.get_buffer())
+                .parse_all_strict()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn control_character_strings_remain_accessible_via_utf8_and_lossy_helpers() {
+        let mut writer = ProtoWriter::new();
+        writer.write_string(1, "cursor\x7fext");
+        let fields = ProtoReader::new(writer.get_buffer())
+            .parse_all_strict()
+            .unwrap();
+        let val = &fields[&1][0];
+        assert!(val.as_str().is_none());
+        assert_eq!(val.as_utf8_str(), Some("cursor\x7fext"));
+        assert_eq!(val.to_string_lossy().as_deref(), Some("cursor\x7fext"));
+        assert_eq!(val.as_raw_bytes(), Some(&b"cursor\x7fext"[..]));
     }
 }
