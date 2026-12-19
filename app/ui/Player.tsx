@@ -2,7 +2,8 @@ import React, { useEffect, useRef } from 'react'
 import Artplayer from 'artplayer'
 import artplayerPluginDanmuku from 'artplayer-plugin-danmuku'
 import mpegts from 'mpegts.js'
-import {AbortableFetchLoader,destroyMpegts,type LoaderHooks} from '@/app/lib/mpegts'
+import { API_BASE } from '@/app/lib/api-streamer'
+import {AbortableFetchLoader,destroyMpegts} from '@/app/lib/mpegts'
 import type { DanmakuFeed, DanmakuFrame } from '@/app/lib/danmaku-feed'
 import { attachLiveBufferControl, type LiveBufferPolicy, RELAY_PROFILES, type StallInfo } from '@/app/lib/live-buffer'
 import type { PreviewLease } from '@/app/lib/preview-lease'
@@ -22,7 +23,7 @@ interface PlayerConfig {
   height?: string
   width?: string
   /**
-   * 容器类型。不传时按 url 扩展名判断（`.flv` → flv，其余原生）。
+   * 容器类型。不传时按 url 扩展名判断（`.flv` → flv，`.ts/.m2ts/.mts` → mpegts，`.m3u8` → hls，其余原生）。
    * 直播预览的地址没有扩展名，由调用方按后端给的 `preview.format`（与响应 Content-Type 一致）传入；
    * 直播且未传时，先用一次 GET 探测响应的 Content-Type 再起播。
    */
@@ -84,13 +85,90 @@ function emitFrame(plugin: DanmukuPlugin, frame: DanmakuFrame) {
   })
 }
 
-/** 按响应头判断直播流容器：`video/x-flv` → flv，`video/mp2t` → mpegts，`video/mp4` → fmp4。 */
+/** 按响应头判断直播流容器：`video/x-flv` → flv，`video/mp2t` → mpegts，`video/mp4` → fmp4，HLS 清单 → hls。 */
 export function liveTypeFromContentType(contentType: string | null | undefined): LiveType | null {
   const ct = (contentType ?? '').toLowerCase()
   if (ct.includes('flv')) return 'flv'
+  if (ct.includes('mpegurl') || ct.includes('m3u8')) return 'hls'
   if (ct.includes('mp2t') || ct.includes('mpegts') || ct.includes('mpeg2-ts')) return 'mpegts'
   if (ct.includes('mp4')) return 'fmp4'
   return null
+}
+
+/**
+ * 按 URL 路径后缀推断媒体容器（大小写不敏感，自动剥离查询串 `?` 与片段 `#`，并忽略域名后缀）：
+ * `.flv` → `'flv'`，`.ts`/`.m2ts`/`.mts` → `'mpegts'`，`.m3u8` → `'hls'`，其余交给原生 `<video>`（`null`）。
+ */
+export function mediaTypeFromUrl(url: string | null | undefined): LiveType | null {
+  const raw = (url ?? '').trim()
+  if (!raw) return null
+  let pathname = raw
+  try {
+    pathname = new URL(raw, 'http://localhost').pathname
+  } catch {
+    pathname = raw.replace(/[?#].*$/, '').replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '')
+  }
+  const segment = pathname.slice(pathname.lastIndexOf('/') + 1)
+  if (!segment) return null
+  let decoded = segment
+  try {
+    decoded = decodeURIComponent(segment)
+  } catch {
+    // 保留原始片段继续做后缀匹配
+  }
+  if (/\.flv$/i.test(decoded)) return 'flv'
+  if (/\.(?:ts|m2ts|mts)$/i.test(decoded)) return 'mpegts'
+  if (/\.m3u8$/i.test(decoded)) return 'hls'
+  return null
+}
+
+export interface CredentialScopeOptions {
+  credentialed?: boolean
+  transport?: LiveTransport
+  apiBase?: string
+  currentOrigin?: string | null
+}
+
+/**
+ * 判断媒体流请求是否应附带跨源会话凭据（Cookie）：
+ * - 直连第三方 CDN（`transport === 'direct'`）或显式 `credentialed === false` 一律不带凭据；
+ * - 仅当目标地址属于当前页面同源或配置的 `API_BASE`（`NEXT_PUBLIC_API_SERVER`）中转源时返回 true，
+ *   绝不向任意第三方外部 CDN 泄露 Cookie，同时避免触发 CDN `Access-Control-Allow-Origin: *` CORS 拒收。
+ */
+export function shouldUseCredentials(url: string | null | undefined, options: CredentialScopeOptions = {}): boolean {
+  if (options.transport === 'direct' || options.credentialed === false) return false
+  const raw = (url ?? '').trim()
+  if (!raw) return false
+  const pageOrigin =
+    options.currentOrigin !== undefined
+      ? options.currentOrigin
+      : typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : null
+  const baseForRelative = pageOrigin ?? 'http://localhost'
+  let target: URL
+  try {
+    target = new URL(raw, baseForRelative)
+  } catch {
+    return false
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return false
+
+  const isRelativePath = !/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith('//')
+  if (pageOrigin && target.origin === pageOrigin) return true
+  if (!pageOrigin && isRelativePath) return true
+
+  const configuredApi = (options.apiBase ?? API_BASE).trim()
+  if (!configuredApi) return false
+  try {
+    const apiUrl = new URL(configuredApi, baseForRelative)
+    if (target.origin !== apiUrl.origin) return false
+    const prefix = apiUrl.pathname.replace(/\/+$/, '')
+    if (!prefix) return true
+    return target.pathname === prefix || target.pathname.startsWith(`${prefix}/`)
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -102,23 +180,39 @@ export function tooManyPreviewsMessage(body: string | null | undefined): string 
   return `${/上限/.test(text) ? text : '预览连接数已达上限'}，点「重试」会接替最早打开的一路`
 }
 
+export interface ProbeLiveOptions extends CredentialScopeOptions {
+  signal?: AbortSignal
+}
+
 /**
  * 用一次 GET 读到响应头就中止，只为拿 Content-Type。
  * 非 2xx 时把服务端的说明（415 / 429 / 503 的正文）原样抛出。
  */
-async function probeLiveType(url: string): Promise<LiveType> {
+export async function probeLiveType(url: string, options: ProbeLiveOptions = {}): Promise<LiveType> {
   const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort()
+    else options.signal.addEventListener('abort', onAbort, { once: true })
+  }
+  const useCredentials = shouldUseCredentials(url, options)
   try {
-    const res = await fetch(url, { signal: controller.signal, cache: 'no-store' })
+    const res = await fetch(url, {
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: useCredentials ? 'include' : 'omit',
+    })
     if (!res.ok) {
       const text = await res.text().catch(() => '')
       if (res.status === 429) throw new Error(tooManyPreviewsMessage(text))
       throw new Error(text || `HTTP ${res.status}`)
     }
-    const type = liveTypeFromContentType(res.headers.get('content-type'))
-    if (!type) throw new Error(`无法识别的流类型: ${res.headers.get('content-type') ?? '未知'}`)
+    const contentType = res.headers.get('content-type')
+    const type = liveTypeFromContentType(contentType)
+    if (!type) throw new Error(`无法识别的流类型: ${contentType ?? '未知'}`)
     return type
   } finally {
+    options.signal?.removeEventListener('abort', onAbort)
     controller.abort()
   }
 }
@@ -152,7 +246,7 @@ const DIRECT_TARGET_REMAIN_S = 0.5
 /** 早于当前播放位置这么多秒的缓冲定期清掉，长时间观看不涨内存 */
 const FMP4_KEEP_BACKWARD_S = 30
 
-interface Fmp4Options {
+export interface Fmp4Options extends CredentialScopeOptions {
   codecs: string | null | undefined
   autoplay: boolean
   buffer: () => LiveBufferPolicy
@@ -161,8 +255,9 @@ interface Fmp4Options {
   onStall?: (info: StallInfo) => void
 }
 
-interface HlsOptions {
+export interface HlsOptions extends CredentialScopeOptions {
   autoplay: boolean
+  isLive?: boolean
   onEnded?: () => void
   onError?: (message: string) => void
 }
@@ -170,21 +265,29 @@ interface HlsOptions {
 type HlsInstance = import('hls.js').default
 
 /**
- * Artplayer customType：HLS 直链（浏览器直连 CDN 的 TS / fMP4 分片流）交给 hls.js。
- * 只在直连模式下会走到这里，所以 hls.js 用动态 import，不进首屏包。
- * 直播参数：跟到最后 3 个分片、后向缓冲 30 s；分片请求不带凭据（CDN 的 ACAO 是 *）。
+ * Artplayer customType：HLS 清单（直连 CDN 或同源 / API_BASE 中转的 m3u8）交给 hls.js。
+ * hls.js 用动态 import，不进首屏包。
+ * 凭据按请求目标地址动态判定：同源 / API_BASE 中转地址带 cookie，第三方 CDN 直链不带凭据。
  * 致命错误（清单 / 分片 404、CORS、解码）报给上层，由 LivePreviewPlayer 重取直链或回落中转。
  */
-async function playWithHls(video: HTMLVideoElement, url: string, art: Artplayer, { autoplay, onEnded, onError }: HlsOptions) {
+export async function playWithHls(
+  video: HTMLVideoElement,
+  url: string,
+  art: Artplayer,
+  { autoplay, isLive = true, credentialed, transport, apiBase, currentOrigin, onEnded, onError }: HlsOptions
+) {
   if (art.isDestroy) return
   const artWithHls = art as Artplayer & { hls?: HlsInstance | null }
   artWithHls.hls?.destroy()
   artWithHls.hls = null
   const { default: Hls } = await import('hls.js')
   if (art.isDestroy) return
+  const scope: CredentialScopeOptions = { credentialed, transport, apiBase, currentOrigin }
   if (!Hls.isSupported()) {
     // Safari 等原生支持 HLS 的浏览器直接交给 <video>
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      if (shouldUseCredentials(url, scope)) video.crossOrigin = 'use-credentials'
+      else video.removeAttribute?.('crossorigin')
       video.src = url
       if (autoplay) video.play().catch(() => {})
       return
@@ -193,13 +296,12 @@ async function playWithHls(video: HTMLVideoElement, url: string, art: Artplayer,
     return
   }
   const hls = new Hls({
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 6,
+    ...(isLive ? { liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6 } : {}),
     backBufferLength: 30,
     maxBufferLength: 30,
     enableWorker: true,
-    xhrSetup: (xhr) => {
-      xhr.withCredentials = false
+    xhrSetup: (xhr, xhrUrl) => {
+      xhr.withCredentials = shouldUseCredentials(xhrUrl || url, scope)
     },
   })
   artWithHls.hls = hls
@@ -222,10 +324,12 @@ async function playWithHls(video: HTMLVideoElement, url: string, art: Artplayer,
           : `播放失败：${data.details}`
     onError?.(detail)
   })
-  // 直播清单不再更新（主播下播 / 直链失效但清单还在）→ 当作断开让上层处理
-  hls.on(Hls.Events.LEVEL_UPDATED, (_event, data) => {
-    if (data.details.live === false) onEnded?.()
-  })
+  if (isLive) {
+    // 直播清单不再更新（主播下播 / 直链失效但清单还在）→ 当作断开让上层处理
+    hls.on(Hls.Events.LEVEL_UPDATED, (_event, data) => {
+      if (data.details.live === false) onEnded?.()
+    })
+  }
   hls.on(Hls.Events.MANIFEST_PARSED, () => {
     if (autoplay) {
       video.play().catch(() => {
@@ -245,11 +349,11 @@ async function playWithHls(video: HTMLVideoElement, url: string, art: Artplayer,
  * fetch 的 ReadableStream 按到达顺序进 appendBuffer 队列（`updateend` 串行），
  * 播放位置的对齐与追帧交给 `attachLiveBufferControl`（与 FLV 中转流同一套），并定期 remove 旧缓冲。
  */
-function playWithMediaSource(
+export function playWithMediaSource(
   video: HTMLVideoElement,
   url: string,
   art: Artplayer,
-  { codecs, autoplay, buffer, onEnded, onError, onStall }: Fmp4Options
+  { codecs, autoplay, buffer, credentialed, transport, apiBase, currentOrigin, onEnded, onError, onStall }: Fmp4Options
 ) {
   // 同 playWithMpegts：Artplayer 出错后的自动重连会在实例销毁后仍重设 url，忽略
   if (art.isDestroy) return
@@ -271,15 +375,40 @@ function playWithMediaSource(
   const mediaSource = new MediaSource()
   const objectUrl = URL.createObjectURL(mediaSource)
   const queue: Uint8Array[] = []
+  const useCredentials = shouldUseCredentials(url, { credentialed, transport, apiBase, currentOrigin })
   let sourceBuffer: SourceBuffer | null = null
   let streamEnded = false
   let disposed = false
   let detachBufferControl: (() => void) | null = null
 
+  const onVideoError = () => {
+    fail(describeVideoError(video.error, codecs))
+  }
+
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    queue.length = 0
+    controller.abort()
+    video.removeEventListener('error', onVideoError)
+    detachBufferControl?.()
+    detachBufferControl = null
+    try {
+      if (mediaSource.readyState === 'open' && (!sourceBuffer || !sourceBuffer.updating)) {
+        mediaSource.endOfStream()
+      }
+    } catch {
+      /* ignore */
+    }
+    URL.revokeObjectURL(objectUrl)
+  }
+
   const fail = (message: string) => {
     if (disposed) return
+    dispose()
     onError?.(message)
   }
+
   const pump = () => {
     if (disposed || !sourceBuffer || sourceBuffer.updating || mediaSource.readyState !== 'open') return
     const next = queue.shift()
@@ -312,21 +441,9 @@ function playWithMediaSource(
     if (cut - start > 5) sourceBuffer.remove(start, cut)
   }
 
-  const dispose = () => {
-    if (disposed) return
-    disposed = true
-    controller.abort()
-    detachBufferControl?.()
-    detachBufferControl = null
-    try {
-      if (mediaSource.readyState === 'open') mediaSource.endOfStream()
-    } catch {
-      /* ignore */
-    }
-    URL.revokeObjectURL(objectUrl)
-  }
   artWithMse.fmp4Dispose = dispose
   art.on('destroy', dispose)
+  video.addEventListener('error', onVideoError)
 
   mediaSource.addEventListener('sourceopen', () => {
     if (disposed) return
@@ -353,7 +470,11 @@ function playWithMediaSource(
       })
     }
 
-    fetch(url, { signal: controller.signal, cache: 'no-store' })
+    fetch(url, {
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: useCredentials ? 'include' : 'omit',
+    })
       .then(async (res) => {
         if (!res.ok) {
           const text = await res.text().catch(() => '')
@@ -364,7 +485,10 @@ function playWithMediaSource(
         const reader = res.body.getReader()
         for (;;) {
           const { done, value } = await reader.read()
-          if (disposed) return
+          if (disposed) {
+            void reader.cancel().catch(() => {})
+            return
+          }
           if (done) break
           if (value) {
             queue.push(value)
@@ -446,8 +570,7 @@ export function attachMpegtsDiagnostics(
   }
 }
 
-interface MpegtsOptions {
-  credentialed:boolean
+export interface MpegtsOptions extends CredentialScopeOptions {
   type: MpegtsType
   isLive: boolean
   transport: LiveTransport
@@ -483,11 +606,11 @@ export function mpegtsLiveConfig(transport: LiveTransport): mpegts.Config {
 }
 
 /** Artplayer customType：用 mpegts.js 解封装 FLV / MPEG-TS 后喂给 MSE。 */
-function playWithMpegts(
+export function playWithMpegts(
   video: HTMLVideoElement,
   url: string,
   art: Artplayer,
-  { type, isLive, transport, buffer, autoplay, onEnded, onError, onStall, credentialed }: MpegtsOptions
+  { type, isLive, transport, buffer, autoplay, onEnded, onError, onStall, credentialed, apiBase, currentOrigin }: MpegtsOptions
 ) {
   if (!mpegts.isSupported()) {
     art.notice.show = `当前浏览器不支持 MSE，无法播放 ${type}`
@@ -506,10 +629,11 @@ function playWithMpegts(
   artWithMpegts.detachBuffer?.()
   artWithMpegts.detachBuffer = null
 
+  const useCredentials = shouldUseCredentials(url, { credentialed, transport, apiBase, currentOrigin })
   const player = mpegts.createPlayer(
     // 直连 CDN 时是跨域请求：cors 模式、不带 cookie（这些 CDN 的 ACAO 是 *，带凭据反而会被拒）；
-    // 同源的 /live 走 same-origin 凭据，登录 cookie 照常带上（见 AbortableFetchLoader）
-    { type, url, isLive, cors: true, withCredentials: credentialed },
+    // 同源或 API_BASE 中转地址携带凭据（见 AbortableFetchLoader）
+    { type, url, isLive, cors: true, withCredentials: useCredentials },
     // 直播：不攒 IO 缓冲、源缓冲区用完即清理（长时间观看不涨内存），缓冲深度按取流方式定
     isLive ? mpegtsLiveConfig(transport) : { customLoader: AbortableFetchLoader, accurateSeek: true }
   )
@@ -553,6 +677,67 @@ function playWithMpegts(
   }
 }
 
+export interface DanmakuPollHandle {
+  /** 播放器初始化完成或探测失败时调用：若弹幕插件已就绪则立即挂载，否则立即清理 300ms 轮询定时器 */
+  settle(): void
+  /** 组件卸载或依赖变更时调用：清理轮询定时器并退订弹幕流 */
+  dispose(): void
+}
+
+export function attachDanmakuWithPolling(options: {
+  id: number
+  feed: DanmakuFeed
+  getPlugin: () => DanmukuPlugin | undefined
+  isSettled: () => boolean
+  intervalMs?: number
+}): DanmakuPollHandle {
+  const { id, feed, getPlugin, isSettled, intervalMs = 300 } = options
+  let unsubscribe: (() => void) | null = null
+  let timer: ReturnType<typeof setInterval> | null = null
+  let cancelled = false
+  let attached = false
+
+  const stopTimer = () => {
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+    }
+  }
+
+  const tryAttach = (): boolean => {
+    if (cancelled || attached) return true
+    const plugin = getPlugin()
+    if (!plugin) return false
+    attached = true
+    stopTimer()
+    plugin.show()
+    unsubscribe = feed.subscribe(id, (frame) => emitFrame(plugin, frame))
+    return true
+  }
+
+  if (!tryAttach() && !isSettled()) {
+    timer = setInterval(() => {
+      if (tryAttach() || isSettled()) {
+        stopTimer()
+      }
+    }, intervalMs)
+  }
+
+  return {
+    settle() {
+      if (!tryAttach()) {
+        stopTimer()
+      }
+    },
+    dispose() {
+      cancelled = true
+      stopTimer()
+      unsubscribe?.()
+      unsubscribe = null
+    },
+  }
+}
+
 const Players: React.FC<PlayerConfig> = ({
   url,
   height = '100%',
@@ -563,7 +748,7 @@ const Players: React.FC<PlayerConfig> = ({
   transport = 'relay',
   buffer,
   sessionDvr = false,
-  credentialed = false,
+  credentialed,
   muted = false,
   autoplay = isLive,
   onEnded,
@@ -577,6 +762,8 @@ const Players: React.FC<PlayerConfig> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const playerRef = useRef<VideoPlayer>(null)
+  const initSettledRef = useRef(false)
+  const danmakuHandleRef = useRef<DanmakuPollHandle | null>(null)
   const danmakuCapable = !!danmaku
   const danmakuId = danmaku?.id
   const danmakuFeed = danmaku?.feed ?? null
@@ -598,8 +785,12 @@ const Players: React.FC<PlayerConfig> = ({
     if (!containerRef.current) return
     const container = containerRef.current
     let cancelled = false
+    initSettledRef.current = false
+    const probeController = new AbortController()
     const leased = isLive && lease ? lease.attach(url) : null
     const playUrl = leased?.url ?? url
+    const useCredentials = shouldUseCredentials(playUrl, { credentialed, transport })
+    const styledCredentialed = !!credentialed
 
     const create = (mediaType: LiveType | null) => {
       if (cancelled || !container.isConnected) return
@@ -611,14 +802,14 @@ const Players: React.FC<PlayerConfig> = ({
       const base = {
         container,
         url: playUrl,
-        ...(credentialed ? {moreVideoAttr: { crossOrigin: 'use-credentials' }} : {}),
-        autoSize: !isLive && !credentialed,
+        ...(useCredentials ? { moreVideoAttr: { crossOrigin: 'use-credentials' } } : {}),
+        autoSize: !isLive && !styledCredentialed,
         fullscreen: !sessionDvr,
         fullscreenWeb: !sessionDvr,
         autoOrientation: true,
         isLive,
         ...(isLive ? { mutex: false } : {}),
-        ...(isLive || credentialed ? { theme: '#6adcc2', backdrop: false } : {}),
+        ...(isLive || styledCredentialed ? { theme: '#6adcc2', backdrop: false } : {}),
         muted: mutedRef.current,
         autoplay,
         plugins: danmakuCapable
@@ -646,7 +837,14 @@ const Players: React.FC<PlayerConfig> = ({
         if (sessionDvr) {
           playerRef.current = new Artplayer({ ...base, type: 'dvr', hotkey: false, customType: { dvr: () => {} } })
         } else if (mediaType === 'hls') {
-          const options: HlsOptions = { autoplay, onEnded: onEndedCb, onError: onErrorCb }
+          const options: HlsOptions = {
+            autoplay,
+            isLive,
+            credentialed,
+            transport,
+            onEnded: onEndedCb,
+            onError: onErrorCb,
+          }
           playerRef.current = new Artplayer({
             ...base,
             type: 'hls',
@@ -663,6 +861,8 @@ const Players: React.FC<PlayerConfig> = ({
             codecs,
             autoplay,
             buffer: bufferPolicy,
+            credentialed,
+            transport,
             onEnded: onEndedCb,
             onError: onErrorCb,
             onStall: onStallCb,
@@ -700,7 +900,7 @@ const Players: React.FC<PlayerConfig> = ({
         }
         callbacksRef.current.onMedia?.(playerRef.current.video)
         container.querySelector('video')?.addEventListener('playing', onPlayingCb, { once: true })
-        if (!sessionDvr && mediaType !== 'flv' && mediaType !== 'mpegts') {
+        if (!sessionDvr && mediaType !== 'flv' && mediaType !== 'mpegts' && mediaType !== 'fmp4') {
           container.querySelector('video')?.addEventListener('error', () => {
             const video = container.querySelector('video')
             onErrorCb(describeVideoError(video?.error ?? null, codecs))
@@ -709,21 +909,27 @@ const Players: React.FC<PlayerConfig> = ({
       } catch (error) {
         console.error('播放器初始化失败:', error)
         callbacksRef.current.onError?.('播放器初始化失败')
+      } finally {
+        initSettledRef.current = true
+        danmakuHandleRef.current?.settle()
       }
     }
 
-    const declared: LiveType | null = type ?? (url.endsWith('.flv') ? 'flv' : null)
+    const declared: LiveType | null = type ?? mediaTypeFromUrl(url)
     if (sessionDvr || declared || !isLive) {
       create(declared)
     } else {
-      probeLiveType(playUrl).then(create, (error: unknown) => {
+      probeLiveType(playUrl, { credentialed, transport, signal: probeController.signal }).then(create, (error: unknown) => {
         if (cancelled) return
+        initSettledRef.current = true
+        danmakuHandleRef.current?.settle()
         callbacksRef.current.onError?.(error instanceof Error ? error.message : String(error))
       })
     }
 
     return () => {
       cancelled = true
+      probeController.abort()
       if (playerRef.current) {
         playerRef.current.destroy()
         playerRef.current = null
@@ -733,36 +939,23 @@ const Players: React.FC<PlayerConfig> = ({
   }, [url, height, width, type, codecs, isLive, transport, sessionDvr, credentialed, autoplay, danmakuCapable, danmakuFontSize, lease])
 
   // 弹幕开关：有 feed → 订阅本路、显示弹幕层；没有 → 退订、隐藏。不重建播放器。
-  // 播放器可能还在探测 Content-Type（异步创建），所以轮询等到实例出现再挂。
+  // 播放器可能还在探测 Content-Type（异步创建），所以轮询等到实例出现再挂；探测失败或卸载时立即清理轮询定时器。
   useEffect(() => {
     if (danmakuId === undefined || !danmakuFeed) {
       const plugin = playerRef.current?.plugins?.artplayerPluginDanmuku as DanmukuPlugin | undefined
       plugin?.hide()
       return
     }
-    let unsubscribe: (() => void) | null = null
-    let cancelled = false
-    const attach = () => {
-      if (cancelled) return true
-      const plugin = playerRef.current?.plugins?.artplayerPluginDanmuku as DanmukuPlugin | undefined
-      if (!plugin) return false
-      plugin.show()
-      unsubscribe = danmakuFeed.subscribe(danmakuId, (frame) => emitFrame(plugin, frame))
-      return true
-    }
-    if (!attach()) {
-      const timer = setInterval(() => {
-        if (attach()) clearInterval(timer)
-      }, 300)
-      return () => {
-        cancelled = true
-        clearInterval(timer)
-        unsubscribe?.()
-      }
-    }
+    const handle = attachDanmakuWithPolling({
+      id: danmakuId,
+      feed: danmakuFeed,
+      getPlugin: () => playerRef.current?.plugins?.artplayerPluginDanmuku as DanmukuPlugin | undefined,
+      isSettled: () => initSettledRef.current,
+    })
+    danmakuHandleRef.current = handle
     return () => {
-      cancelled = true
-      unsubscribe?.()
+      if (danmakuHandleRef.current === handle) danmakuHandleRef.current = null
+      handle.dispose()
     }
   }, [
     danmakuId,

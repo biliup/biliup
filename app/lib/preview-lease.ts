@@ -55,12 +55,29 @@ function releaseUrl(id: number, conn: string): string {
 /** 立即释放一条中转预览；已经结束的也无妨（服务端回 204） */
 export function releasePreview(id: number, conn: string) {
   if (open.delete(conn)) changed()
-  fetch(releaseUrl(id, conn), { method: 'DELETE', keepalive: true, cache: 'no-store' }).catch(() => {})
+  fetch(releaseUrl(id, conn), {
+    method: 'DELETE',
+    keepalive: true,
+    credentials: 'include',
+    cache: 'no-store',
+  }).catch(() => {})
 }
 
 function onPageHide() {
-  for (const [conn, id] of open) navigator.sendBeacon?.(releaseUrl(id, conn))
+  if (!open.size) return
+  for (const [conn, id] of open) {
+    const url = releaseUrl(id, conn)
+    if (!navigator.sendBeacon?.(url)) {
+      fetch(url, {
+        method: 'POST',
+        keepalive: true,
+        credentials: 'include',
+        cache: 'no-store',
+      }).catch(() => {})
+    }
+  }
   open.clear()
+  changed()
 }
 
 /** 播放器每建一次拿一个连接号：返回拼好会话号 / 连接号的地址，以及销毁时调用的释放函数 */
