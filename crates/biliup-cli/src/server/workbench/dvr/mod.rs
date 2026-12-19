@@ -131,10 +131,13 @@ impl Remux {
         map: &TimeMap,
         clock: &mut Clock,
         video: &mut Tracker,
+        at_eof: bool,
     ) -> io::Result<usize> {
         match self {
             Remux::Flv => flv::process(input, out, RESPONSE_CHUNK, map, clock, video),
-            Remux::Ts(ts) => ts.process(input, out, RESPONSE_CHUNK, map, clock, video),
+            Remux::Ts(ts) => {
+                ts.process_chunk(input, out, RESPONSE_CHUNK, map, clock, video, at_eof)
+            }
         }
     }
 }
@@ -307,6 +310,7 @@ pub async fn open(
             let fingerprint = ts_fingerprint(&program, &keyframe);
             let mut remux = ts::Ts::new(program);
             let header = remux.stream_header(&region, &map);
+            remux.seek_to(map.base + (located.keyframe_ms - row.start_ms) * (map.timescale / 1000));
             (Remux::Ts(remux), header, fingerprint)
         }
     };
@@ -386,6 +390,7 @@ impl Dvr {
                 &self.cursor.map,
                 &mut self.clock,
                 &mut self.video,
+                self.cursor.drained,
             )?;
             let _ = self.pending.split_to(consumed);
             if !out.is_empty() {

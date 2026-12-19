@@ -2,6 +2,7 @@
 //! 或 PES 里第一个图像 NAL 是 IDR（H.264 类型 5 / H.265 类型 16–21），就是一个关键帧。
 
 use super::{KeyframeIndex, Source, read_at};
+use crate::server::workbench::dvr::ts::TsUnwrapper;
 use ::ts::{PatRef, PesHeaderRef, PmtRef, StreamType, TsPacketRef};
 use bytes::Bytes;
 use std::io::{self, SeekFrom};
@@ -14,6 +15,9 @@ const CODEC_H265: u8 = 0x24;
 /// 判定一个 PES 是不是 IDR 最多看这么多字节的 ES 数据。
 const MAX_SNIFF: usize = 64 * 1024;
 const PTS_WRAP: i64 = 1 << 33;
+/// 单次失步最多向前扫描这么多连续损坏字节寻找重同步点。
+const MAX_RESYNC: u64 = 4 * 1024 * 1024;
+const SYNC_BUF: usize = 64 * 1024;
 
 struct PendingPes {
     offset: u64,
@@ -63,21 +67,68 @@ pub(super) fn scan(
 ) -> io::Result<()> {
     let mut offset = index.scanned_upto;
     if offset == 0 {
-        match find_sync(reader, file_len)? {
-            Some(first) => offset = first,
-            None => return Ok(()),
+        match find_sync_from(reader, 0, file_len)? {
+            SyncSearch::Synced(first) => offset = first,
+            SyncSearch::Incomplete(upto) => {
+                index.scanned_upto = upto;
+                return Ok(());
+            }
+            SyncSearch::Exhausted => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TS sync byte not found",
+                ));
+            }
         }
     }
     reader.seek(SeekFrom::Start(offset))?;
+    let mut unwrapper = match index.base_ts {
+        Some(base) => TsUnwrapper::from_unwrapped(
+            base + i64::from(index.duration_ms) * (i64::from(index.timescale) / 1000),
+        ),
+        None => TsUnwrapper::default(),
+    };
     let mut pending: Option<PendingPes> = None;
     while offset + PACKET <= file_len {
-        let packet = match TsPacketRef::parse(reader.read_bytes(PACKET as usize)?) {
+        let raw_bytes = reader.read_bytes(PACKET as usize)?;
+        let was_sync_byte = raw_bytes.first() == Some(&0x47);
+        let packet = match TsPacketRef::parse(raw_bytes) {
             Ok(packet) => packet,
             Err(e) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("TS packet at offset {offset}: {e}"),
-                ));
+                pending = None;
+                let probe_start = if was_sync_byte
+                    && offset + PACKET <= file_len
+                    && matches!(
+                        find_sync_from(reader, offset + PACKET, file_len)?,
+                        SyncSearch::Synced(at) if at == offset + PACKET
+                    )
+                {
+                    offset + PACKET
+                } else {
+                    offset + 1
+                };
+                match find_sync_from(reader, probe_start, file_len)? {
+                    SyncSearch::Synced(next) => {
+                        offset = next;
+                        index.scanned_upto = offset;
+                        reader.seek(SeekFrom::Start(offset))?;
+                        continue;
+                    }
+                    SyncSearch::Incomplete(upto) => {
+                        index.scanned_upto = upto;
+                        return Ok(());
+                    }
+                    SyncSearch::Exhausted if !index.keyframes.is_empty() => {
+                        index.scanned_upto = offset.saturating_add(MAX_RESYNC).min(file_len);
+                        return Ok(());
+                    }
+                    SyncSearch::Exhausted => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("TS packet at offset {offset}: {e}"),
+                        ));
+                    }
+                }
             }
         };
         let pid = packet.pid;
@@ -108,7 +159,7 @@ pub(super) fn scan(
         } else if video_pid != 0 && pid == video_pid {
             if packet.payload_unit_start_indicator {
                 if let Some(done) = pending.take() {
-                    resolve(index, done, false);
+                    resolve(index, &mut unwrapper, done, false);
                 }
                 index.finalize_header(offset);
                 let pes = packet.payload().and_then(|p| PesHeaderRef::parse(p).ok());
@@ -130,7 +181,7 @@ pub(super) fn scan(
             if let Some(key) = pending.as_ref().and_then(is_idr)
                 && let Some(done) = pending.take()
             {
-                resolve(index, done, key);
+                resolve(index, &mut unwrapper, done, key);
             }
         } else if packet.payload_unit_start_indicator && pid != PID_NULL && pid > 0x1F {
             index.finalize_header(offset);
@@ -141,24 +192,26 @@ pub(super) fn scan(
     Ok(())
 }
 
-/// 判定完的 PES：是关键帧就记下，并用它的 PTS 推进时长。
-fn resolve(index: &mut KeyframeIndex, pes: PendingPes, key: bool) {
+/// 判定完的 PES：是关键帧就记下，并用它的滚动解卷 PTS 推进时长。
+fn resolve(index: &mut KeyframeIndex, unwrapper: &mut TsUnwrapper, pes: PendingPes, key: bool) {
     let Some(raw) = pes.pts else {
         return;
     };
-    let raw = unwrap_pts(index.base_ts, raw);
+    if index.base_ts.is_none() {
+        if !key {
+            return;
+        }
+        let base = raw.rem_euclid(PTS_WRAP);
+        unwrapper.set(base);
+        index.push_keyframe(base, pes.offset);
+        index.observe_media(base);
+        return;
+    }
+    let unwrapped = unwrapper.unwrap(raw);
     if key {
-        index.push_keyframe(raw, pes.offset);
+        index.push_keyframe(unwrapped, pes.offset);
     }
-    index.observe_media(raw);
-}
-
-/// PTS 是 33 位的，跨过回绕点时接着往上数。
-fn unwrap_pts(base: Option<i64>, raw: i64) -> i64 {
-    match base {
-        Some(base) if raw < base - PTS_WRAP / 2 => raw + PTS_WRAP,
-        _ => raw,
-    }
+    index.observe_media(unwrapped);
 }
 
 /// 看 PES 里第一个图像 NAL：IDR → `Some(true)`，非 IDR → `Some(false)`，还没看到 → `None`。
@@ -188,17 +241,70 @@ fn picture_nal(header: u8, codec: u8) -> Option<bool> {
     }
 }
 
-/// 第一个同步字节的位置：`0x47` 且 188 字节后还是 `0x47`（或已到文件末尾）。
-fn find_sync(reader: &mut impl Source, file_len: u64) -> io::Result<Option<u64>> {
-    let window = file_len.min(PACKET * 8) as usize;
-    let mut buf = vec![0u8; window];
-    read_at(reader, 0, &mut buf)?;
-    for i in 0..(PACKET as usize).min(window) {
-        if buf[i] == 0x47 && (i + PACKET as usize >= window || buf[i + PACKET as usize] == 0x47) {
-            return Ok(Some(i as u64));
-        }
+enum SyncSearch {
+    Synced(u64),
+    Incomplete(u64),
+    Exhausted,
+}
+
+/// 从 `start` 起寻找合法的同步包位置：`0x47` 且后续包边界仍是 `0x47`（或恰好对齐文件末尾）。
+fn find_sync_from(
+    reader: &mut impl Source,
+    start: u64,
+    file_len: u64,
+) -> io::Result<SyncSearch> {
+    if start >= file_len {
+        return Ok(SyncSearch::Incomplete(file_len));
     }
-    Ok(None)
+    let limit = file_len.min(start.saturating_add(MAX_RESYNC + 2 * PACKET + 1));
+    let mut pos = start;
+    let mut buf = vec![0u8; SYNC_BUF];
+    while pos < limit {
+        let len = (limit - pos).min(SYNC_BUF as u64) as usize;
+        read_at(reader, pos, &mut buf[..len])?;
+        let at_end = pos + len as u64 == file_len;
+        let mut overlap_from = None;
+        for i in 0..len {
+            if buf[i] != 0x47 {
+                continue;
+            }
+            let abs = pos + i as u64;
+            if abs.saturating_sub(start) > MAX_RESYNC {
+                return Ok(SyncSearch::Exhausted);
+            }
+            if !at_end && i + (2 * PACKET as usize) >= len {
+                overlap_from = Some(abs);
+                break;
+            }
+            if abs + PACKET > file_len {
+                return Ok(SyncSearch::Incomplete(abs));
+            }
+            let pkt = &buf[i..i + PACKET as usize];
+            let next_ok = if abs + 2 * PACKET < file_len {
+                buf[i + PACKET as usize] == 0x47 && buf[i + 2 * PACKET as usize] == 0x47
+            } else if abs + PACKET < file_len {
+                buf[i + PACKET as usize] == 0x47
+            } else {
+                true
+            };
+            if next_ok && TsPacketRef::parse(Bytes::copy_from_slice(pkt)).is_ok() {
+                return Ok(SyncSearch::Synced(abs));
+            }
+        }
+        if let Some(next_pos) = overlap_from {
+            pos = next_pos;
+            continue;
+        }
+        if at_end {
+            return Ok(SyncSearch::Incomplete(file_len));
+        }
+        pos += len as u64;
+    }
+    if pos >= file_len {
+        Ok(SyncSearch::Incomplete(file_len))
+    } else {
+        Ok(SyncSearch::Exhausted)
+    }
 }
 
 /// `offset` 处是不是视频 PID 上的一个 PES 起始包。

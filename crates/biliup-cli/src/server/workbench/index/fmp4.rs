@@ -11,6 +11,8 @@ use std::io::{self, SeekFrom};
 
 /// `moov` / `moof` 超过这个大小就当文件损坏。
 const MAX_META_BOX: u64 = 64 * 1024 * 1024;
+/// 单个 `trun` 允许的最大样本数（正常分片仅数十至数百帧；防止无每样本表项的畸形 `trun` 令 `count = u32::MAX`）。
+const MAX_TRUN_SAMPLES: u32 = 1_000_000;
 const SAMPLE_IS_NON_SYNC: u32 = 0x0001_0000;
 
 struct BoxHeader {
@@ -184,7 +186,8 @@ struct Fragment {
 }
 
 /// 从 `moof` 内容里取视频轨那个 `traf` 的时间与首帧信息。
-fn parse_moof(moof: &[u8], track: &VideoTrack) -> Option<Fragment> {
+fn parse_moof(moof: &[u8], track: &VideoTrack) -> io::Result<Option<Fragment>> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
     for (kind, traf) in children(moof) {
         if &kind != b"traf" {
             continue;
@@ -199,8 +202,14 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> Option<Fragment> {
         for (kind, body) in children(traf) {
             match &kind {
                 b"tfhd" => {
-                    let flags = be_u32(body, 0)? & 0x00FF_FFFF;
-                    track_id = be_u32(body, 4)?;
+                    let Some(raw_flags) = be_u32(body, 0) else {
+                        return Ok(None);
+                    };
+                    let flags = raw_flags & 0x00FF_FFFF;
+                    let Some(id) = be_u32(body, 4) else {
+                        return Ok(None);
+                    };
+                    track_id = id;
                     let mut at = 8;
                     if flags & 0x01 != 0 {
                         at += 8;
@@ -209,14 +218,20 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> Option<Fragment> {
                         at += 4;
                     }
                     if flags & 0x08 != 0 {
-                        default_duration = be_u32(body, at)?;
+                        let Some(v) = be_u32(body, at) else {
+                            return Ok(None);
+                        };
+                        default_duration = v;
                         at += 4;
                     }
                     if flags & 0x10 != 0 {
                         at += 4;
                     }
                     if flags & 0x20 != 0 {
-                        default_flags = be_u32(body, at)?;
+                        let Some(v) = be_u32(body, at) else {
+                            return Ok(None);
+                        };
+                        default_flags = v;
                     }
                 }
                 b"tfdt" => {
@@ -227,50 +242,85 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> Option<Fragment> {
                     };
                 }
                 b"trun" => {
-                    let version = *body.first()?;
-                    let flags = be_u32(body, 0)? & 0x00FF_FFFF;
-                    let count = be_u32(body, 4)?;
-                    let mut at = 8;
+                    let version = *body.first().ok_or_else(|| invalid("truncated trun"))?;
+                    let flags =
+                        be_u32(body, 0).ok_or_else(|| invalid("truncated trun"))? & 0x00FF_FFFF;
+                    let count = be_u32(body, 4).ok_or_else(|| invalid("truncated trun"))?;
+                    if count > MAX_TRUN_SAMPLES {
+                        return Err(invalid(&format!(
+                            "MP4 trun sample_count {count} exceeds limit"
+                        )));
+                    }
+                    let mut at = 8usize;
                     if flags & 0x01 != 0 {
                         at += 4;
                     }
                     let run_first_flags = if flags & 0x04 != 0 {
-                        let v = be_u32(body, at)?;
+                        let v = be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
                         at += 4;
                         Some(v)
                     } else {
                         None
                     };
-                    for i in 0..count {
-                        let mut sample_duration = default_duration;
-                        let mut sample_flags = None;
-                        let mut cto = 0i64;
-                        if flags & 0x100 != 0 {
-                            sample_duration = be_u32(body, at)?;
-                            at += 4;
+                    if at > body.len() {
+                        return Err(invalid("truncated trun header"));
+                    }
+                    let per_sample = [0x100u32, 0x200, 0x400, 0x800]
+                        .into_iter()
+                        .filter(|f| flags & *f != 0)
+                        .count()
+                        * 4;
+                    let table_end = (count as usize)
+                        .checked_mul(per_sample)
+                        .and_then(|n| at.checked_add(n))
+                        .ok_or_else(|| invalid("MP4 trun sample table overflow"))?;
+                    if table_end > body.len() {
+                        return Err(invalid("MP4 trun sample_count exceeds box payload"));
+                    }
+                    if per_sample == 0 {
+                        if count > 0 && first_flags.is_none() {
+                            first_flags = Some(run_first_flags.unwrap_or(default_flags));
+                            first_cto = 0;
                         }
-                        if flags & 0x200 != 0 {
-                            at += 4;
+                        duration = duration
+                            .saturating_add((count as u64).saturating_mul(default_duration as u64));
+                    } else {
+                        for i in 0..count {
+                            let mut sample_duration = default_duration;
+                            let mut sample_flags = None;
+                            let mut cto = 0i64;
+                            if flags & 0x100 != 0 {
+                                sample_duration =
+                                    be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
+                                at += 4;
+                            }
+                            if flags & 0x200 != 0 {
+                                at += 4;
+                            }
+                            if flags & 0x400 != 0 {
+                                sample_flags = Some(
+                                    be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?,
+                                );
+                                at += 4;
+                            }
+                            if flags & 0x800 != 0 {
+                                let raw =
+                                    be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
+                                cto = if version == 0 {
+                                    raw as i64
+                                } else {
+                                    raw as i32 as i64
+                                };
+                                at += 4;
+                            }
+                            if i == 0 && first_flags.is_none() {
+                                first_flags = Some(
+                                    run_first_flags.or(sample_flags).unwrap_or(default_flags),
+                                );
+                                first_cto = cto;
+                            }
+                            duration = duration.saturating_add(sample_duration as u64);
                         }
-                        if flags & 0x400 != 0 {
-                            sample_flags = Some(be_u32(body, at)?);
-                            at += 4;
-                        }
-                        if flags & 0x800 != 0 {
-                            let raw = be_u32(body, at)?;
-                            cto = if version == 0 {
-                                raw as i64
-                            } else {
-                                raw as i32 as i64
-                            };
-                            at += 4;
-                        }
-                        if i == 0 && first_flags.is_none() {
-                            first_flags =
-                                Some(run_first_flags.or(sample_flags).unwrap_or(default_flags));
-                            first_cto = cto;
-                        }
-                        duration += sample_duration as u64;
                     }
                 }
                 _ => {}
@@ -279,14 +329,17 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> Option<Fragment> {
         if track_id != track.id {
             continue;
         }
-        return Some(Fragment {
-            decode_time: decode_time?,
+        let Some(decode_time) = decode_time else {
+            return Ok(None);
+        };
+        return Ok(Some(Fragment {
+            decode_time,
             first_cto,
             first_is_sync: first_flags.is_some_and(|f| f & SAMPLE_IS_NON_SYNC == 0),
             duration,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 fn read_body(reader: &mut impl Source, header: &BoxHeader) -> io::Result<Bytes> {
@@ -334,13 +387,15 @@ pub(super) fn scan(
                 let body = read_body(reader, &header)?;
                 if track.id != 0
                     && track.timescale != 0
-                    && let Some(fragment) = parse_moof(&body, &track)
+                    && let Some(fragment) = parse_moof(&body, &track)?
                 {
-                    let start = fragment.decode_time as i64 + fragment.first_cto;
+                    let start = (fragment.decode_time as i128 + fragment.first_cto as i128)
+                        .clamp(0, u64::MAX as i128) as u64;
                     if fragment.first_is_sync {
-                        index.push_keyframe(start, offset);
+                        index.push_keyframe(start as i64, offset);
                     }
-                    index.observe_media(fragment.decode_time as i64 + fragment.duration as i64);
+                    let end = fragment.decode_time.saturating_add(fragment.duration);
+                    index.observe_media(end as i64);
                 }
             }
             _ => {}

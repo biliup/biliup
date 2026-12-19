@@ -8,6 +8,9 @@ use super::{Cut, VideoClock};
 use std::collections::HashMap;
 use std::io;
 
+/// 单个 `trun` 允许的最大样本数（防止畸形小 box 携带 `count = u32::MAX` 造成数十亿次空转）。
+const MAX_TRUN_SAMPLES: u32 = 1_000_000;
+
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
@@ -116,7 +119,8 @@ fn parse_traf(
     traf_body: usize,
     traf_end: usize,
     tracks: &HashMap<u32, Track>,
-) -> Traf {
+) -> io::Result<Traf> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
     let data = &moof[traf_body..traf_end];
     let mut traf = Traf {
         track_id: 0,
@@ -136,7 +140,9 @@ fn parse_traf(
                 default_duration = tracks.get(&traf.track_id).map_or(0, |t| t.default_duration);
                 let mut pos = 8;
                 if flags & 0x01 != 0 {
-                    traf.base_offset_at = Some(body_at + pos);
+                    if body.len() >= pos + 8 {
+                        traf.base_offset_at = Some(body_at + pos);
+                    }
                     pos += 8;
                 }
                 if flags & 0x02 != 0 {
@@ -147,61 +153,84 @@ fn parse_traf(
                 }
             }
             b"tfdt" => {
-                traf.tfdt_at = Some((body_at + 4, body.first().copied().unwrap_or(0)));
+                let version = *body.first().ok_or_else(|| invalid("truncated tfdt"))?;
+                let need = if version == 1 { 12 } else { 8 };
+                if body.len() < need {
+                    return Err(invalid("truncated tfdt"));
+                }
+                traf.tfdt_at = Some((body_at + 4, version));
             }
             b"trun" => {
-                let flags = be_u32(body, 0).unwrap_or(0) & 0x00FF_FFFF;
-                let count = be_u32(body, 4).unwrap_or(0);
-                let mut pos = 8;
+                let flags =
+                    be_u32(body, 0).ok_or_else(|| invalid("truncated trun"))? & 0x00FF_FFFF;
+                let count = be_u32(body, 4).ok_or_else(|| invalid("truncated trun"))?;
+                if count > MAX_TRUN_SAMPLES {
+                    return Err(invalid(&format!(
+                        "MP4 trun sample_count {count} exceeds limit"
+                    )));
+                }
+                let mut pos = 8usize;
                 if flags & 0x01 != 0 {
                     pos += 4;
                 }
                 if flags & 0x04 != 0 {
                     pos += 4;
                 }
-                let per_sample = [0x100, 0x200, 0x400, 0x800]
-                    .iter()
-                    .filter(|f| flags & **f != 0)
+                if pos > body.len() {
+                    return Err(invalid("truncated trun header"));
+                }
+                let per_sample = [0x100u32, 0x200, 0x400, 0x800]
+                    .into_iter()
+                    .filter(|f| flags & *f != 0)
                     .count()
                     * 4;
-                for i in 0..count as usize {
-                    let duration = if flags & 0x100 != 0 {
-                        be_u32(body, pos + i * per_sample).unwrap_or(default_duration)
-                    } else {
-                        default_duration
-                    };
-                    traf.duration += duration as u64;
+                let table_end = (count as usize)
+                    .checked_mul(per_sample)
+                    .and_then(|n| pos.checked_add(n))
+                    .ok_or_else(|| invalid("MP4 trun sample table overflow"))?;
+                if table_end > body.len() {
+                    return Err(invalid("MP4 trun sample_count exceeds box payload"));
                 }
-                traf.samples += count as u64;
+                if flags & 0x100 == 0 {
+                    traf.duration = traf
+                        .duration
+                        .saturating_add((count as u64).saturating_mul(default_duration as u64));
+                } else {
+                    for i in 0..count as usize {
+                        let duration = be_u32(body, pos + i * per_sample).unwrap_or(default_duration);
+                        traf.duration = traf.duration.saturating_add(duration as u64);
+                    }
+                }
+                traf.samples = traf.samples.saturating_add(count as u64);
             }
             _ => {}
         }
     }
-    traf
+    Ok(traf)
 }
 
-fn read_tfdt(moof: &[u8], at: usize, version: u8) -> Option<i64> {
+fn read_tfdt(moof: &[u8], at: usize, version: u8) -> Option<u64> {
     if version == 1 {
-        be_u64(moof, at).map(|v| v as i64)
+        be_u64(moof, at)
     } else {
-        be_u32(moof, at).map(i64::from)
+        be_u32(moof, at).map(u64::from)
     }
 }
 
-fn write_tfdt(moof: &mut [u8], at: usize, version: u8, value: i64) {
-    let value = value.max(0);
+fn write_tfdt(moof: &mut [u8], at: usize, version: u8, value: i128) {
+    let value = value.clamp(0, u64::MAX as i128) as u64;
     if version == 1 {
-        moof[at..at + 8].copy_from_slice(&(value as u64).to_be_bytes());
+        moof[at..at + 8].copy_from_slice(&value.to_be_bytes());
     } else {
-        moof[at..at + 4].copy_from_slice(&(value.min(u32::MAX as i64) as u32).to_be_bytes());
+        moof[at..at + 4].copy_from_slice(&(value.min(u32::MAX as u64) as u32).to_be_bytes());
     }
 }
 
-fn rescale(value: i64, from: u32, to: u32) -> i64 {
+fn rescale_u128(value: u128, from: u32, to: u32) -> u128 {
     if from == 0 {
         return 0;
     }
-    (value as i128 * to as i128 / from as i128) as i64
+    value.saturating_mul(to as u128) / from as u128
 }
 
 #[derive(Debug, Default)]
@@ -213,7 +242,7 @@ pub(super) struct Fmp4Cut {
     src: u64,
     origin_ms: i64,
     /// 这一段起始关键帧的视频解码时间（视频轨单位）。
-    raw_origin: Option<i64>,
+    raw_origin: Option<u128>,
     video: VideoClock,
 }
 
@@ -222,7 +251,7 @@ impl Fmp4Cut {
         self.tracks.get(&track).map_or(0, |t| t.timescale)
     }
 
-    fn rewrite_moof(&mut self, moof: &mut [u8], src_at: u64) {
+    fn rewrite_moof(&mut self, moof: &mut [u8], src_at: u64) -> io::Result<()> {
         let video_id = self.video_id.unwrap_or(0);
         let video_scale = self.timescale(video_id);
         let mut trafs = Vec::new();
@@ -235,7 +264,7 @@ impl Fmp4Cut {
                     let pos = at + header + 4;
                     moof[pos..pos + 4].copy_from_slice(&self.sequence.to_be_bytes());
                 }
-                b"traf" => trafs.push(parse_traf(moof, at + header, at + size, &self.tracks)),
+                b"traf" => trafs.push(parse_traf(moof, at + header, at + size, &self.tracks)?),
                 _ => {}
             }
         }
@@ -249,7 +278,7 @@ impl Fmp4Cut {
                 && let Some(raw) = read_tfdt(moof, at, version)
             {
                 let scale = self.timescale(traf.track_id);
-                self.raw_origin = Some(rescale(raw, scale, video_scale.max(1)));
+                self.raw_origin = Some(rescale_u128(raw as u128, scale, video_scale.max(1)));
             }
         }
         let origin = self.raw_origin.unwrap_or(0);
@@ -257,7 +286,8 @@ impl Fmp4Cut {
             if let Some(at) = traf.base_offset_at
                 && let Some(base) = be_u64(moof, at)
             {
-                let out = (base as i64 - src_at as i64 + self.written as i64).max(0) as u64;
+                let out = (base as i128 - src_at as i128 + self.written as i128)
+                    .clamp(0, u64::MAX as i128) as u64;
                 moof[at..at + 8].copy_from_slice(&out.to_be_bytes());
             }
             let Some((at, version)) = traf.tfdt_at else {
@@ -267,16 +297,24 @@ impl Fmp4Cut {
                 continue;
             };
             let scale = self.timescale(traf.track_id);
-            let out = raw - rescale(origin, video_scale.max(1), scale)
-                + rescale(self.origin_ms, 1000, scale);
+            let origin_units =
+                rescale_u128(origin, video_scale.max(1), scale).min(i128::MAX as u128) as i128;
+            let shift_units = rescale_u128(self.origin_ms.max(0) as u128, 1000, scale)
+                .min(i128::MAX as u128) as i128;
+            let out = (raw as i128)
+                .saturating_sub(origin_units)
+                .saturating_add(shift_units);
             write_tfdt(moof, at, version, out);
             if traf.track_id == video_id && scale > 0 && traf.samples > 0 {
-                let end_ms = rescale(out.max(0) + traf.duration as i64, scale, 1000);
-                let frame = rescale((traf.duration / traf.samples) as i64, scale, 1000).max(1);
-                self.video.last = Some(end_ms - frame);
+                let end_ticks = (out.max(0) as u128).saturating_add(traf.duration as u128);
+                let end_ms = rescale_u128(end_ticks, scale, 1000).min(i64::MAX as u128) as i64;
+                let frame = rescale_u128((traf.duration / traf.samples) as u128, scale, 1000)
+                    .clamp(1, i64::MAX as u128) as i64;
+                self.video.last = Some(end_ms.saturating_sub(frame));
                 self.video.frame = Some(frame);
             }
         }
+        Ok(())
     }
 }
 
@@ -345,7 +383,7 @@ impl Cut for Fmp4Cut {
             match &kind {
                 b"moof" => {
                     let mut moof = rest[..size].to_vec();
-                    self.rewrite_moof(&mut moof, self.src);
+                    self.rewrite_moof(&mut moof, self.src)?;
                     out.extend_from_slice(&moof);
                     self.written += size as u64;
                 }

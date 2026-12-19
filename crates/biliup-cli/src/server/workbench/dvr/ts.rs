@@ -192,13 +192,83 @@ pub(in crate::server::workbench) fn write_ts(b: &mut [u8], v: i64) {
     b[4] = ((v & 0x7F) as u8) << 1 | 1;
 }
 
-/// 33 位时间戳相对 `base` 的差，跨过回绕点也按最近的方向算。
-pub(in crate::server::workbench) fn delta(raw: i64, base: i64) -> i64 {
-    let d = (raw - base).rem_euclid(WRAP);
-    if d >= WRAP / 2 { d - WRAP } else { d }
+/// 33 位（90 kHz）滚动时间戳解卷器：按相邻包在 2^33 环上的有符号最短差值累加，
+/// 既不依赖首帧 `base >= 2^32`，也不会在连续时长超过 `2^32`（~13.25 小时）时翻转符号。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::server::workbench) struct TsUnwrapper {
+    last: Option<i64>,
 }
 
-/// 一条 TS 输出流的状态：各 PID 的连续计数器偏移。
+impl TsUnwrapper {
+    pub(in crate::server::workbench) fn from_unwrapped(unwrapped: i64) -> Self {
+        Self {
+            last: Some(unwrapped),
+        }
+    }
+
+    pub(in crate::server::workbench) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub(in crate::server::workbench) fn seed_if_empty(&mut self, unwrapped: i64) {
+        if self.last.is_none() {
+            self.last = Some(unwrapped);
+        }
+    }
+
+    pub(in crate::server::workbench) fn set(&mut self, unwrapped: i64) {
+        self.last = Some(unwrapped);
+    }
+
+    pub(in crate::server::workbench) fn unwrap(&mut self, raw: i64) -> i64 {
+        const HALF: i64 = WRAP / 2;
+        let raw = raw.rem_euclid(WRAP);
+        match self.last {
+            None => {
+                self.last = Some(raw);
+                raw
+            }
+            Some(prev) => {
+                let diff = (raw - prev.rem_euclid(WRAP) + HALF).rem_euclid(WRAP) - HALF;
+                let next = prev + diff;
+                self.last = Some(next);
+                next
+            }
+        }
+    }
+}
+
+/// 在 `input` 中向前寻找重新锁定同步的 `0x47` 包起点：
+/// - 后续至少还有 2 个包空间时要求 `i`、`i + 188`、`i + 376` 均为 `0x47`；
+/// - 后续至少还有 1 个包空间时要求 `i`、`i + 188` 均为 `0x47`；
+/// - `at_eof` 且恰好对齐末尾最后一个 188 字节包时要求 `input[i] == 0x47`。
+/// 未锁定同步时返回 `Err(skip)`，表示前 `skip` 字节绝不可能是合法包起点，可安全丢弃。
+pub(in crate::server::workbench) fn find_sync_slice(
+    input: &[u8],
+    at_eof: bool,
+) -> Result<usize, usize> {
+    for i in 0..input.len() {
+        if input[i] != SYNC {
+            continue;
+        }
+        if i + 2 * PACKET < input.len() {
+            if input[i + PACKET] == SYNC && input[i + 2 * PACKET] == SYNC {
+                return Ok(i);
+            }
+        } else if i + PACKET < input.len() {
+            if input[i + PACKET] == SYNC {
+                return Ok(i);
+            }
+        } else if at_eof && i + PACKET == input.len() {
+            return Ok(i);
+        } else if !at_eof {
+            return Err(i);
+        }
+    }
+    Err(input.len())
+}
+
+/// 一条 TS 输出流的状态：各 PID 的连续计数器偏移与滚动时间戳状态。
 #[derive(Default)]
 pub(super) struct Ts {
     pub program: Program,
@@ -206,6 +276,8 @@ pub(super) struct Ts {
     next_cc: HashMap<u16, u8>,
     /// 本段各 PID 的计数器偏移（接段时按第一个包算出）。
     cc_shift: HashMap<u16, u8>,
+    unwrapper: TsUnwrapper,
+    need_resync: bool,
 }
 
 impl Ts {
@@ -216,9 +288,22 @@ impl Ts {
         }
     }
 
-    /// 换到下一个分段：计数器偏移按新段各 PID 的第一个包重新算。
+    /// 定位到段内关键帧起播点后，把滚动解卷锚点设到该关键帧的预期容器时间戳。
+    pub(super) fn seek_to(&mut self, unwrapped: i64) {
+        self.unwrapper.set(unwrapped);
+        self.need_resync = false;
+    }
+
+    /// 换到下一个分段：计数器偏移按新段各 PID 的第一个包重新算，时间戳解卷重置到新段起点。
     pub(super) fn start_segment(&mut self) {
         self.cc_shift.clear();
+        self.unwrapper.reset();
+        self.need_resync = false;
+    }
+
+    fn delta_from_base(&mut self, raw: i64, map: &TimeMap) -> i64 {
+        self.unwrapper.seed_if_empty(map.base);
+        self.unwrapper.unwrap(raw) - map.base
     }
 
     fn rewrite_packet(
@@ -242,13 +327,17 @@ impl Ts {
             self.next_cc.insert(pid, (out + 1) & 0x0F);
         }
         if afc & 0x2 != 0 && p[4] >= 7 && p[5] & 0x10 != 0 {
+            let base = {
+                let pcr = &p[6..12];
+                (pcr[0] as i64) << 25
+                    | (pcr[1] as i64) << 17
+                    | (pcr[2] as i64) << 9
+                    | (pcr[3] as i64) << 1
+                    | (pcr[4] >> 7) as i64
+            };
+            let delta = self.delta_from_base(base, map);
+            let out = map.out_units(delta).rem_euclid(WRAP);
             let pcr = &mut p[6..12];
-            let base = (pcr[0] as i64) << 25
-                | (pcr[1] as i64) << 17
-                | (pcr[2] as i64) << 9
-                | (pcr[3] as i64) << 1
-                | (pcr[4] >> 7) as i64;
-            let out = map.out_units(delta(base, map.base)).rem_euclid(WRAP);
             pcr[0] = (out >> 25) as u8;
             pcr[1] = (out >> 17) as u8;
             pcr[2] = (out >> 9) as u8;
@@ -261,19 +350,22 @@ impl Ts {
         let Some(start) = payload_start(p) else {
             return;
         };
-        let pes = &mut p[start..];
-        if pes.len() < 14 || pes[..3] != [0, 0, 1] {
+        if p.len() - start < 14 || p[start..start + 3] != [0, 0, 1] {
             return;
         }
-        let flags = pes[7] >> 6;
+        let flags = p[start + 7] >> 6;
         if flags & 0x2 == 0 {
             return;
         }
-        let pts = map.out_units(delta(read_ts(&pes[9..14]), map.base));
-        write_ts(&mut pes[9..14], pts);
-        if flags == 0x3 && pes.len() >= 19 {
-            let dts = map.out_units(delta(read_ts(&pes[14..19]), map.base));
-            write_ts(&mut pes[14..19], dts);
+        let raw_pts = read_ts(&p[start + 9..start + 14]);
+        let pts_delta = self.delta_from_base(raw_pts, map);
+        let pts = map.out_units(pts_delta);
+        write_ts(&mut p[start + 9..start + 14], pts);
+        if flags == 0x3 && p.len() - start >= 19 {
+            let raw_dts = read_ts(&p[start + 14..start + 19]);
+            let dts_delta = self.delta_from_base(raw_dts, map);
+            let dts = map.out_units(dts_delta);
+            write_ts(&mut p[start + 14..start + 19], dts);
         }
         let ms = map.ms_of(pts);
         clock.observe(ms);
@@ -282,7 +374,46 @@ impl Ts {
         }
     }
 
-    /// 从 `input` 开头（包边界）起转发完整的包，改写后追加到 `out`，`out` 攒到 `limit` 就停。
+    /// 从 `input` 开头起转发完整的包（遇到中途失步字节时向前重同步），改写后追加到 `out`。
+    pub(super) fn process_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut BytesMut,
+        limit: usize,
+        map: &TimeMap,
+        clock: &mut Clock,
+        video: &mut Tracker,
+        at_eof: bool,
+    ) -> io::Result<usize> {
+        let mut consumed = 0;
+        let mut packet = [0u8; PACKET];
+        while out.len() < limit && input.len() - consumed >= PACKET {
+            if self.need_resync || input[consumed] != SYNC {
+                self.need_resync = true;
+                self.cc_shift.clear();
+                match find_sync_slice(&input[consumed..], at_eof) {
+                    Ok(rel) => {
+                        consumed += rel;
+                        self.need_resync = false;
+                        if input.len() - consumed < PACKET {
+                            break;
+                        }
+                    }
+                    Err(skip) => {
+                        consumed += skip;
+                        break;
+                    }
+                }
+            }
+            packet.copy_from_slice(&input[consumed..consumed + PACKET]);
+            consumed += PACKET;
+            self.rewrite_packet(&mut packet, map, clock, video);
+            out.put_slice(&packet);
+        }
+        Ok(consumed)
+    }
+
+    #[cfg(test)]
     pub(super) fn process(
         &mut self,
         input: &[u8],
@@ -292,21 +423,7 @@ impl Ts {
         clock: &mut Clock,
         video: &mut Tracker,
     ) -> io::Result<usize> {
-        let mut consumed = 0;
-        let mut packet = [0u8; PACKET];
-        while out.len() < limit && input.len() - consumed >= PACKET {
-            packet.copy_from_slice(&input[consumed..consumed + PACKET]);
-            if packet[0] != SYNC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TS packet lost sync",
-                ));
-            }
-            consumed += PACKET;
-            self.rewrite_packet(&mut packet, map, clock, video);
-            out.put_slice(&packet);
-        }
-        Ok(consumed)
+        self.process_chunk(input, out, limit, map, clock, video, true)
     }
 
     /// 响应开头：头区的 PAT / PMT 原样发出（计数器从这里开始记）。
@@ -315,13 +432,14 @@ impl Ts {
         let mut clock = Clock::default();
         let mut video = Tracker::default();
         let usable = region.len() / PACKET * PACKET;
-        let _ = self.process(
+        let _ = self.process_chunk(
             &region[..usable],
             &mut out,
             usize::MAX,
             map,
             &mut clock,
             &mut video,
+            true,
         );
         out
     }
@@ -464,5 +582,56 @@ pub(super) mod tests {
         ts.process(&next, &mut out, usize::MAX, &map, &mut clock, &mut video)
             .unwrap();
         assert_eq!(out[3] & 0x0F, 8);
+    }
+
+    #[test]
+    fn rewrites_continuous_ts_past_14_hours_low_base_wrap_and_resyncs_mid_stream() {
+        let program = Program::parse(&pat_pmt(0x100));
+        let mut ts = Ts::new(program);
+        // 首帧位于低半区（base < 2^32），连续推进超过 14 小时并跨过 2^33 回绕点
+        let base = 900_000i64;
+        let map = TimeMap {
+            base,
+            timescale: 90_000,
+            origin_ms: 1_000,
+        };
+        let step_sec = 2 * 3600i64; // 每步推进 2 小时（< 13.25h 半周期）
+        let step_ticks = step_sec * 90_000;
+        let (mut clock, mut video) = (Clock::default(), Tracker::default());
+
+        let mut prev_ms = 0i64;
+        for step in 0..=15 {
+            let raw = (base + step * step_ticks).rem_euclid(WRAP);
+            let mut chunk = Vec::new();
+            if step == 8 {
+                // 在第 16 小时前插入 73 字节损坏碎片（含伪造 0x47 诱饵字节）
+                let mut garbage = vec![0xAAu8; 73];
+                garbage[11] = SYNC;
+                chunk.extend_from_slice(&garbage);
+            }
+            chunk.extend(packet(
+                0x100,
+                true,
+                (step as u8) & 0x0F,
+                &pes(raw, None, &[0, 0, 1, 0x65]),
+            ));
+            // 紧跟两个合法包以便流中途重同步锁定 188 字节步长
+            chunk.extend(packet(0x100, false, ((step + 1) as u8) & 0x0F, &[]));
+            chunk.extend(packet(0x100, false, ((step + 2) as u8) & 0x0F, &[]));
+
+            let mut out = BytesMut::new();
+            let used = ts
+                .process(&chunk, &mut out, usize::MAX, &map, &mut clock, &mut video)
+                .unwrap();
+            assert_eq!(used, chunk.len());
+            assert_eq!(out.len(), 3 * PACKET);
+
+            let expected_ms = 1_000 + step * step_sec * 1_000;
+            assert_eq!(video.last, Some(expected_ms), "step {step}");
+            assert!(expected_ms >= prev_ms);
+            prev_ms = expected_ms;
+        }
+        // 15 * 2h = 30h > 26.5h（已完成低半区起点的 2^33 回绕且跨过 13.25h 无反向跳变）
+        assert_eq!(prev_ms, 1_000 + 30 * 3600 * 1_000);
     }
 }

@@ -59,6 +59,10 @@ pub(super) trait Cut {
     fn begin(&mut self, origin_ms: i64, piece: &Piece);
     /// 从 `input` 开头起处理完整的单元，输出追加到 `out`，返回消耗的字节数。
     fn process(&mut self, input: &[u8], out: &mut Vec<u8>) -> io::Result<usize>;
+    /// 当前分段字节已读到末尾时冲刷尾部完整单元。
+    fn flush_eof(&mut self, _input: &[u8], _out: &mut Vec<u8>) -> io::Result<()> {
+        Ok(())
+    }
     fn video(&self) -> VideoClock;
     /// 写完之后要回填到产物 `offset` 处的内容（FLV 的 `onMetaData`）。
     fn finish(&mut self, total_len: u64, duration_ms: i64) -> Option<(u64, Vec<u8>)>;
@@ -147,6 +151,10 @@ async fn write<W: AsyncWrite + Unpin>(
             }
             let used = cut.process(&buf, &mut output)?;
             buf.drain(..used);
+            if left == 0 && !buf.is_empty() {
+                cut.flush_eof(&buf, &mut output)?;
+                buf.clear();
+            }
             if !output.is_empty() {
                 out.write_all(&output).await?;
                 written += output.len() as u64;

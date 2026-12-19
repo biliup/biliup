@@ -5,7 +5,8 @@
 use super::super::plan::Piece;
 use super::{Cut, VideoClock};
 use crate::server::workbench::dvr::ts::{
-    PACKET, Program, SYNC, WRAP, delta, payload_start, pid_of, pusi, read_ts, write_ts,
+    PACKET, Program, SYNC, TsUnwrapper, WRAP, find_sync_slice, payload_start, pid_of, pusi,
+    read_ts, write_ts,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -26,6 +27,8 @@ pub(super) struct TsCut {
     dropping: HashSet<u16>,
     origin_ms: i64,
     raw_origin: Option<i64>,
+    unwrapper: TsUnwrapper,
+    need_resync: bool,
     video: VideoClock,
     last_pts: HashMap<u16, i64>,
     /// 头区 PMT 里没登记、但确实在发 PES 的 PID（虎牙 HLS 第一段的 PMT 只写了视频，音频照样在发）。
@@ -41,8 +44,8 @@ impl TsCut {
             && payload_start(p).is_some_and(|s| p.get(s..s + 3) == Some(&[0, 0, 1][..]))
     }
 
-    fn out_units(&self, raw: i64) -> i64 {
-        delta(raw, self.raw_origin.unwrap_or(raw)) + self.origin_ms * UNITS_PER_MS
+    fn out_units(&self, unwrapped: i64) -> i64 {
+        unwrapped - self.raw_origin.unwrap_or(unwrapped) + self.origin_ms * UNITS_PER_MS
     }
 
     fn renumber(&mut self, p: &mut [u8]) {
@@ -59,18 +62,22 @@ impl TsCut {
         p[3] = (p[3] & 0xF0) | cc;
     }
 
-    fn rewrite_pcr(&self, p: &mut [u8]) {
+    fn rewrite_pcr(&mut self, p: &mut [u8]) {
         let afc = (p[3] >> 4) & 0x3;
         if afc & 0x2 == 0 || p[4] < 7 || p[5] & 0x10 == 0 || self.raw_origin.is_none() {
             return;
         }
+        let base = {
+            let pcr = &p[6..12];
+            (pcr[0] as i64) << 25
+                | (pcr[1] as i64) << 17
+                | (pcr[2] as i64) << 9
+                | (pcr[3] as i64) << 1
+                | (pcr[4] >> 7) as i64
+        };
+        let unwrapped = self.unwrapper.unwrap(base);
+        let out = self.out_units(unwrapped).max(0).rem_euclid(WRAP);
         let pcr = &mut p[6..12];
-        let base = (pcr[0] as i64) << 25
-            | (pcr[1] as i64) << 17
-            | (pcr[2] as i64) << 9
-            | (pcr[3] as i64) << 1
-            | (pcr[4] >> 7) as i64;
-        let out = self.out_units(base).max(0) % WRAP;
         pcr[0] = (out >> 25) as u8;
         pcr[1] = (out >> 17) as u8;
         pcr[2] = (out >> 9) as u8;
@@ -88,15 +95,22 @@ impl TsCut {
             return true;
         }
         let has_dts = pes[7] >> 6 == 0x3 && pes.len() >= 19;
-        let pts = read_ts(&pes[9..14]);
-        let dts = if has_dts { read_ts(&pes[14..19]) } else { pts };
+        let pts_raw = read_ts(&pes[9..14]);
+        let dts_raw = if has_dts {
+            read_ts(&pes[14..19])
+        } else {
+            pts_raw
+        };
         let is_video = self.program.video().is_some_and(|(v, _)| v == pid);
         if self.raw_origin.is_none() {
             if !is_video {
                 return false;
             }
-            self.raw_origin = Some(dts);
+            let origin = self.unwrapper.unwrap(dts_raw);
+            self.raw_origin = Some(origin);
         }
+        let dts = self.unwrapper.unwrap(dts_raw);
+        let pts = self.unwrapper.unwrap(pts_raw);
         let out_pts = self.out_units(pts);
         let out_dts = self.out_units(dts);
         if is_video {
@@ -112,48 +126,31 @@ impl TsCut {
         }
         true
     }
-}
 
-impl Cut for TsCut {
-    fn header(&mut self, region: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        self.program = Program::parse(region);
-        if self.program.video().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TS 分段里没有找到 H.264 / H.265 视频流",
-            ));
-        }
-        for p in region.as_chunks::<PACKET>().0 {
-            let pid = pid_of(p);
-            if p[0] != SYNC || (pid >= FIRST_ES_PID && pid != self.program.pmt_pid) {
-                continue;
-            }
-            let mut packet = *p;
-            self.renumber(&mut packet);
-            out.extend_from_slice(&packet);
-        }
-        Ok(())
-    }
-
-    fn begin(&mut self, origin_ms: i64, _piece: &Piece) {
-        self.origin_ms = origin_ms;
-        self.raw_origin = None;
-        self.started.clear();
-        self.dropping.clear();
-    }
-
-    fn process(&mut self, input: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+    fn process_packets(&mut self, input: &[u8], out: &mut Vec<u8>, at_eof: bool) -> io::Result<usize> {
         let mut consumed = 0;
         let mut packet = [0u8; PACKET];
         while input.len() - consumed >= PACKET {
+            if self.need_resync || input[consumed] != SYNC {
+                self.need_resync = true;
+                self.started.clear();
+                self.dropping.clear();
+                match find_sync_slice(&input[consumed..], at_eof) {
+                    Ok(rel) => {
+                        consumed += rel;
+                        self.need_resync = false;
+                        if input.len() - consumed < PACKET {
+                            break;
+                        }
+                    }
+                    Err(skip) => {
+                        consumed += skip;
+                        break;
+                    }
+                }
+            }
             packet.copy_from_slice(&input[consumed..consumed + PACKET]);
             consumed += PACKET;
-            if packet[0] != SYNC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TS packet lost sync",
-                ));
-            }
             let pid = pid_of(&packet);
             if pid == NULL_PID {
                 continue;
@@ -182,6 +179,46 @@ impl Cut for TsCut {
             out.extend_from_slice(&packet);
         }
         Ok(consumed)
+    }
+}
+
+impl Cut for TsCut {
+    fn header(&mut self, region: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.program = Program::parse(region);
+        if self.program.video().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TS 分段里没有找到 H.264 / H.265 视频流",
+            ));
+        }
+        for p in region.as_chunks::<PACKET>().0 {
+            let pid = pid_of(p);
+            if p[0] != SYNC || (pid >= FIRST_ES_PID && pid != self.program.pmt_pid) {
+                continue;
+            }
+            let mut packet = *p;
+            self.renumber(&mut packet);
+            out.extend_from_slice(&packet);
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, origin_ms: i64, _piece: &Piece) {
+        self.origin_ms = origin_ms;
+        self.raw_origin = None;
+        self.unwrapper.reset();
+        self.need_resync = false;
+        self.started.clear();
+        self.dropping.clear();
+    }
+
+    fn process(&mut self, input: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+        self.process_packets(input, out, false)
+    }
+
+    fn flush_eof(&mut self, input: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let _ = self.process_packets(input, out, true)?;
+        Ok(())
     }
 
     fn video(&self) -> VideoClock {
