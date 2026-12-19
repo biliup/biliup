@@ -51,7 +51,7 @@ top = false
 
 同时检查 **碎片过滤（filtering_threshold）**。短分段如果小于该阈值，会被过滤，不进入投稿和后处理。启用遮挡时，程序先完成遮挡，再按原始分段大小执行过滤；被工作台引用而保留的小分段也会是遮挡后的内容。需要保留短分段用于本地合并时，应降低阈值；设为 `0` 可关闭按大小过滤。
 
-![房间自定义分段时长与碎片过滤设置](/images/recording-and-masking/segment-duration-settings.webp)
+![房间自定义分段时长与碎片过滤设置](/biliup/images/recording-and-masking/segment-duration-settings.webp)
 
 ## 在真实直播截帧上圈选遮挡区域
 
@@ -77,7 +77,7 @@ top = false
 
 如果看不到入口，先确认账号有配置处理器的权限：启用 Web 鉴权时，默认只有超级管理员可操作；Fleet 托管房间需要在控制面修改。还应确认正在运行包含此功能的新版本，并强制刷新浏览器。源码构建需要先用 `npm run build` 更新前端 `out/`，后端改动需要重新编译和启动；发布构建会把前端嵌入二进制，也需要重新构建程序。
 
-![在固定直播截帧上圈选遮挡区域](/images/recording-and-masking/mosaic-frame-selection.webp)
+![在固定直播截帧上圈选遮挡区域](/biliup/images/recording-and-masking/mosaic-frame-selection.webp)
 
 ## 确认遮挡完成后再使用文件
 
@@ -99,7 +99,7 @@ top = false
 
 高分辨率和高帧率会增加 CPU 负载、处理时间与临时磁盘占用。4K60 转码可能慢于实时；缩短分段只能让单个任务更短，不能提高总处理能力。等待期间预留磁盘空间，必要时减少区域或降低录制分辨率。
 
-![同一帧在遮挡前与正式输出中的效果对比](/images/recording-and-masking/mosaic-output-comparison.webp)
+![同一帧在遮挡前与正式输出中的效果对比](/biliup/images/recording-and-masking/mosaic-output-comparison.webp)
 
 ## FLV 音频时间戳检查与自动修复
 
@@ -171,7 +171,7 @@ ffmpeg -hide_banner -n -f concat -safe 0 -i list.txt \
 
 脚本需要自行决定如何划分场次、等待跨批次处理、避免重复执行、生成不覆盖输入的新输出，并检查 FFmpeg 结果。`run` 产生的新文件不会自动替换原有分段列表或已投稿的多分 P。配置时检查默认的 **rm（删除文件）** 步骤，避免脚本读取前文件就被删除；先用一场短录制验证，再启用日常自动化。
 
-如果只需要偶尔合并，按上一节手动创建列表即可，无需编写脚本。当前没有能直接勾选并保证“整场下播后等待所有遮挡，再合并单文件”的内置流程。
+如果只需要偶尔合并，按上一节手动创建列表即可，无需编写脚本。若需要在整场下载及各分段处理完成后、正式上传前由脚本合并或替换待上传文件列表，可配置下表中的 **下载后处理（`downloaded_processor`）** 并按协议输出 `BILIUP_OUTPUT`（详见[录后弹幕合成](@/docs/tutorials/post-recording-render.md)）；当前仍没有无需脚本即可直接勾选的内置单文件自动合并开关。
 
 ## 处理器的执行阶段
 
@@ -179,7 +179,7 @@ ffmpeg -hide_banner -n -f concat -safe 0 -i list.txt \
 | --- | --- | --- |
 | 下载前处理 | `run` | 开始下载前执行命令，此时还没有视频文件 |
 | 分段时后处理 | `run`、`remux`、`render` | 每个分段上传前处理；转封装和压制得到的新路径交给上传流程 |
-| 下载后处理 | `run` | 本轮下载结束时执行命令，不等待正在进行的分段处理与上传 |
+| 下载后处理 | `run` | 整场下载及分段处理完成后执行一次；普通录制会等待其完成（可通过 `BILIUP_OUTPUT` 返回替换文件列表）后再上传，边录边传在录制结束后执行且不能修改已提交的视频 |
 | 后处理 | `run`、`mv`、`rm`、`webhook` | 上传、投稿结束后处理结果与文件；未配置上传时在分段处理结束后执行 |
 
 `webhook` 恢复旧版 `{ "webhook": "https://example.com/notify" }` 配置格式。程序使用 POST 发送 `stream_info`（直播信息及房间、投稿配置）和 `caught_error`（成功时为空字符串）。回调须返回 HTTP 成功状态，正文为 `success`。所有回调通过后才执行 `run`、`mv`、`rm` 等文件后处理，无论回调在列表中的位置。
