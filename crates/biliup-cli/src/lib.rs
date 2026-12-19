@@ -107,6 +107,41 @@ pub async fn serve_on(
     fleet: FleetOptions,
     shutdown: Option<BoxFuture<'static, ()>>,
 ) -> AppResult<()> {
+    serve_on_with_desktop_token(
+        listener,
+        auth,
+        secure_session_cookie,
+        log_handle,
+        config_path,
+        user_cookie,
+        fleet,
+        shutdown,
+        None,
+    )
+    .await
+}
+
+/// Like [`serve_on`], optionally requiring a per-launch desktop session cookie
+/// bootstrapped from `desktop_session_token`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_on_with_desktop_token(
+    listener: tokio::net::TcpListener,
+    auth: bool,
+    secure_session_cookie: bool,
+    log_handle: LogHandle,
+    config_path: Option<PathBuf>,
+    user_cookie: PathBuf,
+    fleet: FleetOptions,
+    shutdown: Option<BoxFuture<'static, ()>>,
+    desktop_session_token: Option<String>,
+) -> AppResult<()> {
+    let desktop_session = desktop_session_token
+        .as_deref()
+        .map(|token| {
+            server::api::desktop_session::DesktopSession::new(token, secure_session_cookie)
+                .map_err(Report::new)
+        })
+        .transpose()?;
     let addr = listener.local_addr().change_context(AppError::Unknown)?;
     validate_server_exposure(addr, auth)?;
     server::fleet::reject_config_file(config_path.as_deref())?;
@@ -202,13 +237,14 @@ pub async fn serve_on(
     let fleet = server::fleet::start(&fleet, &service_register).await?;
 
     tracing::info!("migrations successfully ran, initializing axum server...");
-    ApplicationController::serve(
+    ApplicationController::serve_with_desktop_session(
         listener,
         auth,
         secure_session_cookie,
         service_register,
         fleet,
         shutdown,
+        desktop_session,
     )
     .await
     .attach("could not initialize application routes")?;

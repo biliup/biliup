@@ -1,0 +1,10 @@
+{
+  "identifier": "default",
+  "description": "Minimal capability set for the embedded desktop window; business APIs run over session-authenticated loopback HTTP.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
