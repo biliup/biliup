@@ -1052,6 +1052,16 @@ impl DanmakuFrame {
     }
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DanmakuLeaseQuery {
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub conn: Option<String>,
+    #[serde(default)]
+    pub reconnect: Option<String>,
+}
+
 /// `GET /v1/streamers/{id}/danmaku`：正在录制的直播间的实时弹幕，Server-Sent Events。
 ///
 /// 每条事件是一个 [`DanmakuFrame`] 的 JSON；掉队时跳过丢掉的那几条继续（弹幕丢几条无妨），
@@ -1059,6 +1069,9 @@ impl DanmakuFrame {
 pub async fn get_live_danmaku(
     State(managers): State<Arc<DownloadManager>>,
     Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Query(lease): Query<DanmakuLeaseQuery>,
 ) -> Response {
     let Some(worker) = managers.get_room_by_id(id).await else {
         return (StatusCode::NOT_FOUND, "直播间不存在").into_response();
@@ -1076,20 +1089,58 @@ pub async fn get_live_danmaku(
         },
         _ => return (StatusCode::NOT_FOUND, "直播间未在录制").into_response(),
     };
-    let Ok(permit) = danmaku_connection_limit().clone().try_acquire_owned() else {
+    let peer_addr = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr);
+    let client_key = danmaku_client_key(&headers, peer_addr, lease.session.as_deref());
+    let is_reconnect = matches!(
+        lease.reconnect.as_deref().map(str::trim),
+        Some("1") | Some("true")
+    );
+    let conn_id = lease
+        .conn
+        .as_deref()
+        .filter(|c| lease::valid_id(c))
+        .map(str::to_owned);
+    let Some((permit, guard)) = acquire_danmaku_lease(
+        danmaku_connection_limit(),
+        danmaku_leases(),
+        client_key,
+        conn_id,
+        is_reconnect,
+    ) else {
         return danmaku_limit_reached();
     };
     info!(id, "开始实时弹幕");
-    danmaku_response(vec![(id, rx)], permit)
+    danmaku_response_with_options(
+        vec![(id, rx)],
+        permit,
+        Some(guard),
+        DANMAKU_KEEPALIVE_INTERVAL,
+        DANMAKU_SEND_TIMEOUT,
+        MAX_DANMAKU_STREAM_LIFETIME,
+    )
 }
 
 /// 一条 SSE 里最多复用多少个直播间的弹幕。
 pub const MAX_DANMAKU_ROOMS_PER_CONNECTION: usize = 16;
+/// 单个客户端会话最多同时持有的实时弹幕 SSE 连接数（超出自动淘汰自身最老的一路）。
+pub const PER_CLIENT_DANMAKU_LIMIT: usize = 4;
+/// 实时弹幕 SSE 心跳注释帧间隔（即使直播间无人发弹幕也定期探测下游写入是否畅通）。
+pub const DANMAKU_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// 单帧弹幕或心跳注释向客户端/反代写出的超时上限；超时立即释放全局弹幕连接槽位。
+pub const DANMAKU_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// 单条实时弹幕 SSE 连接的最长生命周期。
+pub const MAX_DANMAKU_STREAM_LIFETIME: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, serde::Deserialize)]
 pub struct DanmakuQuery {
     /// 逗号分隔的直播间 id
     pub ids: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub conn: Option<String>,
+    #[serde(default)]
+    pub reconnect: Option<String>,
 }
 
 /// `GET /v1/danmaku?ids=1,3,9`：多个直播间的实时弹幕复用一条 SSE，事件里带 `id`。
@@ -1098,6 +1149,8 @@ pub struct DanmakuQuery {
 /// N 个，弹幕不能再每路一条。没有弹幕客户端 / 未在录制的 id 静默跳过；一个都没有时 404。
 pub async fn get_live_danmaku_multi(
     State(managers): State<Arc<DownloadManager>>,
+    headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Query(query): Query<DanmakuQuery>,
 ) -> Response {
     let ids: Vec<i64> = query
@@ -1120,14 +1173,240 @@ pub async fn get_live_danmaku_multi(
     if receivers.is_empty() {
         return (StatusCode::NOT_FOUND, "这些直播间都没有可用的实时弹幕").into_response();
     }
-    let Ok(permit) = danmaku_connection_limit().clone().try_acquire_owned() else {
+    let peer_addr = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr);
+    let client_key = danmaku_client_key(&headers, peer_addr, query.session.as_deref());
+    let is_reconnect = matches!(
+        query.reconnect.as_deref().map(str::trim),
+        Some("1") | Some("true")
+    );
+    let conn_id = query
+        .conn
+        .as_deref()
+        .filter(|c| lease::valid_id(c))
+        .map(str::to_owned);
+    let Some((permit, guard)) = acquire_danmaku_lease(
+        danmaku_connection_limit(),
+        danmaku_leases(),
+        client_key,
+        conn_id,
+        is_reconnect,
+    ) else {
         return danmaku_limit_reached();
     };
     info!(
         ids = ?receivers.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         "开始实时弹幕（复用）"
     );
-    danmaku_response(receivers, permit)
+    danmaku_response_with_options(
+        receivers,
+        permit,
+        Some(guard),
+        DANMAKU_KEEPALIVE_INTERVAL,
+        DANMAKU_SEND_TIMEOUT,
+        MAX_DANMAKU_STREAM_LIFETIME,
+    )
+}
+
+fn danmaku_client_key(
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    query_session: Option<&str>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let session_tok = query_session.filter(|s| lease::valid_id(s));
+    for header_val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some(sid) = part.trim().strip_prefix("biliup.sid=")
+                && !sid.is_empty()
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(b"danmaku-sid:");
+                hasher.update(sid.as_bytes());
+                if let Some(tok) = session_tok {
+                    hasher.update(b":");
+                    hasher.update(tok.as_bytes());
+                }
+                let digest = hasher.finalize();
+                let mut hex = String::with_capacity(36);
+                hex.push_str("sid:");
+                for b in &digest[..16] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                return Some(hex);
+            }
+        }
+    }
+    match (peer, session_tok) {
+        (Some(addr), Some(tok)) => Some(format!("ip:{}:s:{tok}", addr.ip().to_canonical())),
+        (Some(addr), None) => Some(format!("ip:{}", addr.ip().to_canonical())),
+        (None, Some(tok)) => Some(format!("s:{tok}")),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone)]
+struct SharedDanmakuPermit(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl SharedDanmakuPermit {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+
+    fn release(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+
+    fn is_held(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+struct DanmakuLeaseEntry {
+    id: u64,
+    client: String,
+    conn: Option<String>,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: SharedDanmakuPermit,
+}
+
+impl DanmakuLeaseEntry {
+    fn evict(&self) {
+        self.permit.release();
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone, Default)]
+struct DanmakuLeases {
+    inner: Arc<std::sync::Mutex<(u64, Vec<DanmakuLeaseEntry>)>>,
+}
+
+fn danmaku_leases() -> &'static DanmakuLeases {
+    static LEASES: OnceLock<DanmakuLeases> = OnceLock::new();
+    LEASES.get_or_init(DanmakuLeases::default)
+}
+
+struct DanmakuLeaseRegistration {
+    leases: DanmakuLeases,
+    lease_id: Option<u64>,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: SharedDanmakuPermit,
+}
+
+impl Drop for DanmakuLeaseRegistration {
+    fn drop(&mut self) {
+        self.permit.release();
+        self.cancel.cancel();
+        if let Some(id) = self.lease_id {
+            let mut guard = self
+                .leases
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.1.retain(|e| e.id != id && e.permit.is_held());
+        }
+    }
+}
+
+fn acquire_danmaku_lease(
+    limit: &Arc<Semaphore>,
+    leases: &DanmakuLeases,
+    client_key: Option<String>,
+    conn_id: Option<String>,
+    is_reconnect: bool,
+) -> Option<(SharedDanmakuPermit, DanmakuLeaseRegistration)> {
+    if let Some(client) = client_key.as_deref() {
+        let mut guard = leases
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1.retain(|e| e.permit.is_held());
+
+        let mut evicted_by_conn = false;
+        if let Some(conn) = conn_id.as_deref() {
+            let mut matched = Vec::new();
+            guard.1.retain(|e| {
+                if e.client == client && e.conn.as_deref() == Some(conn) {
+                    matched.push((e.permit.clone(), e.cancel.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (permit, cancel) in &matched {
+                permit.release();
+                cancel.cancel();
+            }
+            evicted_by_conn = !matched.is_empty();
+        }
+
+        if !evicted_by_conn {
+            let client_count = guard.1.iter().filter(|e| e.client == client).count();
+            if (is_reconnect || client_count >= PER_CLIENT_DANMAKU_LIMIT)
+                && let Some(pos) = guard.1.iter().position(|e| e.client == client)
+            {
+                guard.1.remove(pos).evict();
+            }
+        }
+    }
+
+    let permit = match limit.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            // 全局 32 路已满时，若当前客户端自身仍持有旧连接（如 EventSource 自动重连），优先回收自己的旧槽位
+            if let Some(client) = client_key.as_deref() {
+                let mut guard = leases
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.1.retain(|e| e.permit.is_held());
+                if let Some(pos) = guard.1.iter().position(|e| e.client == client) {
+                    guard.1.remove(pos).evict();
+                }
+            }
+            limit.clone().try_acquire_owned().ok()?
+        }
+    };
+
+    let shared = SharedDanmakuPermit::new(permit);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let lease_id = client_key.map(|client| {
+        let mut guard = leases
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.0 += 1;
+        let id = guard.0;
+        guard.1.push(DanmakuLeaseEntry {
+            id,
+            client,
+            conn: conn_id,
+            cancel: cancel.clone(),
+            permit: shared.clone(),
+        });
+        id
+    });
+    Some((
+        shared.clone(),
+        DanmakuLeaseRegistration {
+            leases: leases.clone(),
+            lease_id,
+            cancel,
+            permit: shared,
+        },
+    ))
 }
 
 fn danmaku_limit_reached() -> Response {
@@ -1170,33 +1449,118 @@ pub fn danmaku_response(
     receivers: Vec<(i64, tokio::sync::broadcast::Receiver<DanmakuEvent>)>,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    let merged = futures::stream::select_all(
+    let shared = SharedDanmakuPermit::new(permit);
+    danmaku_response_with_options(
+        receivers,
+        shared,
+        None,
+        DANMAKU_KEEPALIVE_INTERVAL,
+        DANMAKU_SEND_TIMEOUT,
+        MAX_DANMAKU_STREAM_LIFETIME,
+    )
+}
+
+fn danmaku_response_with_options(
+    receivers: Vec<(i64, tokio::sync::broadcast::Receiver<DanmakuEvent>)>,
+    shared_permit: SharedDanmakuPermit,
+    lease_guard: Option<DanmakuLeaseRegistration>,
+    keepalive_interval: Duration,
+    send_timeout: Duration,
+    max_lifetime: Duration,
+) -> Response {
+    let mut merged = futures::stream::select_all(
         receivers
             .into_iter()
             .map(|(id, rx)| Box::pin(danmaku_events(id, rx))),
     );
+    let cancel = lease_guard
+        .as_ref()
+        .map(|g| g.cancel.clone())
+        .unwrap_or_default();
+    let pump_cancel = cancel.clone();
+    let pump_permit = shared_permit.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(1);
+
+    tokio::spawn(async move {
+        use futures::StreamExt as _;
+
+        let ka_period = keepalive_interval.max(Duration::from_millis(10));
+        let mut keepalive =
+            tokio::time::interval_at(tokio::time::Instant::now() + ka_period, ka_period);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deadline = tokio::time::Instant::now() + max_lifetime;
+
+        loop {
+            let next_event = tokio::select! {
+                biased;
+                _ = pump_cancel.cancelled() => break,
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                maybe = merged.next() => match maybe {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                _ = keepalive.tick() => Ok(Event::default().comment("keep-alive")),
+            };
+
+            let delivered = tokio::select! {
+                biased;
+                _ = pump_cancel.cancelled() => Err(()),
+                _ = tokio::time::sleep_until(deadline) => Err(()),
+                _ = tokio::time::sleep(send_timeout) => Err(()),
+                res = tx.send(next_event) => res.map_err(|_| ()),
+            };
+            if delivered.is_err() {
+                break;
+            }
+        }
+        pump_permit.release();
+    });
+
     let stream = HoldPermit {
-        inner: merged,
-        _permit: permit,
+        rx,
+        permit: shared_permit,
+        cancel,
+        _lease: lease_guard,
     };
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(keepalive_interval)
+                .text("keep-alive"),
+        )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
+    response
 }
 
-/// 让连接许可随 SSE 流一起活。
-struct HoldPermit<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
+/// 让连接许可与租约随 SSE 流一起活；同步 drop 时立即归还许可。
+struct HoldPermit {
+    rx: tokio::sync::mpsc::Receiver<Result<Event, std::convert::Infallible>>,
+    permit: SharedDanmakuPermit,
+    cancel: tokio_util::sync::CancellationToken,
+    _lease: Option<DanmakuLeaseRegistration>,
 }
 
-impl<S: futures::Stream + Unpin> futures::Stream for HoldPermit<S> {
-    type Item = S::Item;
+impl Drop for HoldPermit {
+    fn drop(&mut self) {
+        self.permit.release();
+        self.cancel.cancel();
+    }
+}
+
+impl futures::Stream for HoldPermit {
+    type Item = Result<Event, std::convert::Infallible>;
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+        self.rx.poll_recv(cx)
     }
 }
 
@@ -2211,5 +2575,106 @@ mod tests {
         let mut next = Vec::new();
         read_until(&mut socket, &mut next, b"pong").await;
         assert!(String::from_utf8_lossy(&next).starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn danmaku_sse_evicts_same_client_orphans_and_enforces_keepalive_send_timeout_and_lifetime()
+     {
+        use futures::StreamExt as _;
+
+        let limit = Arc::new(Semaphore::new(5));
+        let leases = DanmakuLeases::default();
+
+        // 1. 单客户端连续打开超过 PER_CLIENT_DANMAKU_LIMIT (4) 条 SSE 连接（如 EventSource 反复重连），
+        // 自动淘汰本客户端最老连接，始终最多占 4 个全局槽位，留槽位给其它客户端
+        let mut kept_a = Vec::new();
+        for i in 0..6 {
+            let (_tx, rx) = tokio::sync::broadcast::channel::<DanmakuEvent>(4);
+            let (permit, reg) = acquire_danmaku_lease(
+                &limit,
+                &leases,
+                Some("sid:user-a".into()),
+                Some(format!("c.{i}")),
+                false,
+            )
+            .expect("同客户端孤儿连接应自动回收复用");
+            kept_a.push((rx, permit, reg));
+        }
+        assert_eq!(
+            limit.available_permits(),
+            1,
+            "单客户端最多占用 PER_CLIENT_DANMAKU_LIMIT (4) 个槽位"
+        );
+
+        let (_tx_b, rx_b) = tokio::sync::broadcast::channel::<DanmakuEvent>(4);
+        let (permit_b, reg_b) =
+            acquire_danmaku_lease(&limit, &leases, Some("sid:user-b".into()), None, false)
+                .expect("其它客户端仍能正常获得剩余槽位");
+        assert_eq!(limit.available_permits(), 0);
+
+        // 满池（5/5）下无租约的新客户端 C 请求返回 None (429)，不挤掉 A/B
+        assert!(
+            acquire_danmaku_lease(&limit, &leases, Some("sid:user-c".into()), None, true).is_none()
+        );
+        // 而已持槽位的客户端 B 重连会淘汰自己的旧连接并成功获取新槽位
+        let (permit_b2, reg_b2) =
+            acquire_danmaku_lease(&limit, &leases, Some("sid:user-b".into()), None, true)
+                .expect("客户端 B 重连淘汰自身旧槽位");
+        drop((kept_a, rx_b, permit_b, reg_b, permit_b2, reg_b2));
+        assert_eq!(limit.available_permits(), 5);
+
+        // 2. 直播间无人发弹幕时定期输出 keep-alive 注释；若下游僵死不读，send_timeout 自动释放槽位
+        let (_tx_quiet, rx_quiet) = tokio::sync::broadcast::channel::<DanmakuEvent>(4);
+        let (permit_ka, reg_ka) =
+            acquire_danmaku_lease(&limit, &leases, Some("sid:ka".into()), None, false).unwrap();
+        let response_ka = danmaku_response_with_options(
+            vec![(9, rx_quiet)],
+            permit_ka,
+            Some(reg_ka),
+            Duration::from_millis(30),
+            Duration::from_millis(60),
+            Duration::from_secs(60),
+        );
+        let mut body_stream = response_ka.into_body().into_data_stream();
+        let first_ka = tokio::time::timeout(Duration::from_secs(1), body_stream.next())
+            .await
+            .expect("应按周期发出 SSE keep-alive 注释")
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&first_ka).contains("keep-alive"),
+            "{first_ka:?}"
+        );
+        // 停止消费 body_stream：后续 keep-alive 填满通道并在 send_timeout 后释放许可
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while limit.available_permits() < 5 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("下游僵死不读 keep-alive 时应在 send_timeout 后自动释放弹幕连接槽位");
+        drop(body_stream);
+
+        // 3. 到达最长寿命自动结束 SSE 流并释放许可
+        let (_tx_long, rx_long) = tokio::sync::broadcast::channel::<DanmakuEvent>(4);
+        let (permit_life, reg_life) =
+            acquire_danmaku_lease(&limit, &leases, Some("sid:life".into()), None, false).unwrap();
+        let response_life = danmaku_response_with_options(
+            vec![(11, rx_long)],
+            permit_life,
+            Some(reg_life),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_millis(70),
+        );
+        let drained = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(response_life.into_body(), usize::MAX),
+        )
+        .await
+        .expect("到达最长寿命后 SSE 流必须自动结束")
+        .unwrap();
+        assert!(drained.is_empty());
+        assert_eq!(limit.available_permits(), 5);
     }
 }

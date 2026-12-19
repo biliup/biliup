@@ -398,12 +398,19 @@ impl Analysis<'_> {
             } else {
                 full.without_images()
             };
-            let key = cache_key(&model, &full);
+            let prompt_key = cache_key(&model, &prompt);
+            let fallback_key =
+                (!prompt.images.is_empty()).then(|| cache_key(&model, &prompt.without_images()));
             let (content, sent_images) = match cache
-                .get(&key)
-                .or_else(|| cache.get(&cache_key(&model, &prompt)))
+                .get(&prompt_key)
+                .or_else(|| fallback_key.as_ref().and_then(|k| cache.get(k)))
             {
-                Some(hit) => (hit.content.clone(), hit.images),
+                Some(hit) => {
+                    if hit.images == 0 && !full.images.is_empty() {
+                        images_ok = false;
+                    }
+                    (hit.content.clone(), hit.images)
+                }
                 None => {
                     let need = prompt.estimate_tokens() + prompt::EXPECTED_OUTPUT_TOKENS;
                     if used + need > limit as i64 {
@@ -431,8 +438,10 @@ impl Analysis<'_> {
                             jobs::record_chat(pool, id, tokens_in, tokens_out, images)
                                 .await
                                 .map_err(db)?;
+                            // 按实际送出的提示词（视觉降级后为去图版）计算缓存键，避免污染带图缓存键
+                            let sent_key = cache_key(&model, &sent);
                             let cached = CachedWindow {
-                                key: key.clone(),
+                                key: sent_key,
                                 from_ms: window.from_ms,
                                 to_ms: window.to_ms,
                                 content: reply.content.clone(),
@@ -487,11 +496,13 @@ impl Analysis<'_> {
                     } else {
                         Vec::new()
                     };
+                    let max_ms = (max_secs.saturating_mul(1000) as i64)
+                        .min(crate::server::workbench::clips::MAX_CLIP_MS);
                     let cx = Context {
                         window,
                         end_ms: self.end_ms,
-                        min_ms: min_secs as i64 * 1000,
-                        max_ms: max_secs as i64 * 1000,
+                        min_ms: (min_secs.saturating_mul(1000) as i64).min(max_ms),
+                        max_ms,
                         lines: &lines,
                         density,
                         images: &images,
@@ -504,8 +515,11 @@ impl Analysis<'_> {
                                 continue;
                             }
                         };
-                        match snapper.snap(pool, session_id, p.start_ms, p.end_ms).await {
-                            Some((in_ms, out_ms)) => found.push(Candidate {
+                        match snapper
+                            .snap(pool, session_id, p.start_ms, p.end_ms, cx.max_ms)
+                            .await
+                        {
+                            Ok((in_ms, out_ms)) => found.push(Candidate {
                                 in_ms,
                                 out_ms,
                                 title: p.title,
@@ -514,7 +528,7 @@ impl Analysis<'_> {
                                 tags: p.tags,
                                 evidence,
                             }),
-                            None => rejected.push(Rejection::Unreadable),
+                            Err(why) => rejected.push(why),
                         }
                     }
                 }
@@ -563,6 +577,16 @@ impl Analysis<'_> {
             .await?;
         }
         let merged = candidates::merge(found, self.config.max_candidates());
+        let still_running: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM auto_clip_jobs WHERE id = ? AND state = 'running')",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(db)?;
+        if still_running == 0 {
+            return Ok(summary);
+        }
         let saved = suggestions::replace_pending(pool, session_id, Some(id), &merged, now_ms())
             .await
             .map_err(db)?;
@@ -584,4 +608,25 @@ fn window_failure(window: Window, why: &str) -> String {
         prompt::clock(window.from_ms),
         prompt::clock(window.to_ms)
     )
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    #[test]
+    fn vision_fallback_prompt_produces_distinct_cache_key_from_multimodal_prompt() {
+        let with_images = Prompt {
+            system: "sys".into(),
+            user: "场次：t\n[语音] 0:00:10 hi\n[画面] 图1 = 0:00:15（随后附图）".into(),
+            images: vec![15_000],
+        };
+        let degraded = with_images.without_images();
+        assert!(degraded.images.is_empty());
+        assert_ne!(
+            cache_key("gpt-4o-mini", &with_images),
+            cache_key("gpt-4o-mini", &degraded),
+            "视觉降级后的纯文本请求必须计算独立缓存键，不能覆写带图提示词的缓存键"
+        );
+    }
 }

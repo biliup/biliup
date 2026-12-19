@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 
 /// 一桶多长（毫秒）。
 pub const BUCKET_MS: i64 = 10_000;
+/// 弹幕密度数组最大桶数（对应连续 7 天直播 = 60,480 桶），防止异常 `end_ms` 造成 GB 级 OOM。
+pub const MAX_DENSITY_BUCKETS: usize = 60_480;
+/// 合理的 Unix 毫秒时间戳上界（约公元 5138 年），过滤畸形超大整数。
+const MAX_UNIX_TIMESTAMP_MS: i64 = 100_000_000_000_000;
 /// 基线取前后各多少桶（10 分钟）的中位数。
 const BASELINE_HALF: usize = 60;
 /// 高峰：条数 ≥ max(基线 × 3, 基线 + 10)。
@@ -132,7 +136,13 @@ impl Parsed {
         let mut offsets: Vec<i64> = self
             .comments
             .iter()
-            .filter_map(|(secs, unix_ms, _)| unix_ms.map(|ms| ms - (secs * 1000.0).round() as i64))
+            .filter_map(|(secs, unix_ms, _)| {
+                let delta = (secs * 1000.0).round();
+                if !delta.is_finite() || !(0.0..=i64::MAX as f64).contains(&delta) {
+                    return None;
+                }
+                unix_ms.and_then(|ms| ms.checked_sub(delta as i64))
+            })
             .collect();
         if offsets.is_empty() {
             return None;
@@ -217,7 +227,9 @@ fn opened(start: &BytesStart) -> Option<Open> {
             Some(Open::Comment(secs, unix_ms))
         }
         b"s" => {
-            let unix = attribute(start, b"timestamp")?.trim().parse().ok()?;
+            let unix: i64 = attribute(start, b"timestamp")?.trim().parse().ok()?;
+            // 校验时间戳合法且换算成毫秒时不溢出（同时兼容秒级与毫秒级时间戳）
+            xml_timestamp_ms(unix).filter(|&ms| ms <= MAX_UNIX_TIMESTAMP_MS)?;
             let price = attribute(start, b"price")
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
@@ -244,8 +256,16 @@ pub fn align(parsed: &Parsed, alignment: Alignment) -> (Vec<Comment>, Vec<Paid>)
         .iter()
         .filter_map(|(secs, unix_ms, text)| {
             let at_ms = match alignment {
-                Alignment::Segment { start_ms } => start_ms + (secs * 1000.0).round() as i64,
-                Alignment::Wallclock { started_at } => unix_ms.map(|ms| ms - started_at)?,
+                Alignment::Segment { start_ms } => {
+                    let delta = (secs * 1000.0).round();
+                    if !delta.is_finite() || !(0.0..=i64::MAX as f64).contains(&delta) {
+                        return None;
+                    }
+                    start_ms.checked_add(delta as i64)?
+                }
+                Alignment::Wallclock { started_at } => {
+                    unix_ms.and_then(|ms| ms.checked_sub(started_at))?
+                }
             };
             Some(Comment {
                 at_ms,
@@ -253,18 +273,24 @@ pub fn align(parsed: &Parsed, alignment: Alignment) -> (Vec<Comment>, Vec<Paid>)
             })
         })
         .collect();
-    // `<s>` 只有 Unix 秒：按同一文件的「创建时刻」换到文件内秒数，再按弹幕的规则对齐
+    // `<s>` 兼容 Unix 秒与毫秒：统一经 `xml_timestamp_ms` 归一后用受检加减法对齐
     let offset = match alignment {
-        Alignment::Segment { start_ms } => parsed.created_at_ms().map(|created| start_ms - created),
-        Alignment::Wallclock { started_at } => Some(-started_at),
+        Alignment::Segment { start_ms } => parsed
+            .created_at_ms()
+            .and_then(|created| start_ms.checked_sub(created)),
+        Alignment::Wallclock { started_at } => 0i64.checked_sub(started_at),
     };
     let paid = match offset {
         Some(offset) => parsed
             .paid
             .iter()
-            .map(|(unix, price)| Paid {
-                at_ms: unix * 1000 + offset,
-                price: *price,
+            .filter_map(|(unix, price)| {
+                let paid_ms = xml_timestamp_ms(*unix)?;
+                let at_ms = paid_ms.checked_add(offset)?;
+                Some(Paid {
+                    at_ms,
+                    price: *price,
+                })
             })
             .collect(),
         None => Vec::new(),
@@ -274,8 +300,10 @@ pub fn align(parsed: &Parsed, alignment: Alignment) -> (Vec<Comment>, Vec<Paid>)
 
 /// 由弹幕和付费事件算密度、基线与高峰。`end_ms` 是场次时间轴的终点，之外的弹幕丢掉。
 pub fn density(comments: &[Comment], paid: &[Paid], end_ms: i64) -> Density {
-    let end_ms = end_ms.max(0);
-    let buckets = ((end_ms + BUCKET_MS - 1) / BUCKET_MS).max(1) as usize;
+    let max_end_ms = (MAX_DENSITY_BUCKETS as i64) * BUCKET_MS;
+    let end_ms = end_ms.clamp(0, max_end_ms);
+    let buckets =
+        ((end_ms + BUCKET_MS - 1) / BUCKET_MS).clamp(1, MAX_DENSITY_BUCKETS as i64) as usize;
     let index = |at_ms: i64| (at_ms >= 0 && at_ms < end_ms).then_some((at_ms / BUCKET_MS) as usize);
     let mut counts = vec![0u32; buckets];
     let mut total = 0u64;
@@ -481,3 +509,52 @@ pub async fn session_density(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn paid_timestamp_handles_milliseconds_and_overflow_safely() {
+        let origin_ms = 1_750_000_000_000i64;
+        let ms_paid = origin_ms + 12_345;
+        let xml = format!(
+            "<i recording_start_time_ms=\"{origin_ms}\">\
+             <s timestamp=\"{ms_paid}\" price=\"30\">sc</s>\
+             <s timestamp=\"9223372036854775807\" price=\"10\">overflow</s>\
+             <s timestamp=\"-5\" price=\"10\">negative</s>\
+             </i>"
+        );
+        let parsed = parse_xml(xml.as_bytes());
+        assert_eq!(parsed.paid.len(), 1, "负数与畸形超大 timestamp 均被过滤");
+        let (_, paid) = align(&parsed, Alignment::Segment { start_ms: 5_000 });
+        assert_eq!(
+            paid,
+            vec![Paid {
+                at_ms: 17_345,
+                price: 30.0
+            }]
+        );
+        let (_, wall_paid) = align(
+            &parsed,
+            Alignment::Wallclock {
+                started_at: i64::MIN,
+            },
+        );
+        assert!(wall_paid.is_empty());
+    }
+
+    #[test]
+    fn density_caps_bucket_allocation_against_huge_end_ms() {
+        let result = density(
+            &[Comment {
+                at_ms: 15_000,
+                text: "ok".into(),
+            }],
+            &[],
+            i64::MAX,
+        );
+        assert_eq!(result.counts.len(), MAX_DENSITY_BUCKETS);
+        assert_eq!(result.counts[1], 1);
+    }
+}

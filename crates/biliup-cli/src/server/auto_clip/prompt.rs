@@ -75,11 +75,19 @@ pub fn clock(ms: i64) -> String {
     format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// 解析场次时间允许的最大小时数与毫秒上界（防止畸形大整数算术溢出）。
+pub const MAX_CLOCK_HOURS: i64 = 10_000;
+pub const MAX_CLOCK_MS: i64 = MAX_CLOCK_HOURS * 3_600_000;
+
 /// `H:MM:SS`、`MM:SS`、`H:MM:SS.s` 或秒数 → 场次毫秒。分、秒不能到 60。
 pub fn parse_clock(text: &str) -> Option<i64> {
     let text = text.trim();
     if let Ok(secs) = text.parse::<f64>() {
-        return (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as i64);
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        let ms = (secs * 1000.0).round();
+        return (ms.is_finite() && ms <= MAX_CLOCK_MS as f64).then_some(ms as i64);
     }
     let parts: Vec<&str> = text.split(':').collect();
     if !(2..=3).contains(&parts.len()) {
@@ -101,10 +109,15 @@ pub fn parse_clock(text: &str) -> Option<i64> {
         [h, m] => (*h, *m),
         _ => return None,
     };
-    if minutes >= 60 && parts.len() == 3 {
+    if hours > MAX_CLOCK_HOURS || (minutes >= 60 && parts.len() == 3) {
         return None;
     }
-    Some((hours * 3600 + minutes * 60) * 1000 + (seconds * 1000.0).round() as i64)
+    let sec_ms = (seconds * 1000.0).round() as i64;
+    let total_secs = hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?;
+    let total_ms = total_secs.checked_mul(1000)?.checked_add(sec_ms)?;
+    (total_ms <= MAX_CLOCK_MS).then_some(total_ms)
 }
 
 /// 场次信息，放在提示词开头。
@@ -292,3 +305,23 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn parse_clock_rejects_overflowing_and_excessive_values_without_panic() {
+        for bad in [
+            "9999999999999999:00:00",
+            "9223372036854775807:59:59",
+            "10001:00:00",
+            "9999999999999999:30",
+            "1e100",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_clock(bad), None, "{bad}");
+        }
+        assert_eq!(parse_clock("10000:00:00"), Some(MAX_CLOCK_MS));
+    }
+}
