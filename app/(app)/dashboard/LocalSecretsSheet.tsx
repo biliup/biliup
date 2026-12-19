@@ -6,7 +6,13 @@ import { put } from '@/app/lib/api-streamer'
 import FormSnapshot from '@/app/ui/FormSnapshot'
 import { errorMessage } from '@/app/lib/use-fleet'
 import { pairLabel, type FleetPair } from '@/app/lib/use-me'
-import { fieldMarksCss, LOCAL_SECRET_FIELDS, secretsPayload, type ConfigValues } from '@/app/lib/fleet-config'
+import {
+  fieldMarksCss,
+  focusFirstInvalidField,
+  LOCAL_SECRET_FIELDS,
+  secretsPayload,
+  type ConfigValues,
+} from '@/app/lib/fleet-config'
 import { PlatformPanels } from '@/app/ui/plugins'
 import { FormSheet } from '@/app/ui/shell'
 import dashboard from '@/app/styles/dashboard.module.scss'
@@ -67,6 +73,7 @@ export default function LocalSecretsSheet({
   onSaved: () => void
 }) {
   const apiRef = useRef<FormApi>(undefined)
+  const hostRef = useRef<HTMLDivElement>(null)
   const snapshotRef = useRef<ConfigValues>({})
   const busy = useRef(false)
   const [saving, setSaving] = useState(false)
@@ -106,13 +113,19 @@ export default function LocalSecretsSheet({
           description="Cookie、账号密码只存在这台机器上，不随控制面下发，控制面也看不到。"
         />
       </div>
-      <div className={styles.formHost} data-field-scope={SCOPE}>
+      <div ref={hostRef} className={styles.formHost} data-field-scope={SCOPE}>
         <style>{fieldMarksCss(SCOPE, { show: LOCAL_SECRET_FIELDS })}</style>
         <Form
           className={dashboard.form}
           initValues={entity}
           getFormApi={(formApi) => (apiRef.current = formApi)}
           onSubmit={(values) => save(values)}
+          onSubmitFail={(errors) => {
+            focusFirstInvalidField(errors, hostRef.current, {
+              onPlatform: setPlatform,
+              notify: (msg) => Toast.warning(msg),
+            })
+          }}
         >
           <div className={dashboard.platformLayout}>
             <nav className={dashboard.platformNav} aria-label="平台列表">
@@ -130,7 +143,13 @@ export default function LocalSecretsSheet({
             </nav>
             <div className={dashboard.platformBody}>
               {PLATFORMS.map((p) => (
-                <section key={p.key} className={dashboard.platformPanel} hidden={platform !== p.key} aria-label={p.name}>
+                <section
+                  key={p.key}
+                  className={dashboard.platformPanel}
+                  hidden={platform !== p.key}
+                  aria-label={p.name}
+                  data-platform={p.key}
+                >
                   <p.Component entity={entity} list={list} bare />
                 </section>
               ))}

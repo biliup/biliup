@@ -23,6 +23,7 @@ import {
   changedKeys,
   DELIVERABLE_KEYS,
   fieldMarksCss,
+  focusFirstInvalidField,
   FLEET_CONFIG_HISTORY_KEY,
   FLEET_CONFIG_KEY,
   globalPayload,
@@ -153,6 +154,7 @@ function ConfigForm({
 }) {
   const [tab, setTab] = useState(TAB_GLOBAL)
   const [platform, setPlatform] = useState(PLATFORMS[0].key)
+  const hostRef = useRef<HTMLDivElement>(null)
   const previousFormKeyRef = useRef(formKey)
   React.useEffect(() => {
     const formChanged = previousFormKeyRef.current !== formKey
@@ -178,7 +180,7 @@ function ConfigForm({
     onDraftRestored()
   }, [formKey, apiRef, onDraftRestored, pendingRestoreRef, snapshotRef, withFfmpegPath])
   return (
-    <div className={styles.formHost} data-field-scope={scope}>
+    <div ref={hostRef} className={styles.formHost} data-field-scope={scope}>
       <style>{fieldMarksCss(scope, marks)}</style>
       <Form
         key={formKey}
@@ -188,18 +190,21 @@ function ConfigForm({
         getFormApi={(formApi) => (apiRef.current = formApi)}
         onSubmit={(values) => onSubmit(values)}
         onSubmitFail={(errors) => {
-          const count = Object.keys(errors ?? {}).length
-          Toast.warning(`有 ${count} 项未通过校验，请检查标红的字段`)
+          focusFirstInvalidField(errors, hostRef.current, {
+            onTab: setTab,
+            onPlatform: setPlatform,
+            notify: (msg) => Toast.warning(msg),
+          })
         }}
       >
         <Tabs type="line" className={dashboard.tabs} activeKey={tab} onChange={setTab}>
           <TabPane tab="全局设置" itemKey={TAB_GLOBAL}>
-            <div className={dashboard.pane}>
+            <div className={dashboard.pane} data-tab={TAB_GLOBAL}>
               <Global disabled={!editable} />
             </div>
           </TabPane>
           <TabPane tab="平台设置" itemKey={TAB_PLATFORM}>
-            <div className={dashboard.platformLayout}>
+            <div className={dashboard.platformLayout} data-tab={TAB_PLATFORM}>
               <nav className={dashboard.platformNav} aria-label="平台列表">
                 {PLATFORMS.map((p) => (
                   <button
@@ -221,6 +226,7 @@ function ConfigForm({
                     className={dashboard.platformPanel}
                     hidden={platform !== p.key}
                     aria-label={p.name}
+                    data-platform={p.key}
                   >
                     <p.Component entity={initValues} list={[]} bare />
                   </section>
@@ -229,7 +235,7 @@ function ConfigForm({
             </div>
           </TabPane>
           <TabPane tab="开发者选项" itemKey={TAB_DEVELOPER}>
-            <div className={dashboard.pane}>
+            <div className={dashboard.pane} data-tab={TAB_DEVELOPER}>
               <Developer />
               {withFfmpegPath ? (
                 <>
