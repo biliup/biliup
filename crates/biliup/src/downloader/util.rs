@@ -315,6 +315,22 @@ pub struct LifecycleFile<'a> {
     pub bytes_written: ByteCounter,
     /// 关键帧索引旁路：写盘处把每个分段写了什么交给索引任务，见 [`IndexTap`]。
     pub index: Option<IndexTap>,
+    /// 当前分段格式化后的不含扩展名基准路径，用于同秒切段或收尾重命名冲突时按 `-1`, `-2` 递增避让。
+    stem: String,
+}
+
+fn candidate_paths(stem: &str, extension: &str, suffix: usize) -> (String, PathBuf) {
+    let file_name = if suffix == 0 {
+        format!("{stem}.{extension}")
+    } else {
+        format!("{stem}-{suffix}.{extension}")
+    };
+    let part_path = PathBuf::from(format!("{file_name}.part"));
+    (file_name, part_path)
+}
+
+fn path_exists(path: impl AsRef<Path>) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 impl<'a> LifecycleFile<'a> {
@@ -335,6 +351,7 @@ impl<'a> LifecycleFile<'a> {
             extension,
             bytes_written: ByteCounter::new(),
             index: None,
+            stem: String::new(),
         }
     }
 
@@ -360,16 +377,19 @@ impl<'a> LifecycleFile<'a> {
     }
 
     pub fn create(&mut self) -> Result<&Path, std::io::Error> {
-        // 构建最终文件名
-        self.file_name = format!(
-            "{}.{}",
-            format_filename(&self.fmt_file_name),
-            self.extension
-        );
-
-        // 构建临时文件路径（带 .part 后缀）
-        self.path = PathBuf::from(&self.file_name);
-        self.path.set_extension(format!("{}.part", self.extension));
+        // 构建最终文件名；若同秒二次切段或使用无时间占位符的静态文件名导致目标文件（或 .part）已存在，
+        // 自动追加 `-1`, `-2`, ... 后缀避让，绝不覆盖已完成录像。
+        self.stem = format_filename(&self.fmt_file_name);
+        let mut suffix = 0usize;
+        let (file_name, part_path) = loop {
+            let (file_name, part_path) = candidate_paths(&self.stem, self.extension, suffix);
+            if !path_exists(&file_name) && !path_exists(&part_path) {
+                break (file_name, part_path);
+            }
+            suffix += 1;
+        };
+        self.file_name = file_name;
+        self.path = part_path;
 
         // 确保父目录存在
         if let Some(parent) = self.path.parent() {
@@ -384,6 +404,32 @@ impl<'a> LifecycleFile<'a> {
     }
 
     pub fn rename(&mut self) {
+        // 若录制期间目标路径已被其他文件占据，同样按 `-1`, `-2`, ... 后缀避让后再转正
+        if path_exists(&self.file_name) {
+            let fallback_stem;
+            let stem = if !self.stem.is_empty() {
+                self.stem.as_str()
+            } else {
+                let ext_suffix = format!(".{}", self.extension);
+                fallback_stem = self
+                    .file_name
+                    .strip_suffix(&ext_suffix)
+                    .unwrap_or(&self.file_name)
+                    .to_string();
+                fallback_stem.as_str()
+            };
+            let mut suffix = 1usize;
+            loop {
+                let (candidate, candidate_part) = candidate_paths(stem, self.extension, suffix);
+                if !path_exists(&candidate)
+                    && (candidate_part == self.path || !path_exists(&candidate_part))
+                {
+                    self.file_name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
         // 去掉 .part 后缀
         match fs::rename(&self.path, &self.file_name) {
             Ok(_) => (self.hook)(&self.file_name),
@@ -507,6 +553,74 @@ mod tests {
         assert!(!part.exists());
         assert_eq!(*hooked.lock().unwrap(), vec![file.file_name.clone()]);
         assert_eq!(fs::read(&file.file_name).unwrap(), b"FLV");
+    }
+
+    #[test]
+    fn lifecycle_file_appends_disambiguating_suffixes_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = dir.path().join("room-123");
+        let started: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let finalized: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+
+        let mut file = LifecycleFile::with_hook(stem.to_str().unwrap(), "flv", {
+            let finalized = finalized.clone();
+            move |name: &str| finalized.lock().unwrap().push(name.to_string())
+        })
+        .with_start_hook({
+            let started = started.clone();
+            move |part: &str| started.lock().unwrap().push(part.to_string())
+        });
+
+        // 同秒或静态文件名连续写出 3 个分段：分别落为 room-123.flv, room-123-1.flv, room-123-2.flv
+        for payload in [b"seg-0".as_slice(), b"seg-1", b"seg-2"] {
+            let part = file.create().unwrap().to_path_buf();
+            let mut writer = fs::File::create(&part).unwrap();
+            writer.write_all(payload).unwrap();
+            file.finish(&mut writer).unwrap();
+        }
+
+        let expected_final = vec![
+            dir.path()
+                .join("room-123.flv")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path()
+                .join("room-123-1.flv")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path()
+                .join("room-123-2.flv")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let expected_parts: Vec<String> =
+            expected_final.iter().map(|p| format!("{p}.part")).collect();
+        assert_eq!(*started.lock().unwrap(), expected_parts);
+        assert_eq!(*finalized.lock().unwrap(), expected_final);
+        assert_eq!(fs::read(&expected_final[0]).unwrap(), b"seg-0");
+        assert_eq!(fs::read(&expected_final[1]).unwrap(), b"seg-1");
+        assert_eq!(fs::read(&expected_final[2]).unwrap(), b"seg-2");
+
+        // 即使在 create() 之后、finish()/rename() 之前外部创建了同名目标文件，rename 也会继续避让
+        let mut race_file = LifecycleFile::new(dir.path().join("race").to_str().unwrap(), "ts");
+        let part = race_file.create().unwrap().to_path_buf();
+        let mut writer = fs::File::create(&part).unwrap();
+        writer.write_all(b"new-segment").unwrap();
+        fs::write(dir.path().join("race.ts"), b"existing-completed").unwrap();
+        race_file.finish(&mut writer).unwrap();
+
+        assert_eq!(
+            Path::new(&race_file.file_name),
+            dir.path().join("race-1.ts")
+        );
+        assert_eq!(
+            fs::read(dir.path().join("race.ts")).unwrap(),
+            b"existing-completed"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("race-1.ts")).unwrap(),
+            b"new-segment"
+        );
     }
 
     #[test]
