@@ -223,17 +223,33 @@ pub(super) async fn select(
     template: &str,
     choice: Selection,
 ) -> Result<Option<Cover>> {
+    select_in(pool, Path::new("."), kind, output, stamp, template, choice).await
+}
+
+async fn select_in(
+    pool: &ConnectionPool,
+    data_root: &Path,
+    kind: &str,
+    output: i64,
+    stamp: &str,
+    template: &str,
+    choice: Selection,
+) -> Result<Option<Cover>> {
     match choice {
         Selection::Default => Ok(None),
-        Selection::Template if template.is_empty() => Ok(None),
+        Selection::Template if template.trim().is_empty() => Ok(None),
         Selection::Template => {
-            let path = Path::new(template);
-            let name = path
+            let canonical = crate::server::workbench::clips::publish::resolve_template_cover(
+                data_root, template,
+            )
+            .await
+            .map_err(invalid)?;
+            let name = canonical
                 .file_name()
                 .ok_or_else(|| invalid("模板封面文件名无效"))?
                 .to_string_lossy()
                 .into_owned();
-            let image = normalize(read_image(path).await?).await?;
+            let image = normalize(read_image(&canonical).await?).await?;
             Ok(Some(
                 store(
                     pool,
@@ -379,4 +395,196 @@ pub async fn frame(
         image,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+
+    fn sample_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(16, 10, image::Rgba([32, 128, 220, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn template_cover_selection_confines_paths_to_managed_cover_dirs() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let db_path = data_dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db_path.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let covers_dir = data_dir.path().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let valid_cover = covers_dir.join("brand.png");
+        std::fs::write(&valid_cover, sample_png()).unwrap();
+
+        let outside_secret = outside_dir.path().join("secret.png");
+        std::fs::write(&outside_secret, sample_png()).unwrap();
+        let data_root_file = data_dir.path().join("outside_covers.png");
+        std::fs::write(&data_root_file, sample_png()).unwrap();
+
+        // 1. Valid paths inside managed `covers/` succeed.
+        let cover = select_in(
+            &pool,
+            data_dir.path(),
+            "render",
+            1,
+            "stamp-1",
+            "covers/brand.png",
+            Selection::Template,
+        )
+        .await
+        .unwrap()
+        .expect("managed cover should load");
+        assert_eq!(cover.name, "brand.png");
+        assert_eq!(cover.source, "template");
+
+        let abs_ok = select_in(
+            &pool,
+            data_dir.path(),
+            "render",
+            1,
+            "stamp-1",
+            valid_cover.to_str().unwrap(),
+            Selection::Template,
+        )
+        .await
+        .unwrap();
+        assert!(abs_ok.is_some());
+
+        // 2. Arbitrary host paths outside managed `covers/` are rejected (including via `select`).
+        for bad in [
+            outside_secret.to_str().unwrap(),
+            data_root_file.to_str().unwrap(),
+            "covers/../outside_covers.png",
+            "../secret.png",
+        ] {
+            let err = select_in(
+                &pool,
+                data_dir.path(),
+                "render",
+                2,
+                "stamp-2",
+                bad,
+                Selection::Template,
+            )
+            .await
+            .err()
+            .expect("unmanaged path must fail");
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "unexpected error for {bad}: {err:?}"
+            );
+        }
+
+        let err = select(
+            &pool,
+            "render",
+            2,
+            "stamp-2",
+            outside_secret.to_str().unwrap(),
+            Selection::Template,
+        )
+        .await
+        .err()
+        .expect("host path must be rejected by select()");
+        assert!(matches!(err, Error::Invalid(_)));
+
+        // 3. Symlinks / junctions inside `covers/` escaping to `outside_dir` are rejected.
+        #[cfg(unix)]
+        {
+            let link_file = covers_dir.join("escape.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_file).unwrap();
+            assert!(
+                select_in(
+                    &pool,
+                    data_dir.path(),
+                    "render",
+                    2,
+                    "stamp-2",
+                    "covers/escape.png",
+                    Selection::Template,
+                )
+                .await
+                .is_err()
+            );
+            let link_dir = covers_dir.join("linked");
+            std::os::unix::fs::symlink(outside_dir.path(), &link_dir).unwrap();
+            assert!(
+                select_in(
+                    &pool,
+                    data_dir.path(),
+                    "render",
+                    2,
+                    "stamp-2",
+                    "covers/linked/secret.png",
+                    Selection::Template,
+                )
+                .await
+                .is_err()
+            );
+        }
+        #[cfg(windows)]
+        {
+            let junction = covers_dir.join("linked");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junction.to_str().unwrap(),
+                    outside_dir.path().to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status;
+            assert!(
+                status.success(),
+                "mklink /J should succeed without elevation"
+            );
+            assert!(
+                select_in(
+                    &pool,
+                    data_dir.path(),
+                    "render",
+                    2,
+                    "stamp-2",
+                    "covers/linked/secret.png",
+                    Selection::Template,
+                )
+                .await
+                .is_err()
+            );
+            let link_file = covers_dir.join("escape.png");
+            if std::os::windows::fs::symlink_file(&outside_secret, &link_file).is_ok() {
+                assert!(
+                    select_in(
+                        &pool,
+                        data_dir.path(),
+                        "render",
+                        2,
+                        "stamp-2",
+                        "covers/escape.png",
+                        Selection::Template,
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+        }
+
+        let stored_for_rejected: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM output_covers WHERE output_id = 2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_for_rejected, 0);
+    }
 }

@@ -133,6 +133,152 @@ pub fn cover_file(session_dir: &Path, clip_id: i64) -> PathBuf {
     session_dir.join(format!("{clip_id}-cover.jpg"))
 }
 
+const MANAGED_COVER_DIRS: [&str; 2] = ["covers", "cover"];
+const ALLOWED_COVER_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+fn strip_verbatim(path: &Path) -> &Path {
+    path.to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(Path::new)
+        .unwrap_or(path)
+}
+
+pub(crate) fn validate_template_cover_syntax(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("模板封面路径无效".into());
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err("模板封面路径不能包含上级目录跳转（..）".into());
+    }
+    let ext_ok = Path::new(trimmed)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_COVER_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        });
+    if !ext_ok {
+        return Err("模板封面只支持 JPEG、PNG 或 WebP 图片".into());
+    }
+    Ok(())
+}
+
+/// 将上传模板的本地 `cover_path` 约束在数据根目录下的受管封面目录（`covers/` 或 `cover/`）内，
+/// 拒绝任意宿主机外部路径、`..` 路径穿越以及跳出受管目录的软链或目录联接。
+pub(crate) async fn resolve_template_cover(data_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    validate_template_cover_syntax(raw)?;
+    let trimmed = raw.trim();
+    let base = if data_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        data_root
+    };
+    let canon_data = tokio::fs::canonicalize(base)
+        .await
+        .map_err(|_| "受管封面目录不可用".to_string())?;
+
+    let mut managed_roots: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
+    for dir_name in MANAGED_COVER_DIRS {
+        let dir_path = canon_data.join(dir_name);
+        if let Ok(meta) = tokio::fs::symlink_metadata(&dir_path).await {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if let Ok(canon_root) = tokio::fs::canonicalize(&dir_path).await
+                && canon_root.starts_with(&canon_data)
+            {
+                managed_roots.push((dir_name, base.join(dir_name), canon_root));
+            }
+        }
+    }
+    if managed_roots.is_empty() {
+        return Err("模板封面必须位于受管封面目录（covers/）内".into());
+    }
+
+    let raw_path = Path::new(trimmed);
+    let is_rooted = raw_path.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || raw_path
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+
+    let (canon_root, candidate) = if is_rooted {
+        let stripped_raw = strip_verbatim(raw_path);
+        let matched = managed_roots.iter().find_map(|(_, raw_root, canon_root)| {
+            let rel = raw_path
+                .strip_prefix(raw_root)
+                .ok()
+                .or_else(|| raw_path.strip_prefix(canon_root).ok())
+                .or_else(|| stripped_raw.strip_prefix(strip_verbatim(canon_root)).ok())?;
+            if rel.as_os_str().is_empty()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return None;
+            }
+            Some((canon_root.clone(), canon_root.join(rel)))
+        });
+        matched.ok_or_else(|| "模板封面路径不在受管封面目录（covers/）内".to_string())?
+    } else {
+        let segments: Vec<&str> = trimmed
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segments.is_empty() {
+            return Err("模板封面路径无效".into());
+        }
+        if MANAGED_COVER_DIRS.contains(&segments[0]) {
+            if segments.len() < 2 {
+                return Err("模板封面文件名无效".into());
+            }
+            let (_, _, canon_root) = managed_roots
+                .iter()
+                .find(|(name, _, _)| *name == segments[0])
+                .ok_or_else(|| "模板封面文件不可用，请确认文件位于 covers/ 目录内".to_string())?;
+            let candidate = segments[1..]
+                .iter()
+                .fold(canon_root.clone(), |acc, seg| acc.join(seg));
+            (canon_root.clone(), candidate)
+        } else if segments.len() == 1 {
+            let (_, _, canon_root) = managed_roots
+                .iter()
+                .find(|(name, _, _)| *name == "covers")
+                .or_else(|| managed_roots.first())
+                .ok_or_else(|| "模板封面必须位于受管封面目录（covers/）内".to_string())?;
+            (canon_root.clone(), canon_root.join(segments[0]))
+        } else {
+            return Err("模板封面路径不在受管封面目录（covers/）内".into());
+        }
+    };
+
+    let canonical = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| "模板封面文件不可用，请确认文件位于 covers/ 目录内".to_string())?;
+    if !canonical.starts_with(&canon_root) {
+        return Err("模板封面路径越出受管封面目录".into());
+    }
+    let meta = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|_| "读取模板封面失败".to_string())?;
+    if !meta.is_file() {
+        return Err("模板封面必须为普通图片文件".into());
+    }
+    Ok(canonical)
+}
+
 /// 一个切片填进标题模板的值。
 #[derive(Debug, Clone)]
 pub struct ClipVars {
@@ -366,6 +512,16 @@ impl Archive {
                 "上传模板「{}」的上传方式是 Noop（不上传），换一个模板",
                 self.template.template_name
             ));
+        }
+        if self.cover.is_none()
+            && let Some(cover_path) = self
+                .template
+                .cover_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+            && let Err(problem) = validate_template_cover_syntax(cover_path)
+        {
+            return Some(problem);
         }
         None
     }
