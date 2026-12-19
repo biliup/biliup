@@ -6,6 +6,7 @@ import { fetcher, FileList } from '@/app/lib/api-streamer'
 import { useState, useSyncExternalStore } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
+import { usePathname, useRouter } from 'next/navigation'
 import { humDate } from '@/app/lib/utils'
 import { formatSize } from '@/app/lib/use-dashboard'
 import { sessionUrl, type SessionDetail } from '@/app/lib/sessions'
@@ -46,6 +47,8 @@ export default function FilesTab({ sessionId = null }: { sessionId?: number | nu
   const sourceIds = source?.kind === 'group' ? source.members?.map(member => member.source_session_id) ?? [] : sessionId ? [sessionId] : []
   const files = (data ?? []).filter(file => !sessionId || allFiles || sourceIds.includes(file.session_id ?? -1))
   const { can } = useMe()
+  const pathname = usePathname()
+  const router = useRouter()
   const [fileName, setFileName] = useState<string>()
   const [visible, setVisible] = useState(false)
   const pageSize = useSyncExternalStore(subscribePageSize, pageSizeSnapshot, () => 10)
@@ -93,7 +96,13 @@ export default function FilesTab({ sessionId = null }: { sessionId?: number | nu
               href={replay(record)}
               onClick={event => {
                 if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
-                event.preventDefault(); window.history.pushState(null, '', replay(record))
+                event.preventDefault()
+                const target = replay(record)
+                if (pathname === '/workbench' && target.startsWith('/workbench?')) {
+                  window.history.pushState(null, '', target)
+                } else {
+                  router.push(target)
+                }
               }}
               className={styles.replayLink}
               title="打开这一场的回看页，定位到这个文件的开头；可以拖到整场任意位置"

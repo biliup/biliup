@@ -54,6 +54,7 @@ const Twitch: React.FC<Props> = props => {
         />
         <Form.Input
           field="user.twitch_cookie"
+          mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
               <strong>仅限 Twitch Turbo 会员</strong>：填入后可大幅减少录像中的广告。

@@ -116,6 +116,7 @@ const Bilibili: React.FC<Props> = props => {
         />
         <Form.Input
           field="user.bili_cookie"
+          mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
               按占位符格式填入 B 站登录 Cookie，推荐使用「

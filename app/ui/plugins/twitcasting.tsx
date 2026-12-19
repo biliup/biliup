@@ -51,6 +51,7 @@ const TwitCasting: React.FC<Props> = props => {
         />
         <Form.Input
           field="user.twitcasting_cookie"
+          mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
               TwitCasting 登录 Cookie，可选。格式：
@@ -66,6 +67,7 @@ const TwitCasting: React.FC<Props> = props => {
         />
         <Form.Input
           field="twitcasting_password"
+          mode="password"
           extraText="直播间设有观看密码时填写，未设密码留空。"
           label="TwitCasting直播间密码（twitcasting_password）"
           style={{ width: '100%' }}
