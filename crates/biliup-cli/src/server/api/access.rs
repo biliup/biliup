@@ -264,8 +264,6 @@ mod tests {
         let admin = (false, false);
         match (method, path) {
             ("GET", "/v1/activity-events")
-            | ("GET", "/v1/files/location")
-            | ("POST", "/v1/files/reveal")
             | ("GET", "/v1/upload-queue")
             | ("GET", "/v1/upload-queue/upload-1")
             | ("GET", "/v1/streamers")

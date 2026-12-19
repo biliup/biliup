@@ -175,7 +175,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         {
             FileView
         }
-        "/v1/editor/projects/{id}/exports/loudness" if method==Method::POST => FileView,
+        "/v1/editor/projects/{id}/exports/loudness" if method==Method::POST => ClipEdit,
         "/v1/editor/projects/{id}/library/items/{item}" if method==Method::POST => ClipEdit,
         "/v1/editor/projects/{id}/exports" | "/v1/editor/projects/{id}/exports/{job}/cancel" | "/v1/editor/projects/{id}/exports/{job}/retry"
             if method == Method::POST =>
@@ -209,7 +209,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/editor/generators" | "/v1/editor/projects/{id}/generation" | "/v1/editor/projects/{id}/generation/{job}" if get => FileView,
         "/v1/editor/projects/{id}/generation" | "/v1/editor/projects/{id}/generation/{job}" if method==Method::POST || method==Method::DELETE => ClipEdit,
         "/v1/editor/library/state" | "/v1/editor/library/preview/{source}/{sound}" if get => FileView,
-        "/v1/editor/library/search" if method==Method::POST => FileView,
+        "/v1/editor/library/search" if method==Method::POST => ClipEdit,
         "/v1/editor/projects/{id}/library/online/{source}/{sound}" if method==Method::POST => ClipEdit,
         "/v1/editor/keys/{provider}" if method==Method::PUT || method==Method::DELETE => ConfigEdit,
         "/v1/editor/projects/{id}/library/folders" | "/v1/editor/projects/{id}/library/sounds/{sound}/{kind}" if get => FileView,
@@ -270,8 +270,8 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         }
         "/v1/render-assets/{aid}" if method == Method::DELETE => ClipEdit,
         "/v1/renders/{jid}" if method == Method::DELETE => ClipEdit,
-        // Preview converts a recipe snapshot but does not persist a change.
-        "/v1/sessions/{id}/render-preview" if method == Method::POST => FileView,
+        // Preview spawns ffprobe and danmaku layout on limited global slots; restrict to editors.
+        "/v1/sessions/{id}/render-preview" if method == Method::POST => ClipEdit,
         "/v1/render-tools" | "/v1/render-capabilities" if get => StreamerView,
         "/v1/outputs/{kind}/{id}/publish/covers" if method==Method::POST||method==Method::PUT => UploadSubmit,
         "/v1/outputs/{kind}/{id}/publish/covers/{cover}" if get => UploadSubmit,
@@ -327,14 +327,14 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/uploads" if method == Method::POST => UploadSubmit,
         "/v1/videos"
         | "/v1/activity-events"
-        | "/v1/files/location"
         | "/v1/upload-queue"
         | "/v1/upload-queue/{id}"
             if get =>
         {
             FileView
         }
-        "/v1/files/reveal" if method == Method::POST => FileView,
+        "/v1/files/location" if get => ConfigEdit,
+        "/v1/files/reveal" if method == Method::POST => ConfigEdit,
         "/v1/session-merge-candidates" if get => ClipEdit,
         "/v1/session-groups"
         | "/v1/session-merge-candidates/{id}/confirm"
@@ -677,5 +677,33 @@ mod tests {
         frontend.sort();
         backend.sort();
         assert_eq!(frontend, backend, "use-me.ts 的 Role 与后端不一致");
+    }
+
+    #[test]
+    fn viewer_cannot_probe_host_paths_or_trigger_expensive_compute_routes() {
+        let of = |method: Method, route: &str| required_permission(&method, route, route);
+
+        for (method, route) in [
+            (Method::GET, "/v1/files/location"),
+            (Method::POST, "/v1/files/reveal"),
+        ] {
+            let perm = of(method, route).expect("route must be classified");
+            assert_eq!(perm, Permission::ConfigEdit, "{route}");
+            assert!(Role::Admin.has(perm));
+            assert!(!Role::Operator.has(perm));
+            assert!(!Role::Viewer.has(perm));
+        }
+
+        for (method, route) in [
+            (Method::POST, "/v1/editor/projects/{id}/exports/loudness"),
+            (Method::POST, "/v1/editor/library/search"),
+            (Method::POST, "/v1/sessions/{id}/render-preview"),
+        ] {
+            let perm = of(method, route).expect("route must be classified");
+            assert_eq!(perm, Permission::ClipEdit, "{route}");
+            assert!(Role::Admin.has(perm));
+            assert!(Role::Operator.has(perm));
+            assert!(!Role::Viewer.has(perm));
+        }
     }
 }

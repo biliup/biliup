@@ -99,14 +99,191 @@ fn log_eviction(id: i64, conn: u64, scope: SlotScope, capacity: usize, evicted: 
     );
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewOwner {
+    user_id: Option<i64>,
+    session: Option<String>,
+}
+
+impl PreviewOwner {
+    fn from_request(
+        subject: &crate::server::infrastructure::policy::Subject,
+        session: Option<&str>,
+    ) -> Self {
+        Self {
+            user_id: subject.user_id,
+            session: session.map(str::to_owned),
+        }
+    }
+
+    fn may_evict_peer(&self, existing: &Self) -> bool {
+        match (self.user_id, existing.user_id) {
+            (Some(me), Some(other)) => me == other,
+            (None, None) => self.session.is_some() && self.session == existing.session,
+            _ => false,
+        }
+    }
+}
+
+struct OwnedPreviewEntry {
+    ticket: PreviewTicket,
+    room_id: i64,
+    owner: PreviewOwner,
+}
+
+#[derive(Clone, Default)]
+struct PreviewOwnerRegistry {
+    entries: Arc<std::sync::Mutex<VecDeque<OwnedPreviewEntry>>>,
+}
+
+impl PreviewOwnerRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<OwnedPreviewEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register(&self, ticket: &PreviewTicket, room_id: i64, owner: PreviewOwner) -> OwnerGuard {
+        let mut entries = self.lock();
+        entries.retain(|e| e.ticket.ended_by().is_none());
+        entries.push_back(OwnedPreviewEntry {
+            ticket: ticket.clone(),
+            room_id,
+            owner,
+        });
+        OwnerGuard {
+            registry: self.clone(),
+            ticket_id: ticket.id(),
+        }
+    }
+
+    fn evict_for(
+        &self,
+        requester: &PreviewOwner,
+        room_id: Option<i64>,
+        scope: SlotScope,
+    ) -> Option<Evicted> {
+        let mut entries = self.lock();
+        entries.retain(|e| e.ticket.ended_by().is_none());
+        let same_session_idx = requester.session.as_ref().and_then(|sess| {
+            entries.iter().position(|e| {
+                room_id.is_none_or(|rid| e.room_id == rid)
+                    && requester.may_evict_peer(&e.owner)
+                    && e.owner.session.as_ref() == Some(sess)
+            })
+        });
+        let idx = same_session_idx.or_else(|| {
+            entries.iter().position(|e| {
+                room_id.is_none_or(|rid| e.room_id == rid) && requester.may_evict_peer(&e.owner)
+            })
+        })?;
+        let victim = entries.remove(idx)?;
+        victim.ticket.end(TicketEnd::Evicted(scope));
+        Some(Evicted {
+            id: victim.ticket.id(),
+            age: victim.ticket.age(),
+        })
+    }
+}
+
+struct OwnerGuard {
+    registry: PreviewOwnerRegistry,
+    ticket_id: u64,
+}
+
+impl Drop for OwnerGuard {
+    fn drop(&mut self) {
+        let mut entries = self.registry.lock();
+        if let Some(pos) = entries.iter().position(|e| e.ticket.id() == self.ticket_id) {
+            entries.remove(pos);
+        }
+    }
+}
+
+fn preview_owners() -> &'static PreviewOwnerRegistry {
+    static OWNERS: OnceLock<PreviewOwnerRegistry> = OnceLock::new();
+    OWNERS.get_or_init(PreviewOwnerRegistry::default)
+}
+
+struct OwnedBodyStream<S> {
+    inner: S,
+    _owner: OwnerGuard,
+}
+
+impl<S: futures::Stream + Unpin> futures::Stream for OwnedBodyStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+fn attach_owner_guard(response: Response, owner: OwnerGuard) -> Response {
+    let (parts, body) = response.into_parts();
+    let stream = OwnedBodyStream {
+        inner: body.into_data_stream(),
+        _owner: owner,
+    };
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+fn reserve_room_for_owner(
+    hub: &PreviewHub,
+    owners: &PreviewOwnerRegistry,
+    ticket: &PreviewTicket,
+    room_id: i64,
+    owner: &PreviewOwner,
+    may_evict_own: bool,
+) -> Result<(PreviewSlot, Option<Evicted>), SubscribeError> {
+    match hub.reserve(ticket, false) {
+        Ok(ok) => Ok(ok),
+        Err(SubscribeError::TooManySubscribers(capacity)) => {
+            if !may_evict_own {
+                return Err(SubscribeError::TooManySubscribers(capacity));
+            }
+            let Some(evicted) = owners.evict_for(owner, Some(room_id), SlotScope::Room) else {
+                return Err(SubscribeError::TooManySubscribers(capacity));
+            };
+            let (slot, _) = hub.reserve(ticket, false)?;
+            Ok((slot, Some(evicted)))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn acquire_process_for_owner(
+    slots: &PreviewSlots,
+    owners: &PreviewOwnerRegistry,
+    ticket: &PreviewTicket,
+    owner: &PreviewOwner,
+    may_evict_own: bool,
+) -> Result<(PreviewSlot, Option<Evicted>), usize> {
+    match slots.acquire(ticket, false) {
+        Ok(ok) => Ok(ok),
+        Err(occupied) => {
+            if !may_evict_own {
+                return Err(occupied);
+            }
+            let Some(evicted) = owners.evict_for(owner, None, SlotScope::Process) else {
+                return Err(occupied);
+            };
+            let (slot, _) = slots.acquire(ticket, false)?;
+            Ok((slot, Some(evicted)))
+        }
+    }
+}
+
 /// `GET /v1/streamers/{id}/live?snapshot_ms=2000&session=…&conn=…[&reconnect=1]`
 pub async fn get_live_stream(
+    caller: crate::server::api::access::Caller,
     State(managers): State<Arc<DownloadManager>>,
     Path(id): Path<i64>,
     Query(query): Query<LiveQuery>,
 ) -> Response {
     let depth = query.snapshot_ms.map(Duration::from_millis);
     let evict = query.may_evict();
+    let owner = PreviewOwner::from_request(&caller.subject, id_param(&query.session));
     let Some(worker) = managers.get_room_by_id(id).await else {
         return (StatusCode::NOT_FOUND, "直播间不存在").into_response();
     };
@@ -117,8 +294,9 @@ pub async fn get_live_stream(
     };
     let lifetime = worker.get_config().preview_max_lifetime();
     let ticket = PreviewTicket::new();
-    // 先占直播间一级：它挤掉的那条在进程一级随即不占名额，进程一级不会因此再多挤一条
-    let slot = match hub.reserve(&ticket, evict) {
+    let owners = preview_owners();
+    // 先占直播间一级：只允许淘汰当前用户自己的旧预览连接，绝不抢占其他用户的预览租约
+    let slot = match reserve_room_for_owner(&hub, owners, &ticket, id, &owner, evict) {
         Ok((slot, evicted)) => {
             if let Some(evicted) = evicted {
                 log_eviction(
@@ -136,13 +314,14 @@ pub async fn get_live_stream(
                 id,
                 occupied = hub.subscribers(),
                 capacity,
-                "该直播间预览连接已满，拒绝自动重连（429）"
+                "该直播间预览连接已满，拒绝挤占其他用户连接（429）"
             );
             return too_many_response(SlotScope::Room, capacity);
         }
         Err(error) => return subscribe_error_response(id, error),
     };
-    let global = match connection_slots().acquire(&ticket, evict) {
+    let global = match acquire_process_for_owner(connection_slots(), owners, &ticket, &owner, evict)
+    {
         Ok((global, evicted)) => {
             if let Some(evicted) = evicted {
                 log_eviction(
@@ -160,13 +339,14 @@ pub async fn get_live_stream(
                 id,
                 occupied,
                 capacity = MAX_PREVIEW_CONNECTIONS,
-                "进程内预览连接已满，拒绝自动重连（429）"
+                "进程内预览连接已满，拒绝挤占其他用户连接（429）"
             );
             return too_many_response(SlotScope::Process, MAX_PREVIEW_CONNECTIONS);
         }
     };
     match hub.subscribe_reserved(slot, depth, SUBSCRIBE_TIMEOUT).await {
         Ok(subscription) => {
+            let owner_guard = owners.register(&ticket, id, owner);
             let lease = leases().bind(id_param(&query.session), id_param(&query.conn), &ticket);
             info!(
                 id,
@@ -183,7 +363,7 @@ pub async fn get_live_stream(
                 reconnect = !evict,
                 "开始直播预览"
             );
-            live_response(
+            let response = live_response(
                 id,
                 hub,
                 subscription,
@@ -193,7 +373,8 @@ pub async fn get_live_stream(
                     _global: global,
                 },
                 lifetime,
-            )
+            );
+            attach_owner_guard(response, owner_guard)
         }
         Err(error) => subscribe_error_response(id, error),
     }
@@ -326,6 +507,11 @@ pub struct LiveUrlResponse {
 /// （StrictMode 双调用、连点、同一房间几个小窗同时打开）。播放失败后的重取带 `?fresh=1` 绕过它。
 pub const LIVE_URL_DEBOUNCE: Duration = Duration::from_secs(5);
 
+/// 同一房间 `?fresh=1` 强制重取的最小冷却间隔，防止只读账号高频打爆平台鉴权接口。
+pub const FRESH_LIVE_URL_COOLDOWN: Duration = Duration::from_secs(3);
+/// 进程内同时向直播平台拉取预览直链的并发上限。
+pub const MAX_CONCURRENT_LIVE_URL_FETCHES: usize = 4;
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct LiveUrlQuery {
     /// 为 `1` / `true` 时忽略去抖缓存，一定向平台新取（前端播放失败后的重取用）
@@ -339,31 +525,232 @@ impl LiveUrlQuery {
     }
 }
 
-/// 每个房间最近一次成功取到的直链与时刻。条目只在 [`LIVE_URL_DEBOUNCE`] 内有意义，插入时顺手
-/// 清掉一分钟前的，表不会长。
-fn live_url_cache() -> &'static std::sync::Mutex<HashMap<i64, (Instant, LiveUrlResponse)>> {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<i64, (Instant, LiveUrlResponse)>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+type LiveUrlFetchError = (StatusCode, &'static str);
+type LiveUrlFlightRx = tokio::sync::watch::Receiver<Option<Result<LiveUrlResponse, LiveUrlFetchError>>>;
+
+struct LiveUrlState {
+    cached: HashMap<i64, (Instant, LiveUrlResponse)>,
+    last_fresh_at: HashMap<i64, Instant>,
+    in_flight: HashMap<i64, LiveUrlFlightRx>,
+}
+
+struct LiveUrlCoordinator {
+    state: Arc<std::sync::Mutex<LiveUrlState>>,
+    semaphore: Arc<Semaphore>,
+    debounce: Duration,
+    fresh_cooldown: Duration,
+}
+
+struct InFlightCleanup {
+    state: Arc<std::sync::Mutex<LiveUrlState>>,
+    id: i64,
+}
+
+impl Drop for InFlightCleanup {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.remove(&self.id);
+    }
+}
+
+impl LiveUrlCoordinator {
+    fn new(debounce: Duration, fresh_cooldown: Duration, max_concurrent: usize) -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(LiveUrlState {
+                cached: HashMap::new(),
+                last_fresh_at: HashMap::new(),
+                in_flight: HashMap::new(),
+            })),
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            debounce,
+            fresh_cooldown,
+        }
+    }
+
+    fn recent(&self, id: i64, now: Instant) -> Option<LiveUrlResponse> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .cached
+            .get(&id)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < self.debounce)
+            .map(|(_, response)| LiveUrlResponse {
+                cached: true,
+                ..response.clone()
+            })
+    }
+
+    fn remember(&self, id: i64, now: Instant, response: &LiveUrlResponse) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .cached
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        state
+            .last_fresh_at
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        state.cached.insert(id, (now, response.clone()));
+    }
+
+    async fn wait_flight(mut rx: LiveUrlFlightRx) -> Result<LiveUrlResponse, LiveUrlFetchError> {
+        loop {
+            let ready = rx.borrow_and_update().clone();
+            if let Some(result) = ready {
+                return result.map(|resp| LiveUrlResponse {
+                    cached: true,
+                    ..resp
+                });
+            }
+            if rx.changed().await.is_err() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "向平台取新直链失败，请稍后重试",
+                ));
+            }
+        }
+    }
+
+    async fn resolve<F, Fut>(
+        &self,
+        id: i64,
+        wants_fresh: bool,
+        fetch: F,
+    ) -> Result<LiveUrlResponse, LiveUrlFetchError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<LiveUrlResponse, LiveUrlFetchError>>,
+    {
+        let follower = {
+            let now = Instant::now();
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !wants_fresh
+                && let Some((at, cached)) = state.cached.get(&id)
+                && now.saturating_duration_since(*at) < self.debounce
+            {
+                return Ok(LiveUrlResponse {
+                    cached: true,
+                    ..cached.clone()
+                });
+            }
+            if let Some(rx) = state.in_flight.get(&id) {
+                Some(rx.clone())
+            } else {
+                if wants_fresh
+                    && state
+                        .last_fresh_at
+                        .get(&id)
+                        .is_some_and(|at| now.saturating_duration_since(*at) < self.fresh_cooldown)
+                {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "刷新直链过于频繁，请稍后重试",
+                    ));
+                }
+                None
+            }
+        };
+
+        if let Some(rx) = follower {
+            return Self::wait_flight(rx).await;
+        }
+
+        let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "请求预览直链过于频繁，请稍后重试",
+            ));
+        };
+
+        enum AcquireAction {
+            Leader(tokio::sync::watch::Sender<Option<Result<LiveUrlResponse, LiveUrlFetchError>>>),
+            Follower(LiveUrlFlightRx),
+        }
+
+        let action = {
+            let now = Instant::now();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = state.in_flight.get(&id) {
+                AcquireAction::Follower(rx.clone())
+            } else {
+                if wants_fresh {
+                    if state
+                        .last_fresh_at
+                        .get(&id)
+                        .is_some_and(|at| now.saturating_duration_since(*at) < self.fresh_cooldown)
+                    {
+                        return Err((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "刷新直链过于频繁，请稍后重试",
+                        ));
+                    }
+                    state.last_fresh_at.insert(id, now);
+                }
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                state.in_flight.insert(id, rx);
+                AcquireAction::Leader(tx)
+            }
+        };
+
+        let tx = match action {
+            AcquireAction::Leader(tx) => tx,
+            AcquireAction::Follower(rx) => {
+                drop(permit);
+                return Self::wait_flight(rx).await;
+            }
+        };
+        let _permit = permit;
+        let _cleanup = InFlightCleanup {
+            state: self.state.clone(),
+            id,
+        };
+
+        let result = fetch().await;
+        if let Ok(ref response) = result {
+            self.remember(id, Instant::now(), response);
+        }
+        let _ = tx.send(Some(result.clone()));
+        result
+    }
+}
+
+fn live_url_coordinator() -> &'static LiveUrlCoordinator {
+    static COORD: OnceLock<LiveUrlCoordinator> = OnceLock::new();
+    COORD.get_or_init(|| {
+        LiveUrlCoordinator::new(
+            LIVE_URL_DEBOUNCE,
+            FRESH_LIVE_URL_COOLDOWN,
+            MAX_CONCURRENT_LIVE_URL_FETCHES,
+        )
+    })
 }
 
 /// 去抖窗口内有没有可复用的直链。
 pub fn recent_live_url(id: i64, now: Instant) -> Option<LiveUrlResponse> {
-    let cache = live_url_cache().lock().unwrap();
-    cache
-        .get(&id)
-        .filter(|(at, _)| now.duration_since(*at) < LIVE_URL_DEBOUNCE)
-        .map(|(_, response)| LiveUrlResponse {
-            cached: true,
-            ..response.clone()
-        })
+    live_url_coordinator().recent(id, now)
 }
 
 /// 记下这次取到的直链；顺手清掉过期很久的条目。
 pub fn remember_live_url(id: i64, now: Instant, response: &LiveUrlResponse) {
-    let mut cache = live_url_cache().lock().unwrap();
-    cache.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
-    cache.insert(id, (now, response.clone()));
+    live_url_coordinator().remember(id, now, response);
+}
+
+fn live_url_error_response((status, message): LiveUrlFetchError) -> Response {
+    let mut response = (status, message).into_response();
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+    }
+    response
+}
+
+fn scrub_upstream_live_url_error(id: i64, error: &impl std::fmt::Debug) -> LiveUrlFetchError {
+    warn!(id, ?error, "向平台取预览直链失败");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "向平台取新直链失败，请稍后重试",
+    )
 }
 
 /// `GET /v1/streamers/{id}/live-url`：浏览器直连模式用。
@@ -397,50 +784,196 @@ pub async fn get_live_url(
         };
         return no_store(axum::Json(response).into_response());
     }
-    let now = Instant::now();
-    if !query.wants_fresh()
-        && let Some(recent) = recent_live_url(id, now)
-    {
-        debug!(id, "预览直链在去抖窗口内，复用上一次的");
-        return no_store(axum::Json(recent).into_response());
+    let wants_fresh = query.wants_fresh();
+    let managers = managers.clone();
+    let result = live_url_coordinator()
+        .resolve(id, wants_fresh, || async move {
+            let room_url = worker.get_streamer().url.clone();
+            let Some(plugin) = managers.plugin_for(&room_url).await else {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "找不到该直播间的平台插件"));
+            };
+            let fresh = match plugin.check_stream(live_request(&worker)).await {
+                Ok(LiveStatus::Live { stream }) => stream,
+                Ok(LiveStatus::Offline) => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "平台返回未开播，取不到新直链",
+                    ));
+                }
+                Err(e) => return Err(scrub_upstream_live_url_error(id, &e)),
+            };
+            // 浏览器那边没有 403 兜底，直连照旧给原直链
+            let url = strip_ws_expire_override(&fresh.raw_stream_url)
+                .map(str::to_owned)
+                .unwrap_or(fresh.raw_stream_url);
+            Ok(LiveUrlResponse {
+                direct: direct_capability(&fresh.platform),
+                expires_at: estimate_expiry(&url),
+                format: direct_format(&url),
+                platform: fresh.platform,
+                url,
+                cached: false,
+            })
+        })
+        .await;
+    match result {
+        Ok(response) => {
+            if !response.cached {
+                info!(id, fresh = wants_fresh, "已向平台取到预览直链");
+            } else {
+                debug!(id, fresh = wants_fresh, "预览直链复用单飞或去抖结果");
+            }
+            no_store(axum::Json(response).into_response())
+        }
+        Err(err) => live_url_error_response(err),
     }
-    let room_url = worker.get_streamer().url.clone();
-    let Some(plugin) = managers.plugin_for(&room_url).await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "找不到该直播间的平台插件").into_response();
-    };
-    let fresh = match plugin.check_stream(live_request(&worker)).await {
-        Ok(LiveStatus::Live { stream }) => stream,
-        Ok(LiveStatus::Offline) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "平台返回未开播，取不到新直链",
-            )
-                .into_response();
+}
+
+#[cfg(test)]
+mod p2_03_tests {
+    use super::*;
+    use crate::server::infrastructure::permissions::Role;
+    use crate::server::infrastructure::policy::Subject;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn live_stream_without_reconnect_never_evicts_other_users_leases() {
+        let hub = PreviewHub::new(2);
+        let process = PreviewSlots::new(SlotScope::Process, 2);
+        let owners = PreviewOwnerRegistry::default();
+
+        let alice = PreviewOwner::from_request(&Subject::user(1, Role::Admin), Some("s-alice"));
+        let bob = PreviewOwner::from_request(&Subject::user(2, Role::Viewer), Some("s-bob"));
+
+        let t1 = PreviewTicket::new();
+        let (_r1, _) = reserve_room_for_owner(&hub, &owners, &t1, 10, &alice, true).unwrap();
+        let (_p1, _) = acquire_process_for_owner(&process, &owners, &t1, &alice, true).unwrap();
+        let _g1 = owners.register(&t1, 10, alice.clone());
+
+        let t2 = PreviewTicket::new();
+        let (_r2, _) = reserve_room_for_owner(&hub, &owners, &t2, 10, &alice, true).unwrap();
+        let (_p2, _) = acquire_process_for_owner(&process, &owners, &t2, &alice, true).unwrap();
+        let _g2 = owners.register(&t2, 10, alice.clone());
+
+        // Bob (Viewer, different user_id) requests `/live` WITHOUT `reconnect=1`: must get 429 and NOT evict Alice!
+        let t_bob = PreviewTicket::new();
+        assert!(matches!(
+            reserve_room_for_owner(&hub, &owners, &t_bob, 10, &bob, true),
+            Err(SubscribeError::TooManySubscribers(2))
+        ));
+        assert!(acquire_process_for_owner(&process, &owners, &t_bob, &bob, true).is_err());
+        assert_eq!(t1.ended_by(), None);
+        assert_eq!(t2.ended_by(), None);
+
+        // Alice herself opens a new preview WITHOUT `reconnect=1`: evicts ONLY her own oldest ticket `t1`!
+        let t3 = PreviewTicket::new();
+        let (_r3, evicted) = reserve_room_for_owner(&hub, &owners, &t3, 10, &alice, true).unwrap();
+        assert_eq!(evicted.map(|e| e.id), Some(t1.id()));
+        assert_eq!(t1.ended_by(), Some(TicketEnd::Evicted(SlotScope::Room)));
+        assert_eq!(t2.ended_by(), None);
+        let (_p3, _) = acquire_process_for_owner(&process, &owners, &t3, &alice, true).unwrap();
+        let _g3 = owners.register(&t3, 10, alice.clone());
+
+        // With `reconnect=1` (`may_evict_own = false`), even Alice does not evict her own active tab
+        let t4 = PreviewTicket::new();
+        assert!(matches!(
+            reserve_room_for_owner(&hub, &owners, &t4, 10, &alice, false),
+            Err(SubscribeError::TooManySubscribers(2))
+        ));
+        assert_eq!(t2.ended_by(), None);
+        assert_eq!(t3.ended_by(), None);
+    }
+
+    #[tokio::test]
+    async fn fresh_live_url_enforces_cooldown_singleflight_concurrency_cap_and_error_scrubbing() {
+        let coord = Arc::new(LiveUrlCoordinator::new(
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+            2,
+        ));
+        let sample = |n: usize| LiveUrlResponse {
+            url: format!("https://cdn.example.com/live-{n}.flv"),
+            format: Some("flv"),
+            platform: "douyu".into(),
+            expires_at: None,
+            direct: DirectCapability {
+                capable: true,
+                reason: None,
+            },
+            cached: false,
+        };
+
+        // 1. Concurrent `?fresh=1` burst on the same room coalesces via singleflight into 1 upstream call
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let coord = coord.clone();
+            let calls = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                coord
+                    .resolve(42, true, || async move {
+                        let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(sample(seq))
+                    })
+                    .await
+            }));
         }
-        Err(e) => {
-            warn!(id, error = ?e, "向平台取预览直链失败");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("向平台取新直链失败：{e}"),
-            )
-                .into_response();
+        for task in tasks {
+            let res = task.await.unwrap().unwrap();
+            assert_eq!(res.url, "https://cdn.example.com/live-1.flv");
         }
-    };
-    // 浏览器那边没有 403 兜底，直连照旧给原直链
-    let url = strip_ws_expire_override(&fresh.raw_stream_url)
-        .map(str::to_owned)
-        .unwrap_or(fresh.raw_stream_url);
-    let response = LiveUrlResponse {
-        direct: direct_capability(&fresh.platform),
-        expires_at: estimate_expiry(&url),
-        format: direct_format(&url),
-        platform: fresh.platform,
-        url,
-        cached: false,
-    };
-    remember_live_url(id, now, &response);
-    info!(id, fresh = query.wants_fresh(), "已向平台取到预览直链");
-    no_store(axum::Json(response).into_response())
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Immediate repeat `?fresh=1` within cooldown is rejected with 429 without calling upstream
+        let blocked = coord
+            .resolve(42, true, || async {
+                panic!("must not call upstream during fresh cooldown")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // After cooldown expires, `?fresh=1` succeeds again
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        let refreshed = coord
+            .resolve(42, true, || async { Ok(sample(2)) })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.url, "https://cdn.example.com/live-2.flv");
+
+        // 3. Global concurrency cap (2 slots) rejects excess simultaneous rooms with 429
+        let barrier = Arc::new(tokio::sync::Notify::new());
+        let mut holders = Vec::new();
+        for room in [101i64, 102i64] {
+            let coord = coord.clone();
+            let wait = barrier.clone();
+            holders.push(tokio::spawn(async move {
+                coord
+                    .resolve(room, true, || async move {
+                        wait.notified().await;
+                        Ok(sample(room as usize))
+                    })
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let capped = coord
+            .resolve(103, true, || async { Ok(sample(103)) })
+            .await
+            .unwrap_err();
+        assert_eq!(capped.0, StatusCode::TOO_MANY_REQUESTS);
+        barrier.notify_waiters();
+        for h in holders {
+            assert!(h.await.unwrap().is_ok());
+        }
+
+        // 4. Raw upstream error details/tokens are scrubbed from HTTP response
+        let scrubbed = scrub_upstream_live_url_error(42, &"secret_cookie=sess123; internal stack");
+        assert_eq!(scrubbed.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!scrubbed.1.contains("secret_cookie"));
+        assert!(!scrubbed.1.contains("sess123"));
+    }
 }
 
 fn no_store(mut response: Response) -> Response {

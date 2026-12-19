@@ -286,3 +286,61 @@ async fn remote_location_returns_a_copyable_path_without_gui_capability() {
         .is_err()
     );
 }
+
+#[test]
+fn windows_explorer_select_quotes_commas_strips_verbatim_prefix_and_rejects_quotes() {
+    let comma_path = Path::new(r"\\?\D:\recordings\主播A,2026-12-19,第一场.mp4");
+    assert_eq!(
+        windows_explorer_select_arg(comma_path).unwrap(),
+        std::ffi::OsString::from(r#"/select,"D:\recordings\主播A,2026-12-19,第一场.mp4""#)
+    );
+
+    let unc_path = Path::new(r"\\?\UNC\nas\share\录播,片段.mp4");
+    assert_eq!(
+        windows_explorer_select_arg(unc_path).unwrap(),
+        std::ffi::OsString::from(r#"/select,"\\nas\share\录播,片段.mp4""#)
+    );
+
+    for invalid in ["", "C:\\bad\"quote.mp4", "C:\\bad\nline.mp4", "C:\\bad\r.mp4"] {
+        assert!(
+            windows_explorer_select_arg(Path::new(invalid)).is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn windows_explorer_exit_code_one_is_treated_as_success() {
+    assert!(explorer_status_ok(Some(0)));
+    assert!(explorer_status_ok(Some(1)));
+    assert!(!explorer_status_ok(Some(2)));
+    assert!(!explorer_status_ok(Some(-1)));
+    assert!(!explorer_status_ok(None));
+
+    #[cfg(target_os = "windows")]
+    let (mut ok_cmd, mut fail_cmd) = {
+        let mut c1 = tokio::process::Command::new("cmd.exe");
+        c1.args(["/C", "exit", "1"]);
+        let mut c2 = tokio::process::Command::new("cmd.exe");
+        c2.args(["/C", "exit", "2"]);
+        (c1, c2)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (mut ok_cmd, mut fail_cmd) = {
+        let mut c1 = tokio::process::Command::new("sh");
+        c1.args(["-c", "exit 1"]);
+        let mut c2 = tokio::process::Command::new("sh");
+        c2.args(["-c", "exit 2"]);
+        (c1, c2)
+    };
+
+    assert!(
+        run_checked(&mut ok_cmd, |status| explorer_status_ok(status.code()))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        run_checked(&mut fail_cmd, |status| explorer_status_ok(status.code())).await,
+        Err("文件管理器未能打开该文件".to_owned())
+    );
+}

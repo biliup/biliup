@@ -771,6 +771,18 @@ async fn live_whole_invalid_range_and_missing_job_fail_cleanly() {
         )
         .await
         .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        json_call(
+            &f,
+            Some(&f.op),
+            "POST",
+            &preview,
+            json!({ "recipe": {}, "from_ms": -1, "to_ms": 1 })
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     for route in ["/v1/renders/99999", "/v1/renders/99999/download"] {
@@ -834,7 +846,7 @@ fn read_and_edit_routes_have_explicit_permissions() {
     }
     assert_eq!(
         required_permission(&Method::POST, "/v1/sessions/{id}/render-preview", ""),
-        Some(Permission::FileView)
+        Some(Permission::ClipEdit)
     );
 }
 
