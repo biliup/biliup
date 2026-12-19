@@ -331,15 +331,37 @@ pub trait DanmakuClient {
     }
 }
 
+const DANMAKU_ROLLING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub struct RustDanmakuClient {
     config: RecorderConfig,
-    handle: Mutex<Option<RecorderHandle>>,
+    #[cfg(test)]
+    test_platform: Option<std::sync::Arc<dyn danmaku_client::Platform>>,
+    rolling_timeout: std::time::Duration,
+    handle: Mutex<Option<(RecorderHandle, tokio::runtime::Handle)>>,
 }
 
 impl RustDanmakuClient {
     pub fn new(config: RecorderConfig) -> Self {
         Self {
             config,
+            #[cfg(test)]
+            test_platform: None,
+            rolling_timeout: DANMAKU_ROLLING_TIMEOUT,
+            handle: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_platform(
+        config: RecorderConfig,
+        platform: std::sync::Arc<dyn danmaku_client::Platform>,
+        rolling_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            config,
+            test_platform: Some(platform),
+            rolling_timeout,
             handle: Mutex::new(None),
         }
     }
@@ -348,42 +370,155 @@ impl RustDanmakuClient {
 #[async_trait]
 impl DanmakuClient for RustDanmakuClient {
     async fn download(&self) -> AppResult<()> {
-        let mut handle = self.handle.lock().unwrap();
+        let mut handle = self
+            .handle
+            .lock()
+            .map_err(|_| Report::new(AppError::Custom("danmaku handle lock poisoned".into())))?;
         if handle.is_some() {
             return Ok(());
         }
 
+        #[cfg(test)]
+        let recorder = if let Some(platform) = &self.test_platform {
+            DanmakuRecorder::with_platform(self.config.clone(), platform.clone())
+        } else {
+            DanmakuRecorder::new(self.config.clone())
+                .map_err(|e| Report::new(AppError::Custom(e.to_string())))?
+        };
+        #[cfg(not(test))]
         let recorder = DanmakuRecorder::new(self.config.clone())
             .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
-        *handle = Some(recorder.start());
+
+        let rt_handle = tokio::runtime::Handle::current();
+        *handle = Some((recorder.start(), rt_handle));
         Ok(())
     }
 
     async fn stop(&self) -> AppResult<()> {
-        let handle = self.handle.lock().unwrap().take();
-        if let Some(handle) = handle {
-            handle
-                .stop()
-                .await
-                .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
+        let entry = self
+            .handle
+            .lock()
+            .map_err(|_| Report::new(AppError::Custom("danmaku handle lock poisoned".into())))?
+            .take();
+        if let Some((handle, _)) = entry {
+            match tokio::time::timeout(self.rolling_timeout, handle.stop()).await {
+                Ok(res) => res.map_err(|e| Report::new(AppError::Custom(e.to_string())))?,
+                Err(_) => {
+                    warn!(
+                        timeout_secs = self.rolling_timeout.as_secs_f64(),
+                        "等待弹幕录制停止超时，继续关闭流程"
+                    );
+                }
+            }
         }
         Ok(())
     }
 
     fn rolling(&self, file_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
-        let handle = self
+        let entry = self
             .handle
             .lock()
             .map_err(|_| "danmaku handle lock poisoned")?
             .clone();
-        if let Some(handle) = handle {
-            return tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(handle.rolling(Some(PathBuf::from(file_name))))
-            })
-            .map_err(Into::into);
+        let Some((handle, saved_rt)) = entry else {
+            return Ok(false);
+        };
+        let target = PathBuf::from(file_name);
+        let timeout = self.rolling_timeout;
+
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt_handle)
+                if rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                let rolling_fut = handle.enqueue_rolling(Some(target));
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                rt_handle.spawn(async move {
+                    let _ = tx.send(tokio::time::timeout(timeout, rolling_fut).await);
+                });
+                match tokio::task::block_in_place(|| {
+                    rx.recv_timeout(timeout.saturating_add(std::time::Duration::from_millis(100)))
+                }) {
+                    Ok(Ok(result)) => result.map_err(Into::into),
+                    Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        warn!(
+                            file_name = %file_name,
+                            timeout_secs = timeout.as_secs_f64(),
+                            "弹幕分段滚动等待超时，跳过本段弹幕绑定以免阻塞视频录制"
+                        );
+                        Ok(false)
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        Err("danmaku rolling task cancelled".into())
+                    }
+                }
+            }
+            Ok(rt_handle) => {
+                // On `RuntimeFlavor::CurrentThread`, `block_in_place` and nested `block_on`
+                // panic, and blocking the OS thread would freeze the single-threaded reactor.
+                // `enqueue_rolling` places the Roll command in the channel immediately so
+                // ordering is preserved, and the spawned task bounds completion.
+                let rolling_fut = handle.enqueue_rolling(Some(target));
+                let file_name_owned = file_name.to_string();
+                rt_handle.spawn(async move {
+                    match tokio::time::timeout(timeout, rolling_fut).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            warn!(
+                                file_name = %file_name_owned,
+                                error = %e,
+                                "弹幕分段异步滚动失败"
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                file_name = %file_name_owned,
+                                timeout_secs = timeout.as_secs_f64(),
+                                "弹幕分段滚动等待超时，跳过本段弹幕绑定以免阻塞视频录制"
+                            );
+                        }
+                    }
+                });
+                Ok(false)
+            }
+            Err(_) => {
+                let rolling_fut = handle.enqueue_rolling(Some(target));
+                if saved_rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    match saved_rt.block_on(tokio::time::timeout(timeout, rolling_fut)) {
+                        Ok(result) => result.map_err(Into::into),
+                        Err(_) => {
+                            warn!(
+                                file_name = %file_name,
+                                timeout_secs = timeout.as_secs_f64(),
+                                "弹幕分段滚动等待超时，跳过本段弹幕绑定以免阻塞视频录制"
+                            );
+                            Ok(false)
+                        }
+                    }
+                } else {
+                    let file_name_owned = file_name.to_string();
+                    saved_rt.spawn(async move {
+                        match tokio::time::timeout(timeout, rolling_fut).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                warn!(
+                                    file_name = %file_name_owned,
+                                    error = %e,
+                                    "弹幕分段异步滚动失败"
+                                );
+                            }
+                            Err(_) => {
+                                warn!(
+                                    file_name = %file_name_owned,
+                                    timeout_secs = timeout.as_secs_f64(),
+                                    "弹幕分段滚动等待超时，跳过本段弹幕绑定以免阻塞视频录制"
+                                );
+                            }
+                        }
+                    });
+                    Ok(false)
+                }
+            }
         }
-        Ok(false)
     }
 }
 
@@ -488,5 +623,239 @@ mod tests {
             serde_json::from_str::<DownloaderType>("\"mesio\"").unwrap(),
             DownloaderType::Mesio
         );
+    }
+
+    struct StalledWsTestPlatform {
+        ws_url: String,
+    }
+
+    #[async_trait]
+    impl danmaku_client::Platform for StalledWsTestPlatform {
+        fn name(&self) -> &'static str {
+            "StalledWsTest"
+        }
+
+        async fn get_connection_info(
+            &self,
+            _url: &str,
+            _context: &danmaku_client::PlatformContext,
+        ) -> danmaku_client::Result<danmaku_client::ConnectionInfo> {
+            Ok(danmaku_client::ConnectionInfo::new(self.ws_url.clone()))
+        }
+
+        fn heartbeat_config(&self) -> danmaku_client::HeartbeatConfig {
+            danmaku_client::HeartbeatConfig::none()
+        }
+
+        fn decode_message(
+            &self,
+            _data: &[u8],
+        ) -> danmaku_client::Result<danmaku_client::DecodeResult> {
+            Ok(danmaku_client::DecodeResult::empty())
+        }
+    }
+
+    struct WedgedDecodePlatform {
+        addr: String,
+        entered_decode: std::sync::Arc<tokio::sync::Notify>,
+        release_decode: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl danmaku_client::Platform for WedgedDecodePlatform {
+        fn name(&self) -> &'static str {
+            "WedgedDecode"
+        }
+
+        async fn get_connection_info(
+            &self,
+            _url: &str,
+            _context: &danmaku_client::PlatformContext,
+        ) -> danmaku_client::Result<danmaku_client::ConnectionInfo> {
+            Ok(
+                danmaku_client::ConnectionInfo::new(format!("tcp://{}", self.addr))
+                    .with_tcp_transport(),
+            )
+        }
+
+        fn heartbeat_config(&self) -> danmaku_client::HeartbeatConfig {
+            danmaku_client::HeartbeatConfig::none()
+        }
+
+        fn decode_message(
+            &self,
+            _data: &[u8],
+        ) -> danmaku_client::Result<danmaku_client::DecodeResult> {
+            self.entered_decode.notify_one();
+            if let Some(rx) = self.release_decode.lock().unwrap().take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            Ok(danmaku_client::DecodeResult::empty())
+        }
+    }
+
+    fn temp_danmaku_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "biliup-dmk-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn rust_danmaku_client_rolling_is_safe_on_current_thread_runtime() {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_accepted = accepted.clone();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            server_accepted.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let dir = temp_danmaku_dir("current-thread");
+        let client = RustDanmakuClient::with_test_platform(
+            RecorderConfig::new("https://example.invalid/live", dir.join("danmaku")),
+            std::sync::Arc::new(StalledWsTestPlatform {
+                ws_url: format!("ws://{addr}"),
+            }),
+            DANMAKU_ROLLING_TIMEOUT,
+        );
+        client.download().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.notified())
+            .await
+            .unwrap();
+
+        let seg1 = dir.join("seg1.xml");
+        let start = std::time::Instant::now();
+        // Must NOT panic with `block_in_place` on `CurrentThread`!
+        let rolled = client.rolling(&seg1.display().to_string()).unwrap();
+        assert!(!rolled);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+        client.stop().await.unwrap();
+        assert!(
+            seg1.exists(),
+            "queued rolling command must still rotate seg1.xml"
+        );
+        assert!(
+            std::fs::read_to_string(&seg1)
+                .unwrap()
+                .trim_end()
+                .ends_with("</i>")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rust_danmaku_client_rolling_succeeds_on_multi_thread_when_upstream_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_accepted = accepted.clone();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            server_accepted.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let dir = temp_danmaku_dir("multi-thread-ok");
+        let client = std::sync::Arc::new(RustDanmakuClient::with_test_platform(
+            RecorderConfig::new("https://example.invalid/live", dir.join("danmaku")),
+            std::sync::Arc::new(StalledWsTestPlatform {
+                ws_url: format!("ws://{addr}"),
+            }),
+            DANMAKU_ROLLING_TIMEOUT,
+        ));
+        client.download().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.notified())
+            .await
+            .unwrap();
+
+        let seg1 = dir.join("seg1.xml");
+        let seg1_str = seg1.display().to_string();
+        let client_in_worker = client.clone();
+        let rolled = tokio::spawn(async move { client_in_worker.rolling(&seg1_str).unwrap() })
+            .await
+            .unwrap();
+        assert!(rolled);
+        assert!(seg1.exists());
+
+        client.stop().await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rust_danmaku_client_rolling_bounds_wait_with_timeout_when_recorder_is_wedged() {
+        use tokio::io::AsyncWriteExt;
+
+        assert_eq!(DANMAKU_ROLLING_TIMEOUT, std::time::Duration::from_secs(3));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let len = 12u32;
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&len.to_le_bytes());
+            frame.extend_from_slice(&len.to_le_bytes());
+            frame.extend_from_slice(&690u32.to_le_bytes());
+            frame.extend_from_slice(b"test");
+            socket.write_all(&frame).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+
+        let dir = temp_danmaku_dir("multi-thread-timeout");
+        let entered_decode = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let bounded_timeout = std::time::Duration::from_millis(150);
+        let client = std::sync::Arc::new(RustDanmakuClient::with_test_platform(
+            RecorderConfig::new("https://example.invalid/live", dir.join("danmaku")),
+            std::sync::Arc::new(WedgedDecodePlatform {
+                addr,
+                entered_decode: entered_decode.clone(),
+                release_decode: std::sync::Mutex::new(Some(release_rx)),
+            }),
+            bounded_timeout,
+        ));
+        client.download().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_decode.notified())
+            .await
+            .unwrap();
+
+        let seg1 = dir.join("wedged_seg1.xml");
+        let seg1_str = seg1.display().to_string();
+        let client_in_worker = client.clone();
+        let start = std::time::Instant::now();
+        let rolled = tokio::spawn(async move { client_in_worker.rolling(&seg1_str).unwrap() })
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            !rolled,
+            "timed-out rolling must return Ok(false) so video segment rotation continues"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(120)
+                && elapsed < std::time::Duration::from_secs(1),
+            "rolling timeout should bound wait near {bounded_timeout:?}, got {elapsed:?}"
+        );
+
+        drop(release_tx);
+        client.stop().await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
