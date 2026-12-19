@@ -61,6 +61,7 @@ const Douyin: React.FC<Props> = props => {
         />
         <Form.Input
           field="user.douyin_cookie"
+          mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
               录制 www.douyin.com/user/… 形式的主页链接，或遇到风控时，需要在此填入 Cookie。

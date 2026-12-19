@@ -280,6 +280,7 @@ const AutoClip: React.FC<Props> = ({ disabled, entity }) => {
           />
           <Form.Input
             field="auto_clip.api_key"
+            mode="password"
             label="API key（api_key）"
             placeholder="sk-..."
             autoComplete="off"
@@ -322,6 +323,7 @@ const AutoClip: React.FC<Props> = ({ disabled, entity }) => {
           />
           <Form.Input
             field="auto_clip.asr_api_key"
+            mode="password"
             label="转写 API key（asr_api_key）"
             placeholder="留空 = 同上面的 API key"
             autoComplete="off"

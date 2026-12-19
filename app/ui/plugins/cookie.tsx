@@ -17,6 +17,7 @@ const Cookie: React.FC<Props> = props => {
       <PlatformPanel header="用户 Cookie" itemKey="user" bare={props.bare}>
         <Form.Input
           field="kuaishou_cookie"
+          mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
               填入快手 Cookie 可降低被风控的概率。
