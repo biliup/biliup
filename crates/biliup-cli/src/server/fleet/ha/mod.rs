@@ -252,12 +252,34 @@ pub async fn stop_requested(ctx: &Context) {
     }
 }
 
-/// 场次收尾后要不要跑自动切片（`common/download.rs`）：自动切片只在主机跑（§5.2），备机镜像过来的房间不跑
+/// 场次收尾后要不要立刻在下载收尾处跑自动切片（`common/download.rs`）：
+/// - 主机或单机照常跑；
+/// - 备机上的非镜像本地房间照常跑；
+/// - 备机上的镜像房间：若带投稿模板，等备机真正承担本场兜底投稿或模式 2 接管投稿/追加分 P 时在投后清理前触发
+///   （[`trigger_standby_auto_clip`]），避免模式 1 主机正常投成时双端重复跑；若无投稿模板（纯录制）且主机失联由备机接管录下，则在场次收尾直接放行。
 pub fn auto_clip_allowed(ctx: &Context) -> bool {
     match role() {
-        Some(Role::Standby(standby)) => !standby.mirrors(&ctx.live_streamer().url),
+        Some(Role::Standby(standby)) => {
+            if !standby.mirrors(&ctx.live_streamer().url) {
+                return true;
+            }
+            !uploads(ctx) && !standby.linked()
+        }
         Some(Role::Primary(_)) | None => true,
     }
+}
+
+/// 备机真正接手完成本场投稿（模式 1 兜底胜出、模式 2 独立接管投稿或分 P 追加）后，在执行投后 `retention::remove` 之前调用：
+/// 经 `session_finished` 同步完成 `MEDIA_LIFECYCLE` 读锁下的自动切片任务入队与 `segment_pins` 引用建立，并后台预估与唤醒调度，
+/// 确保即使 `retention_hours == 0` 也不会在清理阶段误删自动切片所需的源分段文件。
+pub async fn trigger_standby_auto_clip(ctx: &Context) {
+    crate::server::auto_clip::runner::session_finished(
+        ctx.pool(),
+        &ctx.config(),
+        ctx.live_streamer(),
+        ctx.id(),
+    )
+    .await;
 }
 
 /// 投稿流程开始时（`common/upload.rs`）：配对里的房间走 [`upload::Plan`]，其余返回 `None` 照常投

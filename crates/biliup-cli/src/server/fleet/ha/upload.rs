@@ -38,6 +38,7 @@ use error_stack::ResultExt;
 use futures::{Stream, StreamExt};
 use ormlite::Model;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -267,7 +268,8 @@ where
     })
 }
 
-/// 备机把收下的分段作为完整稿件投：分段一样先过 segment_processor，提交前确认主机没有投成
+/// 备机把收下的分段作为完整稿件投：分段一样先过 segment_processor，提交前确认主机没有投成；
+/// 投成后在执行 `execute_postprocessor`（`retention::remove`）之前排上自动切片并加好 `segment_pins`。
 pub(crate) async fn run_standby(
     standby: &Arc<Standby>,
     id: &str,
@@ -278,7 +280,7 @@ pub(crate) async fn run_standby(
         .upload_config()
         .clone()
         .ok_or_else(|| AppError::Custom("这个房间没有投稿模板".into()))?;
-    let session = Session::login(ctx, &upload_config).await?;
+    let session = Session::login_standby(standby, ctx, &upload_config).await?;
     let processors = segment_processors(ctx);
     let bytes = AtomicU64::new(0);
     let uploaded =
@@ -303,13 +305,14 @@ pub(crate) async fn run_standby(
             .map(|(i, p)| (p, Some(i as i64 + 1))),
     )
     .await;
+    super::trigger_standby_auto_clip(ctx).await;
     Ok(Submitted::Done {
         bvid,
         paths: uploaded.paths,
     })
 }
 
-/// 模式 2：主机投成了它那半，备机把收下的分段追加为主机稿件（`bvid`）的后续分 P（§4）。
+/// 模式 2：主机投成了它那半，备机把收下的分段追加为主机稿件（`bvid` / `av{aid}`）的后续分 P（§4）。
 /// 分 P 标题与普通投稿同一规则（按模板的文件名），接在主机那半后面，B 站的分 P 序号就续上了
 pub(crate) async fn run_append(
     standby: &Arc<Standby>,
@@ -318,11 +321,16 @@ pub(crate) async fn run_append(
     segments: Vec<SegmentInfo>,
     bvid: &str,
 ) -> AppResult<Submitted> {
+    let vid = parse_append_vid(bvid).ok_or_else(|| {
+        AppError::Custom(format!(
+            "主机返回的稿件号 `{bvid}` 不是有效的 BV 号或 av 号，无法自动追加分 P"
+        ))
+    })?;
     let upload_config = ctx
         .upload_config()
         .clone()
         .ok_or_else(|| AppError::Custom("这个房间没有投稿模板".into()))?;
-    let session = Session::login(ctx, &upload_config).await?;
+    let session = Session::login_standby(standby, ctx, &upload_config).await?;
     let processors = segment_processors(ctx);
     let bytes = AtomicU64::new(0);
     let uploaded =
@@ -336,13 +344,14 @@ pub(crate) async fn run_append(
     if !standby.begin_submit(id) {
         return Ok(Submitted::Fenced);
     }
-    session.append(ctx, bvid, uploaded.videos).await?;
+    session.append(ctx, &vid, bvid, uploaded.videos).await?;
     crate::server::common::upload::remember_parts(
         ctx,
         bvid,
         uploaded.part_paths.iter().map(|p| (p, None)),
     )
     .await;
+    super::trigger_standby_auto_clip(ctx).await;
     Ok(Submitted::Done {
         bvid: bvid.to_string(),
         paths: uploaded.paths,
@@ -597,23 +606,100 @@ impl Drop for Reporter {
     }
 }
 
-/// 投成后的稿件号：B 站返回的 bvid，没有就用 aid
+/// 解析模式 2 追加分 P 目标稿件号：支持 `BV...`、`av{aid}` / `AV{aid}` 与纯数字 `{aid}`，拒绝空串、`"unknown"` 与 `0`
+pub(crate) fn parse_append_vid(raw: &str) -> Option<Vid> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("BV") {
+        return (!rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .then(|| Vid::Bvid(s.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("av").or_else(|| s.strip_prefix("AV")) {
+        return rest
+            .parse::<u64>()
+            .ok()
+            .filter(|&aid| aid > 0)
+            .map(Vid::Aid);
+    }
+    Vid::from_str(s)
+        .ok()
+        .filter(|vid| !matches!(vid, Vid::Aid(0)))
+}
+
+/// 投成后的稿件号：B 站返回的非空 `bvid`，没有就用 `av{aid}`
 fn archive_id(ret: &ResponseData) -> String {
     let data = ret.data.as_ref();
     if let Some(bvid) = data
         .and_then(|data| data.get("bvid"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         return bvid.to_string();
     }
-    match data
-        .and_then(|data| data.get("aid"))
-        .and_then(|v| v.as_u64())
-    {
-        Some(aid) => format!("av{aid}"),
+    match data.and_then(|data| data.get("aid")).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    }) {
+        Some(aid) if aid > 0 => format!("av{aid}"),
         // 提交已经成功：记成投成，避免备机再投一份
-        None => "unknown".into(),
+        _ => "unknown".into(),
     }
+}
+
+async fn initialize_readonly_standby_context(
+    config: &crate::server::config::Config,
+    client: &biliup::client::StatelessClient,
+    upload_config: &UploadStreamer,
+) -> AppResult<UploadContext> {
+    use crate::UploadLine;
+    use biliup::uploader::line::{self, Probe};
+    use clap::ValueEnum;
+
+    let cookie_file = upload_config
+        .user_cookie
+        .clone()
+        .unwrap_or_else(|| "cookies.json".to_string());
+    let _lock = biliup::uploader::credential::lock_credential_file(&cookie_file)
+        .await
+        .change_context_lazy(|| AppError::Custom(format!("open cookies file: {cookie_file}")))?;
+    let bilibili = biliup::uploader::credential::bilibili_from_cookies(&cookie_file, None)
+        .change_context_lazy(|| {
+            AppError::Custom(format!("login by cookies file failed: {cookie_file}"))
+        })?;
+    drop(_lock);
+
+    let fixed_line = UploadLine::from_str(&config.lines, true).ok();
+    let line = match fixed_line {
+        Some(UploadLine::Bldsa) => line::bldsa(),
+        Some(UploadLine::Cnbldsa) => line::cnbldsa(),
+        Some(UploadLine::Andsa) => line::andsa(),
+        Some(UploadLine::Atdsa) => line::atdsa(),
+        Some(UploadLine::Bda2) => line::bda2(),
+        Some(UploadLine::Cnbd) => line::cnbd(),
+        Some(UploadLine::Anbd) => line::anbd(),
+        Some(UploadLine::Atbd) => line::atbd(),
+        Some(UploadLine::Tx) => line::tx(),
+        Some(UploadLine::Cntx) => line::cntx(),
+        Some(UploadLine::Antx) => line::antx(),
+        Some(UploadLine::Attx) => line::attx(),
+        Some(UploadLine::Txa) => line::txa(),
+        Some(UploadLine::Alia) => line::alia(),
+        Some(UploadLine::Estx) => line::estx(),
+        Some(UploadLine::Akbd) => line::akbd(),
+        None => Probe::probe(&client.client).await.unwrap_or_default(),
+    };
+    Ok(UploadContext {
+        bilibili,
+        line,
+        threads: config.threads as usize,
+        client: client.clone(),
+    })
 }
 
 /// 一次投稿里与 B 站打交道的几步
@@ -631,6 +717,44 @@ impl Session {
             return Ok(Session::Double(double));
         }
         initialize_upload_context(&ctx.config(), ctx.stateless_client(), upload_config)
+            .await
+            .map(|context| Session::Real(Box::new(context)))
+    }
+
+    /// 备机投稿登录：当与主机连通（主机担任唯一 OAuth 令牌刷新者）或本地 Cookie 尚未过期时，
+    /// 采用只读 `bilibili_from_cookies` 建连，绝不主动消耗一次性 `refresh_token` 引发双端互踢；
+    /// 仅当主机失联故障接管且本地 Cookie 已到期时才回退 `initialize_upload_context` 兜底续期。
+    async fn login_standby(
+        standby: &Standby,
+        ctx: &Context,
+        upload_config: &UploadStreamer,
+    ) -> AppResult<Self> {
+        #[cfg(test)]
+        if let Some(double) = double::installed() {
+            double.login(upload_config)?;
+            return Ok(Session::Double(double));
+        }
+        let config = ctx.config();
+        let cookie_file = upload_config
+            .user_cookie
+            .as_deref()
+            .unwrap_or("cookies.json");
+        let now_sec = crate::server::fleet::now_ms() / 1_000;
+        if standby.linked() || !super::member::cookie_file_expired(Path::new(cookie_file), now_sec)
+        {
+            match initialize_readonly_standby_context(
+                &config,
+                ctx.stateless_client(),
+                upload_config,
+            )
+            .await
+            {
+                Ok(context) => return Ok(Session::Real(Box::new(context))),
+                Err(err) if standby.linked() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        initialize_upload_context(&config, ctx.stateless_client(), upload_config)
             .await
             .map(|context| Session::Real(Box::new(context)))
     }
@@ -682,13 +806,19 @@ impl Session {
         }
     }
 
-    /// 取回已有稿件、把新的分 P 接在后面再编辑提交（与 `biliup append` 同一做法）
-    async fn append(&self, ctx: &Context, bvid: &str, mut videos: Vec<Video>) -> AppResult<()> {
+    /// 取回已有稿件（支持 `BV...` 与 `av{aid}`）、把新的分 P 接在后面再编辑提交（与 `biliup append` 同一做法）
+    async fn append(
+        &self,
+        ctx: &Context,
+        vid: &Vid,
+        bvid: &str,
+        mut videos: Vec<Video>,
+    ) -> AppResult<()> {
         match self {
             Session::Real(context) => {
                 let mut studio = context
                     .bilibili
-                    .studio_data(&Vid::Bvid(bvid.to_string()), None)
+                    .studio_data(vid, None)
                     .await
                     .change_context(AppError::Unknown)?;
                 studio.videos.append(&mut videos);
@@ -697,7 +827,7 @@ impl Session {
                 Ok(())
             }
             #[cfg(test)]
-            Session::Double(double) => double.append(bvid, &videos),
+            Session::Double(double) => double.append(vid, bvid, &videos),
         }
     }
 }
@@ -720,7 +850,7 @@ pub(crate) mod double {
 
     use crate::server::errors::{AppError, AppResult};
     use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
-    use biliup::bilibili::{Studio, Video};
+    use biliup::bilibili::{Studio, Vid, Video};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -872,15 +1002,25 @@ pub(crate) mod double {
         }
 
         /// 给已有稿件追加分 P；控制目录里有 `fail-append` 时失败
-        pub(crate) fn append(&self, bvid: &str, videos: &[Video]) -> AppResult<()> {
+        pub(crate) fn append(&self, vid: &Vid, bvid: &str, videos: &[Video]) -> AppResult<()> {
+            let vid_kind = match vid {
+                Vid::Bvid(_) => "bvid",
+                Vid::Aid(_) => "aid",
+            };
             if self.flag("fail-append") {
-                self.record(serde_json::json!({ "op": "append", "ok": false, "bvid": bvid }));
+                self.record(serde_json::json!({
+                    "op": "append",
+                    "ok": false,
+                    "bvid": bvid,
+                    "vid_kind": vid_kind,
+                }));
                 return Err(AppError::Custom("upload double: append rejected".into()).into());
             }
             self.record(serde_json::json!({
                 "op": "append",
                 "ok": true,
                 "bvid": bvid,
+                "vid_kind": vid_kind,
                 "parts": Self::parts(videos),
             }));
             Ok(())
@@ -894,5 +1034,265 @@ pub(crate) mod double {
                 .filter_map(|line| serde_json::from_str(line).ok())
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod ha_upload_regression_tests {
+    use super::*;
+    use crate::server::auto_clip::settings::AutoClipConfig;
+    use crate::server::fleet::guard::ManagedHandle;
+    use crate::server::fleet::ha::agent::STATE_FILE_NAME;
+    use crate::server::fleet::ha::wire::HaAssignment;
+    use crate::server::fleet::protocol::DesiredState;
+    use crate::server::fleet::reconcile::{self, Reconciler};
+    use crate::server::workbench;
+    use async_trait::async_trait;
+    use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
+    use serde_json::json;
+
+    struct StuckPlatform;
+
+    #[async_trait]
+    impl LivePlugin for StuckPlatform {
+        fn name(&self) -> &'static str {
+            "stuck"
+        }
+
+        fn matches(&self, url: &str) -> bool {
+            url.starts_with("https://stuck.example/")
+        }
+
+        async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn parse_append_vid_and_archive_id_handle_bvid_aid_and_unknown() {
+        assert!(matches!(
+            parse_append_vid("BV1xx411c7mD"),
+            Some(Vid::Bvid(ref s)) if s == "BV1xx411c7mD"
+        ));
+        assert!(matches!(
+            parse_append_vid("av123456"),
+            Some(Vid::Aid(123456))
+        ));
+        assert!(matches!(parse_append_vid("AV98765"), Some(Vid::Aid(98765))));
+        assert!(matches!(parse_append_vid("42"), Some(Vid::Aid(42))));
+        assert!(parse_append_vid("unknown").is_none());
+        assert!(parse_append_vid("UNKNOWN").is_none());
+        assert!(parse_append_vid("").is_none());
+        assert!(parse_append_vid("av0").is_none());
+        assert!(parse_append_vid("BV").is_none());
+
+        let only_aid: ResponseData = serde_json::from_value(
+            json!({"code": 0, "message": "0", "data": {"bvid": "", "aid": 778899}}),
+        )
+        .unwrap();
+        assert_eq!(archive_id(&only_aid), "av778899");
+
+        let unknown_ret: ResponseData =
+            serde_json::from_value(json!({"code": 0, "message": "0", "data": {}})).unwrap();
+        assert_eq!(archive_id(&unknown_ret), "unknown");
+    }
+
+    #[tokio::test]
+    async fn standby_upload_and_av_append_schedule_auto_clip_before_zero_retention_cleanup() {
+        let _guard = crate::server::fleet::ha::test_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::member::tests::services(dir.path()).await;
+        services.managers.add_plugin(Arc::new(StuckPlatform)).await;
+
+        // 开启全局 auto_clip 且设 retention_hours = 0（投后立即清理无引用分段）
+        {
+            let mut cfg = services.config.write().unwrap();
+            cfg.retention_hours = 0;
+            cfg.auto_clip = Some(AutoClipConfig {
+                enabled: true,
+                ..AutoClipConfig::default()
+            });
+        }
+
+        let room_url = "https://stuck.example/standby-autoclip";
+        let node_file = dir.path().join("node.json");
+        let mut reconciler = Reconciler::resume(
+            reconcile::state_path(&node_file),
+            "ctrl",
+            "10.0.0.2".into(),
+            false,
+            false,
+            services.clone(),
+            ManagedHandle::default(),
+        )
+        .await;
+        let desired: DesiredState = serde_json::from_value(json!({
+            "version": 1,
+            "rooms": [{
+                "id": 7,
+                "epoch": 1,
+                "template_id": 1,
+                "url": room_url,
+                "remark": "备机测试间",
+                "override": { "auto_clip_after_live": true }
+            }],
+            "templates": [{
+                "id": 1,
+                "template_name": "默认模板",
+                "title": "{title}",
+                "tags": ["tag"]
+            }],
+        }))
+        .unwrap();
+        let ack = reconciler.apply(desired).await;
+        assert!(ack.failed.is_empty(), "{:?}", ack.failed);
+
+        let worker = services
+            .managers
+            .get_rooms()
+            .await
+            .into_iter()
+            .find(|w| w.live_streamer.url == room_url)
+            .unwrap();
+
+        // 写入真实工作台场次与已完成分段记录
+        let session_id: i64 = sqlx::query_scalar(
+            "INSERT INTO stream_sessions (name, url, title, date, live_cover_path, streamer_id, started_at, ended_at) \
+             VALUES ('备机测试间', ?, '接管场次', '2026-01-01 00:00:00', '', ?, 1000, 2000) RETURNING id",
+        )
+        .bind(room_url)
+        .bind(worker.live_streamer.id)
+        .fetch_one(&services.pool)
+        .await
+        .unwrap();
+        let seg_file = dir.path().join("seg1.flv");
+        std::fs::write(&seg_file, vec![1u8; 4096]).unwrap();
+        let seg_stored = workbench::segment_path(&seg_file)
+            .to_string_lossy()
+            .into_owned();
+        let seg_id: i64 = sqlx::query_scalar(
+            "INSERT INTO segments (session_id, path, container, state, start_ms, end_ms, bytes, gap_before_ms) \
+             VALUES (?, ?, 'flv', 'finished', 0, 60000, 4096, 0) RETURNING id",
+        )
+        .bind(session_id)
+        .bind(&seg_stored)
+        .fetch_one(&services.pool)
+        .await
+        .unwrap();
+
+        let assignment: HaAssignment =
+            serde_json::from_value(json!({ "mode": 2, "primary": 1, "rooms": [7] })).unwrap();
+        let standby = Standby::start(
+            dir.path().join(STATE_FILE_NAME),
+            "ctrl",
+            assignment,
+            None,
+            services.clone(),
+        );
+        crate::server::fleet::ha::set_role(Some(crate::server::fleet::ha::Role::Standby(
+            standby.clone(),
+        )));
+
+        let double_log = dir.path().join("double.jsonl");
+        let double_ctrl = dir.path().join("ctrl-dir");
+        std::fs::create_dir_all(&double_ctrl).unwrap();
+        let dbl = Arc::new(double::Double::new(double_log, double_ctrl, 0, "standby"));
+        double::install(Some(dbl.clone()));
+
+        let date = chrono::DateTime::from_timestamp_millis(1_000_000).unwrap();
+        let stream: LiveStream = serde_json::from_value(json!({
+            "name": "备机测试间",
+            "url": room_url,
+            "title": "接管场次",
+            "date": date.to_rfc3339(),
+            "live_cover_url": "",
+            "raw_stream_url": "http://127.0.0.1:9/live.flv",
+            "platform": "stuck",
+            "stream_headers": {},
+            "suffix": "flv",
+            "danmaku": null,
+            "downloader_hint": "StreamGears",
+            "runtime_options": null,
+        }))
+        .unwrap();
+        let ctx = Context::new(session_id, worker, services.pool.clone(), stream);
+
+        // 1) "unknown" 稿件号在上传分段前即快速报错返回，不浪费带宽
+        let bad = run_append(
+            &standby,
+            "missing",
+            &ctx,
+            vec![SegmentInfo::new(seg_file.clone(), None, None, 0)],
+            "unknown",
+        )
+        .await;
+        assert!(bad.is_err());
+        assert!(
+            dbl.entries().is_empty(),
+            "unknown bvid must fail before login/upload"
+        );
+
+        // 2) 备机整场投稿并在 execute_postprocessor 之前排上自动切片锁住分段
+        let unit = crate::server::fleet::ha::Unit::of(&ctx);
+        standby.set_rooms(std::collections::HashMap::from([(
+            room_url.to_string(),
+            crate::server::fleet::ha::agent::Mirrored::new(7, None),
+        )]));
+        standby.unit_started(&unit, &ctx);
+        let seg_info = SegmentInfo::new(seg_file.clone(), None, None, 0);
+        if let Some(Plan::Collect { standby: s, id }) = standby.plan(&unit) {
+            s.segment(&id, &seg_info);
+            let submitted = run_standby(&standby, &id, &ctx, vec![seg_info.clone()])
+                .await
+                .unwrap();
+            let Submitted::Done { paths, .. } = submitted else {
+                panic!("expected Submitted::Done from run_standby");
+            };
+            execute_postprocessor(paths, &ctx).await.unwrap();
+        } else {
+            panic!("expected Plan::Collect");
+        }
+
+        // 自动切片任务已入队，segment_pins > 0，且 retention_hours = 0 下源录像文件未被物理删除！
+        let jobs_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM auto_clip_jobs WHERE session_id = ?")
+                .bind(session_id)
+                .fetch_one(&services.pool)
+                .await
+                .unwrap();
+        let pins_count: i64 = sqlx::query_scalar("SELECT pin_count FROM segments WHERE id = ?")
+            .bind(seg_id)
+            .fetch_one(&services.pool)
+            .await
+            .unwrap();
+        assert_eq!(jobs_count, 1, "Standby upload must schedule auto_clip_jobs");
+        assert!(
+            pins_count > 0,
+            "Standby auto_clip must pin segment before retention::remove"
+        );
+        assert!(
+            seg_file.exists(),
+            "segment file must survive post-upload retention::remove(retention_hours=0) while pinned by auto_clip"
+        );
+
+        // 同时验证 Session::append 对 "av889900" 传入 Vid::Aid
+        let session = Session::Double(dbl.clone());
+        let parsed = parse_append_vid("av889900").unwrap();
+        session
+            .append(&ctx, &parsed, "av889900", vec![Video::new("part2")])
+            .await
+            .unwrap();
+        let entries = dbl.entries();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["op"] == "append" && e["bvid"] == "av889900" && e["vid_kind"] == "aid"),
+            "expected append with vid_kind=aid in double log, got {entries:?}"
+        );
+
+        double::install(None);
+        standby.stop();
+        crate::server::fleet::ha::set_role(None);
+        services.cleanup().await;
     }
 }
