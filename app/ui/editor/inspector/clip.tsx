@@ -3,10 +3,12 @@ import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
 // The Inspector's clip box editor (D75): fit, position, size, keys.
 import type { Item } from "@/app/lib/editor/core/timeline/types";
 import { ChevronLeft, ChevronRight, Diamond, RotateCcw } from "lucide-react";
+import { useMemo } from "react";
 import type { Fit, KeyProp } from "@/app/lib/editor/core/visual/box";
 
-import { playback, usePlayback } from "@/app/ui/editor/preview/playback";
+import { getPlayback, playback, usePlayback, type PlaybackState } from "@/app/ui/editor/preview/playback";
 import { clipState, EASE_NAMES, keyEase, keyFrames, keyState, nearbyKey, planClipBox, planHold, planKeyEase, planLoop, planResetBox, planToggleKey, type BoxPatch } from "@/app/ui/editor/timeline/clip";
+import { findItem } from "@/app/ui/editor/timeline/edit";
 import { type ProjectModel } from "@/app/lib/editor/state/project";
 import { NumberField, Slider, Group } from "@/app/ui/editor/inspector/fields";
 import {useProjectEdit} from '../workspace/projectEdit';
@@ -43,6 +45,23 @@ function KeyButton({ item, prop, local, inside, disabled, onToggle }: { item: It
   );
 }
 
+export function selectClipEditorFrame(
+  s: PlaybackState,
+  placed: ReturnType<typeof findItem>,
+  frames: ReadonlyArray<number>,
+): number {
+  if (!placed) return -2;
+  const f = Math.round(s.frame);
+  if (frames.length === 0) {
+    return f >= placed.start && f < placed.start + placed.item.duration ? placed.start : placed.start - 1;
+  }
+  const minFrame = Math.min(placed.start, placed.start + frames[0]!);
+  const maxFrame = Math.max(placed.start + placed.item.duration - 1, placed.start + frames[frames.length - 1]!);
+  if (f < minFrame) return minFrame - 1;
+  if (f > maxFrame) return maxFrame + 1;
+  return f;
+}
+
 /**
  * A clip's box (D75): position and size in canvas pixels, fit, scale (zoom inside the box),
  * opacity, corner radius, keys for x / y / scale / opacity at the playhead, loop, and Reset. Each
@@ -50,7 +69,9 @@ function KeyButton({ item, prop, local, inside, disabled, onToggle }: { item: It
  */
 export function ClipBoxEditor({ project, item, locked }: { project: ProjectModel; item: Item; locked: boolean }) {
   useEditorLanguage();
-  const frame = usePlayback((s) => Math.round(s.frame));
+  const placed = findItem(project, item.id);
+  const frames = useMemo(() => keyFrames(item), [item]);
+  const frame = usePlayback((s) => selectClipEditorFrame(s, placed, frames));
   // A component (D76) has a box and opacity; fit, zoom, corners and loop are a clip's.
   const component = item.type === "component";
   const state = clipState(project, item.id, frame);
@@ -58,8 +79,9 @@ export function ClipBoxEditor({ project, item, locked }: { project: ProjectModel
   if (!state) return null;
   const { box, local, inside } = state;
   const media = item.media ? project.media.find((m) => m.id === item.media) : undefined;
-  const edit=(patch:BoxPatch,origin?:GestureOrigin)=>editing.commit(p=>planClipBox(p,item.id,patch,frame),origin);
-  const key = (prop: KeyProp) => <KeyButton item={item} prop={prop} local={local} inside={inside} disabled={locked} onToggle={() => { void editing.commit(p => planToggleKey(p, item.id, prop, frame), editorGestureOrigin()); }} />;
+  const liveFrame = () => Math.round(getPlayback().frame);
+  const edit=(patch:BoxPatch,origin?:GestureOrigin)=>editing.commit(p=>planClipBox(p,item.id,patch,liveFrame()),origin);
+  const key = (prop: KeyProp) => <KeyButton item={item} prop={prop} local={local} inside={inside} disabled={locked} onToggle={() => { void editing.commit(p => planToggleKey(p, item.id, prop, liveFrame()), editorGestureOrigin()); }} />;
   const radius = typeof item.transform?.radius === "number" ? item.transform.radius : 0;
   return (
     <div data-testid="clip-box-editor">
@@ -94,7 +116,7 @@ export function ClipBoxEditor({ project, item, locked }: { project: ProjectModel
             max={400}
             title={editorText("Zoom inside the box")}
             disabled={locked}
-            onPreview={v=>editing.preview(project,planClipBox(project,item.id,{scale:v/100},frame))}
+            onPreview={v=>editing.preview(project,planClipBox(project,item.id,{scale:v/100},liveFrame()))}
             onCancel={editing.cancel}
             onCommit={(v,origin)=>edit({scale:v/100},origin)}
           />
@@ -109,7 +131,7 @@ export function ClipBoxEditor({ project, item, locked }: { project: ProjectModel
             min={0}
             max={100}
             disabled={locked}
-            onPreview={v=>editing.preview(project,planClipBox(project,item.id,{opacity:v/100},frame))}
+            onPreview={v=>editing.preview(project,planClipBox(project,item.id,{opacity:v/100},liveFrame()))}
             onCancel={editing.cancel}
             onCommit={(v,origin)=>edit({opacity:v/100},origin)}
           />
@@ -122,7 +144,7 @@ export function ClipBoxEditor({ project, item, locked }: { project: ProjectModel
           </div>
         )}
       </Group>
-      {keyFrames(item).length > 0 && <KeysGroup project={project} item={item} frame={frame} local={local} inside={inside} locked={locked} />}
+      {frames.length > 0 && <KeysGroup project={project} item={item} frame={frame} local={local} inside={inside} locked={locked} />}
       <div className="group">
         {media?.kind === "video" && (
           <label className="check-row">

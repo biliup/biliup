@@ -19,6 +19,109 @@ import { type ShaderUse, clipShader, shaderTime } from "@/app/lib/editor/core/vi
 import { ShaderCanvas, whenRunner, shaderProblem } from "@/app/ui/editor/preview/shader";
 import { type MediaEl, type ScrubView, type PictureEl, pictureReady, FX_POOL, FX_CONTEXTS, setStyle, placeContent, px, previewSrc, wanted, reachable, SCRUB_SETTLE_MS, renderTimes, previewStats, playSeek } from "@/app/ui/editor/preview/compositor/media";
 
+export type IdleTaskHandle =
+  | { readonly kind: "idle"; readonly id: number }
+  | { readonly kind: "timeout"; readonly id: ReturnType<typeof setTimeout> };
+
+/** Schedule low-priority warm-up work with a setTimeout fallback when requestIdleCallback is unavailable (Safari < 18.4 / WebKitGTK). */
+export function scheduleIdleTask(cb: () => void, timeout = 3000): IdleTaskHandle {
+  if (typeof globalThis.requestIdleCallback === "function") {
+    return { kind: "idle", id: globalThis.requestIdleCallback(() => cb(), { timeout }) };
+  }
+  return { kind: "timeout", id: globalThis.setTimeout(cb, 200) };
+}
+
+/** Cancel a handle returned by scheduleIdleTask without throwing ReferenceError on WebKit. */
+export function cancelIdleTask(handle: IdleTaskHandle | undefined): void {
+  if (!handle) return;
+  if (handle.kind === "idle") {
+    if (typeof globalThis.cancelIdleCallback === "function") globalThis.cancelIdleCallback(handle.id);
+  } else {
+    globalThis.clearTimeout(handle.id);
+  }
+}
+
+/**
+ * Observe decoded frames presented by a <video>, using requestVideoFrameCallback when supported
+ * and falling back to requestAnimationFrame (while playing) + media events on older WebKit.
+ */
+export function observeVideoFrames(
+  video: HTMLVideoElement,
+  isLive: () => boolean,
+  onPresented: () => void,
+): () => void {
+  let disposed = false;
+  const active = () => !disposed && isLive();
+  if (typeof video.requestVideoFrameCallback === "function") {
+    let handle = 0;
+    const onFrame = () => {
+      if (!active()) return;
+      onPresented();
+      handle = video.requestVideoFrameCallback(onFrame);
+    };
+    handle = video.requestVideoFrameCallback(onFrame);
+    return () => {
+      disposed = true;
+      if (typeof video.cancelVideoFrameCallback === "function") video.cancelVideoFrameCallback(handle);
+    };
+  }
+  let lastTime = -1;
+  let raf = 0;
+  const stopRaf = () => {
+    if (raf && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(raf);
+      raf = 0;
+    }
+  };
+  const bump = () => {
+    if (!active()) {
+      stopRaf();
+      return;
+    }
+    const ready = typeof video.readyState === "number" ? video.readyState >= 2 : true;
+    if (!ready) return;
+    const t = Number(video.currentTime);
+    if (t !== lastTime) {
+      lastTime = t;
+      onPresented();
+    }
+  };
+  const tick = () => {
+    raf = 0;
+    if (!active() || video.paused || video.ended) return;
+    bump();
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      raf = globalThis.requestAnimationFrame(tick);
+    }
+  };
+  const startRaf = () => {
+    if (!raf && active() && !video.paused && !video.ended && typeof globalThis.requestAnimationFrame === "function") {
+      raf = globalThis.requestAnimationFrame(tick);
+    }
+  };
+  video.addEventListener("loadeddata", bump);
+  video.addEventListener("seeked", bump);
+  video.addEventListener("timeupdate", bump);
+  video.addEventListener("play", startRaf);
+  video.addEventListener("playing", startRaf);
+  video.addEventListener("pause", stopRaf);
+  video.addEventListener("ended", stopRaf);
+  video.addEventListener("emptied", stopRaf);
+  if (!video.paused && !video.ended) startRaf();
+  return () => {
+    disposed = true;
+    stopRaf();
+    video.removeEventListener("loadeddata", bump);
+    video.removeEventListener("seeked", bump);
+    video.removeEventListener("timeupdate", bump);
+    video.removeEventListener("play", startRaf);
+    video.removeEventListener("playing", startRaf);
+    video.removeEventListener("pause", stopRaf);
+    video.removeEventListener("ended", stopRaf);
+    video.removeEventListener("emptied", stopRaf);
+  };
+}
+
 /**
  * Issue #55: a clip's effects drawn by the shared renderer (past FX_CONTEXTS), copied into its own
  * 2D canvas; `sig` is what it holds (the same frame again isn't drawn twice).
@@ -37,6 +140,7 @@ export abstract class CompositorBase {
   protected recordingEffects = new Map<string,RecordingEffectsRenderer>();
   protected project: ProjectModel | undefined;
   protected readonly els = new Map<string, MediaEl>();
+  protected readonly frameObservers = new Map<string, () => void>();
   // Each media element sits in a box wrapper (D75), keyed like `els`.
   protected readonly boxes = new Map<string, HTMLDivElement>();
   protected readonly solids = new Map<string, HTMLDivElement>();
@@ -105,10 +209,10 @@ export abstract class CompositorBase {
     playback.setFollower((f) => this.follow(f));
     setCurrentMix(this.mix);
     // Issue #55: the mix's AudioContext made while idle, not in the first frame of playback.
-    this.prepareIdle = requestIdleCallback(() => this.mix.prepare(), { timeout: 3000 });
+    this.prepareIdle = scheduleIdleTask(() => this.mix.prepare(), 3000);
     previewStats.compositors++;
   }
-  private prepareIdle: number;
+  private prepareIdle: IdleTaskHandle;
 
   destroy() {
     this.lifetime.abort();
@@ -127,7 +231,7 @@ export abstract class CompositorBase {
     this.clearOverlays();
     this.graphicCheck.clear();
     this.graphicDocuments.clear();
-    cancelIdleCallback(this.prepareIdle);
+    cancelIdleTask(this.prepareIdle);
     this.mix.destroy();
     setCurrentMix(undefined);
     clearTimeout(this.settleTimer);
@@ -166,6 +270,8 @@ export abstract class CompositorBase {
   }
 
   protected drop(id: string) {
+    this.frameObservers.get(id)?.();
+    this.frameObservers.delete(id);
     this.recordingEffects.get(id)?.dispose();this.recordingEffects.delete(id);
     const el = this.els.get(id);
     if (!el) return;
@@ -488,13 +594,15 @@ export abstract class CompositorBase {
       video.addEventListener("loadeddata", () => this.drawsPicture(item.id) && this.render());
       // Issue #55: count presented frames (effects redraw per new frame); a paused clip's new frame draws.
       presentedFrames.set(video, 0);
-      const onFrame = () => {
-        if (!video.isConnected && this.els.get(video.dataset.item ?? "") !== video) return;
-        presentedFrames.set(video, (presentedFrames.get(video) ?? 0) + 1);
-        if (video.paused && this.drawsPicture(video.dataset.item ?? "")) this.render();
-        video.requestVideoFrameCallback(onFrame);
-      };
-      video.requestVideoFrameCallback(onFrame);
+      const stopFrames = observeVideoFrames(
+        video,
+        () => !this.lifetime.signal.aborted && (video.isConnected || this.els.get(video.dataset.item ?? item.id) === video),
+        () => {
+          presentedFrames.set(video, (presentedFrames.get(video) ?? 0) + 1);
+          if (video.paused && this.drawsPicture(video.dataset.item ?? item.id)) this.render();
+        },
+      );
+      this.frameObservers.set(item.id, stopFrames);
       // D222: its size is known now (whether macOS lifts it, until the scrub cache reads its colours).
       video.addEventListener("loadedmetadata", () => this.render());
       el = video;

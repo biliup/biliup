@@ -16,7 +16,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FxRenderer } from "@/app/ui/editor/preview/fx";
 import { previewRunner, whenRunner } from "@/app/ui/editor/preview/shader";
 import { shaderFrameBytes, shaderModuleCode, shaderParamBytes, shaderValues, SHADER, type ShaderDef } from "@/app/lib/editor/core/visual/shaders";
-import { usePlayback } from "@/app/ui/editor/preview/playback";
+import { usePlayback, type PlaybackState } from "@/app/ui/editor/preview/playback";
 import { actions, shaderDefs, useApp, type Project } from "@/app/lib/editor/state/store";
 import { findItem } from "@/app/ui/editor/timeline/edit";
 import {beginEditorDrag,endEditorDrag} from '@/app/ui/editor/timeline/dnd';
@@ -140,13 +140,16 @@ let shaderQueue: Promise<unknown> = Promise.resolve();
 function ShaderThumb({ def, source }: { def: ShaderDef; source: Source }) {
   useEditorLanguage();
   const ref = useRef<HTMLCanvasElement>(null);
-  const [problem, setProblem] = useState<string | undefined>(undefined);
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const off = whenRunner(() => setTick((n) => n + 1));
     return () => void off();
   }, []);
+  void tick;
+  const currentRunner = previewRunner();
+  const problem = currentRunner && "problem" in currentRunner ? currentRunner.problem : undefined;
   useEffect(() => {
+    void tick;
     const canvas = ref.current;
     if (!canvas) return;
     canvas.width = THUMB.width;
@@ -154,9 +157,7 @@ function ShaderThumb({ def, source }: { def: ShaderDef; source: Source }) {
     const g = canvas.getContext("2d")!;
     g.drawImage(source.el as CanvasImageSource, 0, 0, THUMB.width, THUMB.height);
     const runner = previewRunner();
-    if (!runner) return;
-    if ("problem" in runner) return setProblem(runner.problem);
-    setProblem(undefined);
+    if (!runner || "problem" in runner) return;
     let live = true;
     const { width: w, height: h } = THUMB;
     shaderQueue = shaderQueue
@@ -189,26 +190,31 @@ const lookFx = (look: string) => clipFx({ type: "clip", effects: [{ module: LOOK
 /** An effect at its defaults, compiled (zoom pulse: a still at its widest). */
 const effectFx = (e: EffectInfo): ClipFx | undefined => clipFx({ type: "clip", effects: [{ module: e.id, params: effectParams(e.id, {}) }] });
 
+export function selectEffectsLibraryFrame(s: PlaybackState, hasClip: boolean): number {
+  return !hasClip || s.playing ? -1 : Math.round(s.frame);
+}
+
 export function EffectsLibrary({ project }: { project: Project }) {
   useEditorLanguage();
   const { connection, projectShaders,biliupCanEdit } = useApp();
   const online = connection === "connected"&&!!biliupCanEdit;
   const selectedId = usePlayback((s) => s.selected);
-  const playing = usePlayback((s) => s.playing);
-  const frame = usePlayback((s) => Math.round(s.frame));
   const placed = findItem(project, selectedId);
   const media = placed?.item.media ? project.media.find((m) => m.id === placed.item.media) : undefined;
   const clip = placed && placed.item.type === "clip" && media && media.kind !== "audio" ? placed.item : undefined;
+  const playing = usePlayback((s) => (clip ? s.playing : false));
+  const frame = usePlayback((s) => selectEffectsLibraryFrame(s, !!clip));
   const [query, setQuery] = useState("");
   // The thumbnails' source: the selected clip at the playhead (redrawn when it's paused somewhere new), else the sample.
   const [source, setSource] = useState<Source>(() => ({ el: samplePicture(), w: 384, h: 216, key: "sample" }));
+  const clipId = clip?.id;
   useEffect(() => {
     if (playing) return;
     let tries = 0;
     let timer = 0;
     const pick = () => {
-      const el = clipPicture(clip?.id);
-      if (el) {
+      const el = clipPicture(clipId);
+      if (el && clipId) {
         const w = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
         const h = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
         // A copy: the thumbnails keep this frame while the video moves on.
@@ -217,13 +223,13 @@ export function EffectsLibrary({ project }: { project: Project }) {
         copy.width = Math.max(1, Math.round(w * scale));
         copy.height = Math.max(1, Math.round(h * scale));
         copy.getContext("2d")!.drawImage(el, 0, 0, copy.width, copy.height);
-        setSource({ el: copy, w: copy.width, h: copy.height, key: `${clip!.id}@${frame}` });
-      } else if (clip && tries++ < 10) timer = window.setTimeout(pick, 200);
+        setSource({ el: copy, w: copy.width, h: copy.height, key: `${clipId}@${frame}` });
+      } else if (clipId && tries++ < 10) timer = window.setTimeout(pick, 200);
       else setSource((s) => (s.key === "sample" ? s : { el: samplePicture(), w: 384, h: 216, key: "sample" }));
     };
     timer = window.setTimeout(pick, 120);
     return () => clearTimeout(timer);
-  }, [clip?.id, frame, playing]);
+  }, [clipId, frame, playing]);
 
   const effects: ReadonlyArray<ModuleUse> = clip?.effects ?? [];
   const activeLook = (effects.find((e) => e.module === LOOK)?.params as { look?: string } | undefined)?.look;
@@ -231,7 +237,10 @@ export function EffectsLibrary({ project }: { project: Project }) {
   const looks = useMemo(() => LOOKS.map((l) => ({ id: l.id, name: l.name, description: l.description, fx: lookFx(l.id) })), []);
   const fxs = useMemo(() => EFFECTS.map((e) => ({ info: e, fx: effectFx(e) })), []);
   const shownLooks = looks.filter((l) => matches(query, l.name, l.description));
-  const shaders = useMemo(() => shaderDefs(project), [project, projectShaders]);
+  const shaders = useMemo(() => {
+    void projectShaders;
+    return shaderDefs(project);
+  }, [project, projectShaders]);
   const activeShader = (effects.find((e) => e.module === SHADER)?.params as { shader?: string } | undefined)?.shader;
   const shownShaders = shaders.filter((d) => matches(query, d.name, d.description ?? "", d.from, "Shader"));
   const shownFx = fxs.filter((e) => matches(query, e.info.name, e.info.description));

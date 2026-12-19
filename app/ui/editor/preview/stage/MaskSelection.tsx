@@ -1,5 +1,5 @@
 'use client'
-import {useEffect,useRef,type CSSProperties,type PointerEvent as ReactPointerEvent} from 'react'
+import {useEffect,useMemo,useRef,useState,type CSSProperties,type PointerEvent as ReactPointerEvent} from 'react'
 import type {Project} from '@/app/lib/editor/core/timeline/types'
 import {recordingEffect,RECORDING_MASK,planMaskRect,planRecordingEffectUpdate,type EditorMaskRegion} from '@/app/lib/editor/recording-effects'
 import {maskRegions} from '@/app/lib/editor/core/timeline/masks'
@@ -10,8 +10,8 @@ import {editorDialogOpen,editorEvents,editorRoot} from '@/app/lib/editor/environ
 import {isTextComposition} from '@/app/lib/editor/keyboard'
 import {editorText as t,useEditorLanguage} from '@/app/lib/editor/i18n'
 import {findItem,lockOf} from '../../timeline/edit'
-import {clipState} from '../../timeline/clip'
-import {getPlayback,playback,usePlayback} from '../playback'
+import {clipState,keyFrames} from '../../timeline/clip'
+import {getPlayback,playback,usePlayback,type PlaybackState} from '../playback'
 import {beginEditorGesture,editorGestureOrigin,type GestureOrigin} from '../../workspace/pointerGesture'
 import {useProjectEdit} from '../../workspace/projectEdit'
 
@@ -24,28 +24,56 @@ type Gesture={
 const release=(gesture:Gesture)=>{if(gesture.element.hasPointerCapture(gesture.pointer))gesture.element.releasePointerCapture(gesture.pointer)}
 const clamp=(n:number)=>Math.max(0,Math.min(1,n))
 
+export function selectMaskPlaybackKey(
+ s:PlaybackState,
+ placed:ReturnType<typeof findItem>,
+ canShow:boolean,
+ hasKeys:boolean,
+ regions:ReadonlyArray<EditorMaskRegion>,
+ fps:number,
+):string{
+ if(!canShow||!placed||s.hoverMedia)return 'off'
+ const raw=!s.playing&&s.hover!==undefined?s.hover:s.frame
+ const local=Math.round(raw-placed.start)
+ if(local<0||local>=placed.item.duration)return 'out'
+ if(!s.playing)return `p:${raw}`
+ if(hasKeys)return `k:${local}`
+ const hasTimed=regions.some(r=>(r.intervals?.length??0)>0)
+ if(!hasTimed)return 'in'
+ const localMs=((raw-placed.start)*1000)/fps
+ return `m:${regions.map(r=>(regionActive(r.intervals,localMs)?'1':'0')).join('')}`
+}
+
 /** Uses the same fitted content box as the compositor; coordinates remain source-normalized. */
 export function MaskSelection({project,dir,disabled=false}:{project:Project;dir:string;disabled?:boolean}){
  useEditorLanguage()
- const app=useApp(),selected=usePlayback(s=>s.selected),frame=usePlayback(s=>s.hover??s.frame),draft=usePlayback(s=>s.draft)
- const playing=usePlayback(s=>s.playing),skimmingMedia=usePlayback(s=>!!s.hoverMedia)
+ const app=useApp(),selected=usePlayback(s=>s.selected),draft=usePlayback(s=>s.draft)
  const picture=useRef<HTMLDivElement>(null),gesture=useRef<Gesture|undefined>(undefined)
+ const [drawingGesture,setDrawingGesture]=useState(false)
  const stop=useRef<(()=>void)|undefined>(undefined),editor=useProjectEdit()
  const shown=draft?.base===project?draft.project:project
- const placed=findItem(shown,selected),boxState=placed?clipState(shown,placed.item.id,frame):undefined
+ const placed=findItem(shown,selected)
  const edit=app.maskEditing?.itemId===selected?app.maskEditing:undefined
- const active=placed?.item.effects?.some(effect=>effect.module===RECORDING_MASK&&!effect.bypass)
+ const active=placed?.item.type==='clip'&&!!placed.item.effects?.some(effect=>effect.module===RECORDING_MASK&&!effect.bypass)
  const locked=disabled||!app.biliupCanEdit||app.connection!=='connected'||!placed||!!lockOf(placed)||!!placed.track.hidden
- const visible=!locked&&!skimmingMedia&&!!active&&!!boxState?.inside&&placed?.item.type==='clip'
+ const canShow=!locked&&active
+ const hasKeys=useMemo(()=>canShow&&placed?keyFrames(placed.item).length>0:false,[canShow,placed])
+ const regions=useMemo(()=>canShow&&placed?maskRegions(placed.item):[],[canShow,placed])
+ const playing=usePlayback(s=>(canShow?s.playing:false))
+ const maskKey=usePlayback(s=>selectMaskPlaybackKey(s,placed,canShow,hasKeys,regions,shown.canvas.fps))
+ const inside=maskKey!=='off'&&maskKey!=='out'
+ const evalFrame=!placed||!inside?-1:maskKey.startsWith('p:')?Number(maskKey.slice(2)):maskKey.startsWith('k:')?placed.start+Number(maskKey.slice(2)):placed.start
+ const boxState=placed&&inside?clipState(shown,placed.item.id,evalFrame):undefined
+ const visible=canShow&&inside&&!!boxState?.inside
 
  const cancel=()=>stop.current?.()
  const clear=(current:Gesture)=>{
   if(gesture.current!==current)return
-  gesture.current=undefined;stop.current=undefined;release(current);editor.cancel()
+  gesture.current=undefined;stop.current=undefined;if(current.kind==='draw')setDrawingGesture(false);release(current);editor.cancel()
   if(current.kind==='draw'&&!current.pending&&current.source.owner===currentEditorStore()&&current.source.owner.getSnapshot().maskEditing===current.context)
    current.source.owner.set({maskEditing:{itemId:current.item,drawing:true}})
  }
- useEffect(()=>{cancel();return cancel},[project,dir,selected,frame,locked,visible])
+ useEffect(()=>{cancel();return cancel},[project,dir,selected,maskKey,playing,locked,visible])
  useEffect(()=>{
   const owner=currentEditorStore(),root=editorRoot()
   const outside=(event:PointerEvent)=>{
@@ -93,11 +121,13 @@ export function MaskSelection({project,dir,disabled=false}:{project:Project;dir:
   const bounds=picture.current.getBoundingClientRect()
   if(bounds.width<=0||bounds.height<=0)return
   event.preventDefault();event.stopPropagation();cancel();event.currentTarget.focus({preventScroll:true})
-  playback.pause();playback.seek(frame)
+  const liveFrame=getPlayback().hover??getPlayback().frame
+  playback.pause();playback.seek(liveFrame)
   const context={itemId:placed.item.id,regionId:region.id,drawing:kind==='draw'}
   source.owner.set({maskEditing:context})
   const current:Gesture={source,base:project,item:placed.item.id,region,kind,pointer:event.pointerId,element:event.currentTarget,px:event.clientX,py:event.clientY,bounds,origin:{x:clamp((event.clientX-bounds.left)/bounds.width),y:clamp((event.clientY-bounds.top)/bounds.height)},moved:false,context}
   gesture.current=current
+  if(kind==='draw')setDrawingGesture(true)
   const pointer=beginEditorGesture(event,{move:next=>move(next),cancel:()=>clear(current),commit:(_from,next)=>finish(next)})
   if(!pointer){clear(current);return}
   stop.current=()=>{pointer();clear(current)}
@@ -138,23 +168,25 @@ export function MaskSelection({project,dir,disabled=false}:{project:Project;dir:
   }).finally(()=>clear(current))
  }
  if(!visible||!placed||!boxState)return null
- const {box}=boxState,content=box.content,regions=maskRegions(placed.item)
- const localMs=(frame-placed.start)*1000/shown.canvas.fps
+ const {box}=boxState,content=box.content
+ const liveRaw=maskKey.startsWith('p:')?evalFrame:getPlayback().hover??getPlayback().frame
+ const localMs=(liveRaw-placed.start)*1000/shown.canvas.fps
  const rectStyle=(r:RenderRect):CSSProperties=>({left:r.x*content.w,top:r.y*content.h,width:r.width*content.w,height:r.height*content.h})
  const fresh=()=>({...(recordingEffect().params!.regions as EditorMaskRegion[])[0]!})
  return <div className="pv-mask-overlay" style={{left:box.x,top:box.y,width:box.w,height:box.h,borderRadius:box.radius}} onContextMenu={e=>{e.preventDefault();e.stopPropagation()}} onDoubleClick={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
   <div ref={picture} className="pv-mask-picture" style={{left:content.x-box.x,top:content.y-box.y,width:content.w,height:content.h}}>
    {regions.map((r,index)=>{
-    const active=regionActive(r.intervals,localMs),chosen=edit?.regionId===r.id
-    if(!active&&!chosen)return null
-    return <div key={r.id} className="pv-mask-region" data-selected={chosen} data-active={active} style={rectStyle(r)} tabIndex={0} role="button" aria-label={t('Mask {0}',{0:index+1})}
+    const regionOn=maskKey.startsWith('m:')?maskKey[2+index]==='1':maskKey==='in'?true:regionActive(r.intervals,localMs)
+    const chosen=edit?.regionId===r.id
+    if(!regionOn&&!chosen)return null
+    return <div key={r.id} className="pv-mask-region" data-selected={chosen} data-active={regionOn} style={rectStyle(r)} tabIndex={0} role="button" aria-label={t('Mask {0}',{0:index+1})}
      onFocus={()=>currentEditorStore()?.set({maskEditing:{itemId:placed.item.id,regionId:r.id}})}
      onPointerDown={event=>begin(event,r,'move')} onLostPointerCapture={event=>{if(gesture.current?.pointer===event.pointerId&&!gesture.current.pending)cancel()}}>
      <span className="pv-mask-label">{index+1}</span>
      {chosen&&!playing&&HANDLES.map(([handle,x,y])=><span key={handle} className="pv-mask-handle" data-direction={handle} style={{left:`${x*100}%`,top:`${y*100}%`}} onPointerDown={event=>begin(event,r,handle)}/>)}
     </div>
    })}
-   {edit?.drawing&&!playing&&(regions.length<32||gesture.current?.kind==='draw')&&<div className="pv-mask-draw" tabIndex={0} aria-label={t('Draw mask')} onPointerDown={event=>begin(event,fresh(),'draw')} onLostPointerCapture={event=>{if(gesture.current?.pointer===event.pointerId&&!gesture.current.pending)cancel()}}/>}
+   {edit?.drawing&&!playing&&(regions.length<32||drawingGesture)&&<div className="pv-mask-draw" tabIndex={0} aria-label={t('Draw mask')} onPointerDown={event=>begin(event,fresh(),'draw')} onLostPointerCapture={event=>{if(gesture.current?.pointer===event.pointerId&&!gesture.current.pending)cancel()}}/>}
   </div>
  </div>
 }
