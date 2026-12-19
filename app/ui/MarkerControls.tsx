@@ -202,9 +202,36 @@ export function showMarkerToast(marker: Marker) {
   Toast.success({ id, duration: 0, content: <MarkerToast marker={marker} onClose={close} /> })
 }
 
+export type ClipToastStatus =
+  | { state: 'gone'; autoCloseMs: number }
+  | { state: 'error'; message: string; autoCloseMs: number }
+  | { state: Clip['state']; autoCloseMs: number | null }
+
+export function isClipGoneError(error: unknown): boolean {
+  return !!error && /不存在|删掉|\b404\b/.test(errorText(error))
+}
+
+export function deriveClipToastStatus(
+  initial: Clip,
+  data: Clip | undefined,
+  error: unknown
+): ClipToastStatus {
+  if (isClipGoneError(error)) {
+    return { state: 'gone', autoCloseMs: TOAST_MS }
+  }
+  if (error) {
+    return { state: 'error', message: errorText(error), autoCloseMs: TOAST_MS }
+  }
+  const clip = data ?? initial
+  if (clip.state === 'ready' || clip.state === 'discarded') {
+    return { state: clip.state, autoCloseMs: TOAST_MS * 2 }
+  }
+  return { state: clip.state, autoCloseMs: null }
+}
+
 /**
  * 「剪下刚才 N 秒」之后的 Toast：跟着导出进度走；剪好了给下载、发布和剪辑台入口，失败了给原因和重试。
- * 导出中、失败时一直留着（右上角可关），剪好后停留一会儿自动关。`onPublish` 为 null 表示没有发布权限。
+ * 导出中、导出失败时一直留着（右上角可关），剪好、切片已删除或轮询出错后停留一会儿自动关。`onPublish` 为 null 表示没有发布权限。
  */
 function ClipToast({
   initial,
@@ -219,19 +246,21 @@ function ClipToast({
   onPublish: ((clip: Clip) => void) | null
   onClose: () => void
 }) {
-  const { data, error } = useClip(initial.id)
+  const { data, error, mutate } = useClip(initial.id)
   const clip = data ?? initial
-  const gone = !data && !!error && /不存在|删掉|404/.test(errorText(error))
+  const status = deriveClipToastStatus(initial, data, error)
+  const gone = status.state === 'gone'
+  const pollError = status.state === 'error' ? status.message : null
   const [hover, setHover] = useState(false)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
 
-  const ready = clip.state === 'ready'
+  const ready = status.state === 'ready'
   useEffect(() => {
-    if (!ready || hover) return
-    const t = setTimeout(onClose, TOAST_MS * 2)
+    if (status.autoCloseMs === null || hover) return
+    const t = setTimeout(onClose, status.autoCloseMs)
     return () => clearTimeout(t)
-  }, [ready, hover, onClose])
+  }, [status.autoCloseMs, hover, onClose])
 
   const act = (run: () => Promise<unknown>, failure: string) => {
     setBusy(true)
@@ -249,7 +278,7 @@ function ClipToast({
     <div
       className={styles.toast}
       data-clip-toast={clip.id}
-      data-clip-state={gone ? 'gone' : clip.state}
+      data-clip-state={status.state}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >
@@ -257,7 +286,9 @@ function ClipToast({
         <span className={styles.toastText} role="status">
           {gone ? (
             <>这个切片已经被删掉了</>
-          ) : clip.state === 'exporting' ? (
+          ) : pollError !== null ? (
+            <>无法获取切片状态：{pollError}</>
+          ) : status.state === 'exporting' ? (
             <>
               正在快速剪刚才 <b>{span}</b> · {clip.progress?.phase ?? '准备中'}
               {ratio !== null ? ` ${Math.round(ratio * 100)}%` : ''}
@@ -267,13 +298,24 @@ function ClipToast({
               已剪好刚才 <b>{span}</b>
               {clip.output_bytes !== null ? `（${formatSize(clip.output_bytes)}）` : ''}
             </>
-          ) : clip.state === 'failed' ? (
+          ) : status.state === 'failed' ? (
             <>没剪成：{clip.error || '原因未知'}</>
           ) : (
             <>切片已存下，还没导出</>
           )}
         </span>
-        {gone ? null : (
+        {gone ? null : pollError !== null ? (
+          <span className={styles.toastActions}>
+            <Button
+              size="small"
+              theme="borderless"
+              loading={busy}
+              onClick={() => act(() => mutate(), '刷新失败')}
+            >
+              重试
+            </Button>
+          </span>
+        ) : (
           <span className={styles.toastActions}>
             {ready && canDownload ? (
               <Button
@@ -286,7 +328,7 @@ function ClipToast({
                 下载
               </Button>
             ) : null}
-            {onPublish && (ready || clip.state === 'exporting') ? (
+            {onPublish && (ready || status.state === 'exporting') ? (
               <Button
                 size="small"
                 theme="borderless"
@@ -299,14 +341,14 @@ function ClipToast({
                 发布
               </Button>
             ) : null}
-            {clip.state === 'failed' || clip.state === 'draft' ? (
+            {status.state === 'failed' || status.state === 'draft' ? (
               <Button
                 size="small"
                 theme="borderless"
                 loading={busy}
                 onClick={() => act(() => exportClip(clip, 'quick'), '没能重试')}
               >
-                {clip.state === 'failed' ? '重试' : '快速剪'}
+                {status.state === 'failed' ? '重试' : '快速剪'}
               </Button>
             ) : null}
             {/* 新标签页打开，不打断正在看的直播 */}
