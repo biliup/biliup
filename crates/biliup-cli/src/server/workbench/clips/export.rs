@@ -794,6 +794,7 @@ mod mp4_cleanup_tests {
             cut_in_ms: Some(0),
             cut_out_ms: Some(1000),
             mode: Some(Mode::Quick),
+            active_render_id: None,
             state: super::super::State::Ready,
             output_path: Some(output_path.to_string_lossy().into_owned()),
             output_bytes: Some(16),
