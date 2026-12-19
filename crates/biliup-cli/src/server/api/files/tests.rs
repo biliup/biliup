@@ -73,6 +73,28 @@ fn gui_requires_loopback_peer_loopback_host_and_no_forwarding() {
         assert!(!direct_local(Some(local), &headers), "{name}");
         headers.remove(name);
     }
+    for (host, same) in [
+        ("localhost:19159", "http://localhost:19159"),
+        ("LOCALHOST:19159", "http://localhost:19159"),
+        ("127.0.0.1:19159", "http://127.0.0.1:19159"),
+        ("[::1]:19159", "http://[::1]:19159"),
+        ("localhost", "http://localhost"),
+    ] {
+        headers.insert(header::HOST, host.parse().unwrap());
+        headers.insert(header::ORIGIN, same.parse().unwrap());
+        assert!(direct_local(Some(local), &headers), "{host} vs {same}");
+    }
+    headers.insert(header::HOST, "127.0.0.1:19159".parse().unwrap());
+    for cross in [
+        "https://evil.com",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:19159",
+        "null",
+    ] {
+        headers.insert(header::ORIGIN, cross.parse().unwrap());
+        assert!(!direct_local(Some(local), &headers), "{cross}");
+    }
 }
 
 #[tokio::test]
@@ -216,6 +238,37 @@ async fn symlink_escape_is_rejected_for_recordings_and_render_outputs() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn reveal_rejects_cross_origin_requests_with_forbidden() {
+    let pool = pool().await;
+    let jobs = Arc::new(RenderJobs::new(pool.clone(), "data/renders"));
+    let config = Arc::new(RwLock::new(Config::default()));
+    for bad_origin in [
+        "https://evil.com",
+        "http://localhost:3000",
+        "http://localhost:19159",
+        "null",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:19159".parse().unwrap());
+        headers.insert(header::ORIGIN, bad_origin.parse().unwrap());
+        let response = reveal(
+            State(pool.clone()),
+            State(jobs.clone()),
+            State(config.clone()),
+            Some(Extension(ConnectInfo("127.0.0.1:40000".parse().unwrap()))),
+            headers,
+            Json(recording("anything.mp4")),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "origin={bad_origin}"
+        );
+    }
 }
 
 #[tokio::test]

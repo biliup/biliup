@@ -92,6 +92,34 @@ fn loopback(ip: IpAddr) -> bool {
         || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
 }
 
+fn same_origin(origin_raw: &str, host_authority: &Authority) -> bool {
+    if origin_raw.is_empty() || origin_raw != origin_raw.trim() || origin_raw.ends_with('/') {
+        return false;
+    }
+    let Ok(origin) = url::Url::parse(origin_raw) else {
+        return false;
+    };
+    if !matches!(origin.scheme(), "http" | "https")
+        || origin.username() != ""
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    if !origin_host.eq_ignore_ascii_case(host_authority.host()) {
+        return false;
+    }
+    match host_authority.port_u16() {
+        Some(host_port) => origin.port_or_known_default() == Some(host_port),
+        None => host_authority.port().is_none() && origin.port().is_none(),
+    }
+}
+
 fn direct_local(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     if !peer.is_some_and(|peer| loopback(peer.ip())) {
         return false;
@@ -109,20 +137,39 @@ fn direct_local(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    if host.contains('@') {
+    if hosts.next().is_some() || host.contains('@') || host.ends_with(':') {
         return false;
     }
     let Ok(authority) = host.parse::<Authority>() else {
         return false;
     };
+    if authority.port().is_some() && authority.port_u16().is_none() {
+        return false;
+    }
     let host = authority
         .host()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(loopback)
+    if !(host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(loopback)) {
+        return false;
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some() {
+            return false;
+        }
+        let Ok(origin) = origin.to_str() else {
+            return false;
+        };
+        if !same_origin(origin, &authority) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(target_os = "linux")]
