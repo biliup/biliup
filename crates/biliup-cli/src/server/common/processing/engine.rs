@@ -898,9 +898,8 @@ async fn render_internal(
             ]);
         }
         command.args(["-threads", "2", "-i"]).arg(
-            source
-                .path
-                .canonicalize()
+            tokio::fs::canonicalize(&source.path)
+                .await
                 .map_err(|e| format!("打开原录像失败：{e}"))?,
         );
     }
@@ -919,7 +918,8 @@ async fn render_internal(
             .get(&id.to_string())
             .ok_or("找不到遮挡图片")?;
         command.arg("-i").arg(
-            path.canonicalize()
+            tokio::fs::canonicalize(path)
+                .await
                 .map_err(|e| format!("读取遮挡图片失败：{e}"))?,
         );
         images.insert(id, inputs);
@@ -1147,7 +1147,9 @@ async fn process_video_observed(
     };
     span.path = input.to_owned();
     span.danmaku_path = xml.map(Path::to_owned).or(span.danmaku_path);
-    let output = automatic_output_path(input, span.source_session_id);
+    let output_root = resolve_render_output_root(input);
+    let output = automatic_output_path_with_root(&output_root, input, span.source_session_id);
+    let assets = resolve_hook_render_assets(settings, &output_root, span.source_session_id).await?;
     if let Some(task) = observation {
         task.progress(0, Some(span.trim_end_ms - span.trim_start_ms));
     }
@@ -1155,7 +1157,7 @@ async fn process_video_observed(
         EngineRequest {
             sources: vec![span],
             settings: settings.clone(),
-            assets: HashMap::new(),
+            assets,
             output_path: output.clone(),
             font_path: None,
         },
@@ -1170,12 +1172,64 @@ async fn process_video_observed(
     Ok(output)
 }
 
+const MAX_HOOK_ASSET_BYTES: usize = 10 * 1024 * 1024;
+
+#[cfg(test)]
+fn is_ephemeral_tempdir_root(dir: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    if dir.parent() == Some(temp.as_path()) {
+        return true;
+    }
+    match (
+        dir.parent().and_then(|p| p.canonicalize().ok()),
+        temp.canonicalize().ok(),
+    ) {
+        (Some(parent), Some(canon_temp)) => parent == canon_temp,
+        _ => false,
+    }
+}
+
+#[cfg(not(test))]
+fn is_ephemeral_tempdir_root(_dir: &Path) -> bool {
+    false
+}
+
+fn resolve_render_output_root(input: &Path) -> PathBuf {
+    match input.parent() {
+        Some(parent)
+            if !parent.as_os_str().is_empty()
+                && parent != Path::new(".")
+                && !is_ephemeral_tempdir_root(parent) =>
+        {
+            if parent
+                .file_name()
+                .is_some_and(|name| name == super::OUTPUT_DIR)
+            {
+                parent.to_path_buf()
+            } else if let Some(grand) = parent.parent()
+                && grand
+                    .file_name()
+                    .is_some_and(|name| name == super::OUTPUT_DIR)
+            {
+                grand.to_path_buf()
+            } else {
+                parent.join(super::OUTPUT_DIR)
+            }
+        }
+        _ => PathBuf::from(super::OUTPUT_DIR),
+    }
+}
+
 fn automatic_output_path(input: &Path, session_id: i64) -> PathBuf {
-    let root = PathBuf::from(super::OUTPUT_DIR);
+    let root = resolve_render_output_root(input);
+    automatic_output_path_with_root(&root, input, session_id)
+}
+
+fn automatic_output_path_with_root(output_root: &Path, input: &Path, session_id: i64) -> PathBuf {
     let root = if session_id > 0 {
-        root.join(session_id.to_string())
+        output_root.join(session_id.to_string())
     } else {
-        root
+        output_root.to_path_buf()
     };
     let name = if super::masking::is_unmasked(input) {
         super::masking::masked_path(input)
@@ -1190,6 +1244,172 @@ fn automatic_output_path(input: &Path, session_id: i64) -> PathBuf {
         .into()
     };
     root.join(name)
+}
+
+async fn resolve_hook_render_assets(
+    settings: &RenderRecipe,
+    output_root: &Path,
+    source_session_id: i64,
+) -> Result<HashMap<String, PathBuf>, String> {
+    let ids = settings.required_image_asset_ids()?;
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut candidate_roots = vec![output_root.join("assets")];
+    let default_assets_root = Path::new(super::OUTPUT_DIR).join("assets");
+    if candidate_roots[0] != default_assets_root {
+        candidate_roots.push(default_assets_root);
+    }
+
+    let mut resolved = HashMap::with_capacity(ids.len());
+    for id in ids {
+        let path = find_managed_render_asset(&candidate_roots, id, source_session_id).await?;
+        resolved.insert(id.to_string(), path);
+    }
+    Ok(resolved)
+}
+
+fn parse_managed_asset_filename<'a>(file_name: &'a str, target_id: i64) -> Option<Option<&'a str>> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg") {
+        return None;
+    }
+    let id_prefix = target_id.to_string();
+    if stem == id_prefix {
+        return Some(None);
+    }
+    let digest = stem.strip_prefix(&id_prefix)?.strip_prefix('-')?;
+    if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(Some(digest))
+    } else {
+        None
+    }
+}
+
+async fn verify_managed_asset_file(
+    canon_assets_root: &Path,
+    candidate: &Path,
+    asset_id: i64,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+
+    let canon = tokio::fs::canonicalize(candidate)
+        .await
+        .map_err(|e| format!("读取遮挡图片 {asset_id} 失败：{e}"))?;
+    if !canon.starts_with(canon_assets_root) {
+        return Err(format!("遮挡图片 {asset_id} 路径越界"));
+    }
+    let meta = tokio::fs::metadata(&canon)
+        .await
+        .map_err(|e| format!("读取遮挡图片 {asset_id} 失败：{e}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("遮挡图片 {asset_id} 文件无效"));
+    }
+    if meta.len() > MAX_HOOK_ASSET_BYTES as u64 {
+        return Err(format!("图片 {asset_id} 超出大小限制"));
+    }
+    if let Some(expected) = expected_sha256 {
+        let mut file = tokio::fs::File::open(&canon)
+            .await
+            .map_err(|e| format!("读取图片 {asset_id} 失败：{e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0_u8; 16 * 1024];
+        let mut total = 0usize;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("读取图片 {asset_id} 失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if total > MAX_HOOK_ASSET_BYTES {
+                return Err(format!("图片 {asset_id} 超出大小限制"));
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("图片 {asset_id} 内容发生变化，请重新上传"));
+        }
+    }
+    Ok(canon)
+}
+
+async fn find_managed_render_asset(
+    candidate_roots: &[PathBuf],
+    asset_id: i64,
+    source_session_id: i64,
+) -> Result<PathBuf, String> {
+    for assets_root in candidate_roots {
+        let Ok(canon_root) = tokio::fs::canonicalize(assets_root).await else {
+            continue;
+        };
+        let mut search_dirs = Vec::new();
+        if source_session_id > 0 {
+            search_dirs.push(canon_root.join(source_session_id.to_string()));
+        }
+        if let Ok(mut entries) = tokio::fs::read_dir(&canon_root).await {
+            let mut subdirs: Vec<(Option<i64>, PathBuf)> = Vec::new();
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if let Ok(ft) = entry.file_type().await
+                    && ft.is_dir()
+                {
+                    let path = entry.path();
+                    if search_dirs.first() == Some(&path) {
+                        continue;
+                    }
+                    let num = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<i64>().ok());
+                    subdirs.push((num, path));
+                }
+            }
+            subdirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            search_dirs.extend(subdirs.into_iter().map(|(_, p)| p));
+        }
+        search_dirs.push(canon_root.clone());
+
+        for dir in search_dirs {
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            let mut matches = Vec::new();
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(expected_sha) = parse_managed_asset_filename(name_str, asset_id) {
+                    matches.push((
+                        expected_sha.map(str::to_owned),
+                        name_str.to_owned(),
+                        entry.path(),
+                    ));
+                }
+            }
+            // Prefer content-addressed `<id>-<sha256>.<ext>` files deterministically.
+            matches.sort_by(|a, b| {
+                b.0.is_some()
+                    .cmp(&a.0.is_some())
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            if let Some((expected_sha, _, candidate_path)) = matches.into_iter().next() {
+                return verify_managed_asset_file(
+                    &canon_root,
+                    &candidate_path,
+                    asset_id,
+                    expected_sha.as_deref(),
+                )
+                .await;
+            }
+        }
+    }
+    Err("找不到遮挡图片".into())
 }
 
 #[cfg(test)]

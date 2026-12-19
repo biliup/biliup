@@ -848,16 +848,159 @@ async fn native_hook_combines_masks_and_danmaku_using_recorded_origin_without_wo
 fn automatic_outputs_share_the_manual_render_root() {
     assert_eq!(
         automatic_output_path(Path::new("recordings/source.mp4"), 42),
-        PathBuf::from("renders/42/source.processed.mp4")
+        Path::new("recordings")
+            .join("renders")
+            .join("42")
+            .join("source.processed.mp4")
     );
     assert_eq!(
         automatic_output_path(Path::new("recordings/source.unmasked.mp4"), 42),
-        PathBuf::from("renders/42/source.mp4")
+        Path::new("recordings")
+            .join("renders")
+            .join("42")
+            .join("source.mp4")
     );
     assert_eq!(
         automatic_output_path(Path::new("recordings/source.mp4"), 0),
-        PathBuf::from("renders/source.processed.mp4")
+        Path::new("recordings")
+            .join("renders")
+            .join("source.processed.mp4")
     );
+    assert_eq!(
+        automatic_output_path(Path::new("source.mp4"), 42),
+        Path::new("renders").join("42").join("source.processed.mp4")
+    );
+    assert_eq!(
+        automatic_output_path(Path::new("./source.unmasked.mp4"), 42),
+        Path::new("renders").join("42").join("source.mp4")
+    );
+
+    // Direct children of `std::env::temp_dir()` (including custom-prefixed TempDirs)
+    // keep the shared `renders/` root in unit tests, whereas subdirectories inside a
+    // TempDir (e.g. `temp.path().join("recordings")`) anchor at `<recording_dir>/renders`.
+    let custom_temp = tempfile::Builder::new()
+        .prefix("biliup 目录 [x],a;quote'")
+        .tempdir()
+        .unwrap();
+    assert_eq!(
+        resolve_render_output_root(&custom_temp.path().join("source.unmasked.mp4")),
+        PathBuf::from("renders")
+    );
+    assert_eq!(
+        automatic_output_path(&custom_temp.path().join("source.unmasked.mp4"), 99),
+        Path::new("renders").join("99").join("source.mp4")
+    );
+    let nested_rec = custom_temp.path().join("recordings");
+    assert_eq!(
+        resolve_render_output_root(&nested_rec.join("source.unmasked.mp4")),
+        nested_rec.join("renders")
+    );
+}
+
+#[tokio::test]
+async fn hook_render_loads_managed_image_mask_assets_and_writes_under_recording_dir() {
+    use crate::server::infrastructure::models::hook_step::{
+        HookStep, process_video_paths_with_source,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let recording_dir = temp.path().join("recordings");
+    std::fs::create_dir_all(&recording_dir).unwrap();
+    let input = recording_dir.join("segment.unmasked.mp4");
+
+    // Create a solid bright green PNG mask in `<recording_dir>/renders/assets/77/9-<sha256>.png`.
+    let mut png_bytes = Vec::new();
+    let green_img = image::RgbImage::from_pixel(64, 64, image::Rgb([0, 255, 0]));
+    green_img
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let digest = format!("{:x}", Sha256::digest(&png_bytes));
+    let asset_dir = recording_dir.join("renders").join("assets").join("77");
+    std::fs::create_dir_all(&asset_dir).unwrap();
+    let asset_path = asset_dir.join(format!("9-{digest}.png"));
+    std::fs::write(&asset_path, &png_bytes).unwrap();
+
+    let mut recipe = cpu_recipe();
+    recipe.regions.push(MaskRegion {
+        id: "img-mask".into(),
+        effect_type: EffectType::Image,
+        x: 0.0,
+        y: 0.0,
+        width: 0.5,
+        height: 0.5,
+        asset_id: Some(9),
+        opacity: 1.0,
+        ..Default::default()
+    });
+
+    // Always verify managed asset lookup, canonical confinement, and SHA-256 verification.
+    let resolved = resolve_hook_render_assets(&recipe, &recording_dir.join("renders"), 77)
+        .await
+        .unwrap();
+    assert_eq!(resolved.get("9"), Some(&asset_path.canonicalize().unwrap()));
+    let missing_recipe = RenderRecipe {
+        regions: vec![MaskRegion {
+            id: "missing".into(),
+            effect_type: EffectType::Image,
+            asset_id: Some(999),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(
+        resolve_hook_render_assets(&missing_recipe, &recording_dir.join("renders"), 77)
+            .await
+            .is_err()
+    );
+
+    if crate::tools::ffmpeg_command()
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok()
+    {
+        fixture(&input, "black", "320x180", "libx264", false, 1.0).await;
+        let mut span = source(input.clone(), 1, 0, 1000, 0, 1000);
+        span.source_session_id = 77;
+
+        let mut paths = vec![input.clone()];
+        process_video_paths_with_source(
+            &mut paths,
+            &[HookStep::Render {
+                render: recipe.clone(),
+            }],
+            Some(&span),
+        )
+        .await
+        .unwrap();
+
+        let expected_output = recording_dir.join("renders").join("77").join("segment.mp4");
+        assert_eq!(paths, vec![expected_output.clone()]);
+        assert!(expected_output.exists());
+
+        let masked_px = pixel(&expected_output, 0.2, 40, 30, 320).await;
+        assert!(
+            masked_px[1] > 180 && masked_px[0] < 60 && masked_px[2] < 60,
+            "expected green overlaid image mask pixel, got {masked_px:?}"
+        );
+        let unmasked_px = pixel(&expected_output, 0.2, 260, 140, 320).await;
+        assert!(
+            unmasked_px.iter().all(|&c| c < 40),
+            "expected untouched black background pixel, got {unmasked_px:?}"
+        );
+    }
+
+    // Tampered asset contents must fail SHA-256 integrity verification.
+    std::fs::write(&asset_path, b"corrupted").unwrap();
+    let tampered_err = resolve_hook_render_assets(&recipe, &recording_dir.join("renders"), 77)
+        .await
+        .unwrap_err();
+    assert!(tampered_err.contains("内容发生变化"), "{tampered_err}");
 }
 
 #[tokio::test]
