@@ -957,7 +957,7 @@ pub(crate) fn aid_from_submit(ret: &ResponseData) -> AppResult<u64> {
         .ok_or_else(|| AppError::Custom("投稿成功但未返回 aid".into()).into())
 }
 
-/// 边录边传：把内存分片流上传到 UPOS。上传并发固定为 3，对齐原 sync-downloader。
+/// 边录边传：把内存分片流上传到 UPOS，并发度遵循配置的 `threads`。
 pub(crate) async fn upload_byte_stream_parts<S>(
     context: &UploadContext,
     parcel: StreamParcel,
@@ -976,7 +976,7 @@ where
     let uploaded = parcel
         .upload_parts_with_observer(
             context.client.clone(),
-            3,
+            context.threads.max(1),
             stream,
             Some(&ConfirmedProgress {
                 progress: &progress,

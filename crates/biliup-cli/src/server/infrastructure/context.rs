@@ -5,6 +5,7 @@ use crate::server::common::util::Recorder;
 use crate::server::config::Config;
 use crate::server::core::downloader::DownloadConfig;
 use crate::server::core::live::streamer_info;
+use crate::server::core::slots::Slots;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::models::StreamerInfo;
 use crate::server::infrastructure::models::live_streamer::LiveStreamer;
@@ -77,6 +78,10 @@ impl Context {
 
     pub(crate) fn upload_observations(&self) -> Option<&Arc<UploadObservations>> {
         self.worker.upload_observations.as_ref()
+    }
+
+    pub(crate) fn upload_slots(&self) -> Option<&Arc<Slots>> {
+        self.worker.upload_slots.as_ref()
     }
 
     pub async fn change_status(&self, stage: Stage, status: WorkerStatus) {
@@ -162,6 +167,7 @@ pub struct Worker {
     config: Arc<RwLock<Config>>,
     douyu_keeper: Option<Arc<DouyuCookieKeeper>>,
     upload_observations: Option<Arc<UploadObservations>>,
+    upload_slots: Option<Arc<Slots>>,
     /// HTTP客户端
     pub client: StatelessClient,
     /// 最近一次开播探测被录制策略挡下的原因，仅用于向界面解释「为什么没在录」。
@@ -195,6 +201,7 @@ impl Worker {
             config,
             douyu_keeper: None,
             upload_observations: None,
+            upload_slots: None,
             client,
             last_rejection: RwLock::new(None),
             monitor_changes: watch::channel(()).0,
@@ -212,6 +219,11 @@ impl Worker {
 
     pub fn with_upload_observations(mut self, observations: Arc<UploadObservations>) -> Self {
         self.upload_observations = Some(observations);
+        self
+    }
+
+    pub(crate) fn with_upload_slots(mut self, slots: Arc<Slots>) -> Self {
+        self.upload_slots = Some(slots);
         self
     }
 

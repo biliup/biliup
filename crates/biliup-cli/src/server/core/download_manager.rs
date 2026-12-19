@@ -130,7 +130,7 @@ impl DownloadManager {
                 return None;
             }
         }
-        let arc = Arc::new(worker);
+        let arc = Arc::new(worker.with_upload_slots(self.upload_slots.clone()));
         self.rooms_handle.add(arc.clone()).await?;
         Some(())
     }

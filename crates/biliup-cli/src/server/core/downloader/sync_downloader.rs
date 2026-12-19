@@ -206,15 +206,54 @@ impl SegmentStdout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PumpResult {
     pub actual_size: u64,
     pub streamed_size: u64,
     pub stream_complete: bool,
+    /// 零落盘整段不足单个 `chunk_size`（尚未向 `2.5 GiB` 预传会话发送任何分块）时，
+    /// 暂存在内存中的完整短流字节，供调用方丢弃超大预声明并按精确长度重新 `preupload`。
+    pub single_chunk: Option<Bytes>,
+}
+
+const EBML_VOID_ID: u8 = 0xEC;
+const EBML_8BYTE_VINT_VOID_HEADER_LEN: usize = 9;
+const EBML_MIN_VOID_LEN: usize = 2;
+
+/// 为零落盘提前结束的 Matroska 尾块封装合法 EBML Void 元素，避免裸 `0x00` 字节破坏尾部结构。
+///
+/// - 当待补齐字节 `pad_len >= 9`（即 `rem <= target_len - 9`）时，写入 `0xEC` + 8 字节 VINT
+///   长度（`0x01 | void_payload_len`）+ `void_payload_len` 个零字节；
+/// - 当 `2 <= pad_len <= 8` 时，写入紧凑合法 EBML Void 元素（`0xEC` + 1 字节 VINT `0x80 | len`
+///   + 零字节）；
+/// - 当 `pad_len <= 1` 时无法容纳最小 2 字节 EBML Void 元素头，回退为精确原始帧长（零填充）。
+pub fn pad_matroska_tail(buffer: &mut Vec<u8>, target_len: usize) {
+    let rem = buffer.len();
+    if target_len <= rem {
+        return;
+    }
+    let pad_len = target_len - rem;
+    if pad_len >= EBML_8BYTE_VINT_VOID_HEADER_LEN {
+        let void_payload_len = (pad_len - EBML_8BYTE_VINT_VOID_HEADER_LEN) as u64;
+        let vint = (0x01u64 << 56) | void_payload_len;
+        buffer.reserve(pad_len);
+        buffer.push(EBML_VOID_ID);
+        buffer.extend_from_slice(&vint.to_be_bytes());
+        buffer.resize(target_len, 0);
+    } else if pad_len >= EBML_MIN_VOID_LEN {
+        let void_payload_len = (pad_len - EBML_MIN_VOID_LEN) as u8;
+        buffer.reserve(pad_len);
+        buffer.push(EBML_VOID_ID);
+        buffer.push(0x80 | void_payload_len);
+        buffer.resize(target_len, 0);
+    }
 }
 
 /// 无本地副本时只保留一个正在拼装的块；通道满时等待上传，绝不转存到磁盘。
-/// 与旧版相同，短 P 只补齐最后一个已产生的 UPOS 分块，不填充到配置的整 P 大小。
+///
+/// - 若整段流不足单个 `chunk_size`，暂存在 [`PumpResult::single_chunk`] 返回，由上层按精确长度
+///   重新发起 `preupload`（0 填充字节）；
+/// - 若已向大预传会话发出过完整块且流提前结束，则使用合法 Matroska EBML Void 元素补齐当前尾块。
 pub async fn pump_live<R: tokio::io::AsyncRead + Unpin>(
     mut stdout: R,
     peeked: Vec<u8>,
@@ -250,8 +289,22 @@ pub async fn pump_live<R: tokio::io::AsyncRead + Unpin>(
     }
     let actual_size = total_size - remaining;
     if !buffer.is_empty() {
-        let len = (total_size - streamed_size).min(chunk_size as u64) as usize;
-        buffer.resize(len, 0);
+        if tx.is_closed() {
+            return Err(AppError::Custom("尾块上传通道已关闭，无本地副本".into()).into());
+        }
+        if streamed_size == 0 && actual_size < total_size && buffer.len() < chunk_size {
+            return Ok(PumpResult {
+                actual_size,
+                streamed_size: 0,
+                stream_complete: true,
+                single_chunk: Some(Bytes::from(buffer)),
+            });
+        }
+        if actual_size < total_size {
+            let target_len = (total_size - streamed_size).min(chunk_size as u64) as usize;
+            pad_matroska_tail(&mut buffer, target_len);
+        }
+        let len = buffer.len();
         tx.send(Bytes::from(buffer))
             .await
             .map_err(|_| AppError::Custom("尾块上传通道已关闭，无本地副本".into()))?;
@@ -261,6 +314,7 @@ pub async fn pump_live<R: tokio::io::AsyncRead + Unpin>(
         actual_size,
         streamed_size,
         stream_complete: true,
+        single_chunk: None,
     })
 }
 
@@ -357,6 +411,7 @@ pub async fn pump_chunks<R: tokio::io::AsyncRead + Unpin>(
         actual_size: written,
         streamed_size: streamed,
         stream_complete: written == total_size && streamed == total_size,
+        single_chunk: None,
     })
 }
 
@@ -433,8 +488,8 @@ pub fn build_ffmpeg_args(
     }
 
     args.extend(["-fs".to_string(), max_file_size.to_string()]);
-    if let Some(remaining) = download_config.time_range_remaining() {
-        args.extend(["-t".to_string(), remaining]);
+    if let Some(duration) = effective_duration_secs_arg(download_config) {
+        args.extend(["-t".to_string(), duration]);
     }
     args.extend([
         "-c:v".to_string(),
@@ -474,6 +529,39 @@ fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> String {
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect()
+}
+
+fn effective_duration_secs_arg(download_config: &DownloadConfig) -> Option<String> {
+    let seg_limit = download_config.segment_time.as_deref().and_then(|raw| {
+        match crate::server::common::util::parse_segment_time(raw) {
+            Some(limit) if !limit.is_zero() => Some(limit),
+            Some(_) => None,
+            None => {
+                warn!(
+                    segment_time = raw,
+                    "segment_time 无法解析（支持 HH:MM:SS、MM:SS 或秒数），本次边录边传不按时长分段"
+                );
+                None
+            }
+        }
+    });
+    let range_limit = download_config
+        .time_range_remaining()
+        .as_deref()
+        .and_then(crate::server::common::util::parse_segment_time);
+    let limit = match (seg_limit, range_limit) {
+        (Some(seg), Some(rem)) => Some(seg.min(rem)),
+        (Some(seg), None) => Some(seg),
+        (None, Some(rem)) => Some(rem),
+        (None, None) => None,
+    }?;
+    let secs = limit.as_secs();
+    let subsec_nanos = limit.subsec_nanos();
+    if subsec_nanos == 0 {
+        Some(secs.to_string())
+    } else {
+        Some(limit.as_secs_f64().to_string())
+    }
 }
 
 fn command_exists(name: &str, arg: &str) -> bool {
@@ -519,12 +607,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diskless_stream_waits_for_the_reader_and_only_pads_the_last_chunk() {
+    async fn diskless_stream_waits_for_the_reader_and_pads_tail_with_ebml_void() {
         // Capacity one forces backpressure. No file or directory is passed to this path.
+        // chunk_size = 16, total = 64, payload = 20 bytes -> 1 full chunk (16B) + 4B tail (<= 16 - 9 = 7)
         let (tx, rx) = async_channel::bounded(1);
         let token = CancellationToken::new();
         let (pump, chunks) = tokio::join!(
-            pump_live(&b"cdefghi"[..], b"ab".to_vec(), 4, 64, tx, &token),
+            pump_live(
+                &b"cdefghijklmnopqrst"[..],
+                b"ab".to_vec(),
+                16,
+                64,
+                tx,
+                &token
+            ),
             async {
                 let mut chunks = Vec::new();
                 while let Ok(chunk) = rx.recv().await {
@@ -535,20 +631,38 @@ mod tests {
         );
         let pump = pump.unwrap();
         assert!(pump.stream_complete);
-        assert_eq!((pump.actual_size, pump.streamed_size), (9, 12));
-        assert_eq!(chunks, [b"abcd", b"efgh", b"i\0\0\0"]);
+        assert!(pump.single_chunk.is_none());
+        assert_eq!((pump.actual_size, pump.streamed_size), (20, 32));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(&chunks[0][..], b"abcdefghijklmnop");
+        assert_eq!(&chunks[1][..4], b"qrst");
+        // pad_len = 16 - 4 = 12 >= 9 -> 0xEC + 8-byte VINT (0x01 | 3) + 3 zero bytes
+        assert_eq!(&chunks[1][4..], &[0xEC, 0x01, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
     }
 
     #[tokio::test]
-    async fn diskless_cancel_keeps_peeked_bytes_and_receiver_loss_is_an_error() {
+    async fn diskless_single_short_chunk_is_held_unpadded_for_exact_re_preupload() {
         let token = CancellationToken::new();
         token.cancel();
         let (tx, rx) = async_channel::bounded(1);
-        let r = pump_live(tokio::io::empty(), b"abc".to_vec(), 4, 16, tx, &token)
+        let r = pump_live(tokio::io::empty(), b"abc".to_vec(), 16, 64, tx, &token)
             .await
             .unwrap();
         assert_eq!(r.actual_size, 3);
-        assert_eq!(&rx.recv().await.unwrap()[..], b"abc\0");
+        assert_eq!(r.streamed_size, 0);
+        assert_eq!(r.single_chunk.as_deref(), Some(&b"abc"[..]));
+        assert!(
+            rx.recv().await.is_err(),
+            "oversized session must receive 0 chunks"
+        );
+
+        let (tx, rx) = async_channel::bounded(1);
+        drop(rx);
+        assert!(
+            pump_live(tokio::io::empty(), b"abc".to_vec(), 4, 16, tx, &token)
+                .await
+                .is_err()
+        );
         let (tx, rx) = async_channel::bounded(1);
         drop(rx);
         assert!(
@@ -556,6 +670,44 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pad_matroska_tail_encodes_ebml_void_across_all_remainder_sizes() {
+        // 1) rem <= chunk_size - 9: 8-byte VINT EBML Void (0xEC + 0x01|payload_len + zeros)
+        let mut buf = vec![0xAA; 10];
+        pad_matroska_tail(&mut buf, 25); // pad_len = 15, void_payload_len = 6
+        assert_eq!(buf.len(), 25);
+        assert_eq!(&buf[..10], &[0xAA; 10]);
+        assert_eq!(buf[10], 0xEC);
+        assert_eq!(&buf[11..19], &[0x01, 0, 0, 0, 0, 0, 0, 6]);
+        assert_eq!(&buf[19..], &[0u8; 6]);
+
+        // Boundary pad_len == 9 (void_payload_len == 0)
+        let mut buf9 = vec![0xBB; 16];
+        pad_matroska_tail(&mut buf9, 25);
+        assert_eq!(buf9.len(), 25);
+        assert_eq!(&buf9[16..], &[0xEC, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+
+        // 2) 2 <= pad_len <= 8: 1-byte VINT EBML Void (0xEC + (0x80 | payload_len) + zeros)
+        for pad_len in 2..=8usize {
+            let mut b = vec![0xCC; 20 - pad_len];
+            pad_matroska_tail(&mut b, 20);
+            assert_eq!(b.len(), 20);
+            let tail = &b[20 - pad_len..];
+            assert_eq!(tail[0], 0xEC);
+            assert_eq!(tail[1], 0x80 | ((pad_len - 2) as u8));
+            assert!(tail[2..].iter().all(|&x| x == 0));
+        }
+
+        // 3) pad_len == 1 and pad_len == 0: exact framing, zero corrupt NUL bytes appended
+        let mut exact1 = vec![0xDD; 19];
+        pad_matroska_tail(&mut exact1, 20);
+        assert_eq!(exact1, vec![0xDD; 19]);
+
+        let mut exact0 = vec![0xEE; 20];
+        pad_matroska_tail(&mut exact0, 20);
+        assert_eq!(exact0, vec![0xEE; 20]);
     }
 
     #[test]
@@ -633,8 +785,43 @@ mod tests {
         let pump = pump.unwrap();
         assert!((100..size).contains(&pump.actual_size));
         assert_eq!(&data[..4], &[0x1a, 0x45, 0xdf, 0xa3]); // Matroska header
-        assert_eq!(data.len() as u64, pump.actual_size.div_ceil(256) * 256);
+        assert_eq!(data.len() as u64, pump.streamed_size);
+        let rem = (pump.actual_size as usize) % 256;
+        if rem > 0 && rem <= 254 {
+            assert_eq!(data[pump.actual_size as usize], EBML_VOID_ID);
+        }
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ffmpeg_args_honor_segment_time_and_clamp_to_time_range() {
+        let cfg = DownloadConfig {
+            url: "https://example.com/live.flv".into(),
+            segment_time: Some("01:30:00".into()),
+            ..Default::default()
+        };
+        let args = build_ffmpeg_args(&cfg, 10 * 1024 * 1024, false);
+        assert!(args.windows(2).any(|w| w[0] == "-fs" && w[1] == "10485760"));
+        assert!(args.windows(2).any(|w| w[0] == "-t" && w[1] == "5400"));
+
+        let fractional = DownloadConfig {
+            url: "https://example.com/live.flv".into(),
+            segment_time: Some("90.5".into()),
+            ..Default::default()
+        };
+        let args = build_ffmpeg_args(&fractional, 10 * 1024 * 1024, false);
+        assert!(args.windows(2).any(|w| w[0] == "-t" && w[1] == "90.5"));
+
+        // 0 / 00:00:00 disables duration splitting instead of passing -t 0
+        for zero in ["0", "00:00:00"] {
+            let disabled = DownloadConfig {
+                url: "https://example.com/live.flv".into(),
+                segment_time: Some(zero.into()),
+                ..Default::default()
+            };
+            let args = build_ffmpeg_args(&disabled, 10 * 1024 * 1024, false);
+            assert!(!args.contains(&"-t".to_string()), "zero={zero}");
+        }
     }
 
     #[test]
