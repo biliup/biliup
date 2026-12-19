@@ -1,3 +1,4 @@
+use crate::server::common::live_image::validate_public_http_url;
 use crate::server::core::download_manager::DownloadManager;
 use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
@@ -12,7 +13,7 @@ use tracing::info;
 /// 新增主播失败的原因
 #[derive(Debug)]
 pub enum AddStreamerError {
-    /// 没有插件支持这个直播间地址。主播已经写入数据库，只是没有加入监控
+    /// 直播间地址无效、指向本机/内网或没有插件支持；不会写入数据库
     UnsupportedUrl,
     /// 落库或调度出错
     Internal(Report<AppError>),
@@ -24,22 +25,40 @@ impl From<Report<AppError>> for AddStreamerError {
     }
 }
 
+async fn is_supported_streamer_url(services: &ServiceRegister, url: &str) -> bool {
+    if validate_public_http_url(url).is_err() {
+        return false;
+    }
+    services.managers.plugin_for(url).await.is_some()
+}
+
 /// 新增主播并加入监控
 pub async fn add_streamer(
     services: &ServiceRegister,
     streamer: InsertLiveStreamer,
 ) -> Result<LiveStreamer, AddStreamerError> {
-    let url = &streamer.url.clone();
+    let url = streamer.url.clone();
+    if !is_supported_streamer_url(services, &url).await {
+        info!("not supported url: {}", url);
+        return Err(AddStreamerError::UnsupportedUrl);
+    }
     let live_streamers = streamer
         .insert(&services.pool)
         .await
         .change_context(AppError::Unknown)?;
-    let upload_config = get_upload_config(&services.pool, live_streamers.id).await?;
+    let upload_config = match get_upload_config(&services.pool, live_streamers.id).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = del_streamer(&services.pool, live_streamers.id).await;
+            return Err(AddStreamerError::Internal(err));
+        }
+    };
     let Some(_) = services
         .managers
         .add_room(services.worker(live_streamers.clone(), upload_config))
         .await
     else {
+        let _ = del_streamer(&services.pool, live_streamers.id).await;
         info!("not supported url: {}", url);
         return Err(AddStreamerError::UnsupportedUrl);
     };
@@ -54,6 +73,10 @@ pub async fn update_streamer(
     streamer: LiveStreamer,
 ) -> AppResult<LiveStreamer> {
     let _edit = services.managers.lock_room_edit(streamer.id).await;
+    if !is_supported_streamer_url(services, &streamer.url).await {
+        info!("not supported url: {}", streamer.url);
+        error_stack::bail!(AppError::Custom("Not supported url".into()));
+    }
     let streamer = streamer
         .update_all_fields(&services.pool)
         .await
@@ -394,23 +417,83 @@ mod tests {
         assert_eq!(probed.as_deref(), Some("https://stuck.example/1"));
     }
 
-    /// 没有插件支持的地址报 `UnsupportedUrl`；主播仍留在库里，只是不加入监控
+    /// 不支持或指向内网/非 http(s) 的地址报 `UnsupportedUrl`，且绝不写入数据库
     #[tokio::test]
-    async fn an_unsupported_url_is_saved_but_not_monitored() {
+    async fn unsupported_or_private_urls_are_rejected_without_persisting_rows() {
         let f = fixture().await;
-        let result = add_streamer(&f.services, insert("https://unknown.example/1")).await;
+        // 即使启用了匹配任意 http(s) 的 General 插件，本机/内网/云元数据地址依然必须在落库前拦截
+        f.services
+            .managers
+            .add_plugin(Arc::new(biliup::downloader::live::General::new()))
+            .await;
 
+        for bad_url in [
+            "ftp://stuck.example/1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080/live",
+            "http://localhost:8080/live",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/live",
+            "http://192.168.1.1/live",
+            "http://100.64.0.1/live",
+            "http://[::1]:8080/live",
+        ] {
+            let result = add_streamer(&f.services, insert(bad_url)).await;
+            assert!(
+                matches!(result, Err(AddStreamerError::UnsupportedUrl)),
+                "expected UnsupportedUrl for {bad_url}, got {result:?}"
+            );
+        }
+
+        let f_no_general = fixture().await;
+        let unknown =
+            add_streamer(&f_no_general.services, insert("https://unknown.example/1")).await;
         assert!(
-            matches!(result, Err(AddStreamerError::UnsupportedUrl)),
-            "{result:?}"
+            matches!(unknown, Err(AddStreamerError::UnsupportedUrl)),
+            "{unknown:?}"
         );
-        let rows = LiveStreamer::select()
-            .fetch_all(&f.services.pool)
+
+        for pool in [&f.services.pool, &f_no_general.services.pool] {
+            let rows = LiveStreamer::select().fetch_all(pool).await.unwrap();
+            assert!(
+                rows.is_empty(),
+                "被拒绝的地址绝不应写入 livestreamers: {rows:?}"
+            );
+        }
+        assert!(f.services.managers.get_rooms().await.is_empty());
+        assert!(f_no_general.services.managers.get_rooms().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn updating_a_streamer_to_an_unsupported_or_private_url_keeps_saved_row_and_monitor() {
+        let f = fixture().await;
+        let added = add_streamer(&f.services, insert("https://stuck.example/1"))
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].url, "https://unknown.example/1");
-        assert!(f.services.managers.get_rooms().await.is_empty());
+
+        for bad_url in [
+            "https://unknown.example/1",
+            "ftp://stuck.example/1",
+            "http://127.0.0.1:8080/internal",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+        ] {
+            let edited = LiveStreamer {
+                url: bad_url.to_string(),
+                remark: "被篡改备注".to_string(),
+                ..added.clone()
+            };
+            assert!(
+                update_streamer(&f.services, edited).await.is_err(),
+                "更新为非法地址应被拒绝: {bad_url}"
+            );
+            let persisted = saved(&f.services.pool, added.id).await.unwrap();
+            assert_eq!(persisted.url, "https://stuck.example/1");
+            assert_eq!(persisted.remark, "原备注");
+            let room = f.services.managers.get_room_by_id(added.id).await.unwrap();
+            assert_eq!(room.live_streamer.url, "https://stuck.example/1");
+        }
     }
 
     #[tokio::test]

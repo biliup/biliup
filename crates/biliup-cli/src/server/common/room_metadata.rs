@@ -1,13 +1,12 @@
 //! Offline room-cover lookup without resolving or opening media streams.
 
-use super::live_image::{StoredAvatar, cover_store, image_client};
+use super::live_image::{StoredAvatar, cover_store, send_public_get, validate_public_http_url};
 use crate::server::core::download_manager::DownloadManager;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::context::WorkerStatus;
 use biliup::downloader::live::media_ext_from_url;
 use futures::{StreamExt, stream};
 use regex::Regex;
-use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -19,6 +18,7 @@ use url::Url;
 const METADATA_TTL: Duration = Duration::from_secs(1800);
 const LIVE_TTL: Duration = Duration::from_secs(300);
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct RefreshState {
     room_url: String,
@@ -29,7 +29,6 @@ struct RefreshState {
 }
 
 static ATTEMPTS: LazyLock<Mutex<HashMap<i64, RefreshState>>> = LazyLock::new(Default::default);
-static CLIENT: LazyLock<Client> = LazyLock::new(image_client);
 // HTTP requests and background refreshes share the same upstream budget.
 static REFRESH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
@@ -99,7 +98,7 @@ pub async fn refresh_room_cover(
             }
         }
     }
-    let refreshed = match fetch_metadata_cover(&CLIENT, room_url).await {
+    let refreshed = match fetch_metadata_cover(room_url).await {
         Ok(Some(url)) => {
             if let Err(reason) = store.ensure(id, &url, room_url).await {
                 debug!(id, reason, "房间封面更新失败，保留旧图片");
@@ -171,20 +170,15 @@ pub fn spawn_room_cover_refresh(
 }
 
 fn valid_image_url(value: &str) -> bool {
-    Url::parse(value)
-        .ok()
-        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    validate_public_http_url(value).is_ok()
 }
 
-async fn get_text(client: &Client, url: &str, referer: &str) -> Result<String, String> {
-    let mut response = client
-        .get(url)
-        .header("referer", referer)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
+async fn get_text(url: &str, referer: &str) -> Result<String, String> {
+    let mut response = send_public_get(url, referer).await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("上游返回 {status}"));
+    }
     if response
         .content_length()
         .is_some_and(|len| len > MAX_METADATA_BYTES as u64)
@@ -192,8 +186,12 @@ async fn get_text(client: &Client, url: &str, referer: &str) -> Result<String, S
         return Err("房间元数据超过大小限制".into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
+    while let Some(chunk) = tokio::time::timeout(METADATA_READ_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| "读取房间元数据超时".to_string())?
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES {
             return Err("房间元数据超过大小限制".into());
         }
         bytes.extend_from_slice(&chunk);
@@ -201,11 +199,8 @@ async fn get_text(client: &Client, url: &str, referer: &str) -> Result<String, S
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn fetch_metadata_cover(client: &Client, room_url: &str) -> Result<Option<String>, String> {
-    let parsed = Url::parse(room_url).map_err(|e| e.to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Ok(None);
-    }
+async fn fetch_metadata_cover(room_url: &str) -> Result<Option<String>, String> {
+    let parsed = validate_public_http_url(room_url)?;
     // 通用插件也可以登记媒体直链。封面任务不能为这些地址额外打开视频或清单连接。
     if media_ext_from_url(room_url).is_some() {
         return Ok(None);
@@ -233,13 +228,13 @@ async fn fetch_metadata_cover(client: &Client, room_url: &str) -> Result<Option<
         _ => None,
     };
     if let Some(api) = api
-        && let Ok(text) = get_text(client, &api, room_url).await
+        && let Ok(text) = get_text(&api, room_url).await
         && let Ok(value) = serde_json::from_str::<Value>(&text)
         && let Some(cover) = metadata_json_cover(&value, &parsed)
     {
         return Ok(Some(cover));
     }
-    let page = get_text(client, room_url, room_url).await?;
+    let page = get_text(room_url, room_url).await?;
     Ok(metadata_page_cover(&page, &parsed))
 }
 
@@ -361,13 +356,14 @@ mod tests {
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base =
+            super::super::live_image::register_test_public_origin(listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
         let room = format!("{base}/room");
         assert_eq!(
-            fetch_metadata_cover(&image_client(), &room).await.unwrap(),
+            fetch_metadata_cover(&room).await.unwrap(),
             Some(format!("{base}/cover.jpg"))
         );
         {
@@ -378,13 +374,13 @@ mod tests {
             assert!(seen[0].get("authorization").is_none());
         }
         assert_eq!(
-            fetch_metadata_cover(&image_client(), &format!("{base}/media.flv"))
+            fetch_metadata_cover(&format!("{base}/media.flv"))
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            fetch_metadata_cover(&image_client(), &format!("{base}/playlist?format=m3u8"))
+            fetch_metadata_cover(&format!("{base}/playlist?format=m3u8"))
                 .await
                 .unwrap(),
             None
@@ -395,5 +391,94 @@ mod tests {
             "media URLs are never requested"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn metadata_lookup_blocks_direct_and_redirected_private_or_imds_urls() {
+        use axum::{Router, response::Redirect, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let room = Url::parse("https://www.huya.com/1").unwrap();
+        for internal_cover in [
+            "<meta property='og:image' content='http://127.0.0.1:3000/render.png'>",
+            "<meta property='og:image' content='http://169.254.169.254/latest/meta-data/'>",
+            "<meta property='og:image' content='http://10.0.0.5/cover.jpg'>",
+        ] {
+            assert_eq!(
+                metadata_page_cover(internal_cover, &room),
+                None,
+                "内网 og:image 地址应被直接过滤: {internal_cover}"
+            );
+        }
+
+        let internal_hits = Arc::new(AtomicUsize::new(0));
+        let internal_app = Router::new().route(
+            "/internal-room",
+            get({
+                let internal_hits = internal_hits.clone();
+                move || {
+                    let internal_hits = internal_hits.clone();
+                    async move {
+                        internal_hits.fetch_add(1, Ordering::SeqCst);
+                        "<meta property='og:image' content='https://x.example/a.jpg'>"
+                    }
+                }
+            }),
+        );
+        let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal_addr = internal_listener.local_addr().unwrap();
+        let internal_srv =
+            tokio::spawn(
+                async move { axum::serve(internal_listener, internal_app).await.unwrap() },
+            );
+
+        for direct in [
+            format!("http://127.0.0.1:{}/internal-room", internal_addr.port()),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://10.1.2.3/room".to_string(),
+        ] {
+            assert!(
+                fetch_metadata_cover(&direct).await.is_err(),
+                "直接访问私网/元数据地址应报错阻断: {direct}"
+            );
+        }
+
+        let loop_port = internal_addr.port();
+        let redirect_app = Router::new()
+            .route(
+                "/r-loop",
+                get(move || async move {
+                    Redirect::temporary(&format!("http://127.0.0.1:{loop_port}/internal-room"))
+                }),
+            )
+            .route(
+                "/r-imds",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data/") }),
+            )
+            .route(
+                "/r-lan",
+                get(|| async { Redirect::temporary("http://10.1.2.3/room") }),
+            );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_base = super::super::live_image::register_test_public_origin(
+            redirect_listener.local_addr().unwrap(),
+        );
+        let redirect_srv =
+            tokio::spawn(
+                async move { axum::serve(redirect_listener, redirect_app).await.unwrap() },
+            );
+
+        for path in ["/r-loop", "/r-imds", "/r-lan"] {
+            assert!(
+                fetch_metadata_cover(&format!("{redirect_base}{path}"))
+                    .await
+                    .is_err(),
+                "302 重定向到私网/元数据地址应报错阻断: {path}"
+            );
+        }
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+
+        internal_srv.abort();
+        redirect_srv.abort();
     }
 }
