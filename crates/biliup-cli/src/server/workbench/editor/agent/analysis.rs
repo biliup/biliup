@@ -5,7 +5,6 @@ use futures::{FutureExt, StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::LazyLock,
     time::Duration,
 };
@@ -16,11 +15,29 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+    let mut spec: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-analysis-tools.json"
     )))
-    .expect("bundled analysis tools")
+    .expect("bundled analysis tools");
+    if let Some(tools) = spec["tools"].as_array_mut() {
+        for tool in tools {
+            if tool["name"] == "media_rank"
+                && let Some(props) = tool["inputSchema"]["properties"].as_object_mut()
+            {
+                props.remove("folder");
+                if let Some(media_desc) = props
+                    .get_mut("media")
+                    .and_then(|m| m.get_mut("description"))
+                {
+                    *media_desc = Value::String(
+                        "Media ids from project_read. Default: all the project's video.".into(),
+                    );
+                }
+            }
+        }
+    }
+    spec
 });
 static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
     SPEC["tools"]
@@ -172,6 +189,15 @@ impl Service {
         if serde_json::to_vec(args)?.len() > 32 * 1024 {
             return Err(invalid("分析请求过大"));
         }
+        if name != "media_analyze"
+            && args
+                .as_object()
+                .is_some_and(|obj| obj.get("folder").is_some_and(|v| !v.is_null()))
+        {
+            return Err(invalid(
+                "服务端工作台不支持按宿主机文件夹路径筛选素材，请指定工程素材 ID（media）",
+            ));
+        }
         VALIDATORS
             .get(name)
             .ok_or_else(|| invalid("未知分析工具"))?
@@ -225,8 +251,10 @@ impl Service {
                 Value::Object(outcomes)
             )
         } else {
-            if !args["media"].is_null() && !args["folder"].is_null() {
-                return Err(invalid("请指定素材或文件夹中的一种"));
+            if !args["folder"].is_null() {
+                return Err(invalid(
+                    "服务端工作台不支持按宿主机文件夹路径筛选素材，请指定工程素材 ID（media）",
+                ));
             }
             let mut chosen = vec![];
             if let Some(ids) = args["media"].as_array() {
@@ -236,28 +264,6 @@ impl Service {
                         .find(|m| m["id"] == *id)
                         .ok_or_else(|| invalid(format!("素材 {id} 不在当前工程中")))?;
                     chosen.push(item);
-                }
-            } else if let Some(folder) = args["folder"].as_str() {
-                if !Path::new(folder).is_absolute() {
-                    return Err(invalid("请指定绝对文件夹路径"));
-                }
-                let folder = tokio::fs::canonicalize(folder)
-                    .await
-                    .map_err(|e| invalid(e.to_string()))?;
-                for item in media {
-                    let Some(id) = item["id"].as_str() else {
-                        continue;
-                    };
-                    if let Ok((path, _)) = editor::media::source(&self.pool, project, id).await
-                        && tokio::fs::canonicalize(path)
-                            .await
-                            .is_ok_and(|p| p.starts_with(&folder))
-                    {
-                        chosen.push(item);
-                    }
-                }
-                if chosen.is_empty() {
-                    return Err(invalid("工程中没有来自这个文件夹的素材"));
                 }
             } else {
                 chosen.extend(media.iter().filter(|m| m["kind"] == "video"));
@@ -310,5 +316,78 @@ impl Service {
         }
         result["revision"] = json!(saved.summary.revision);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn media_rank_strips_folder_from_schema_and_rejects_host_paths_uniformly() {
+        let exported = tools();
+        let rank_tool = exported
+            .iter()
+            .find(|t| t.name == "media_rank")
+            .expect("media_rank tool");
+        assert!(
+            rank_tool.input_schema["properties"].get("folder").is_none(),
+            "media_rank schema must not expose host `folder` parameter"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing_host_dir = dir.path().join("real-secret-dir");
+        std::fs::create_dir_all(&existing_host_dir).unwrap();
+        let missing_host_dir = dir.path().join("does-not-exist-987654");
+
+        let db_path = dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let root = dir.path().join("renders");
+        let analysis = Arc::new(editor::analysis::Jobs::new(pool.clone(), root.clone()));
+        let generate = Arc::new(editor::generate::Jobs::new(pool.clone(), root.clone()));
+        let exports = Arc::new(editor::export::jobs::Jobs::new(pool.clone(), root.clone()));
+        let library = Arc::new(editor::online_library::Library::new(
+            pool.clone(),
+            root.clone(),
+        ));
+        let service = Service::new(pool, root, analysis, generate, exports, library);
+        let cancel = CancellationToken::new();
+
+        let err_existing = service
+            .analysis_tool(
+                1,
+                "media_rank",
+                &json!({"folder": existing_host_dir.to_str().unwrap()}),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        let err_missing = service
+            .analysis_tool(
+                1,
+                "media_rank",
+                &json!({"folder": missing_host_dir.to_str().unwrap()}),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        let err_relative = service
+            .analysis_tool(1, "media_rank", &json!({"folder": "../etc"}), &cancel)
+            .await
+            .unwrap_err();
+
+        // Identical error message regardless of whether the host path exists or is relative —
+        // zero filesystem canonicalize or existence oracle.
+        assert_eq!(err_existing.to_string(), err_missing.to_string());
+        assert_eq!(err_existing.to_string(), err_relative.to_string());
+        assert!(
+            err_existing
+                .to_string()
+                .contains("不支持按宿主机文件夹路径")
+        );
     }
 }

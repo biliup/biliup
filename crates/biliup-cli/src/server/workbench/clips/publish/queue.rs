@@ -220,9 +220,15 @@ impl Connection for BiliConnection {
     }
 
     async fn cover(&self, path: &Path) -> Result<String, Failure> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| Failure::Other("读取封面文件失败：封面不存在或不可访问".into()))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES {
+            return Err(Failure::Other("封面必须为不超过 5 MiB 的图片文件".into()));
+        }
         let bytes = tokio::fs::read(path)
             .await
-            .map_err(|e| Failure::Other(format!("读不到封面文件 {}：{e}", path.display())))?;
+            .map_err(|_| Failure::Other("读取封面文件失败".into()))?;
         self.context
             .bilibili
             .cover_up(&bytes)
@@ -304,12 +310,78 @@ pub struct JobView {
     pub updated_at: i64,
 }
 
+/// B 站 UPOS 预上传分片未绑定稿件时的安全复用窗口（6 小时）。
+const VIDEO_TOKEN_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+const MAX_COVER_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedVideo {
+    video: Video,
+    uploaded_at_ms: i64,
+}
+
+impl CachedVideo {
+    fn is_expired(&self, now: i64) -> bool {
+        now.saturating_sub(self.uploaded_at_ms) >= VIDEO_TOKEN_TTL_MS
+    }
+}
+
+fn invalidate_expired_videos(videos: &mut [Option<CachedVideo>], now: i64) -> usize {
+    let mut cleared = 0;
+    for slot in videos.iter_mut() {
+        if slot.as_ref().is_some_and(|cached| cached.is_expired(now)) {
+            *slot = None;
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
+fn is_stale_video_submit_error(message: &str) -> bool {
+    const STALE_CODES: [&str; 5] = [
+        "code 21004",
+        "code 21005",
+        "code 21026",
+        "code 21070",
+        "code 21104",
+    ];
+    if STALE_CODES.iter().any(|code| message.contains(code)) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("filename")
+        || message.contains("视频不存在")
+        || message.contains("视频文件不存在")
+        || message.contains("视频已过期")
+        || message.contains("视频已失效")
+        || message.contains("分片不存在")
+        || message.contains("分片已过期")
+        || message.contains("分P不存在")
+        || message.contains("未上传完成")
+}
+
+fn data_root_from_exports(exports: &ClipExports) -> PathBuf {
+    let Some(exports_root) = exports.dir(0).parent().map(Path::to_path_buf) else {
+        return PathBuf::from(".");
+    };
+    if exports_root.file_name().is_some_and(|n| n == "clips") {
+        match exports_root.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    } else if exports_root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        exports_root
+    }
+}
+
 struct Job {
     view: JobView,
     settings: Settings,
     mode: Mode,
-    /// 各 P 传好之后的结果，重试时不重传。
-    videos: Vec<Option<Video>>,
+    /// 各 P 传好之后的结果（含上传完成时间），未过期且未被拒时重试不重传。
+    videos: Vec<Option<CachedVideo>>,
     /// 这一轮已经过了投稿前的最后一次取消检查，投稿请求随时会到 B 站。
     submitting: bool,
     /// 投稿请求结果未知；只能由用户确认后重新入队。
@@ -520,8 +592,12 @@ impl ClipPublisher {
     pub fn resume(&self) -> bool {
         let mut queue = lock(&self.queue);
         let was = queue.paused.take().is_some();
+        let now = now_ms();
         for job in &mut queue.jobs {
             if job.view.state == JobState::Paused {
+                if invalidate_expired_videos(&mut job.videos, now) > 0 {
+                    job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
+                }
                 if let Some(observation) = &mut job.observation {
                     observation.reopen();
                     observation.observation().queued();
@@ -529,8 +605,11 @@ impl ClipPublisher {
                 job.view.state = JobState::Queued;
                 job.view.detail = "排队中".into();
                 job.view.error = None;
-                job.view.updated_at = now_ms();
+                job.view.updated_at = now;
             } else if job.view.state == JobState::Queued {
+                if invalidate_expired_videos(&mut job.videos, now) > 0 {
+                    job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
+                }
                 job.view.detail = "排队中".into();
             }
         }
@@ -539,7 +618,7 @@ impl ClipPublisher {
         was
     }
 
-    /// 失败的任务重新排队；已经传好的 P 不重传。
+    /// 失败的任务重新排队；未过期的已传分 P 不重传，过期分 P 自动作废重传。
     pub fn retry(&self, id: u64) -> Result<JobView, ActionError> {
         let mut queue = lock(&self.queue);
         let paused = queue.paused.is_some();
@@ -557,6 +636,10 @@ impl ClipPublisher {
                 UNKNOWN_HINT
             )));
         }
+        let now = now_ms();
+        if invalidate_expired_videos(&mut job.videos, now) > 0 {
+            job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
+        }
         if let Some(observation) = &mut job.observation {
             observation.reopen();
             observation.observation().requeue();
@@ -568,7 +651,7 @@ impl ClipPublisher {
         } else {
             "排队中".into()
         };
-        job.view.updated_at = now_ms();
+        job.view.updated_at = now;
         let view = job.view.clone();
         // 重试的排到队尾，与新任务一样按先来后到
         let index = queue.jobs.iter().position(|j| j.view.id == id).unwrap();
@@ -628,6 +711,22 @@ impl ClipPublisher {
                 job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
             }
         }
+    }
+
+    fn clear_cached_videos(&self, id: u64) {
+        self.update(id, |job| {
+            job.videos.fill(None);
+            job.view.uploaded = 0;
+        });
+    }
+
+    #[cfg(test)]
+    fn backdate_uploads(&self, id: u64, uploaded_at_ms: i64) {
+        self.update(id, |job| {
+            for cached in job.videos.iter_mut().flatten() {
+                cached.uploaded_at_ms = uploaded_at_ms;
+            }
+        });
     }
 
     fn update(&self, id: u64, f: impl FnOnce(&mut Job)) {
@@ -769,7 +868,7 @@ impl ClipPublisher {
         prune(&mut queue.jobs);
     }
 
-    fn snapshot(&self, id: u64) -> Option<(JobView, Settings, Mode, Vec<Option<Video>>)> {
+    fn snapshot(&self, id: u64) -> Option<(JobView, Settings, Mode, Vec<Option<CachedVideo>>)> {
         lock(&self.queue)
             .jobs
             .iter()
@@ -884,8 +983,17 @@ impl ClipPublisher {
             .collect();
         let all: u64 = sizes.iter().sum::<u64>().max(1);
         for (index, clip) in parts.iter().enumerate() {
-            if videos[index].is_some() {
+            if videos[index]
+                .as_ref()
+                .is_some_and(|cached| !cached.is_expired(now_ms()))
+            {
                 continue;
+            }
+            if videos[index].take().is_some() {
+                self.update(id, |job| {
+                    job.videos[index] = None;
+                    job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
+                });
             }
             if self.cancelled(id) {
                 return Outcome::Cancelled;
@@ -916,9 +1024,13 @@ impl ClipPublisher {
             };
             match connection.upload(&path, &report).await {
                 Ok(video) => {
-                    videos[index] = Some(video.clone());
+                    let cached = CachedVideo {
+                        video,
+                        uploaded_at_ms: now_ms(),
+                    };
+                    videos[index] = Some(cached.clone());
                     self.update(id, |job| {
-                        job.videos[index] = Some(video);
+                        job.videos[index] = Some(cached);
                         job.view.uploaded = job.videos.iter().filter(|v| v.is_some()).count();
                     });
                 }
@@ -939,7 +1051,8 @@ impl ClipPublisher {
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(index, mut video)| {
+            .map(|(index, cached)| {
+                let mut video = cached.video;
                 video.title = Some(archive.part_title(index));
                 video
             })
@@ -947,7 +1060,31 @@ impl ClipPublisher {
         let mut studio = archive.studio(videos);
         if !studio.cover.is_empty() {
             let from_template = archive.cover.is_none();
-            match connection.cover(Path::new(&studio.cover)).await {
+            let cover_path = if from_template {
+                let data_root = data_root_from_exports(&self.exports);
+                match super::resolve_template_cover(&data_root, &studio.cover).await {
+                    Ok(path) => path,
+                    Err(message) => {
+                        return Outcome::Failed(format!(
+                            "封面上传失败：{message}；在发布设置里换一个封面，或修正上传模板的封面"
+                        ));
+                    }
+                }
+            } else {
+                let session_dir = self.exports.dir(view.session_id);
+                let canon_dir = tokio::fs::canonicalize(&session_dir).await;
+                let canon_cover = tokio::fs::canonicalize(&studio.cover).await;
+                match (canon_dir, canon_cover) {
+                    (Ok(dir), Ok(file)) if file.starts_with(&dir) => file,
+                    _ => {
+                        return Outcome::Failed(
+                            "封面上传失败：选的封面文件无效；重试，或在发布设置里改用模板封面"
+                                .into(),
+                        );
+                    }
+                }
+            };
+            match connection.cover(&cover_path).await {
                 Ok(url) => studio.cover = url,
                 Err(failure) => {
                     let hint = if from_template {
@@ -978,7 +1115,13 @@ impl ClipPublisher {
                 return match failure {
                     Failure::RateLimited(m) => Outcome::Paused(m),
                     Failure::Unknown(_) => unreachable!(),
-                    Failure::Other(m) => Outcome::Failed(format!("投稿失败：{m}")),
+                    Failure::Other(m) => {
+                        if is_stale_video_submit_error(&m) {
+                            info!(job = id, %m, "B 站拒绝已缓存的视频分片，重试时将重新上传");
+                            self.clear_cached_videos(id);
+                        }
+                        Outcome::Failed(format!("投稿失败：{m}"))
+                    }
                 };
             }
         };
@@ -1168,6 +1311,319 @@ fn prune(jobs: &mut Vec<Job>) {
         if let Some(index) = jobs.iter().position(|j| j.view.state.finished()) {
             jobs.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_and_expiry_tests {
+    use super::*;
+    use crate::server::workbench::clips::tests::flv_session;
+    use crate::server::workbench::clips::{NewClip, insert};
+    use std::collections::VecDeque;
+    use tempfile::TempDir;
+
+    #[derive(Default)]
+    struct MockBili {
+        uploads: Mutex<Vec<PathBuf>>,
+        covers: Mutex<Vec<PathBuf>>,
+        submitted: Mutex<Vec<Studio>>,
+        submit_seq: AtomicU64,
+        submit_failures: Mutex<VecDeque<Failure>>,
+    }
+
+    struct MockConn(Arc<MockBili>);
+
+    #[async_trait]
+    impl Bilibili for Arc<MockBili> {
+        async fn connect(&self, _: &UploadStreamer) -> Result<Box<dyn Connection>, Failure> {
+            Ok(Box::new(MockConn(self.clone())))
+        }
+    }
+
+    #[async_trait]
+    impl Connection for MockConn {
+        async fn upload(
+            &self,
+            path: &Path,
+            progress: &(dyn Fn(usize) -> bool + Send + Sync),
+        ) -> Result<Video, Failure> {
+            let len = std::fs::metadata(path)
+                .map(|m| m.len() as usize)
+                .unwrap_or(16);
+            if !progress(len) {
+                return Err(Failure::Other("上传已取消".into()));
+            }
+            let mut uploads = lock(&self.0.uploads);
+            uploads.push(path.to_path_buf());
+            Ok(Video::new(&format!("upos_{}", uploads.len())))
+        }
+
+        async fn cover(&self, path: &Path) -> Result<String, Failure> {
+            lock(&self.0.covers).push(path.to_path_buf());
+            Ok("https://i0.hdslb.com/bfs/archive/cover.jpg".into())
+        }
+
+        async fn submit(&self, studio: &Studio) -> Result<Submitted, Failure> {
+            if let Some(failure) = lock(&self.0.submit_failures).pop_front() {
+                return Err(failure);
+            }
+            let mut submitted = lock(&self.0.submitted);
+            submitted.push(serde_json::from_value(serde_json::to_value(studio).unwrap()).unwrap());
+            let seq = self.0.submit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Submitted {
+                bvid: format!("BV1ok{seq}"),
+            })
+        }
+    }
+
+    struct Harness {
+        dir: TempDir,
+        pool: ConnectionPool,
+        session: i64,
+        template_id: i64,
+        mock: Arc<MockBili>,
+        publisher: Arc<ClipPublisher>,
+    }
+
+    async fn harness() -> Harness {
+        let (dir, pool, session, _) = flv_session().await;
+        let template_id: i64 = sqlx::query_scalar(
+            r#"INSERT INTO uploadstreamers (template_name, title, tid, copyright, tags, user_cookie)
+               VALUES ('切片模板', '{streamer} 录播', 171, 1, '["直播"]', 'cookies.json')
+               RETURNING id"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let streamer: i64 = sqlx::query_scalar(
+            "INSERT INTO livestreamers (url, remark, upload_streamers_id) VALUES ('https://a', 'a', ?)
+             RETURNING id",
+        )
+        .bind(template_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE stream_sessions SET streamer_id = ? WHERE id = ?")
+            .bind(streamer)
+            .bind(session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let exports = Arc::new(ClipExports::new(pool.clone(), dir.path().join("clips")));
+        let mock = Arc::new(MockBili::default());
+        let publisher = Arc::new(ClipPublisher::new(
+            pool.clone(),
+            exports,
+            Arc::new(mock.clone()),
+        ));
+        publisher.spawn();
+        Harness {
+            dir,
+            pool,
+            session,
+            template_id,
+            mock,
+            publisher,
+        }
+    }
+
+    impl Harness {
+        async fn clip(&self, in_ms: i64, out_ms: i64, title: &str) -> Clip {
+            insert(
+                &self.pool,
+                self.session,
+                &NewClip {
+                    marker_id: None,
+                    in_ms,
+                    out_ms,
+                    title: title.into(),
+                    created_by: None,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn wait_state(&self, id: u64, target: JobState) -> JobView {
+            for _ in 0..2500 {
+                let view = self.publisher.job(id).expect("job exists");
+                if view.state == target {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            panic!(
+                "job {id} did not reach {target:?}: {:?}",
+                self.publisher.job(id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_reuploads_expired_or_rejected_video_parts_but_keeps_fresh_parts() {
+        let h = harness().await;
+        let c1 = h.clip(1000, 2000, "p1").await;
+        let c2 = h.clip(2000, 3000, "p2").await;
+
+        // Case 1: Fresh cached videos are reused when retrying a non-video submit failure.
+        lock(&h.mock.submit_failures).push_back(Failure::Other(
+            "B 站拒绝了投稿：标题包含敏感词（code 21015）".into(),
+        ));
+        let job = h
+            .publisher
+            .enqueue(
+                h.session,
+                &[c1, c2],
+                Settings::default(),
+                Mode::Quick,
+                None,
+                false,
+            )
+            .unwrap();
+        let failed = h.wait_state(job.id, JobState::Failed).await;
+        assert_eq!(failed.uploaded, 2);
+        assert_eq!(lock(&h.mock.uploads).len(), 2);
+
+        // Next submit fails after expiry -> let's first test expired TTL on retry:
+        lock(&h.mock.submit_failures).push_back(Failure::Other(
+            "B 站拒绝了投稿：稿件视频不存在（code 21004）".into(),
+        ));
+        let retried = h.publisher.retry(job.id).unwrap();
+        assert_eq!(
+            retried.uploaded, 2,
+            "fresh tokens (< TTL) are kept initially"
+        );
+
+        // Submit fails with code 21004 (rejected stale remote filename):
+        let failed_stale = h.wait_state(job.id, JobState::Failed).await;
+        assert_eq!(
+            lock(&h.mock.uploads).len(),
+            2,
+            "reused fresh tokens before seeing 21004"
+        );
+        assert_eq!(
+            failed_stale.uploaded, 0,
+            "rejected remote filename immediately invalidates cached videos"
+        );
+
+        // Retrying after 21004 re-uploads both parts cleanly and succeeds!
+        h.publisher.retry(job.id).unwrap();
+        let done = h.wait_state(job.id, JobState::Done).await;
+        assert_eq!(done.bvid.as_deref(), Some("BV1ok1"));
+        assert_eq!(
+            lock(&h.mock.uploads).len(),
+            4,
+            "both parts were re-uploaded"
+        );
+        let submitted = lock(&h.mock.submitted).remove(0);
+        assert_eq!(
+            submitted
+                .videos
+                .iter()
+                .map(|v| v.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec!["upos_3", "upos_4"]
+        );
+
+        // Case 2: TTL-expired cached videos are evicted on retry() and resume().
+        let c3 = h.clip(3000, 4000, "p3").await;
+        lock(&h.mock.submit_failures).push_back(Failure::RateLimited(RATE_LIMITED.into()));
+        let job2 = h
+            .publisher
+            .enqueue(
+                h.session,
+                std::slice::from_ref(&c3),
+                Settings::default(),
+                Mode::Quick,
+                None,
+                false,
+            )
+            .unwrap();
+        let paused = h.wait_state(job2.id, JobState::Paused).await;
+        assert_eq!(paused.uploaded, 1);
+        assert_eq!(lock(&h.mock.uploads).len(), 5);
+
+        // Simulate overnight pause exceeding VIDEO_TOKEN_TTL_MS, then resume + fail + retry:
+        h.publisher
+            .backdate_uploads(job2.id, now_ms() - VIDEO_TOKEN_TTL_MS - 1000);
+        lock(&h.mock.submit_failures).push_back(Failure::Other(
+            "B 站拒绝了投稿：服务繁忙（code -500）".into(),
+        ));
+        assert!(h.publisher.resume());
+        let failed2 = h.wait_state(job2.id, JobState::Failed).await;
+        assert_eq!(
+            lock(&h.mock.uploads).len(),
+            6,
+            "resume() invalidated expired video and re-uploaded"
+        );
+        assert_eq!(failed2.uploaded, 1);
+
+        // Backdate again and call retry():
+        h.publisher
+            .backdate_uploads(job2.id, now_ms() - VIDEO_TOKEN_TTL_MS - 1000);
+        let retried2 = h.publisher.retry(job2.id).unwrap();
+        assert_eq!(
+            retried2.uploaded, 0,
+            "retry() invalidated TTL-expired video token"
+        );
+        let done2 = h.wait_state(job2.id, JobState::Done).await;
+        assert_eq!(done2.bvid.as_deref(), Some("BV1ok2"));
+        assert_eq!(lock(&h.mock.uploads).len(), 7);
+        let submitted2 = lock(&h.mock.submitted).remove(0);
+        assert_eq!(submitted2.videos[0].filename, "upos_7");
+    }
+
+    #[tokio::test]
+    async fn queue_confines_template_cover_to_managed_covers_dir() {
+        let h = harness().await;
+        let outside = tempfile::tempdir().unwrap();
+        let outside_cover = outside.path().join("secret.jpg");
+        std::fs::write(&outside_cover, b"fake-jpeg").unwrap();
+
+        let covers_dir = h.dir.path().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let managed_cover = covers_dir.join("ok.jpg");
+        std::fs::write(&managed_cover, b"managed-jpeg").unwrap();
+
+        // 1. Arbitrary host path outside `covers/` is rejected before `connection.cover` runs.
+        sqlx::query("UPDATE uploadstreamers SET cover_path = ? WHERE id = ?")
+            .bind(outside_cover.to_str().unwrap())
+            .bind(h.template_id)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let clip = h.clip(1000, 2000, "cover-check").await;
+        let job = h
+            .publisher
+            .enqueue(
+                h.session,
+                std::slice::from_ref(&clip),
+                Settings::default(),
+                Mode::Quick,
+                None,
+                false,
+            )
+            .unwrap();
+        let failed = h.wait_state(job.id, JobState::Failed).await;
+        assert!(lock(&h.mock.covers).is_empty());
+        let err_msg = failed.error.unwrap_or_default();
+        assert!(err_msg.contains("封面上传失败"), "{err_msg}");
+        assert!(
+            !err_msg.contains("secret.jpg"),
+            "must not echo outside host path: {err_msg}"
+        );
+
+        // 2. Managed cover inside `<data_root>/covers/ok.jpg` succeeds on retry.
+        sqlx::query("UPDATE uploadstreamers SET cover_path = 'covers/ok.jpg' WHERE id = ?")
+            .bind(h.template_id)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        h.publisher.retry(job.id).unwrap();
+        let done = h.wait_state(job.id, JobState::Done).await;
+        assert_eq!(done.bvid.as_deref(), Some("BV1ok1"));
+        assert_eq!(lock(&h.mock.covers).len(), 1);
     }
 }
 
