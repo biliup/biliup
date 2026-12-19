@@ -19,6 +19,7 @@ use crate::server::fleet::{node, now_ms};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -38,6 +39,8 @@ pub const STARTUP_WAIT_MS: i64 = {
 };
 /// 重发 `Uploaded` 的回看范围（§3）
 pub const RESEND_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// 备机离线接管死线前的安全裕量：抵消双端检测断连的时差与时钟漂移
+pub const LEASE_SAFETY_MARGIN_MS: i64 = 10_000;
 /// 内存里留多久的场次（更早的只在库里，界面按库查）
 const KEEP_MS: i64 = 48 * 60 * 60 * 1000;
 /// `ha_sessions` 里留多久的场次
@@ -74,8 +77,26 @@ pub(crate) struct Resume {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Begin {
     Proceed,
+    /// 与备机失联已越过安全租约期（或刚重连等 `StandbyReport`）：暂缓开始上传，等重连对账
+    Hold,
     /// 这一场由备机负责，或主机这份已经有了结果（失败后重开的上传管道）：不传、不跑后处理
     Skip,
+    /// 与备机失联超过 `manual_timeout` 仍未恢复对账：停止盲投，留待人工确认
+    TimedOut,
+}
+
+/// 分段传完后，最终提交前（`submit_to_bilibili`）的自锁判定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Submit {
+    Proceed,
+    /// 与配对备机处于失联或待 `StandbyReport` 对账状态：挂起最终提交，等重连对账
+    Hold,
+    /// 备机已经接手（在投或已投成）：抑制主机重复提交
+    Fenced,
+    /// 主机实例已停止：不执行盲投
+    Stopped,
+    /// 与备机失联超过 `manual_timeout` 仍未恢复连接对账：停止盲投，转人工处理
+    TimedOut,
 }
 
 fn standby_owns(row: &SessionRecord) -> bool {
@@ -95,8 +116,14 @@ pub(crate) struct PrimaryCore {
     active: HashMap<String, i64>,
     /// 正在录的段最近一次拉流中断后重连的时刻
     retried: HashMap<String, i64>,
+    /// 备机曾经连上过（或历史场次里有备机状态）：从未激活过备机时不因离线租约阻塞
+    standby_seen: bool,
+    /// 配对已由控制面显式解除：已在途的主机上传无需再等备机对账，按独立机器完成提交
+    unpaired: bool,
     /// 备机连着的起始时刻
     connected: Option<i64>,
+    /// 当前这条连接上已收到备机发来的 `StandbyReport`
+    reported_on_link: bool,
     /// 备机最近一次断开（或主机进程启动）的时刻
     disconnected_at: i64,
     /// 等备机上报的截止时刻；`None` 表示闸门开着
@@ -105,6 +132,8 @@ pub(crate) struct PrimaryCore {
     held: BTreeMap<i64, String>,
     /// 模式 2 里因为备机接手而没有续录的主机段
     yielded: BTreeSet<String>,
+    /// 因离线租约自锁挂起等待备机对账的场次 → 开始挂起的时刻
+    fenced_since: HashMap<String, i64>,
     dirty: BTreeSet<String>,
     outs: Vec<Out>,
 }
@@ -118,6 +147,9 @@ impl PrimaryCore {
         rows: Vec<SessionRecord>,
         now: i64,
     ) -> Self {
+        let standby_seen = rows
+            .iter()
+            .any(|row| row.standby_state.is_some() || row.uploader == Some(Uploader::Standby));
         let mut core = PrimaryCore {
             mode,
             params,
@@ -125,11 +157,15 @@ impl PrimaryCore {
             rows: BTreeMap::new(),
             active: HashMap::new(),
             retried: HashMap::new(),
+            standby_seen,
+            unpaired: false,
             connected: None,
+            reported_on_link: false,
             disconnected_at: now,
             gate_until: Some(now + STARTUP_WAIT_MS),
             held: BTreeMap::new(),
             yielded: BTreeSet::new(),
+            fenced_since: HashMap::new(),
             dirty: BTreeSet::new(),
             outs: Vec::new(),
         };
@@ -241,13 +277,61 @@ impl PrimaryCore {
     }
 
     pub(crate) fn connected(&mut self, now: i64) {
+        self.standby_seen = true;
         self.connected = Some(now);
+        self.reported_on_link = false;
         self.gate_until = Some(now + REPORT_WAIT_MS);
     }
 
     pub(crate) fn disconnected(&mut self, now: i64) {
-        self.connected = None;
-        self.disconnected_at = now;
+        let was_reported = std::mem::replace(&mut self.reported_on_link, false);
+        if self.connected.take().is_some() && was_reported {
+            self.disconnected_at = now;
+        }
+    }
+
+    pub(crate) fn unpair(&mut self) {
+        self.unpaired = true;
+        self.gate_until = None;
+        self.fenced_since.clear();
+    }
+
+    /// 备机最早可能发起离线兜底投稿前的安全租约死线
+    pub(crate) fn lease_deadline(&self, row: &SessionRecord, now: i64) -> i64 {
+        let grace = HaParams::ms(self.params.offline_grace);
+        let delay = HaParams::ms(self.params.standby_upload_delay);
+        let margin = (delay / 2).min(LEASE_SAFETY_MARGIN_MS);
+        let anchor = self
+            .disconnected_at
+            .saturating_add(grace)
+            .max(row.ended_at.unwrap_or(now));
+        anchor.saturating_add(delay - margin)
+    }
+
+    fn should_hold_begin(&self, row: &SessionRecord, now: i64) -> bool {
+        if !self.standby_seen || self.unpaired {
+            return false;
+        }
+        if !self.gate_open() {
+            return true;
+        }
+        !self.reported_on_link && (self.connected.is_some() || now >= self.lease_deadline(row, now))
+    }
+
+    fn hold_expired(&mut self, key: &str, now: i64) -> bool {
+        let since = *self.fenced_since.entry(key.to_string()).or_insert_with(|| {
+            info!(
+                key,
+                "HA：与备机失联或待对账，主机挂起提交等待 StandbyReport 对账，防止分区双投"
+            );
+            if let Some(row) = self.rows.get_mut(key) {
+                row.reason = Some("与备机失联，等待重连对账后再决定是否提交".into());
+                row.updated_at = now;
+                self.dirty.insert(key.to_string());
+            }
+            now
+        });
+        now.saturating_sub(since) >= HaParams::ms(self.params.manual_timeout)
     }
 
     pub(crate) fn tick(&mut self, now: i64) {
@@ -266,11 +350,14 @@ impl PrimaryCore {
             self.held.clear();
         }
         let active = &self.active;
-        self.rows
-            .retain(|key, row| row.updated_at >= now - KEEP_MS || active.contains_key(key));
+        let fenced = &self.fenced_since;
+        self.rows.retain(|key, row| {
+            row.updated_at >= now - KEEP_MS || active.contains_key(key) || fenced.contains_key(key)
+        });
         self.retried.retain(|key, _| active.contains_key(key));
         let rows = &self.rows;
         self.yielded.retain(|key| rows.contains_key(key));
+        self.fenced_since.retain(|key, _| rows.contains_key(key));
     }
 
     pub(crate) fn unit_started(
@@ -321,6 +408,11 @@ impl PrimaryCore {
                 row.reason = Some(reason.as_str().into());
                 Some(reason)
             }
+            PrimaryState::Recording if standby_owns(row) => {
+                row.primary_state = PrimaryState::HandedOver;
+                row.reason = Some("备机已经在投这一场".into());
+                None
+            }
             PrimaryState::Recording => {
                 row.primary_state = PrimaryState::Recorded;
                 None
@@ -352,20 +444,44 @@ impl PrimaryCore {
 
     pub(crate) fn upload_begin(&mut self, now: i64, key: &str) -> Begin {
         let Some(row) = self.rows.get(key) else {
+            self.fenced_since.remove(key);
             return Begin::Proceed;
         };
-        if standby_owns(row)
-            || !matches!(
+        if standby_owns(row) {
+            self.fenced_since.remove(key);
+            if matches!(
                 row.primary_state,
                 PrimaryState::Recording | PrimaryState::Recorded
-            )
-        {
+            ) && let Some(row) = self.touch(key, now)
+            {
+                if row.primary_state == PrimaryState::Recorded {
+                    row.primary_state = PrimaryState::HandedOver;
+                }
+                row.reason = Some("备机已经在投这一场".into());
+            }
             return Begin::Skip;
         }
+        if !matches!(
+            row.primary_state,
+            PrimaryState::Recording | PrimaryState::Recorded
+        ) {
+            self.fenced_since.remove(key);
+            return Begin::Skip;
+        }
+        if self.should_hold_begin(row, now) {
+            return if self.hold_expired(key, now) {
+                self.fenced_since.remove(key);
+                Begin::TimedOut
+            } else {
+                Begin::Hold
+            };
+        }
+        self.fenced_since.remove(key);
         let room = row.room_id;
         if let Some(row) = self.touch(key, now) {
             row.primary_state = PrimaryState::Uploading;
             row.progress_at = Some(now);
+            row.reason = None;
         }
         self.send(HaMessage::UploadStarted {
             key: key.to_string(),
@@ -392,12 +508,50 @@ impl PrimaryCore {
         });
     }
 
-    /// 提交前最后确认一次：备机接手了（在投或投成）就不提交
+    /// 提交前最后确认一次：备机已接手，或与已激活的配对备机处于失联/未完成 `StandbyReport` 对账状态时不能盲目提交
     pub(crate) fn may_submit(&self, key: &str) -> bool {
-        self.rows.get(key).is_none_or(|row| !standby_owns(row))
+        let Some(row) = self.rows.get(key) else {
+            return true;
+        };
+        if standby_owns(row) {
+            return false;
+        }
+        if self.standby_seen
+            && !self.unpaired
+            && (self.connected.is_none() || !self.reported_on_link)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 提交前带离线租约自锁的判定：失联或当前连接未收到 `StandbyReport` 对账时挂起等待，超 `manual_timeout` 则停止等待
+    pub(crate) fn submit(&mut self, now: i64, key: &str) -> Submit {
+        let Some(row) = self.rows.get(key) else {
+            self.fenced_since.remove(key);
+            return Submit::Proceed;
+        };
+        if standby_owns(row) {
+            self.fenced_since.remove(key);
+            return Submit::Fenced;
+        }
+        if self.standby_seen
+            && !self.unpaired
+            && (self.connected.is_none() || !self.reported_on_link)
+        {
+            return if self.hold_expired(key, now) {
+                self.fenced_since.remove(key);
+                Submit::TimedOut
+            } else {
+                Submit::Hold
+            };
+        }
+        self.fenced_since.remove(key);
+        Submit::Proceed
     }
 
     pub(crate) fn uploaded(&mut self, now: i64, key: &str, bvid: &str) {
+        self.fenced_since.remove(key);
         let Some(row) = self.touch(key, now) else {
             return;
         };
@@ -417,6 +571,7 @@ impl PrimaryCore {
     }
 
     pub(crate) fn upload_failed(&mut self, now: i64, key: &str, reason: &str) {
+        self.fenced_since.remove(key);
         let Some(row) = self.touch(key, now) else {
             return;
         };
@@ -432,6 +587,7 @@ impl PrimaryCore {
 
     /// 分段传完了，但提交前发现备机已经接手：不提交，交给备机
     pub(crate) fn upload_fenced(&mut self, now: i64, key: &str) {
+        self.fenced_since.remove(key);
         if let Some(row) = self.touch(key, now) {
             row.primary_state = PrimaryState::HandedOver;
             row.reason = Some("备机已经在投这一场".into());
@@ -797,6 +953,7 @@ impl PrimaryCore {
     }
 
     fn report(&mut self, now: i64, sessions: Vec<ReportedSession>) {
+        self.reported_on_link = true;
         self.gate_until = None;
         info!(sessions = sessions.len(), "HA：收到备机的场次上报");
         let mut answered = BTreeSet::new();
@@ -866,8 +1023,24 @@ impl PrimaryCore {
                                     }
                                 }
                             }
-                            // 主机离线期间新开播的一场：备机自己投
-                            (HaMode::Takeover, None) => {}
+                            // 主机离线期间新开播的一场：若主机其实也录了就回复现状对账，否则由备机自己投
+                            (HaMode::Takeover, None) => {
+                                let live = matches.iter().any(|key| {
+                                    self.rows.get(key).is_some_and(|row| {
+                                        !matches!(
+                                            row.primary_state,
+                                            PrimaryState::Interrupted | PrimaryState::HandedOver
+                                        )
+                                    })
+                                });
+                                if live {
+                                    for key in &matches {
+                                        self.answer(key, now);
+                                    }
+                                } else {
+                                    self.hand_over(now, &session.key, session.room, &matches);
+                                }
+                            }
                         }
                     }
                     answered.extend(matches);
@@ -962,6 +1135,9 @@ pub struct Primary {
     /// 写入任务的句柄：收工时要等它真的结束，之后才关主库（见 `stop_and_close`）
     writer_task: Mutex<Option<JoinHandle<()>>>,
     gate: watch::Sender<bool>,
+    /// 状态变化通知：唤醒离线租约挂起中的 `wait_begin` / `wait_submit`
+    wake: watch::Sender<u64>,
+    stopped: AtomicBool,
     /// 该停掉拉流的段（场次键）
     stop: watch::Sender<BTreeSet<String>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -996,6 +1172,8 @@ impl Primary {
             writer,
             writer_task: Mutex::new(None),
             gate: watch::channel(false).0,
+            wake: watch::channel(0).0,
+            stopped: AtomicBool::new(false),
             stop: watch::channel(BTreeSet::new()).0,
             tasks: Mutex::default(),
             pool: pool.clone(),
@@ -1033,12 +1211,24 @@ impl Primary {
         Ok(primary)
     }
 
-    /// 解除配对或控制面退出
-    pub(crate) fn stop(&self) {
+    /// 显式解除配对：停掉周期任务与连接，放行已在途挂起的主机投稿继续完成提交
+    pub(crate) fn retire(&self) {
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
         *self.link.lock().unwrap() = None;
+        self.update(|core, _| core.unpair());
+    }
+
+    /// 控制面退出或切换角色停止
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        *self.link.lock().unwrap() = None;
+        self.gate.send_replace(true);
+        self.notify();
     }
 
     /// 解除配对或节点代理停止时收工：停掉还在用主库的任务（abort 之后等它们真的结束），
@@ -1050,6 +1240,9 @@ impl Primary {
     /// 只会被丢掉。收工前的那几条写入都落了盘；仍在跑的补投任务再报结果只会记警告，控制面那边
     /// 留着它的结果，重连时会重新对齐。
     pub(crate) async fn stop_and_close(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.gate.send_replace(true);
+        self.notify();
         let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
         for task in tasks {
             task.abort();
@@ -1065,7 +1258,7 @@ impl Primary {
         self.pool.close().await;
     }
 
-    fn update<R>(&self, f: impl FnOnce(&mut PrimaryCore, i64) -> R) -> R {
+    fn apply<R>(&self, notify: bool, f: impl FnOnce(&mut PrimaryCore, i64) -> R) -> R {
         let mut core = self.core.lock().unwrap();
         let result = f(&mut core, now_ms());
         let outs = core.take();
@@ -1096,12 +1289,25 @@ impl Primary {
                 }
             }
         }
+        drop(link);
         self.gate.send_if_modified(|current| {
             let changed = *current != open;
             *current = open;
             changed
         });
+        if notify {
+            self.notify();
+        }
         result
+    }
+
+    fn update<R>(&self, f: impl FnOnce(&mut PrimaryCore, i64) -> R) -> R {
+        self.apply(true, f)
+    }
+
+    fn notify(&self) {
+        self.wake
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// 等之前的 `ha_sessions` 写入都落盘
@@ -1266,16 +1472,43 @@ impl Primary {
         let _ = gate.wait_for(|open| *open).await;
     }
 
-    pub(crate) fn upload_begin(&self, key: &str) -> Begin {
-        self.update(|core, now| core.upload_begin(now, key))
+    pub(crate) async fn wait_begin(&self, key: &str) -> Begin {
+        let mut wake = self.wake.subscribe();
+        loop {
+            let _ = wake.borrow_and_update();
+            if self.stopped.load(Ordering::Acquire) {
+                return Begin::Skip;
+            }
+            let decision = self.apply(false, |core, now| core.upload_begin(now, key));
+            if decision != Begin::Hold {
+                self.notify();
+                return decision;
+            }
+            if wake.changed().await.is_err() {
+                return Begin::Skip;
+            }
+        }
     }
 
     pub(crate) fn progress(&self, key: &str, bytes: u64) {
         self.update(|core, now| core.progress(now, key, bytes));
     }
 
-    pub(crate) fn may_submit(&self, key: &str) -> bool {
-        self.core.lock().unwrap().may_submit(key)
+    pub(crate) async fn wait_submit(&self, key: &str) -> Submit {
+        let mut wake = self.wake.subscribe();
+        loop {
+            let _ = wake.borrow_and_update();
+            if self.stopped.load(Ordering::Acquire) {
+                return Submit::Stopped;
+            }
+            let decision = self.apply(false, |core, now| core.submit(now, key));
+            if decision != Submit::Hold {
+                return decision;
+            }
+            if wake.changed().await.is_err() {
+                return Submit::Stopped;
+            }
+        }
     }
 
     pub(crate) fn uploaded(&self, key: &str, bvid: &str) {
@@ -2044,10 +2277,12 @@ mod tests {
             HaMessage::UploadSkipped { key, reason: SkipReason::NoFiles, .. } if key == "10:60000"
         )));
         assert!(
-            !messages
-                .iter()
-                .any(|message| message.key() == Some("standby:8:1800000")),
-            "新开播的一场备机自己投，不用回复"
+            messages.iter().any(|message| matches!(
+                message,
+                HaMessage::UploadSkipped { key, reason: SkipReason::Handover, .. }
+                    if key == "standby:8:1800000"
+            )),
+            "新开播的一场主机没录：显式回复 Handover 交由备机投，防止单向半开断链盲投"
         );
         // 两个在录的房间都等备机下播（§4：不掐断）
         assert!(core.hold(7).is_some());
@@ -3110,5 +3345,267 @@ mod tests {
         }
         primary.stop();
         double::install(None);
+    }
+
+    #[test]
+    fn partition_past_lease_horizon_fences_primary_and_allows_at_most_one_submit() {
+        use crate::server::fleet::ha::standby::{
+            Out as StandbyOut, SavedSegment, StandbyCore, State as StandbyState, UnitData,
+        };
+        use crate::server::fleet::ha::wire::HaAssignment;
+
+        let grace = HaParams::ms(HaParams::default().offline_grace);
+        let delay = HaParams::ms(HaParams::default().standby_upload_delay);
+
+        for mode in [HaMode::DualRecord, HaMode::Takeover] {
+            let mut primary = core(mode, Vec::new());
+            online(&mut primary, 0);
+            let assignment = HaAssignment {
+                mode,
+                params: HaParams::default(),
+                primary: 1,
+                rooms: vec![7],
+                leader: crate::server::fleet::ha::sync::Side::Controller,
+            };
+            let mut standby = StandbyCore::new(&assignment, WINDOW, Vec::new(), Vec::new(), 0);
+            standby.link_up(0);
+            standby.take();
+
+            // P2P 连接断开，超过 offline_grace 后新开播一场，双方都各自录完
+            primary.disconnected(MIN);
+            standby.link_down(MIN);
+            let start = MIN + grace + MIN;
+            let end = start + 30 * MIN;
+            let pkey = key::primary_key(7, start);
+            let sid = key::standby_key(7, start + 1_000);
+
+            primary.unit_started(start, &pkey, 7, start, 10);
+            assert_eq!(standby.hold(start + 1_000, 7), None);
+            standby.unit_started(
+                start + 1_000,
+                &sid,
+                7,
+                start + 1_000,
+                UnitData {
+                    url: "https://live.example/7".into(),
+                    segments: vec![SavedSegment {
+                        path: "s.flv".into(),
+                        ..SavedSegment::default()
+                    }],
+                    ..UnitData::default()
+                },
+            );
+            primary.unit_ended(end, &pkey, UnitOutput { seen: 1, sent: 1 });
+            standby.collected(end, &sid);
+            standby.unit_ended(end, &sid, true);
+            standby.take();
+
+            // 主机分段传得很快（未达备机兜底死线）：upload_begin 放行传片，但最终 submit 自锁挂起
+            assert_eq!(primary.upload_begin(end + 1_000, &pkey), Begin::Proceed);
+            assert!(!primary.may_submit(&pkey));
+            assert_eq!(primary.submit(end + 2_000, &pkey), Submit::Hold);
+
+            // 另一房间若排槽位拖到租约死线之后才进 upload_begin：连开始上传也挂起
+            let late_key = key::primary_key(8, start);
+            primary.unit_started(start, &late_key, 8, start, 11);
+            primary.unit_ended(end, &late_key, UnitOutput { seen: 1, sent: 1 });
+            primary.take();
+
+            // 分区持续超过 offline_grace + standby_upload_delay：备机兜底提交唯一稿件，主机始终挂起不提交
+            let due = end + delay;
+            standby.tick(due - 1);
+            assert_eq!(standby.session(&sid).unwrap().state, StandbyState::Holding);
+            standby.tick(due);
+            let s_outs = standby.take();
+            assert!(
+                s_outs.contains(&StandbyOut::Upload(sid.clone())),
+                "mode={mode}: {s_outs:?}"
+            );
+            assert!(standby.begin_submit(due + 1_000, &sid));
+            standby.uploaded(due + 2_000, &sid, "BVS0001");
+            standby.take();
+
+            assert_eq!(primary.submit(due + 5_000, &pkey), Submit::Hold);
+            assert_eq!(primary.upload_begin(due + 5_000, &late_key), Begin::Hold);
+
+            // 半开重连（包括等满 REPORT_WAIT_MS 闸门超时后仍未收到 StandbyReport、直至 QUIC 空闲超时断开）
+            // 绝不能解除投稿自锁，也绝不能覆盖最初的 disconnected_at
+            let orig_disconnected_at = primary.disconnected_at;
+            primary.connected(due + 6_000);
+            assert_eq!(primary.submit(due + 6_100, &pkey), Submit::Hold);
+            primary.disconnected(due + 6_200);
+            assert_eq!(primary.disconnected_at, orig_disconnected_at);
+
+            let blackhole_at = due + 7_000;
+            primary.connected(blackhole_at);
+            primary.tick(blackhole_at + REPORT_WAIT_MS);
+            assert!(primary.gate_open(), "开录闸门按时限放开");
+            assert!(!primary.may_submit(&pkey));
+            assert_eq!(
+                primary.submit(blackhole_at + REPORT_WAIT_MS, &pkey),
+                Submit::Hold
+            );
+            assert_eq!(
+                primary.upload_begin(blackhole_at + REPORT_WAIT_MS, &late_key),
+                Begin::Hold
+            );
+            primary.disconnected(blackhole_at + 35_000);
+            assert_eq!(
+                primary.disconnected_at, orig_disconnected_at,
+                "未完成 StandbyReport 的半开连接断开时不得刷新断连起点"
+            );
+            assert_eq!(primary.submit(blackhole_at + 36_000, &pkey), Submit::Hold);
+            assert_eq!(
+                primary.upload_begin(blackhole_at + 36_000, &late_key),
+                Begin::Hold
+            );
+
+            // P2P 恢复重连：备机上报已代投 BVS0001，主机抑制重复提交并结案为 HandedOver
+            let report_msg = standby.link_up(due + 50_000);
+            primary.connected(due + 50_000);
+            primary.standby_message(due + 50_100, report_msg);
+            assert!(!primary.may_submit(&pkey));
+            assert_eq!(primary.submit(due + 50_100, &pkey), Submit::Fenced);
+            primary.upload_fenced(due + 50_100, &pkey);
+            let p_outs = primary.take();
+            let stored = saved(&p_outs, &pkey).unwrap();
+            assert_eq!(stored.primary_state, PrimaryState::HandedOver);
+            assert_eq!(stored.uploader, Some(Uploader::Standby));
+            assert_eq!(stored.bvid.as_deref(), Some("BVS0001"));
+
+            // 迟到的 8 号房间若备机也已投成同样在 upload_begin 直接跳过并标为 HandedOver
+            primary.standby_message(
+                due + 50_200,
+                HaMessage::Uploaded {
+                    key: key::standby_key(8, start),
+                    room: 8,
+                    bvid: "BVS0002".into(),
+                    from: start,
+                    to: Some(end),
+                    yielded: false,
+                },
+            );
+            assert_eq!(primary.upload_begin(due + 50_300, &late_key), Begin::Skip);
+            let late_saved = saved(&primary.take(), &late_key).unwrap();
+            assert_eq!(late_saved.primary_state, PrimaryState::HandedOver);
+            assert_eq!(primary.busy(), None);
+        }
+    }
+
+    #[test]
+    fn reconnect_after_standby_crash_unblocks_primary_and_unpaired_or_timeout_never_wedges() {
+        // 1. 备机从未连上过（启动等待期满后）：主机不因离线自锁卡死
+        let mut never = core(HaMode::DualRecord, Vec::new());
+        never.tick(STARTUP_WAIT_MS);
+        never.unit_started(MIN, "7:60000", 7, MIN, 1);
+        never.unit_ended(5 * MIN, "7:60000", UnitOutput { seen: 1, sent: 1 });
+        assert_eq!(never.upload_begin(20 * MIN, "7:60000"), Begin::Proceed);
+        assert!(never.may_submit("7:60000"));
+        assert_eq!(never.submit(20 * MIN, "7:60000"), Submit::Proceed);
+
+        // 2. 非配对房间（不在 rows 中）：即使配对备机离线也绝不阻塞
+        let mut paired = core(HaMode::DualRecord, Vec::new());
+        online(&mut paired, 0);
+        paired.disconnected(MIN);
+        assert_eq!(paired.upload_begin(30 * MIN, "999:60000"), Begin::Proceed);
+        assert!(paired.may_submit("999:60000"));
+        assert_eq!(paired.submit(30 * MIN, "999:60000"), Submit::Proceed);
+
+        // 3. 备机真正崩溃重启重连（空上报或 Holding）：主机立即解除挂起完成提交
+        for report_sessions in [
+            Vec::new(),
+            vec![ReportedSession {
+                ended_at: Some(10 * MIN),
+                ..reported("standby:7:120000", 7, 2 * MIN, ReportedState::Holding)
+            }],
+        ] {
+            let mut primary = core(HaMode::DualRecord, Vec::new());
+            online(&mut primary, 0);
+            primary.disconnected(MIN);
+            primary.unit_started(2 * MIN, "7:120000", 7, 2 * MIN, 2);
+            primary.unit_ended(10 * MIN, "7:120000", UnitOutput { seen: 1, sent: 1 });
+            assert_eq!(primary.upload_begin(11 * MIN, "7:120000"), Begin::Proceed);
+            assert_eq!(primary.submit(25 * MIN, "7:120000"), Submit::Hold);
+
+            primary.connected(26 * MIN);
+            assert_eq!(primary.submit(26 * MIN + 50, "7:120000"), Submit::Hold);
+            primary.standby_message(26 * MIN + 100, report(report_sessions));
+            assert!(primary.may_submit("7:120000"));
+            assert_eq!(primary.submit(26 * MIN + 100, "7:120000"), Submit::Proceed);
+            primary.uploaded(26 * MIN + 200, "7:120000", "BVP0001");
+            let outs = primary.take();
+            assert_eq!(
+                saved(&outs, "7:120000").unwrap().primary_state,
+                PrimaryState::Uploaded
+            );
+        }
+
+        // 4. 备机永久失联超过 manual_timeout：退出等待不死锁；或者管理员显式解除配对（unpair）立即放行
+        let manual = HaParams::ms(HaParams::default().manual_timeout);
+        let mut timed = core(HaMode::DualRecord, Vec::new());
+        online(&mut timed, 0);
+        timed.disconnected(MIN);
+        timed.unit_started(2 * MIN, "7:120000", 7, 2 * MIN, 3);
+        timed.unit_ended(10 * MIN, "7:120000", UnitOutput { seen: 1, sent: 1 });
+        assert_eq!(timed.upload_begin(11 * MIN, "7:120000"), Begin::Proceed);
+        assert_eq!(timed.submit(12 * MIN, "7:120000"), Submit::Hold);
+        timed.tick(12 * MIN + manual - 1);
+        assert_eq!(
+            timed.submit(12 * MIN + manual - 1, "7:120000"),
+            Submit::Hold
+        );
+        assert_eq!(
+            timed.submit(12 * MIN + manual, "7:120000"),
+            Submit::TimedOut
+        );
+
+        let mut dissolved = core(HaMode::DualRecord, Vec::new());
+        online(&mut dissolved, 0);
+        dissolved.disconnected(MIN);
+        dissolved.unit_started(2 * MIN, "7:120000", 7, 2 * MIN, 4);
+        dissolved.unit_ended(10 * MIN, "7:120000", UnitOutput { seen: 1, sent: 1 });
+        assert_eq!(dissolved.upload_begin(11 * MIN, "7:120000"), Begin::Proceed);
+        assert_eq!(dissolved.submit(12 * MIN, "7:120000"), Submit::Hold);
+        dissolved.unpair();
+        assert_eq!(
+            dissolved.submit(12 * MIN + 100, "7:120000"),
+            Submit::Proceed
+        );
+    }
+
+    #[test]
+    fn mode_two_report_while_standby_is_still_recording_answers_finished_primary_session() {
+        let mut primary = core(HaMode::Takeover, Vec::new());
+        online(&mut primary, 0);
+        primary.disconnected(MIN);
+        primary.unit_started(5 * MIN, "7:300000", 7, 5 * MIN, 1);
+        primary.unit_ended(20 * MIN, "7:300000", UnitOutput { seen: 1, sent: 1 });
+        assert_eq!(
+            primary.upload_begin(20 * MIN + 1_000, "7:300000"),
+            Begin::Proceed
+        );
+        primary.take();
+
+        // 备机按 Kind::Normal 还在录尾段时重连上报：主机把已录完在投的场次如实告诉备机
+        primary.connected(20 * MIN + 5_000);
+        primary.standby_message(
+            20 * MIN + 5_100,
+            report(vec![reported(
+                "standby:7:301000",
+                7,
+                5 * MIN + 1_000,
+                ReportedState::Recording,
+            )]),
+        );
+        let outs = primary.take();
+        assert_eq!(
+            kinds(&outs),
+            [
+                "session_started",
+                "session_ended",
+                "upload_started",
+                "upload_progress"
+            ]
+        );
     }
 }

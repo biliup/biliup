@@ -269,6 +269,10 @@ pub(crate) struct StandbyCore {
     primary: BTreeMap<String, PrimaryView>,
     /// 这条连接上已经收到了配对（期望状态里的 `ha`），场次消息可以发
     linked: bool,
+    /// 当前这条连接接上的时刻（等主机回复上报窗口内的对账消息）
+    linked_at: Option<i64>,
+    /// 当前这条连接上已收到过主机发来的消息（防止单向半开断链在 `REPORT_WAIT_MS` 后盲投）
+    heard_on_link: bool,
     /// 最近一次与主机断开（或备机进程启动）的时刻
     link_down_at: i64,
     /// 模式 2 只监控时最近一次看到房间在播的时刻
@@ -297,6 +301,8 @@ impl StandbyCore {
                 .map(|view| (view.key.clone(), view))
                 .collect(),
             linked: false,
+            linked_at: None,
+            heard_on_link: false,
             link_down_at: now,
             live_seen: HashMap::new(),
             dirty: false,
@@ -386,6 +392,8 @@ impl StandbyCore {
     /// 连上并收到配对：先把手里每一场的状态报给主机
     pub(crate) fn link_up(&mut self, now: i64) -> HaMessage {
         self.linked = true;
+        self.linked_at = Some(now);
+        self.heard_on_link = false;
         HaMessage::StandbyReport {
             sessions: self.report(now),
         }
@@ -394,6 +402,8 @@ impl StandbyCore {
     pub(crate) fn link_down(&mut self, now: i64) {
         if self.linked {
             self.linked = false;
+            self.linked_at = None;
+            self.heard_on_link = false;
             self.link_down_at = now;
         }
     }
@@ -705,10 +715,8 @@ impl StandbyCore {
             Kind::Backup => self.backup_verdict(session, now),
             Kind::Takeover => self.takeover_verdict(session, now),
             Kind::Normal => {
-                let real = self
-                    .matched(session, now)
-                    .iter()
-                    .any(|view| !key::is_standby_key(&view.key));
+                let set = self.matched(session, now);
+                let real = set.iter().any(|view| !key::is_standby_key(&view.key));
                 if real {
                     // 主机其实一直在录（断线而不是宕机）：按模式 1 等它的结果，免得两份稿件
                     info!(id, "HA：主机也录了这一场，备机改为等主机的结果");
@@ -717,7 +725,24 @@ impl StandbyCore {
                     }
                     return self.evaluate(now, id);
                 }
-                Verdict::Upload("主机离线期间开播的一场".into())
+                let handed_over = set.iter().any(|view| {
+                    view.upload == PrimaryUpload::Skipped && view.skip == Some(SkipReason::Handover)
+                });
+                let ended = session.ended_at.unwrap_or(now);
+                let offline_due = self.primary_offline(now)
+                    && now
+                        >= (self.link_down_at + HaParams::ms(self.params.offline_grace)).max(ended)
+                            + HaParams::ms(self.params.standby_upload_delay);
+                let online_settled = self.linked
+                    && self.heard_on_link
+                    && self
+                        .linked_at
+                        .is_none_or(|at| now - at >= super::primary::REPORT_WAIT_MS);
+                if handed_over || offline_due || online_settled {
+                    Verdict::Upload("主机离线期间开播的一场".into())
+                } else {
+                    Verdict::Wait
+                }
             }
         };
         match verdict {
@@ -944,6 +969,7 @@ impl StandbyCore {
     pub(crate) fn primary_message(&mut self, now: i64, message: HaMessage) {
         let room = match &message {
             HaMessage::Manual { key, action } => {
+                self.heard_on_link = true;
                 if let Err(e) = self.manual(now, key, *action) {
                     warn!(key, error = e, "HA：主机转来的人工处理没有执行");
                 }
@@ -958,7 +984,10 @@ impl StandbyCore {
             | HaMessage::UploadProgress { room, .. }
             | HaMessage::Uploaded { room, .. }
             | HaMessage::UploadFailed { room, .. }
-            | HaMessage::UploadSkipped { room, .. } => *room,
+            | HaMessage::UploadSkipped { room, .. } => {
+                self.heard_on_link = true;
+                *room
+            }
         };
         let key = message.key().unwrap_or_default().to_string();
         let started_at = match &message {
@@ -1713,6 +1742,11 @@ mod tests {
         core.link_down(0);
         let id = record(&mut core, 5 * MIN, 60 * MIN);
         assert_eq!(core.session(&id).unwrap().kind, Kind::Normal);
+        let delay = HaParams::ms(HaParams::default().standby_upload_delay);
+        assert_eq!(state(&core, &id), State::Holding);
+        core.tick(60 * MIN + delay - 1);
+        assert_eq!(state(&core, &id), State::Holding);
+        core.tick(60 * MIN + delay);
         assert_eq!(state(&core, &id), State::Uploading);
     }
 
@@ -1974,5 +2008,47 @@ mod tests {
         assert!(core.session(&id).is_none());
         assert_eq!(core.primary_views().count(), 0);
         assert!(core.take_dirty());
+    }
+
+    #[test]
+    fn mode_two_normal_session_waits_for_delay_and_reconciles_on_reconnect() {
+        let mut core = linked(HaMode::Takeover);
+        core.link_down(0);
+        let id = record(&mut core, 5 * MIN, 60 * MIN);
+        assert_eq!(core.session(&id).unwrap().kind, Kind::Normal);
+        assert_eq!(state(&core, &id), State::Holding);
+        assert!(uploads(&outs(&mut core)).is_empty());
+
+        // 延迟窗口内恢复连接且主机其实也录并投成了这一场：备机转为 Backup 并直接结案，绝不双投
+        core.link_up(65 * MIN);
+        outs(&mut core);
+        let pkey = primary_key(5 * MIN + 1_000);
+        core.primary_message(65 * MIN + 100, started(&pkey, 5 * MIN + 1_000));
+        core.primary_message(
+            65 * MIN + 200,
+            uploaded(&pkey, 5 * MIN + 1_000, Some(60 * MIN)),
+        );
+        assert_eq!(core.session(&id).unwrap().kind, Kind::Backup);
+        assert_eq!(state(&core, &id), State::Done);
+        assert!(uploads(&outs(&mut core)).is_empty());
+
+        // 单向半开断链（重连后始终未收到主机任何下行帧）：即便超过 REPORT_WAIT_MS 也绝不盲投；
+        // 待收到主机回复 Handover 后立即代投
+        let mut core = linked(HaMode::Takeover);
+        core.link_down(0);
+        let id = record(&mut core, 5 * MIN, 60 * MIN);
+        assert_eq!(state(&core, &id), State::Holding);
+        core.link_up(61 * MIN);
+        outs(&mut core);
+        core.tick(61 * MIN + super::super::primary::REPORT_WAIT_MS + 1_000);
+        assert_eq!(
+            state(&core, &id),
+            State::Holding,
+            "未收到主机任何回复前不得在 REPORT_WAIT_MS 后盲投"
+        );
+        assert!(uploads(&outs(&mut core)).is_empty());
+        core.primary_message(61 * MIN + 12_000, skipped(&id, SkipReason::Handover));
+        assert_eq!(state(&core, &id), State::Uploading);
+        assert_eq!(uploads(&outs(&mut core)), [id]);
     }
 }

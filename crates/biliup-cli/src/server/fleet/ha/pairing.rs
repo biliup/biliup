@@ -439,6 +439,14 @@ impl Pairing {
         self.active.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn primary_for_test(&self) -> Option<Arc<Primary>> {
+        match &self.active()?.upload {
+            Upload::Primary(primary) => Some(primary.clone()),
+            Upload::Standby(_) => None,
+        }
+    }
+
     /// 生效中配对里控制面这一侧，以及 `node` 是不是配对里的节点
     fn upload_for(&self, node: i64) -> Option<Upload> {
         let active = self.active.lock().unwrap();
@@ -804,6 +812,10 @@ impl Pairing {
             Upload::Standby(standby) if dissolved => {
                 standby.retire();
                 *self.retired.lock().unwrap() = Some(standby.clone());
+            }
+            Upload::Primary(primary) if dissolved => {
+                primary.retire();
+                set_role(None);
             }
             upload => {
                 upload.stop();
