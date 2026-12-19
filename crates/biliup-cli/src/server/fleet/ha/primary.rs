@@ -178,6 +178,9 @@ impl PrimaryCore {
                 row.updated_at = now;
                 core.dirty.insert(row.session_key.clone());
             }
+            if row.yielded {
+                core.yielded.insert(row.session_key.clone());
+            }
             core.rows.insert(row.session_key.clone(), row);
         }
         core
@@ -252,7 +255,7 @@ impl PrimaryCore {
     /// 主机这一段拉流中断、准备重连：模式 2 里备机已经接手这个房间就不续录，等备机下播（§4）。
     /// 返回真时调用方结束这一段
     pub(crate) fn retrying(&mut self, now: i64, key: &str) -> bool {
-        if self.yielded.contains(key) {
+        if self.yielded.contains(key) || self.rows.get(key).is_some_and(|row| row.yielded) {
             return true;
         }
         if self.mode == HaMode::Takeover
@@ -271,6 +274,7 @@ impl PrimaryCore {
     fn yield_to(&mut self, now: i64, key: &str, standby_key: &str) {
         self.yielded.insert(key.to_string());
         if let Some(row) = self.touch(key, now) {
+            row.yielded = true;
             row.reason = Some(format!("备机已接手（{standby_key}），主机不续录"));
         }
         info!(key, standby_key, "HA：备机已接手这个房间，主机这一段不续录");
@@ -559,13 +563,21 @@ impl PrimaryCore {
         row.bvid = Some(bvid.to_string());
         row.uploader = Some(Uploader::Primary);
         row.reason = None;
+        let (room, from, to, mut yielded) =
+            (row.room_id, row.started_at, row.ended_at, row.yielded);
+        if !yielded && self.yielded.contains(key) {
+            yielded = true;
+            if let Some(row) = self.rows.get_mut(key) {
+                row.yielded = true;
+            }
+        }
         let message = HaMessage::Uploaded {
             key: key.to_string(),
-            room: row.room_id,
+            room,
             bvid: bvid.to_string(),
-            from: row.started_at,
-            to: row.ended_at,
-            yielded: self.yielded.contains(key),
+            from,
+            to,
+            yielded,
         };
         self.send(message);
     }
@@ -628,6 +640,7 @@ impl PrimaryCore {
         row.uploader = Some(Uploader::Primary);
         row.progress_at = None;
         row.upload_bytes = 0;
+        row.yielded = true;
         row.reason = Some("主机回来补投它那半".into());
         self.yielded.insert(key.to_string());
         self.outs.push(Out::Resume(job));
@@ -882,7 +895,7 @@ impl PrimaryCore {
                 bvid: row.bvid.clone().unwrap_or_default(),
                 from: row.started_at,
                 to: row.ended_at,
-                yielded: self.yielded.contains(&key),
+                yielded: row.yielded || self.yielded.contains(&key),
             }],
             PrimaryState::Failed => vec![HaMessage::UploadFailed {
                 key: key.clone(),
@@ -2373,7 +2386,7 @@ mod tests {
         )));
     }
 
-    /// 补投有了结果之后主机再重启：投成的回复稿件号，跳过 / 失败的照旧回复，都不再投
+    /// 补投有了结果之后主机再重启：投成的回复稿件号（且保留 `yielded = true`），跳过 / 失败的照旧回复，都不再投
     #[test]
     fn a_restart_after_the_catch_up_does_not_upload_again() {
         let done = SessionRecord {
@@ -2381,6 +2394,7 @@ mod tests {
             bvid: Some("BVP".into()),
             uploader: Some(Uploader::Primary),
             ended_at: Some(3 * MIN),
+            yielded: true,
             ..crashed()
         };
         let skipped = SessionRecord {
@@ -2408,6 +2422,274 @@ mod tests {
             let outs = core.take();
             assert!(resumed(&outs).is_empty(), "{expected}：只投一次");
             assert_eq!(kinds(&outs), [expected]);
+            if expected == "uploaded" {
+                assert!(sends(&outs).iter().any(|message| matches!(
+                    message,
+                    HaMessage::Uploaded { key, bvid, yielded: true, .. }
+                        if key == "7:60000" && bvid == "BVP"
+                )));
+            }
+        }
+    }
+
+    /// 模式 2 下主机在距下播不足 `SKEW_MS`（2 分钟）时崩溃补投或拉流闪断让位后重启：
+    /// `yielded = true` 从 SQLite `ha_sessions` 恢复并随 `Uploaded` 重发，备机追加尾段而非误判录满并删盘
+    #[tokio::test]
+    async fn persisted_yielded_survives_sqlite_reload_and_prevents_standby_tail_deletion_under_skew()
+     {
+        use crate::server::fleet::ha::standby::{
+            Kind as StandbyKind, Out as StandbyOut, SavedSegment, StandbyCore,
+            State as StandbyState, UnitData,
+        };
+        use crate::server::fleet::ha::sync::Side;
+        use crate::server::fleet::ha::wire::HaAssignment;
+
+        #[derive(Clone, Copy, Debug)]
+        enum YieldPath {
+            Resume,
+            Retrying,
+            StopReconnected,
+        }
+
+        let (_db, pool) = store::tests::pool().await;
+        let params = HaParams {
+            delete_standby_copy: true,
+            ..HaParams::default()
+        };
+        // 60 分钟直播，主机在第 58m30s（距下播仅 90s < SKEW_MS = 120s）结束自己那半
+        let start = 0;
+        let primary_end = 58 * MIN + 30_000;
+        let stream_end = 60 * MIN;
+        assert!(primary_end >= stream_end - key::SKEW_MS);
+
+        // 覆盖三条模式 2 让出路径：1) 崩溃重启 resume 补投；2) 拉流闪断 retrying 让位；3) 断线重连后 stop_reconnected 让位
+        for (room, path) in [
+            (7, YieldPath::Resume),
+            (8, YieldPath::Retrying),
+            (9, YieldPath::StopReconnected),
+        ] {
+            let pkey = key::primary_key(room, start);
+            let skey = key::standby_key(room, primary_end);
+
+            let mut first = match path {
+                YieldPath::Resume => {
+                    let initial = SessionRecord {
+                        local_session_id: Some(room),
+                        unit_started_at: Some(start),
+                        ..row(&pkey, room, start, PrimaryState::Recording)
+                    };
+                    let mut core = PrimaryCore::new(
+                        HaMode::Takeover,
+                        params,
+                        WINDOW,
+                        vec![initial],
+                        primary_end,
+                    );
+                    core.take();
+                    core.connected(stream_end + MIN);
+                    core.standby_message(
+                        stream_end + MIN,
+                        report(vec![ReportedSession {
+                            takeover_of: Some(pkey.clone()),
+                            ended_at: Some(stream_end),
+                            ..reported(&skey, room, primary_end, ReportedState::AwaitingPrimary)
+                        }]),
+                    );
+                    assert_eq!(resumed(&core.take()), [pkey.as_str()]);
+                    core.resume_ended(stream_end + 2 * MIN, &pkey, primary_end);
+                    core
+                }
+                YieldPath::Retrying => {
+                    let mut core =
+                        PrimaryCore::new(HaMode::Takeover, params, WINDOW, Vec::new(), 0);
+                    core.take();
+                    core.unit_started(start, &pkey, room, start, room);
+                    core.disconnected(primary_end - 10_000);
+                    core.connected(primary_end + 5_000);
+                    core.standby_message(
+                        primary_end + 5_000,
+                        report(vec![ReportedSession {
+                            takeover_of: Some(pkey.clone()),
+                            ..reported(&skey, room, primary_end, ReportedState::Recording)
+                        }]),
+                    );
+                    assert!(
+                        core.retrying(primary_end + 6_000, &pkey),
+                        "备机已接手，主机让出后半段"
+                    );
+                    core.unit_ended(primary_end, &pkey, UnitOutput { seen: 1, sent: 1 });
+                    core
+                }
+                YieldPath::StopReconnected => {
+                    let mut core =
+                        PrimaryCore::new(HaMode::Takeover, params, WINDOW, Vec::new(), 0);
+                    core.take();
+                    core.unit_started(start, &pkey, room, start, room);
+                    core.disconnected(primary_end - 10_000);
+                    assert!(
+                        !core.retrying(primary_end - 5_000, &pkey),
+                        "断线期间尚未知晓备机接手，拉流先重连"
+                    );
+                    core.connected(primary_end + 5_000);
+                    core.standby_message(
+                        primary_end + 5_000,
+                        report(vec![ReportedSession {
+                            takeover_of: Some(pkey.clone()),
+                            ..reported(&skey, room, primary_end, ReportedState::Recording)
+                        }]),
+                    );
+                    assert!(
+                        core.take().contains(&Out::Stop(pkey.clone())),
+                        "备机上报接手后停掉重连过的主机拉流"
+                    );
+                    core.unit_ended(primary_end, &pkey, UnitOutput { seen: 1, sent: 1 });
+                    core
+                }
+            };
+
+            assert_eq!(
+                first.upload_begin(stream_end + 3 * MIN, &pkey),
+                Begin::Proceed
+            );
+            first.uploaded(stream_end + 4 * MIN, &pkey, "BVP_HALF1");
+            for out in first.take() {
+                if let Out::Save(record) = out {
+                    store::save_session(&pool, &record).await.unwrap();
+                }
+            }
+
+            let persisted = store::session(&pool, &pkey).await.unwrap().unwrap();
+            assert!(
+                persisted.yielded,
+                "room={room}, path={path:?}: yielded 必须持久化进 ha_sessions"
+            );
+
+            // 主机再次重启并从 SQLite 重新加载（覆盖 StandbyReport 直接对账回复与 24h 重发两条分支）
+            for with_awaiting_report in [true, false] {
+                let rows = store::updated_since(&pool, 0).await.unwrap();
+                let mut reloaded =
+                    PrimaryCore::new(HaMode::Takeover, params, WINDOW, rows, stream_end + 5 * MIN);
+                reloaded.take();
+                reloaded.connected(stream_end + 6 * MIN);
+                let report_sessions = if with_awaiting_report {
+                    vec![ReportedSession {
+                        takeover_of: Some(pkey.clone()),
+                        ended_at: Some(stream_end),
+                        ..reported(&skey, room, primary_end, ReportedState::AwaitingPrimary)
+                    }]
+                } else {
+                    Vec::new()
+                };
+                reloaded.standby_message(stream_end + 6 * MIN, report(report_sessions));
+                let messages = sends(&reloaded.take());
+                let uploaded_msg = messages
+                    .into_iter()
+                    .find(|msg| matches!(msg, HaMessage::Uploaded { key, .. } if *key == pkey))
+                    .expect("重启后应向备机回复 Uploaded");
+                assert!(
+                    matches!(
+                        &uploaded_msg,
+                        HaMessage::Uploaded {
+                            bvid,
+                            to: Some(to),
+                            yielded: true,
+                            ..
+                        } if bvid == "BVP_HALF1" && *to == primary_end
+                    ),
+                    "room={room}, path={path:?}, awaiting={with_awaiting_report}: {uploaded_msg:?}"
+                );
+
+                // 将重启后主机重发的 Uploaded 喂给开启了 delete_standby_copy 的备机：必须 Append 而绝不能 Discard
+                let assignment = HaAssignment {
+                    mode: HaMode::Takeover,
+                    params,
+                    primary: 1,
+                    rooms: vec![room],
+                    leader: Side::Controller,
+                };
+                let build_standby = || {
+                    let mut standby =
+                        StandbyCore::new(&assignment, WINDOW, Vec::new(), Vec::new(), 0);
+                    standby.link_up(0);
+                    standby.primary_message(
+                        start,
+                        HaMessage::SessionStarted {
+                            key: pkey.clone(),
+                            room,
+                            started_at: start,
+                            at: start,
+                        },
+                    );
+                    let crash = primary_end - 130_000;
+                    assert!(
+                        standby.hold(crash - 1_000, room).is_some(),
+                        "主机在线期间备机监控循环记下房间在播（live_seen）"
+                    );
+                    standby.link_down(crash);
+                    assert_eq!(standby.hold(primary_end, room), None);
+                    standby.unit_started(
+                        primary_end,
+                        &skey,
+                        room,
+                        primary_end,
+                        UnitData {
+                            url: format!("https://live.example/{room}"),
+                            segments: vec![SavedSegment {
+                                path: "tail-90s.flv".into(),
+                                ..SavedSegment::default()
+                            }],
+                            ..UnitData::default()
+                        },
+                    );
+                    assert_eq!(standby.session(&skey).unwrap().kind, StandbyKind::Takeover);
+                    assert_eq!(
+                        standby.session(&skey).unwrap().takeover_of.as_deref(),
+                        Some(pkey.as_str())
+                    );
+                    standby.collected(stream_end, &skey);
+                    standby.unit_ended(stream_end, &skey, true);
+                    assert_eq!(
+                        standby.session(&skey).unwrap().state,
+                        StandbyState::AwaitingPrimary
+                    );
+                    standby.link_up(stream_end + 6 * MIN);
+                    standby.take();
+                    standby
+                };
+
+                // 反事实对照：若 yielded 退化为 false，同一时间线在 SKEW_MS 内确实会被误判 Done 并触发 Discard
+                let mut unyielded_msg = uploaded_msg.clone();
+                if let HaMessage::Uploaded { yielded, .. } = &mut unyielded_msg {
+                    *yielded = false;
+                }
+                let mut baseline = build_standby();
+                baseline.primary_message(stream_end + 6 * MIN + 100, unyielded_msg);
+                let b_outs = baseline.take();
+                assert_eq!(baseline.session(&skey).unwrap().state, StandbyState::Done);
+                assert!(b_outs.contains(&StandbyOut::Discard(skey.clone())));
+
+                // 真实落库恢复：yielded = true 触发 Append，绝不 Discard 尾段
+                let mut standby = build_standby();
+                standby.primary_message(stream_end + 6 * MIN + 100, uploaded_msg);
+                let s_outs = standby.take();
+                assert_eq!(
+                    standby.session(&skey).unwrap().state,
+                    StandbyState::Appending
+                );
+                assert!(
+                    s_outs.contains(&StandbyOut::Append {
+                        id: skey.clone(),
+                        bvid: "BVP_HALF1".into(),
+                    }),
+                    "备机必须将最后 90 秒尾段追加为后续分 P: {s_outs:?}"
+                );
+                assert!(
+                    !s_outs
+                        .iter()
+                        .any(|out| matches!(out, StandbyOut::Discard(_))),
+                    "备机绝不能在 delete_standby_copy 下误删尾段录像: {s_outs:?}"
+                );
+            }
         }
     }
 
@@ -3217,9 +3499,10 @@ mod tests {
         assert_eq!(stored.primary_state, PrimaryState::Uploaded);
         assert_eq!(stored.bvid.as_deref(), Some("BVP0001"));
         assert_eq!(stored.uploader, Some(Uploader::Primary));
+        assert!(stored.yielded);
         primary.stop();
 
-        // 主机又重启：不再投，回复稿件号
+        // 主机又重启：不再投，回复稿件号并保留 yielded = true
         let primary = Primary::start(
             pool.clone(),
             services.clone(),
@@ -3236,7 +3519,7 @@ mod tests {
         let messages = until(&mut frames, "uploaded").await;
         assert!(matches!(
             messages.last(),
-            Some(HaMessage::Uploaded { key: k, bvid, .. }) if *k == key && bvid == "BVP0001"
+            Some(HaMessage::Uploaded { key: k, bvid, yielded: true, .. }) if *k == key && bvid == "BVP0001"
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(double.entries().len(), 6, "只投了一次");

@@ -265,6 +265,8 @@ pub struct SessionRecord {
     pub local_session_id: Option<i64>,
     #[serde(skip)]
     pub unit_started_at: Option<i64>,
+    #[serde(skip)]
+    pub yielded: bool,
     pub updated_at: i64,
 }
 
@@ -283,6 +285,7 @@ struct SessionRow {
     reason: Option<String>,
     local_session_id: Option<i64>,
     unit_started_at: Option<i64>,
+    yielded: bool,
     updated_at: i64,
 }
 
@@ -302,6 +305,7 @@ impl From<SessionRow> for SessionRecord {
             reason: row.reason,
             local_session_id: row.local_session_id,
             unit_started_at: row.unit_started_at,
+            yielded: row.yielded,
             updated_at: row.updated_at,
         }
     }
@@ -330,8 +334,8 @@ pub async fn save_session(pool: &ConnectionPool, record: &SessionRecord) -> AppR
     sqlx::query(
         "INSERT OR REPLACE INTO ha_sessions (session_key, room_id, started_at, ended_at, \
          primary_state, standby_state, uploader, bvid, upload_bytes, progress_at, reason, \
-         local_session_id, unit_started_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         local_session_id, unit_started_at, yielded, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&record.session_key)
     .bind(record.room_id)
@@ -346,6 +350,7 @@ pub async fn save_session(pool: &ConnectionPool, record: &SessionRecord) -> AppR
     .bind(&record.reason)
     .bind(record.local_session_id)
     .bind(record.unit_started_at)
+    .bind(record.yielded)
     .bind(record.updated_at)
     .execute(pool)
     .await
@@ -531,6 +536,7 @@ pub(crate) mod tests {
             uploader: Some(Uploader::Primary),
             bvid: Some("BV1xx".into()),
             upload_bytes: 42,
+            yielded: true,
             updated_at: 5000,
             ..SessionRecord::default()
         };

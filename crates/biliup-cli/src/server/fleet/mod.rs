@@ -636,6 +636,10 @@ mod tests {
                 8,
                 "6b547ed2b422bd9988ab11e19bcd60c45fcf2b4ab0706931b2eac658ade504303ea994fda99f7eee8ac1dfce71b795ec",
             ),
+            (
+                9,
+                "841aa2406dad9c3851a9f1c25f7171e900218bc23a2ae0393a6a22fdfccdfd4ba0319f4df1263cd96299eef030c03984",
+            ),
         ];
         let embedded: Vec<(i64, String)> = FLEET_MIGRATOR
             .iter()
@@ -660,7 +664,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fleet_%' ORDER BY name",
         )
