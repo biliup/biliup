@@ -12,7 +12,7 @@ import type { Item } from "@/app/lib/editor/core/timeline/types";
 import { AtSign, Layers, RotateCcw, X } from "lucide-react";
 
 import { hasSound, planGain } from "@/app/ui/editor/audio/sound";
-import { usePlayback } from "@/app/ui/editor/preview/playback";
+import { getPlayback, usePlayback, type PlaybackState } from "@/app/ui/editor/preview/playback";
 import { type ProjectModel } from "@/app/lib/editor/state/project";
 import { actions } from "@/app/lib/editor/state/store";
 import { Tooltip } from "@/app/ui/editor/controls/Tooltip";
@@ -45,11 +45,23 @@ export function selectionWords(items: ReadonlyArray<Item>): string {
 
 const round = (v: number, step: number) => Math.round(v / step) * step;
 
+export function selectMultiInspectorFrame(
+  s: PlaybackState,
+  minOpacityFrame: number,
+  maxOpacityFrame: number,
+  hasOpacityKeys: boolean,
+): number {
+  if (!hasOpacityKeys) return 0;
+  const f = Math.round(s.frame);
+  if (f < minOpacityFrame) return minOpacityFrame;
+  if (f > maxOpacityFrame) return maxOpacityFrame;
+  return f;
+}
+
 export function MultiInspector({ project, ids, disabled }: { project: ProjectModel; ids: ReadonlyArray<string>; disabled: boolean }) {
   useEditorLanguage();
   const edit = useProjectEdit();
   const linkOverlays = usePlayback(state => state.linkOverlays);
-  const frame = usePlayback(state => Math.round(state.frame));
   const placed = ids.map((id) => findItem(project, id)).filter((p) => p !== undefined);
   const items = placed.map((p) => p.item);
   const lockedIds = new Set(placed.filter((p) => p.track.locked || p.item.locked).map((p) => p.item.id));
@@ -61,6 +73,12 @@ export function MultiInspector({ project, ids, disabled }: { project: ProjectMod
   const speedItems = editable.filter((i) => hasSpeed(project, i));
   const soundItems = editable.filter((i) => hasSound(project, i));
   const boxItems = editable.filter((i) => isBoxed(project, i));
+  const keyedOpacitySpans = placed.filter(
+    (p) => !lockedIds.has(p.item.id) && isBoxed(project, p.item) && (p.item.keys ?? []).some((k) => typeof k.opacity === "number"),
+  );
+  const minOpacityFrame = keyedOpacitySpans.length ? Math.min(...keyedOpacitySpans.map((p) => p.start)) : 0;
+  const maxOpacityFrame = keyedOpacitySpans.length ? Math.max(...keyedOpacitySpans.map((p) => p.start + p.item.duration - 1)) : -1;
+  const frame = usePlayback((state) => selectMultiInspectorFrame(state, minOpacityFrame, maxOpacityFrame, keyedOpacitySpans.length > 0));
   /** One edit over `targets`; `plan` per item, `label` for the joined edit. */
   const all = (targets: ReadonlyArray<Item>, plan: (p: ProjectModel, id: string) => Plan | { readonly problem: string }, label: (n: number) => string) => (p: ProjectModel): PlanResult =>
     planForAll(
@@ -233,7 +251,7 @@ export function MultiInspector({ project, ids, disabled }: { project: ProjectMod
       {opacity && (
         <Group label={editorText("Opacity ({0})", { 0: n(boxItems) })}>
           <Prop label="%" testId="multi-opacity">
-            <Live project={project} value={opacity.value} min={0} max={100} step={1} unit="%" testId="multi-opacity-value" disabled={disabled} plan={(p, v) => all(boxItems, (q, id) => planClipBox(q, id, { opacity: v / 100 }, frame), (k) => editorText('Set opacity of {0} items to {1}%',{0:k,1:v}))(p)} />
+            <Live project={project} value={opacity.value} min={0} max={100} step={1} unit="%" testId="multi-opacity-value" disabled={disabled} plan={(p, v) => all(boxItems, (q, id) => planClipBox(q, id, { opacity: v / 100 }, Math.round(getPlayback().frame)), (k) => editorText('Set opacity of {0} items to {1}%',{0:k,1:v}))(p)} />
           </Prop>
         </Group>
       )}

@@ -93,15 +93,15 @@ export function Stage({ project, dir }: { project: ProjectModel; dir: string }) 
   const fullOwner=useRef<{root:HTMLElement;native:boolean}|undefined>(undefined);
   const leaveFull=()=>{
     const owner=fullOwner.current;fullOwner.current=undefined;setFull(false);
-    if(owner&&document.fullscreenElement===owner.root)void document.exitFullscreen().catch(()=>{});
+    if(owner&&document.fullscreenElement===owner.root&&typeof document.exitFullscreen==='function')void Promise.resolve(document.exitFullscreen()).catch(()=>{});
   };
   const toggleFull=()=>{
     if(fullOwner.current){leaveFull();return;}
     const owner={root:editorRoot(),native:false};fullOwner.current=owner;setFull(true);
     // Request while the button's user activation is live. CSS full preview also works when
     // native fullscreen is unavailable or refused by the embedding browser.
-    if(document.fullscreenEnabled)void owner.root.requestFullscreen().then(()=>{
-      if(fullOwner.current!==owner&&fullOwner.current?.root!==owner.root&&document.fullscreenElement===owner.root)void document.exitFullscreen().catch(()=>{});
+    if(document.fullscreenEnabled&&typeof owner.root.requestFullscreen==='function')void Promise.resolve(owner.root.requestFullscreen()).then(()=>{
+      if(fullOwner.current!==owner&&fullOwner.current?.root!==owner.root&&document.fullscreenElement===owner.root&&typeof document.exitFullscreen==='function')void Promise.resolve(document.exitFullscreen()).catch(()=>{});
     }).catch(()=>{});
   };
   useEffect(()=>{
@@ -114,7 +114,7 @@ export function Stage({ project, dir }: { project: ProjectModel; dir: string }) 
     return()=>{
       document.removeEventListener('fullscreenchange',changed);
       const owner=fullOwner.current;fullOwner.current=undefined;
-      if(owner&&document.fullscreenElement===owner.root)void document.exitFullscreen().catch(()=>{});
+      if(owner&&document.fullscreenElement===owner.root&&typeof document.exitFullscreen==='function')void Promise.resolve(document.exitFullscreen()).catch(()=>{});
     };
   },[]);
   useEffect(() => {
@@ -149,10 +149,17 @@ export function Stage({ project, dir }: { project: ProjectModel; dir: string }) 
   useEffect(() => {
     if (!historical) return;
     stopDrag.current?.();
-    setEditing(undefined); setDropGhost(undefined); setGuides([]); setRegion(false);
+    const id = setTimeout(() => {
+      setEditing(undefined);
+      setDropGhost(undefined);
+      setGuides([]);
+      setRegion(false);
+    }, 0);
+    return () => clearTimeout(id);
   }, [historical]);
   useEffect(() => {
-    const c = new Compositor(dir, frameRef.current!, mediaRef.current!, textRef.current!);
+    if (!frameRef.current || !mediaRef.current || !textRef.current) return;
+    const c = new Compositor(dir, frameRef.current, mediaRef.current, textRef.current);
     compositor.current = c;
     return () => {
       c.destroy();
