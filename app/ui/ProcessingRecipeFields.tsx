@@ -4,6 +4,63 @@ import { defaultRecipe, type RenderRecipe, type MaskRegion, type DanmakuSettings
 import type { PostprocessorFormStep } from '../lib/postprocessor'
 import styles from './ProcessingFlowEditor.module.css'
 
+const BYTE_HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+
+function formatUuidV4(bytes: Uint8Array): string {
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  return (
+    BYTE_HEX[bytes[0]] +
+    BYTE_HEX[bytes[1]] +
+    BYTE_HEX[bytes[2]] +
+    BYTE_HEX[bytes[3]] +
+    '-' +
+    BYTE_HEX[bytes[4]] +
+    BYTE_HEX[bytes[5]] +
+    '-' +
+    BYTE_HEX[bytes[6]] +
+    BYTE_HEX[bytes[7]] +
+    '-' +
+    BYTE_HEX[bytes[8]] +
+    BYTE_HEX[bytes[9]] +
+    '-' +
+    BYTE_HEX[bytes[10]] +
+    BYTE_HEX[bytes[11]] +
+    BYTE_HEX[bytes[12]] +
+    BYTE_HEX[bytes[13]] +
+    BYTE_HEX[bytes[14]] +
+    BYTE_HEX[bytes[15]]
+  )
+}
+
+/**
+ * 局域网 `http://192.168.x.x:19159` 等非安全上下文中浏览器不提供 `crypto.randomUUID`；
+ * 优先走原生 `randomUUID()`，其次用 `crypto.getRandomValues` 生成标准 RFC 4122 v4 UUID，最后用 `Math.random` 兜底。
+ */
+export function safeRandomUUID(
+  cryptoObj: {
+    randomUUID?: (() => string) | undefined
+    getRandomValues?: (<T extends ArrayBufferView>(array: T) => T) | undefined
+  } | null = globalThis.crypto ?? null
+): string {
+  if (typeof cryptoObj?.randomUUID === 'function') {
+    try {
+      return cryptoObj.randomUUID()
+    } catch {
+      // Fall through when non-secure context rejects randomUUID.
+    }
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof cryptoObj?.getRandomValues === 'function') {
+    cryptoObj.getRandomValues(bytes)
+    return formatUuidV4(bytes)
+  }
+  for (let i = 0; i < 16; i++) {
+    bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return formatUuidV4(bytes)
+}
+
 export default function RecipeFields({ step, onChange }: { step: PostprocessorFormStep; onChange: (step: PostprocessorFormStep) => void }) {
   let recipe: RenderRecipe
   try {
@@ -21,7 +78,7 @@ export default function RecipeFields({ step, onChange }: { step: PostprocessorFo
   const danmaku = (patch: Partial<DanmakuSettings>) => update({ ...recipe, danmaku: { ...recipe.danmaku, ...patch } })
   const region = (index: number, patch: Partial<MaskRegion>) => update({ ...recipe, regions: recipe.regions.map((r, i) => i === index ? { ...r, ...patch } : r) })
   const addRegion = () => update({ ...recipe, regions: [...recipe.regions, {
-    id: crypto.randomUUID(), effect_type: 'mosaic', x: .1, y: .1, width: .2, height: .2,
+    id: safeRandomUUID(), effect_type: 'mosaic', x: .1, y: .1, width: .2, height: .2,
     strength: 12, color: '#000000', opacity: 1, asset_id: null, lock_aspect: true, intervals: [],
   }] })
   return <>
