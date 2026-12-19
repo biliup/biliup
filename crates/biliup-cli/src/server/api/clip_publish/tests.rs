@@ -1252,6 +1252,90 @@ async fn covers_and_publish_settings_are_stored_on_the_clip() {
     assert!(!file.exists());
 }
 
+#[tokio::test]
+async fn concurrent_cover_writes_do_not_race_and_cover_responses_are_sandboxed() {
+    let f = fixture().await;
+    let op = login(&f.app, "op", "operator-password").await;
+    let viewer = login(&f.app, "ro", "viewer-password").await;
+    let id = f.clip(&op, 1000, 2000, "a").await;
+    let cover_uri = format!("/v1/clips/{id}/cover");
+    let target = f.dir.path().join(format!("clips/1/{id}-cover.jpg"));
+
+    // 1. Direct high-concurrency `write_cover` calls on the exact same destination path
+    let mut tasks = Vec::new();
+    for i in 0..20u8 {
+        let path = target.clone();
+        let mut payload = png();
+        payload.push(i);
+        tasks.push(tokio::spawn(async move {
+            super::write_cover(&path, &payload).await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .unwrap()
+            .expect("concurrent write_cover must not ENOENT");
+    }
+    assert!(target.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".part"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary .part files left behind: {leftovers:?}"
+    );
+
+    // 2. Concurrent HTTP `PUT /v1/clips/{cid}/cover` calls
+    let mut http_tasks = Vec::new();
+    for _ in 0..8 {
+        let app = f.app.clone();
+        let cookie = op.clone();
+        let uri = cover_uri.clone();
+        let body = png();
+        http_tasks.push(tokio::spawn(async move {
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(Body::from(body))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        }));
+    }
+    for task in http_tasks {
+        assert_eq!(task.await.unwrap(), StatusCode::OK);
+    }
+
+    // 3. `GET /v1/clips/{cid}/cover` emits sandbox CSP + nosniff on both PNG and octet-stream fallback
+    let resp = send(&f.app, Some(&viewer), "GET", &cover_uri, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        crate::server::api::renders::INLINE_MEDIA_CSP
+    );
+    assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+    std::fs::write(&target, b"<html><script>alert(1)</script></html>").unwrap();
+    let polyglot_resp = send(&f.app, Some(&viewer), "GET", &cover_uri, None).await;
+    assert_eq!(polyglot_resp.status(), StatusCode::OK);
+    assert_eq!(
+        polyglot_resp.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        polyglot_resp.headers()[header::CONTENT_SECURITY_POLICY],
+        crate::server::api::renders::INLINE_MEDIA_CSP
+    );
+    assert_eq!(
+        polyglot_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+}
+
 /// 上传的封面按 5 MB 算，不是 axum 默认的 2 MB 请求体上限；超了给一句能照着做的话。
 #[tokio::test]
 async fn cover_uploads_up_to_five_megabytes_are_accepted() {

@@ -22,6 +22,23 @@ use tower_http::services::ServeFile;
 // Debounced browser edits can still overlap during slow XML conversion. Bound
 // preview processes independently from the video encoding budget.
 static PREVIEW_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+const PREVIEW_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const PREVIEW_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(crate) const INLINE_MEDIA_CSP: &str =
+    "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
+
+pub(crate) fn sandbox_media_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(INLINE_MEDIA_CSP),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
 
 fn internal(error: impl std::fmt::Display) -> Response {
     tracing::warn!(%error, "录后合成接口失败");
@@ -195,7 +212,7 @@ pub async fn get_render_asset(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
-    response
+    sandbox_media_response(response)
 }
 
 pub async fn delete_render_asset(
@@ -367,10 +384,10 @@ pub async fn retry_render(
     Path(jid): Path<i64>,
 ) -> Response {
     // A lost response can be retried even if the clip is already being published afterwards.
-    match store::retry_for(&pool,jid).await{
-        Ok(Some(record))=>return (StatusCode::ACCEPTED,Json(record.view)).into_response(),
-        Ok(None)=>{},
-        Err(error)=>return internal(error),
+    match store::retry_for(&pool, jid).await {
+        Ok(Some(record)) => return (StatusCode::ACCEPTED, Json(record.view)).into_response(),
+        Ok(None) => {}
+        Err(error) => return internal(error),
     }
     match store::get(&pool, jid).await {
         Ok(Some(record)) => {
@@ -451,7 +468,7 @@ pub async fn download_render(
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
-    response
+    sandbox_media_response(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -476,6 +493,40 @@ pub struct PreviewView {
     pub comment_count: usize,
 }
 
+async fn run_preview_guarded<T, F, Fut>(
+    slots: &Semaphore,
+    acquire_timeout: std::time::Duration,
+    render_timeout: std::time::Duration,
+    work: F,
+) -> Result<T, Response>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Response>>,
+{
+    let _permit = match tokio::time::timeout(acquire_timeout, slots.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(error)) => return Err(internal(error)),
+        Err(_) => {
+            return Err(
+                (StatusCode::SERVICE_UNAVAILABLE, "弹幕预览正忙，请稍后重试").into_response(),
+            );
+        }
+    };
+    let cancel = CancellationToken::new();
+    let _cancel_guard = cancel.clone().drop_guard();
+    match tokio::time::timeout(render_timeout, work(cancel.clone())).await {
+        Ok(result) => result,
+        Err(_) => {
+            cancel.cancel();
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "弹幕预览生成超时，请缩小预览范围或稍后重试",
+            )
+                .into_response())
+        }
+    }
+}
+
 pub async fn preview_render(
     State(pool): State<ConnectionPool>,
     State(jobs): State<Arc<RenderJobs>>,
@@ -498,11 +549,6 @@ pub async fn preview_render(
     if spec.sources.len() != 1 {
         return bad_request("弹幕预览请限定在一个录像分段内；切换分段时重新请求预览");
     }
-    let source = &spec.sources[0];
-    let _preview_permit = match PREVIEW_SLOTS.acquire().await {
-        Ok(permit) => permit,
-        Err(error) => return internal(error),
-    };
     let canvas_path: Option<String> = if let Some(canvas_id) = body.canvas_segment_id {
         match recordings::session_segments(&pool, id).await {
             Ok(segments) => match segments.into_iter().find(|segment| {
@@ -521,11 +567,24 @@ pub async fn preview_render(
     } else {
         None
     };
-    match engine::preview_on_canvas(
-        source,
-        &spec.recipe,
-        &CancellationToken::new(),
-        canvas_path.as_deref().map(FilePath::new),
+    let source = spec.sources[0].clone();
+    let recipe = spec.recipe;
+    let start_ms = source.start_ms;
+    let segment_id = source.segment_id;
+    match run_preview_guarded(
+        &PREVIEW_SLOTS,
+        PREVIEW_ACQUIRE_TIMEOUT,
+        PREVIEW_RENDER_TIMEOUT,
+        |cancel| async move {
+            engine::preview_on_canvas(
+                &source,
+                &recipe,
+                &cancel,
+                canvas_path.as_deref().map(FilePath::new),
+            )
+            .await
+            .map_err(|error| bad_request(format!("分段 {segment_id}：{error}")))
+        },
     )
     .await
     {
@@ -534,12 +593,12 @@ pub async fn preview_render(
             font_urls: font_urls(),
             width: preview.width,
             height: preview.height,
-            origin_ms: source.start_ms + preview.time_origin_ms,
+            origin_ms: start_ms + preview.time_origin_ms,
             estimated_timing: preview.estimated_timing,
             comment_count: preview.comment_count,
         })
         .into_response(),
-        Err(error) => bad_request(format!("分段 {}：{error}", source.segment_id)),
+        Err(response) => response,
     }
 }
 
