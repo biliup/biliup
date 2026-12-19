@@ -162,6 +162,18 @@ impl FleetCapability {
         }
     }
 
+    /// 一主一备配对中的节点：配对里的直播间与控制面双向同步（H2），允许通过本机 `/v1/streamers*` 新建与管理。
+    pub fn is_paired_node(&self) -> bool {
+        !self.controller
+            && self.pool.is_none()
+            && self.node.as_ref().is_some_and(|n| {
+                n.read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|managed| managed.pair.is_some())
+            })
+    }
+
     /// `/v1/me` 的 `fleet_node`；没有被控制面托管时为 `None`，响应里不出现这个键。
     /// 配对里的节点另带 `pair.primary`：本机此刻是不是上传主机
     pub fn managed_view(&self) -> Option<serde_json::Value> {
@@ -202,7 +214,7 @@ enum Role {
 impl Fleet {
     /// 控制面：「本机」节点随时可能被启用、关闭，被移除清单与它共用并一直挂着，
     /// 运行中关闭「本机」时暂停的主播马上出现在 `/v1/me` 与「全部恢复」里，不用等重启
-    fn controller(
+    pub(super) fn controller(
         controller: Arc<Controller>,
         local: Arc<local::LocalNode>,
         managed: ManagedHandle,
@@ -214,6 +226,19 @@ impl Fleet {
             role: Role::Controller(controller, managed),
             revoked: Some(revoked),
             services,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn node_for_test(
+        services: ServiceRegister,
+        managed: ManagedHandle,
+        revoked: Option<RevokedHandle>,
+    ) -> Self {
+        Fleet {
+            role: Role::Node(Arc::new(Mutex::new(None)), managed),
+            revoked,
+            services: Some(services),
         }
     }
 
