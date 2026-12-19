@@ -1,4 +1,5 @@
 'use client'
+import { flushSync } from 'react-dom'
 import { API_BASE, handleResponse } from './api-streamer'
 
 /**
@@ -336,20 +337,151 @@ const fieldSelector = (keys: string[]) => keys.map((key) => `[x-field-id="${key}
  */
 export function fieldMarksCss(scope: string, marks: FieldMarks): string {
   const root = `[data-field-scope="${scope}"] .semi-form-field`
-  const rules = [`${root}[x-field-id]:not(${fieldSelector(marks.show)}){display:none}`]
-  if (marks.lock?.length) {
-    rules.push(`${root}:is(${fieldSelector(marks.lock)}){opacity:.55;pointer-events:none}`)
+  const visibleKeys = marks.show.filter(Boolean)
+  const rules = [
+    visibleKeys.length
+      ? `${root}[x-field-id]:not(${fieldSelector(visibleKeys)}){display:none}`
+      : `${root}[x-field-id]{display:none}`,
+  ]
+  const lockedKeys = marks.lock?.filter(Boolean) ?? []
+  if (lockedKeys.length) {
+    rules.push(`${root}:is(${fieldSelector(lockedKeys)}){opacity:.55;pointer-events:none}`)
   }
   for (const badge of marks.badges ?? []) {
-    if (!badge.keys.length) continue
+    const badgeKeys = badge.keys.filter(Boolean)
+    if (!badgeKeys.length) continue
     const [background, color] = BADGE_TONES[badge.tone]
     rules.push(
-      `${root}:is(${fieldSelector(badge.keys)}) .semi-form-field-label-text::after{content:'${badge.text}';` +
+      `${root}:is(${fieldSelector(badgeKeys)}) .semi-form-field-label-text::after{content:'${badge.text}';` +
         `display:inline-block;margin-left:6px;padding:0 6px;border-radius:4px;font-size:11px;font-weight:500;` +
         `line-height:18px;vertical-align:1px;background:${background};color:${color}}`,
     )
   }
   return rules.join('\n')
+}
+
+/** Semi 把校验错误按字段路径存成嵌套对象或数组（如 { user: { bili_cookie: '…' }, excluded_keywords: ['…'] }），拍平成 x-field-id 形式 */
+export function errorFieldPaths(errors: unknown, prefix = ''): string[] {
+  if (errors === undefined || errors === null || errors === false || errors === '') {
+    return []
+  }
+  if (typeof errors !== 'object' || '$$typeof' in errors) {
+    return prefix ? [prefix] : []
+  }
+  if (Array.isArray(errors)) {
+    return errors.flatMap((item, index) =>
+      errorFieldPaths(item, prefix ? `${prefix}[${index}]` : `[${index}]`),
+    )
+  }
+  return Object.entries(errors as Record<string, unknown>).flatMap(([key, value]) =>
+    errorFieldPaths(value, prefix ? `${prefix}.${key}` : key),
+  )
+}
+
+export interface InvalidFieldElement {
+  path: string
+  el: HTMLElement
+}
+
+/** 在指定表单容器内按文档顺序查找校验未通过的字段节点，避免同页抽屉/底页同 x-field-id 串位 */
+export function findInvalidFieldElements(
+  errors: unknown,
+  root?: ParentNode | null,
+): { paths: string[]; fields: InvalidFieldElement[] } {
+  const paths = errorFieldPaths(errors)
+  const container = root ?? (typeof document !== 'undefined' ? document : null)
+  if (!container || !paths.length) {
+    return { paths, fields: [] }
+  }
+  const byFieldId = new Map<string, HTMLElement>()
+  for (const node of Array.from(container.querySelectorAll<HTMLElement>('.semi-form-field[x-field-id]'))) {
+    const id = node.getAttribute('x-field-id')
+    if (id && !byFieldId.has(id)) {
+      byFieldId.set(id, node)
+    }
+  }
+  const seen = new Set<HTMLElement>()
+  const matched: InvalidFieldElement[] = []
+  for (const path of paths) {
+    const direct = byFieldId.get(path)
+    const fallbackPath = !direct ? path.replace(/\[\d+\]$/, '') : path
+    const el = direct ?? (fallbackPath !== path ? byFieldId.get(fallbackPath) : undefined)
+    if (el && !seen.has(el)) {
+      seen.add(el)
+      matched.push({ path: direct ? path : fallbackPath, el })
+    }
+  }
+  matched.sort((a, b) => {
+    if (typeof a.el.compareDocumentPosition !== 'function') return 0
+    return a.el.compareDocumentPosition(b.el) & 4 /* Node.DOCUMENT_POSITION_FOLLOWING */ ? -1 : 1
+  })
+  return { paths, fields: matched }
+}
+
+/** 切换到第一个校验失败字段所在的 Tab / 平台面板，滚动并聚焦首个错误输入控件 */
+export function focusFirstInvalidField(
+  errors: unknown,
+  root?: ParentNode | null,
+  options?: {
+    onTab?: (tab: string) => void
+    onPlatform?: (platform: string) => void
+    notify?: (message: string) => void
+  },
+): { count: number; tab?: string; platform?: string; fieldPath?: string } | null {
+  const { paths, fields } = findInvalidFieldElements(errors, root)
+  const first = fields[0]
+  if (!first && !paths.length) return null
+  const count = first ? Math.max(fields.length, paths.length) : paths.length
+  const tab = first?.el.closest<HTMLElement>('[data-tab]')?.dataset?.tab
+  const platform = first?.el.closest<HTMLElement>('[data-platform]')?.dataset?.platform
+  if (first && (tab || platform) && (options?.onTab || options?.onPlatform)) {
+    flushSync(() => {
+      if (tab) options?.onTab?.(tab)
+      if (platform) options?.onPlatform?.(platform)
+    })
+  }
+  if (first) {
+    first.el.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    first.el
+      .querySelector<HTMLElement>('input, textarea, [tabindex]:not([tabindex="-1"])')
+      ?.focus?.({ preventScroll: true })
+  }
+  options?.notify?.(
+    first
+      ? `有 ${count} 项未通过校验，已定位到第一项`
+      : `有 ${count} 项未通过校验，请检查标红的字段`,
+  )
+  return { count, tab, platform, fieldPath: first?.path ?? paths[0] }
+}
+
+/** 提取可读的错误文案，避免对 Error 实例直接 JSON.stringify 输出 `error {}` */
+export function formatDashboardError(error: unknown): string {
+  const parseMessage = (raw: string): string => {
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim()
+      }
+    } catch {
+      // 纯文本
+    }
+    return trimmed
+  }
+  if (error instanceof Error) {
+    return parseMessage(error.message) || '加载失败'
+  }
+  if (typeof error === 'string') {
+    return parseMessage(error) || '加载失败'
+  }
+  if (error && typeof error === 'object' && 'message' in error) {
+    const msg = (error as { message?: unknown }).message
+    if (typeof msg === 'string') {
+      return parseMessage(msg) || '加载失败'
+    }
+  }
+  return '加载失败'
 }
 
 /** 相邻两版之间取值不同的键，按白名单顺序 */

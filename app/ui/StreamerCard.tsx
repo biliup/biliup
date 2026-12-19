@@ -47,6 +47,24 @@ function platTint(color: string): string {
   return color + '1a'
 }
 
+/** 仅放行显式 http:// 或 https:// 协议且带有效主机名的外部地址，阻断危险协议注入 */
+export function safeHttpHref(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || !/^https?:\/\//i.test(trimmed)) {
+    return null
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return null
+    }
+    return trimmed
+  } catch {
+    return null
+  }
+}
+
 /**
  * 直播间封面缩略图(16:9,懒加载)，离线时读取最近有效封面。
  * 更新失败时保留已经显示的图片；没有历史图片时保留占位，每分钟重试。
@@ -224,6 +242,7 @@ export default function StreamerCard({
 
   const plat = platformName(streamer.url)
   const platColor = PLAT_COLORS[plat] ?? DEFAULT_PLAT_COLOR
+  const safeUrl = safeHttpHref(streamer.url)
   const streamerName = (
     <div className={styles.nameWrap}>
       {avatarSrc ? <LiveAvatar key={avatarSrc} src={avatarSrc} /> : null}
@@ -293,15 +312,25 @@ export default function StreamerCard({
       {/* 开了码率图但没有封面可叠:sparkline 放这一行 */}
       {sparkline && !coverShown ? sparkline : null}
 
-      <a
-        className={styles.url}
-        href={streamer.url}
-        target="_blank"
-        rel="noreferrer"
-        title={streamer.url}
-      >
-        {streamer.url}
-      </a>
+      {safeUrl ? (
+        <a
+          className={styles.url}
+          href={safeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={streamer.url}
+        >
+          {streamer.url}
+        </a>
+      ) : (
+        <span
+          className={styles.url}
+          style={{ cursor: 'default', textDecoration: 'none', color: 'var(--semi-color-text-2)' }}
+          title={streamer.url}
+        >
+          {streamer.url}
+        </span>
+      )}
       {live || lastRec || actions ? (
         <div className={styles.footer}>
           {live ? (
