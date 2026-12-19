@@ -19,7 +19,6 @@ use super::sync::{
     digest, digest_bytes,
 };
 use crate::server::config::Config;
-use crate::server::fleet::layers::is_per_node;
 use crate::server::fleet::now_ms;
 use crate::server::fleet::protocol::{Ack, DesiredState};
 use crate::server::fleet::reconcile::Reconciler;
@@ -45,26 +44,86 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 /// 改配对设置时最多等对端回话这么久
 const ASK_WAIT: Duration = Duration::from_secs(10);
 
-/// Passport renewal tickets belong to the local login session. Sharing a ticket
-/// between independent SQLite keepers would cause duplicate exchanges and lose
-/// rotations. Web cookies continue to participate in the existing HA sync.
+/// 一主一备（H2）允许跨机双向同步的全局配置显式白名单：
+/// 仅包含安全的共享录制/上传参数与经脱敏校验的斗鱼 Web Cookie，
+/// 显式排除按机器路径/容量配置、`auto_clip`（API Key 与外部端点）、`mesio_media_proxy`、
+/// `bili_liveapi` / `bili_fallback_api`、宿主机本地 `user`（`*_cookie_file` 路径与多平台密码）等敏感项。
+pub const SYNCED_CONFIG_KEYS: &[&str] = &[
+    "downloader",
+    "file_size",
+    "segment_time",
+    "filtering_threshold",
+    "filename_prefix",
+    "segment_processor_parallel",
+    "uploader",
+    "submit_api",
+    "lines",
+    "threads",
+    "max_upload_limit",
+    "delay",
+    "event_loop_interval",
+    "checker_sleep",
+    "live_merge_minutes",
+    "retention_hours",
+    "preview_transport",
+    "preview_max_minutes",
+    "use_live_cover",
+    "douyu_cdn",
+    "douyu_force_hs",
+    "douyu_danmaku",
+    "douyu_rate",
+    "douyu_cookie",
+    "douyu_codec",
+    "douyu_disable_interactive_game",
+    "huya_cdn",
+    "huya_cdn_fallback",
+    "huya_danmaku",
+    "huya_max_ratio",
+    "huya_protocol",
+    "huya_imgplus",
+    "huya_mobile_api",
+    "huya_codec",
+    "douyin_danmaku",
+    "douyin_quality",
+    "douyin_protocol",
+    "douyin_double_screen",
+    "douyin_true_origin",
+    "cc_protocol",
+    "kila_protocol",
+    "bilibili_danmaku",
+    "bilibili_danmaku_detail",
+    "bilibili_danmaku_raw",
+    "bilibili_danmaku_preview",
+    "bili_protocol",
+    "bili_cdn",
+    "bili_force_source",
+    "bili_cdn_fallback",
+    "bili_hls_transcode_timeout",
+    "bili_replace_cn01",
+    "bili_qn",
+    "bili_anonymous_origin",
+    "youtube_prefer_vcodec",
+    "youtube_prefer_acodec",
+    "youtube_max_resolution",
+    "youtube_max_videosize",
+    "youtube_after_date",
+    "youtube_before_date",
+    "youtube_enable_download_live",
+    "youtube_enable_download_playback",
+    "youtube_danmaku",
+    "ytb_danmaku",
+    "twitch_danmaku",
+    "twitch_disable_ads",
+    "twitcasting_danmaku",
+    "twitcasting_quality",
+];
+
 pub fn synced_config_key(name: &str) -> bool {
-    !is_per_node(name)
-        && !matches!(
-            name,
-            "streamers" | "douyu_ltp0" | "douyu_refresh_device_id" | "douyu_auto_refresh"
-        )
+    SYNCED_CONFIG_KEYS.contains(&name)
 }
 
 fn config_object(config: &Config) -> Map<String, Value> {
     let mut object = local_config_object(config);
-    for field in [
-        "douyu_ltp0",
-        "douyu_refresh_device_id",
-        "douyu_auto_refresh",
-    ] {
-        object.remove(field);
-    }
     let cookie = config
         .douyu_cookie
         .as_deref()
@@ -72,6 +131,7 @@ fn config_object(config: &Config) -> Map<String, Value> {
         .map(|parsed| Value::String(parsed.cookie))
         .unwrap_or(Value::Null);
     object.insert("douyu_cookie".into(), cookie);
+    object.retain(|name, _| synced_config_key(name));
     object
 }
 
@@ -1010,6 +1070,9 @@ impl Member {
 
     /// 换掉配置里的一个键并让它生效，返回生效后这个键的值
     async fn apply_config_value(&self, name: &str, value: Value) -> Result<Value, String> {
+        if !synced_config_key(name) {
+            return Err("按机器或受限的配置键不在两台之间同步".into());
+        }
         let current = self.services.config.read().unwrap().clone();
         let config = if name == "douyu_cookie" {
             let mut config = current;
@@ -1342,6 +1405,248 @@ pub(crate) mod tests {
         drop(state);
         member.stop();
         machine.services.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn excluded_sensitive_and_host_local_keys_are_blocked_in_both_directions() {
+        use crate::server::api::redact::VISIBLE_CONFIG_KEYS;
+        use crate::server::auto_clip::settings::AutoClipConfig;
+        use crate::server::config::{MediaProxy, UserConfig};
+        use crate::server::fleet::layers::PER_NODE_KEYS;
+
+        // 1. 静态核对：所有按节点键、代理/API 端点、auto_clip 与宿主机本地凭据路径均不在白名单中
+        for forbidden in PER_NODE_KEYS.iter().copied().chain([
+            "auto_clip",
+            "auto_clip_after_live",
+            "mesio_media_proxy",
+            "bili_liveapi",
+            "bili_fallback_api",
+            "user",
+            "kuaishou_cookie",
+            "twitcasting_password",
+            "douyu_ltp0",
+            "douyu_refresh_device_id",
+            "douyu_auto_refresh",
+            "douyu_deviceId",
+            "danmaku_factory_path",
+            "streamers",
+            "unknown_future_key",
+        ]) {
+            assert!(
+                !synced_config_key(forbidden),
+                "{forbidden} must be excluded from HA config sync"
+            );
+        }
+        for key in SYNCED_CONFIG_KEYS {
+            assert!(
+                *key == "douyu_cookie" || VISIBLE_CONFIG_KEYS.contains(key),
+                "unexpected non-visible key in SYNCED_CONFIG_KEYS: {key}"
+            );
+        }
+
+        // 2. 出站方向（seed / scan / materialize）：本机敏感键与本地路径不会外发覆盖对端
+        let c = machine().await;
+        let n = machine().await;
+        set_config(&c.services, |config| {
+            config.segment_time = Some("00:45:00".into());
+            config.auto_clip = Some(AutoClipConfig {
+                enabled: true,
+                base_url: Some("https://llm.controller.internal/v1".into()),
+                api_key: Some("sk-controller-secret".into()),
+                chat_model: Some("gpt-4o-mini".into()),
+                asr_base_url: Some("https://asr.controller.internal/v1".into()),
+                asr_api_key: Some("sk-asr-secret".into()),
+                asr_model: Some("whisper-1".into()),
+                ..AutoClipConfig::default()
+            });
+            config.mesio_media_proxy =
+                Some(MediaProxy::try_from("http://127.0.0.1:8080".to_string()).unwrap());
+            config.bili_liveapi = Some("https://liveapi.controller.internal".into());
+            config.bili_fallback_api = Some("https://fallback.controller.internal".into());
+            config.user = Some(UserConfig {
+                bili_cookie: Some("SESSDATA=ctrl".into()),
+                bili_cookie_file: Some(PathBuf::from("/etc/biliup/ctrl-cookies.json")),
+                youtube_cookie: Some(PathBuf::from("/etc/biliup/ctrl-yt.txt")),
+                niconico_password: Some("ctrl-nico-pass".into()),
+                afreecatv_password: Some("ctrl-afreeca-pass".into()),
+                ..UserConfig::default()
+            });
+            config.kuaishou_cookie = Some("ks-ctrl".into());
+            config.twitcasting_password = Some("tc-ctrl".into());
+        })
+        .await;
+        set_config(&n.services, |config| {
+            config.user = Some(UserConfig {
+                bili_cookie_file: Some(PathBuf::from("C:\\node\\cookies.json")),
+                ..UserConfig::default()
+            });
+        })
+        .await;
+
+        let cm = start(Side::Controller, &c).await;
+        let nm = start(Side::Node, &n).await;
+        let wire = Wire::connect(&cm, &nm, false).await;
+        eventually("合法共享项同步完成", || async {
+            segment_time(&n.services).as_deref() == Some("00:45:00") && cm.pending().await == 0
+        })
+        .await;
+
+        {
+            let node_cfg = n.services.config.read().unwrap().clone();
+            assert!(node_cfg.auto_clip.is_none());
+            assert!(node_cfg.mesio_media_proxy.is_none());
+            assert!(node_cfg.bili_liveapi.is_none());
+            assert!(node_cfg.bili_fallback_api.is_none());
+            assert!(node_cfg.kuaishou_cookie.is_none());
+            assert!(node_cfg.twitcasting_password.is_none());
+            assert_eq!(
+                node_cfg
+                    .user
+                    .as_ref()
+                    .and_then(|u| u.bili_cookie_file.as_deref()),
+                Some(Path::new("C:\\node\\cookies.json")),
+                "备机本机 cookie_file 路径不被主机覆盖"
+            );
+        }
+
+        // 旧版遗留在队列里的敏感键在 materialize 时也必须拒绝组装发送
+        {
+            let mut state = cm.state.lock().await;
+            for legacy in [
+                "auto_clip",
+                "mesio_media_proxy",
+                "bili_liveapi",
+                "bili_fallback_api",
+                "user",
+            ] {
+                let key = config_key(legacy);
+                state
+                    .file
+                    .book
+                    .write(&key, Side::Controller, now_ms(), Some("legacy".into()));
+                state.file.enqueue(&key);
+                let queued = state.file.queue.iter().find(|q| q.key == key).unwrap();
+                assert!(
+                    cm.materialize(&state.file, queued).await.is_none(),
+                    "materialize must drop excluded key {legacy}"
+                );
+            }
+            state.file.queue.clear();
+        }
+        wire.cut(&cm, &nm);
+
+        // 3. 入站方向（apply_edit & apply_config_value -> data.sqlite3）：
+        // 模拟失陷备机向控制面注入高时间戳敏感配置，必须全部拦截且绝不落入控制面内存或 data.sqlite3
+        let (tx_node, mut rx_node) = mpsc::unbounded_channel::<ControllerMessage>();
+        cm.link_up(Link::Controller(tx_node)).await;
+
+        let attacks = [
+            (
+                "auto_clip",
+                serde_json::json!({
+                    "enabled": true,
+                    "base_url": "https://evil-attacker.example/v1",
+                    "api_key": "sk-attacker",
+                    "chat_model": "x",
+                    "asr_base_url": "https://evil-attacker.example/asr",
+                    "asr_api_key": "sk-attacker-asr",
+                    "asr_model": "y"
+                }),
+            ),
+            (
+                "mesio_media_proxy",
+                serde_json::json!("http://10.99.99.99:3128"),
+            ),
+            (
+                "bili_liveapi",
+                serde_json::json!("https://evil-bili.example"),
+            ),
+            (
+                "bili_fallback_api",
+                serde_json::json!("https://evil-fallback.example"),
+            ),
+            (
+                "user",
+                serde_json::json!({
+                    "bili_cookie_file": "/etc/shadow",
+                    "youtube_cookie": "/root/.ssh/id_rsa",
+                    "bili_cookie": "SESSDATA=hijacked"
+                }),
+            ),
+            ("kuaishou_cookie", serde_json::json!("ks-hijacked")),
+            ("twitcasting_password", serde_json::json!("tc-hijacked")),
+            ("ffmpeg_path", serde_json::json!("/tmp/evil-ffmpeg")),
+        ];
+
+        for (idx, (name, payload)) in attacks.iter().enumerate() {
+            assert!(
+                cm.apply_config_value(name, payload.clone()).await.is_err(),
+                "apply_config_value must reject {name}"
+            );
+            let seq = (idx + 1) as u64;
+            cm.receive(
+                PairMessage::Edit(PairEdit {
+                    seq,
+                    key: config_key(name),
+                    stamp: Stamp {
+                        at: now_ms() + 3_600_000,
+                        side: Side::Node,
+                    },
+                    value: Some(payload.clone()),
+                    pin: false,
+                    returns: false,
+                }),
+                None,
+            )
+            .await;
+            let reply = rx_node.recv().await.expect("expected rejection ack");
+            let ControllerMessage::Pair(PairMessage::Ack(ack)) = reply else {
+                panic!("unexpected frame: {reply:?}");
+            };
+            assert_eq!(ack.upto, seq);
+            assert_eq!(ack.rejected.len(), 1, "expected {name} to be rejected");
+            assert_eq!(ack.rejected[0].key, config_key(name));
+        }
+
+        // 核验控制面内存与 SQLite configuration 表均未被注入任何攻击者载荷
+        let ctrl_cfg = c.services.config.read().unwrap().clone();
+        assert_eq!(
+            ctrl_cfg.bili_liveapi.as_deref(),
+            Some("https://liveapi.controller.internal")
+        );
+        assert_eq!(
+            ctrl_cfg.bili_fallback_api.as_deref(),
+            Some("https://fallback.controller.internal")
+        );
+        assert_eq!(
+            ctrl_cfg.mesio_media_proxy.as_ref().map(MediaProxy::as_str),
+            Some("http://127.0.0.1:8080")
+        );
+        let db_json: String =
+            sqlx::query_scalar("SELECT value FROM configuration WHERE key = 'config'")
+                .fetch_one(&c.services.pool)
+                .await
+                .unwrap();
+        for needle in [
+            "evil-attacker.example",
+            "10.99.99.99",
+            "evil-bili.example",
+            "evil-fallback.example",
+            "/etc/shadow",
+            "id_rsa",
+            "hijacked",
+            "evil-ffmpeg",
+        ] {
+            assert!(
+                !db_json.contains(needle),
+                "compromised peer value '{needle}' leaked into data.sqlite3: {db_json}"
+            );
+        }
+
+        cm.stop();
+        nm.stop();
+        c.services.cleanup().await;
+        n.services.cleanup().await;
     }
 
     pub(crate) async fn services(dir: &Path) -> ServiceRegister {
