@@ -364,3 +364,172 @@ async fn suggestions_go_with_their_session() {
     assert!(list(&pool, 1).await.unwrap().is_empty());
     assert!(pins(&pool).await.is_empty());
 }
+
+#[tokio::test]
+async fn group_rerun_clears_member_pending_without_resurrecting_handled_member_rows() {
+    let (_dir, pool) = setup().await;
+    sqlx::query("INSERT INTO livestreamers(id, url, remark) VALUES (1, 'https://a', 'a')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO stream_sessions (id, name, url, title, date, live_cover_path, started_at, ended_at)
+         VALUES (3, 'a', 'https://a', 't', '2026-09-24 00:30:00', '', 1400000, 2000000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE stream_sessions SET streamer_id = 1 WHERE id IN (1, 2, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE stream_sessions SET started_at = 700000, ended_at = 1300000 WHERE id = 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for session in [2, 3] {
+        sqlx::query(
+            "INSERT INTO segments (session_id, path, container, state, start_ms, end_ms, gap_before_ms)
+             VALUES (?, ?, 'flv', 'finished', 0, 600000, 0)",
+        )
+        .bind(session)
+        .bind(format!("/tmp/none/s{session}.flv"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // 合并前三个成员场次各自生成候选：
+    // s1 (offset = 0): [10s..40s] pending
+    // s2 (offset = 600_000 + (700_000 - 600_000) = 700_000): [20s..50s] -> 720s..750s, [120s..150s] -> 820s..850s
+    // s3 (offset = 700_000 + 600_000 + (1_400_000 - 1_300_000) = 1_400_000): [30s..60s] -> 1430s..1460s, [200s..230s] -> 1600s..1630s
+    let s1_rows = replace_pending(&pool, 1, None, &[candidate(10, 40, Some(0.6))], T0)
+        .await
+        .unwrap();
+    let s2_rows = replace_pending(
+        &pool,
+        2,
+        None,
+        &[candidate(20, 50, Some(0.7)), candidate(120, 150, Some(0.5))],
+        T0,
+    )
+    .await
+    .unwrap();
+    let s3_rows = replace_pending(
+        &pool,
+        3,
+        None,
+        &[candidate(30, 60, Some(0.8)), candidate(200, 230, Some(0.5))],
+        T0,
+    )
+    .await
+    .unwrap();
+
+    let group = crate::server::workbench::session_groups::create(&pool, &[1, 2, 3])
+        .await
+        .unwrap();
+
+    // 从组视图直接接受 s2[0]（默认不改区间，应换算为组时间轴 720_000..750_000）并丢弃 s3[0]（1_430_000..1_460_000）
+    let AcceptOutcome::Accepted { suggestion, clip } =
+        accept(&pool, group, s2_rows[0].id, &Acceptance::default(), T0 + 1)
+            .await
+            .unwrap()
+    else {
+        panic!("组视图接受成员候选应成功");
+    };
+    assert_eq!(suggestion.session_id, 2);
+    assert_eq!(suggestion.view_session_id, Some(group));
+    assert_eq!((suggestion.in_ms, suggestion.out_ms), (720_000, 750_000));
+    assert_eq!(clip.session_id, group);
+    assert_eq!((clip.in_ms, clip.out_ms), (720_000, 750_000));
+
+    let DismissOutcome::Dismissed(dismissed) =
+        dismiss(&pool, group, s3_rows[0].id, T0 + 2).await.unwrap()
+    else {
+        panic!("组视图丢弃成员候选应成功");
+    };
+    assert_eq!(dismissed.session_id, 3);
+    assert_eq!(dismissed.view_session_id, Some(group));
+    assert_eq!((dismissed.in_ms, dismissed.out_ms), (1_430_000, 1_460_000));
+    assert!(matches!(
+        dismiss(&pool, group, s3_rows[0].id, T0 + 3).await.unwrap(),
+        DismissOutcome::NotPending(s) if s.view_session_id == Some(group) && s.in_ms == 1_430_000
+    ));
+
+    // 对合并场次重跑 replace_pending：
+    // - s1[0]、s2[1]、s3[1] 三条旧成员 pending 及其 suggestion:* 引用全部清掉；
+    // - 与 s2[0]（已接受，720s..750s）及 s3[0]（已丢弃，1430s..1460s）高重叠的新候选不得复活；
+    // - 新候选正常落库到 group 并加引用。
+    let rerun = replace_pending(
+        &pool,
+        group,
+        None,
+        &[
+            candidate(15, 45, Some(0.9)),     // 替换 s1 旧 pending
+            candidate(722, 752, Some(0.95)),  // 与 s2 已接受高重叠 -> 跳过
+            candidate(1432, 1461, Some(0.9)), // 与 s3 已丢弃高重叠 -> 跳过
+            candidate(1500, 1540, Some(0.85)),
+        ],
+        T0 + 10,
+    )
+    .await
+    .unwrap();
+    let rerun_ranges: Vec<(i64, i64)> = rerun.iter().map(|s| (s.in_ms, s.out_ms)).collect();
+    assert_eq!(rerun_ranges, vec![(15_000, 45_000), (1_500_000, 1_540_000)]);
+    assert!(get(&pool, s1_rows[0].id).await.unwrap().is_none());
+    assert!(get(&pool, s2_rows[1].id).await.unwrap().is_none());
+    assert!(get(&pool, s3_rows[1].id).await.unwrap().is_none());
+
+    let combined = list(&pool, group).await.unwrap();
+    let summary: Vec<(i64, i64, SuggestionState)> = combined
+        .iter()
+        .map(|s| (s.session_id, s.in_ms / 1000, s.state))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (group, 15, SuggestionState::Pending),
+            (2, 720, SuggestionState::Accepted),
+            (3, 1430, SuggestionState::Dismissed),
+            (group, 1500, SuggestionState::Pending),
+        ]
+    );
+
+    let mut active_owners: Vec<String> = pins(&pool).await.into_iter().map(|p| p.0).collect();
+    let mut expected_owners = vec![
+        clips::pin_owner(clip.id),
+        pin_owner(rerun[0].id),
+        pin_owner(rerun[1].id),
+    ];
+    active_owners.sort();
+    expected_owners.sort();
+    assert_eq!(
+        active_owners, expected_owners,
+        "旧成员 pending 的引用均已释放"
+    );
+
+    // 反向验证：若先将 group 上的 [15s..45s] 丢弃，再以属于该组的成员场次 s3 调用 replace_pending，
+    // 同样会清掉组内遗留 pending，并正确按偏移排除已处理的候选（含 s3 自身的 30s..60s）。
+    dismiss(&pool, group, rerun[0].id, T0 + 11).await.unwrap();
+    let member_rerun = replace_pending(
+        &pool,
+        3,
+        None,
+        &[
+            candidate(31, 59, Some(0.9)), // 与 s3[0] 已丢弃重叠 -> 跳过
+            candidate(300, 340, Some(0.8)),
+        ],
+        T0 + 20,
+    )
+    .await
+    .unwrap();
+    assert_eq!(member_rerun.len(), 1);
+    assert_eq!(
+        (member_rerun[0].in_ms, member_rerun[0].out_ms),
+        (300_000, 340_000)
+    );
+    assert!(
+        get(&pool, rerun[1].id).await.unwrap().is_none(),
+        "组上的旧 pending 一并清理"
+    );
+}
