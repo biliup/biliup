@@ -28,7 +28,7 @@ impl Default for Acfun {
 impl Acfun {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:(?:www|m|live)\.)?acfun\.cn").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:(?:www|m|live)\.)?acfun\.cn(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -95,7 +95,7 @@ impl AcfunLive {
     }
 
     fn room_id(&self) -> LiveResult<String> {
-        Regex::new(r"(?:https?://)?(?:(?:www|m|live)\.)?acfun\.cn/live/(\d+)")
+        Regex::new(r"^(?:https?://)?(?:(?:www|m|live)\.)?acfun\.cn/live/(\d+)")
             .unwrap()
             .captures(&self.url)
             .map(|captures| captures[1].to_string())
@@ -246,6 +246,7 @@ mod tests {
         assert!(plugin.matches("https://live.acfun.cn/live/12345"));
         assert!(plugin.matches("https://www.acfun.cn/live/12345"));
         assert!(!plugin.matches("https://example.com/live/12345"));
+        assert!(!plugin.matches("https://example.com/?u=https://live.acfun.cn/live/12345"));
     }
 
     #[test]

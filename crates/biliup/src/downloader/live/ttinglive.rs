@@ -25,7 +25,7 @@ impl Default for TTingLive {
 impl TTingLive {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?www\.ttinglive\.com").unwrap(),
+            re: Regex::new(r"^(?:https?://)?www\.ttinglive\.com(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -192,4 +192,19 @@ struct TTingLiveResponse {
 #[derive(Deserialize)]
 struct TTingLiveSource {
     url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_ttinglive_urls_with_start_anchor() {
+        let plugin = TTingLive::new();
+        assert!(plugin.matches("https://www.ttinglive.com/channels/123/live"));
+        assert!(plugin.matches("www.ttinglive.com/channels/123/live"));
+        assert!(
+            !plugin.matches("https://example.com/?u=https://www.ttinglive.com/channels/123/live")
+        );
+    }
 }

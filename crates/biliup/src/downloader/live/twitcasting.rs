@@ -27,7 +27,7 @@ impl Default for Twitcasting {
 impl Twitcasting {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://twitcasting\.tv/([^/]+)").unwrap(),
+            re: Regex::new(r"^https?://twitcasting\.tv/([^/?#]+)").unwrap(),
         }
     }
 }
@@ -288,4 +288,16 @@ fn html_unescape(input: &str) -> String {
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_twitcasting_urls_with_start_anchor() {
+        let plugin = Twitcasting::new();
+        assert!(plugin.matches("https://twitcasting.tv/someuser"));
+        assert!(!plugin.matches("https://example.com/?u=https://twitcasting.tv/someuser"));
+    }
 }

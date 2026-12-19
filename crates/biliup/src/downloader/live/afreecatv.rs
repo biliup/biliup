@@ -39,7 +39,10 @@ impl Default for AfreecaTV {
 impl AfreecaTV {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(.*?)\.afreecatv\.com/(\w+)(?:/\d+)?").unwrap(),
+            re: Regex::new(
+                r"^https?://(?:[a-zA-Z0-9-]+\.)*afreecatv\.com/(\w+)(?:/\d+)?(?:[/?#]|$)",
+            )
+            .unwrap(),
             login_cache: Mutex::new(None),
         }
     }
@@ -153,11 +156,7 @@ impl AfreecaTVLive {
     }
 
     fn room_username(&self) -> LiveResult<String> {
-        Regex::new(r"https?://play\.afreecatv\.com/(\w+)(?:/\d+)?")
-            .unwrap()
-            .captures(&self.url)
-            .map(|captures| captures[1].to_string())
-            .ok_or_else(|| LiveError::custom("AfreecaTV 直播间地址错误"))
+        parse_afreecatv_username(&self.url)
     }
 
     async fn login(&self) -> LiveResult<Option<String>> {
@@ -295,11 +294,52 @@ impl AfreecaTVLive {
             .await
             .map_err(|err| LiveError::custom(format!("解析 AfreecaTV 播放地址失败: {err}")))?;
 
-        if response.view_url.is_empty() {
-            return Err(LiveError::custom("AfreecaTV 播放地址为空"));
-        }
-        Ok(format!("{}?aid={aid}", response.view_url))
+        append_aid_query(&response.view_url, aid)
     }
+}
+
+fn parse_afreecatv_username(raw_url: &str) -> LiveResult<String> {
+    let parsed =
+        url::Url::parse(raw_url).map_err(|_| LiveError::custom("AfreecaTV 直播间地址错误"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LiveError::custom("AfreecaTV 直播间地址错误"));
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| LiveError::custom("AfreecaTV 直播间地址错误"))?;
+    if host != "afreecatv.com" && !host.ends_with(".afreecatv.com") {
+        return Err(LiveError::custom("AfreecaTV 直播间地址错误"));
+    }
+    let mut segments = parsed
+        .path_segments()
+        .ok_or_else(|| LiveError::custom("AfreecaTV 直播间地址错误"))?
+        .filter(|seg| !seg.is_empty());
+    let username = segments
+        .next()
+        .filter(|u| u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .ok_or_else(|| LiveError::custom("AfreecaTV 直播间地址错误"))?;
+    if let Some(bno) = segments.next()
+        && !bno.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(LiveError::custom("AfreecaTV 直播间地址错误"));
+    }
+    if segments.next().is_some() {
+        return Err(LiveError::custom("AfreecaTV 直播间地址错误"));
+    }
+    Ok(username.to_string())
+}
+
+fn append_aid_query(view_url: &str, aid: &str) -> LiveResult<String> {
+    if view_url.is_empty() {
+        return Err(LiveError::custom("AfreecaTV 播放地址为空"));
+    }
+    if let Ok(mut parsed) = url::Url::parse(view_url) {
+        parsed.query_pairs_mut().append_pair("aid", aid);
+        return Ok(parsed.into());
+    }
+    let sep = if view_url.contains('?') { '&' } else { '?' };
+    Ok(format!("{view_url}{sep}aid={}", urlencoding::encode(aid)))
 }
 
 #[derive(Deserialize)]
@@ -333,4 +373,53 @@ struct Channel {
 #[derive(Deserialize)]
 struct ViewResponse {
     view_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_and_parses_subdomains_consistently() {
+        let plugin = AfreecaTV::new();
+        for (url, expected) in [
+            ("https://play.afreecatv.com/streamer01", "streamer01"),
+            (
+                "https://play.afreecatv.com/streamer_02/256789012",
+                "streamer_02",
+            ),
+            ("https://bj.afreecatv.com/bjuser?from=home", "bjuser"),
+            ("https://www.afreecatv.com/wwwuser", "wwwuser"),
+            ("https://afreecatv.com/rootuser/12345/", "rootuser"),
+        ] {
+            assert!(plugin.matches(url), "expected match for {url}");
+            assert_eq!(parse_afreecatv_username(url).unwrap(), expected);
+        }
+
+        assert!(!plugin.matches("https://example.com/?next=https://play.afreecatv.com/streamer01"));
+        assert!(
+            parse_afreecatv_username(
+                "https://example.com/?next=https://play.afreecatv.com/streamer01"
+            )
+            .is_err()
+        );
+        assert!(parse_afreecatv_username("https://play.afreecatv.com/user/notdigits").is_err());
+    }
+
+    #[test]
+    fn append_aid_query_avoids_double_question_mark() {
+        assert_eq!(
+            append_aid_query("https://cdn.afreecatv.com/live/playlist.m3u8", "tok123").unwrap(),
+            "https://cdn.afreecatv.com/live/playlist.m3u8?aid=tok123"
+        );
+        assert_eq!(
+            append_aid_query(
+                "https://cdn.afreecatv.com/live/playlist.m3u8?token=abc&ver=2",
+                "tok123"
+            )
+            .unwrap(),
+            "https://cdn.afreecatv.com/live/playlist.m3u8?token=abc&ver=2&aid=tok123"
+        );
+        assert!(append_aid_query("", "tok123").is_err());
+    }
 }

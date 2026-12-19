@@ -57,13 +57,17 @@ impl Default for Douyu {
 impl Douyu {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(?:(?:www|m)\.)?douyu\.com").unwrap(),
+            re: Regex::new(r"^https?://(?:(?:www|m)\.)?douyu\.com(?:[/?#]|$)").unwrap(),
             real_room_id: RwLock::new(HashMap::new()),
         }
     }
 
     pub async fn validate_cookie(cookie: &str, client: &Client) -> LiveResult<bool> {
         cookie::validate_cookie(cookie, client).await
+    }
+
+    pub async fn validate_cookie_with_proxy(cookie: &str, proxy: Option<&str>) -> LiveResult<bool> {
+        cookie::validate_cookie_with_proxy(cookie, proxy).await
     }
 }
 
@@ -133,7 +137,7 @@ impl<'a> DouyuLive<'a> {
             return Ok(LiveStatus::Offline);
         };
         let play_info = self.get_play_info(&room_id).await?;
-        let raw_stream_url = select_stream_url(play_info, &self.douyu_codec);
+        let raw_stream_url = select_stream_url(play_info, &self.douyu_codec)?;
         let raw_stream_url = self.maybe_build_huos_url(raw_stream_url).await;
         let raw_stream_url = with_ws_expire_override(raw_stream_url);
 
@@ -780,31 +784,32 @@ struct WebEncryptionKey {
     enc_data: String,
 }
 
-fn select_stream_url(play_info: PlayInfo, codec: &str) -> String {
+fn select_stream_url(play_info: PlayInfo, codec: &str) -> LiveResult<String> {
     if play_info.is_mixed
         && !play_info.mixed_url.trim().is_empty()
         && !play_info.mixed_live.trim().is_empty()
     {
-        return format!(
+        return Ok(format!(
             "{}/{}",
-            play_info.mixed_url.trim_end_matches('/'),
-            play_info.mixed_live.trim_start_matches('/')
-        );
+            play_info.mixed_url.trim().trim_end_matches('/'),
+            play_info.mixed_live.trim().trim_start_matches('/')
+        ));
     }
     if codec.eq_ignore_ascii_case("HEVC") {
         if let Some(url) = play_info.player_1.filter(|url| !url.trim().is_empty()) {
             debug!("使用 HEVC 流: player_1");
-            return url;
+            return Ok(url);
         }
         warn!("斗鱼未提供 HEVC 流 (player_1 为空)，回退到 AVC 流");
     }
-    let avc_url = format!(
-        "{}/{}",
-        play_info.rtmp_url.trim_end_matches('/'),
-        play_info.rtmp_live.trim_start_matches('/')
-    );
+    let rtmp_url = play_info.rtmp_url.trim().trim_end_matches('/');
+    let rtmp_live = play_info.rtmp_live.trim().trim_start_matches('/');
+    if rtmp_url.is_empty() || rtmp_live.is_empty() {
+        return Err(LiveError::custom("斗鱼播放地址为空"));
+    }
+    let avc_url = format!("{rtmp_url}/{rtmp_live}");
     debug!("使用 AVC 流: rtmp_url + rtmp_live");
-    avc_url
+    Ok(avc_url)
 }
 
 fn deserialize_optional_player_url<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -1072,19 +1077,19 @@ mod tests {
         };
         for codec in ["", "AVC", "unexpected"] {
             assert_eq!(
-                select_stream_url(info(), codec),
+                select_stream_url(info(), codec).unwrap(),
                 "https://cdn.example/live/avc.flv"
             );
         }
         assert_eq!(
-            select_stream_url(info(), "HEVC"),
+            select_stream_url(info(), "HEVC").unwrap(),
             "https://cdn.example/hevc.flv"
         );
         for player_1 in [None, Some(String::new()), Some("  ".into())] {
             let mut play_info = info();
             play_info.player_1 = player_1;
             assert_eq!(
-                select_stream_url(play_info, "HEVC"),
+                select_stream_url(play_info, "HEVC").unwrap(),
                 "https://cdn.example/live/avc.flv"
             );
         }
@@ -1093,7 +1098,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            select_stream_url(null_player, "HEVC"),
+            select_stream_url(null_player, "HEVC").unwrap(),
             "https://cdn.example/live/avc.flv"
         );
         let invalid_player: PlayInfo = serde_json::from_str(
@@ -1101,7 +1106,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            select_stream_url(invalid_player, "HEVC"),
+            select_stream_url(invalid_player, "HEVC").unwrap(),
             "https://cdn.example/live/avc.flv"
         );
         let sample = PlayInfo {
@@ -1111,7 +1116,7 @@ mod tests {
             ..PlayInfo::default()
         };
         assert_eq!(
-            select_stream_url(sample, "HEVC"),
+            select_stream_url(sample, "HEVC").unwrap(),
             "http://hwa.douyucdn2.cn/live/48699rh53o1mcUfL.flv?wsAuth="
         );
     }
@@ -1413,7 +1418,7 @@ mod tests {
             ..PlayInfo::default()
         };
         assert_eq!(
-            select_stream_url(hevc_info, "HEVC"),
+            select_stream_url(hevc_info, "HEVC").unwrap(),
             "https://cdn.example/hevc.flv"
         );
 
@@ -1425,7 +1430,7 @@ mod tests {
             ..PlayInfo::default()
         };
         assert_eq!(
-            select_stream_url(avc_info, "AVC"),
+            select_stream_url(avc_info, "AVC").unwrap(),
             "https://cdn.example/live/avc.flv"
         );
 
@@ -1437,7 +1442,7 @@ mod tests {
             ..PlayInfo::default()
         };
         assert_eq!(
-            select_stream_url(default_info, ""),
+            select_stream_url(default_info, "").unwrap(),
             "https://cdn.example/live/avc.flv"
         );
     }
@@ -1506,7 +1511,7 @@ mod tests {
             ..PlayInfo::default()
         };
         assert_eq!(
-            select_stream_url(mixed, "HEVC"),
+            select_stream_url(mixed, "HEVC").unwrap(),
             "https://mixed.example/live/mixed.flv"
         );
     }
@@ -1622,7 +1627,7 @@ mod tests {
             assert_eq!(info.rate, Some(4));
             assert_eq!(info.multirates[0].bit, 4000);
             assert_eq!(
-                select_stream_url(info, "hevc"),
+                select_stream_url(info, "hevc").unwrap(),
                 "https://cdn.example/source_4000h.flv"
             );
             let requests = mock.requests.lock().unwrap();
@@ -1717,5 +1722,24 @@ mod tests {
             assert_eq!(requests[2].query["cdn"], "hs");
             task.abort();
         }
+    }
+
+    #[test]
+    fn select_stream_url_rejects_empty_rtmp_components_and_matches_requires_start_anchor() {
+        assert!(select_stream_url(PlayInfo::default(), "AVC").is_err());
+        assert!(
+            select_stream_url(
+                PlayInfo {
+                    rtmp_url: "https://cdn.example/live".into(),
+                    rtmp_live: " / ".into(),
+                    ..PlayInfo::default()
+                },
+                "AVC"
+            )
+            .is_err()
+        );
+        let plugin = Douyu::new();
+        assert!(plugin.matches("https://www.douyu.com/6979222"));
+        assert!(!plugin.matches("https://example.com/?u=https://www.douyu.com/6979222"));
     }
 }
