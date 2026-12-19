@@ -10,9 +10,8 @@ use biliup::uploader::util::SubmitOption;
 use biliup::uploader::{VideoFile, credential, line, load_config};
 use bytes::{Buf, Bytes};
 use clap::ValueEnum;
-use dialoguer::Input;
-use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
+use dialoguer::{Input, Password, Select};
 use error_stack::ResultExt;
 use futures::{Stream, StreamExt};
 use image::Luma;
@@ -22,7 +21,6 @@ use qrcode::render::unicode;
 use reqwest::Body;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -182,11 +180,7 @@ pub async fn upload_by_command(
     }
     let bili = login_by_cookies(user_cookie, proxy).await?;
     if studio.title.is_empty() {
-        studio.title = video_path[0]
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .map(|s| s.to_string())
-            .unwrap();
+        studio.title = default_title_from_path(&video_path[0])?;
     }
     cover_up(&mut studio, &bili).await?;
     studio.videos = upload(&video_path, &bili, line, limit, chunk_size, proxy).await?;
@@ -706,13 +700,77 @@ pub async fn upload(
     Ok(videos)
 }
 
+fn default_title_from_path(path: &Path) -> AppResult<String> {
+    let candidate = path
+        .file_stem()
+        .filter(|stem| !stem.is_empty())
+        .or_else(|| path.file_name())
+        .map(|name| name.to_string_lossy().trim().to_string())
+        .filter(|name| !name.is_empty() && name != "." && name != "..");
+    candidate.ok_or_else(|| {
+        AppError::Custom(format!(
+            "无法从文件路径推导稿件标题，请使用 --title 显式指定: {}",
+            path.display()
+        ))
+        .into()
+    })
+}
+
+fn build_password_prompt(theme: &ColorfulTheme) -> Password<'_> {
+    Password::with_theme(theme).with_prompt("请输入密码")
+}
+
+fn build_login_qrcode(value: &serde_json::Value) -> AppResult<QrCode> {
+    let raw_url = value["data"]["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| AppError::Custom(format!("获取登录二维码链接失败: {value}")))?;
+    let qr_url = if let Some(rest) = raw_url.strip_prefix("https://") {
+        format!("http://{rest}")
+    } else {
+        raw_url.to_string()
+    };
+    QrCode::new(qr_url).change_context_lazy(|| AppError::Custom("生成登录二维码失败".to_string()))
+}
+
+fn save_qrcode_image_with_fallback(
+    image: &image::ImageBuffer<Luma<u8>, Vec<u8>>,
+    primary: &Path,
+    fallback: &Path,
+) -> Option<PathBuf> {
+    match image.save(primary) {
+        Ok(()) => Some(primary.to_path_buf()),
+        Err(primary_err) => match image.save(fallback) {
+            Ok(()) => {
+                warn!(
+                    primary = %primary.display(),
+                    fallback = %fallback.display(),
+                    error = %primary_err,
+                    "当前目录无法写入二维码图片，已保存到临时目录"
+                );
+                Some(fallback.to_path_buf())
+            }
+            Err(fallback_err) => {
+                warn!(
+                    primary = %primary.display(),
+                    fallback = %fallback.display(),
+                    %primary_err,
+                    %fallback_err,
+                    "保存二维码图片失败，请直接使用终端二维码扫码登录"
+                );
+                None
+            }
+        },
+    }
+}
+
 pub async fn login_by_password(credential: Credential) -> AppResult<LoginInfo> {
     let username: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt("请输入账号")
         .interact()
         .change_context_lazy(|| AppError::Unknown)?;
-    let password: String = Input::with_theme(&ColorfulTheme::default())
-        .with_prompt("请输入密码")
+    let password: String = build_password_prompt(&ColorfulTheme::default())
         .interact()
         .change_context_lazy(|| AppError::Unknown)?;
     credential
@@ -766,13 +824,7 @@ pub async fn login_by_qrcode(credential: Credential) -> AppResult<LoginInfo> {
         .get_qrcode()
         .await
         .change_context_lazy(|| AppError::Unknown)?;
-    let code = QrCode::new(
-        value["data"]["url"]
-            .as_str()
-            .unwrap()
-            .replace("https", "http"),
-    )
-    .unwrap();
+    let code = build_login_qrcode(&value)?;
     let image = code
         .render::<unicode::Dense1x2>()
         .dark_color(unicode::Dense1x2::Light)
@@ -781,11 +833,15 @@ pub async fn login_by_qrcode(credential: Credential) -> AppResult<LoginInfo> {
     println!("{}", image);
     // Render the bits into an image.
     let image = code.render::<Luma<u8>>().build();
-    println!(
-        "在Windows下建议使用Windows Terminal(支持utf8，可完整显示二维码)\n否则可能无法正常显示，此时请打开./qrcode.png扫码"
-    );
-    // Save the image.
-    image.save("qrcode.png").unwrap();
+    let fallback_qr = std::env::temp_dir().join("biliup_qrcode.png");
+    if let Some(saved_path) =
+        save_qrcode_image_with_fallback(&image, Path::new("qrcode.png"), &fallback_qr)
+    {
+        println!(
+            "在Windows下建议使用Windows Terminal(支持utf8，可完整显示二维码)\n否则可能无法正常显示，此时请打开 {} 扫码",
+            saved_path.display()
+        );
+    }
     credential
         .login_by_qrcode(value)
         .await
@@ -925,6 +981,81 @@ mod edit_tests {
         assert_eq!(end_of_schedule(&target, &scheduled).unwrap(), 1_900_186_400);
         assert!(end_of_schedule(&target, &scheduled[..1]).is_err());
         assert!(end_of_schedule(&target, &[make(2, u32::MAX.into())]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod login_and_title_safety_tests {
+    use super::*;
+
+    #[test]
+    fn default_title_from_path_handles_normal_and_degenerate_paths_without_panicking() {
+        assert_eq!(
+            default_title_from_path(Path::new("/tmp/我的视频.mp4")).unwrap(),
+            "我的视频"
+        );
+        assert_eq!(
+            default_title_from_path(Path::new("extensionless_clip")).unwrap(),
+            "extensionless_clip"
+        );
+        assert_eq!(
+            default_title_from_path(Path::new(".hidden")).unwrap(),
+            ".hidden"
+        );
+
+        for invalid in ["", ".", "..", "/"] {
+            assert!(
+                default_title_from_path(Path::new(invalid)).is_err(),
+                "expected error for degenerate path {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn password_prompt_uses_non_echoing_dialoguer_password() {
+        let theme = ColorfulTheme::default();
+        let _prompt: Password<'_> = build_password_prompt(&theme);
+    }
+
+    #[test]
+    fn build_login_qrcode_rejects_missing_or_oversized_url_without_panicking() {
+        let valid = serde_json::json!({
+            "code": 0,
+            "data": { "url": "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1" }
+        });
+        assert!(build_login_qrcode(&valid).is_ok());
+
+        for bad in [
+            serde_json::json!({"code": -412, "message": "request was banned"}),
+            serde_json::json!({"code": 0, "data": {}}),
+            serde_json::json!({"code": 0, "data": {"url": "   "}}),
+            serde_json::json!({"code": 0, "data": {"url": "https://example.com/".to_string() + &"a".repeat(5000)}}),
+        ] {
+            assert!(
+                build_login_qrcode(&bad).is_err(),
+                "expected error for QR payload: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_qrcode_image_falls_back_cleanly_when_primary_path_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = QrCode::new("http://passport.bilibili.com/qrcode").unwrap();
+        let image = code.render::<Luma<u8>>().build();
+
+        let unwritable_primary = dir.path().join("nonexistent_dir/qrcode.png");
+        let writable_fallback = dir.path().join("fallback_qrcode.png");
+        let saved =
+            save_qrcode_image_with_fallback(&image, &unwritable_primary, &writable_fallback);
+        assert_eq!(saved.as_deref(), Some(writable_fallback.as_path()));
+        assert!(writable_fallback.is_file());
+
+        let unwritable_fallback = dir.path().join("also_missing/fallback.png");
+        assert!(
+            save_qrcode_image_with_fallback(&image, &unwritable_primary, &unwritable_fallback)
+                .is_none()
+        );
     }
 }
 

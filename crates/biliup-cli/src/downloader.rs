@@ -308,7 +308,7 @@ async fn download_stream(
     segmentable: Segmentable,
     proxy: Option<&str>,
 ) -> AppResult<()> {
-    let output = output.replace("{title}", title);
+    let output = expand_download_output(output, title);
     let headers = construct_headers(headers).map_err(|err| Report::new(AppError::Custom(err)))?;
     let mut client = build_stateless_client(headers.clone(), proxy)?;
     client.headers = headers;
@@ -362,9 +362,7 @@ pub fn generate_json(mut file_name: PathBuf) -> AppResult<()> {
     // Vec::clear()
     let (_, header) = map_parse_err(header(&flv_header), "flv header")
         .change_context_lazy(|| AppError::Unknown)?;
-    let mut os_string = file_name.extension().unwrap_or_default().to_owned();
-    os_string.push(".json");
-    file_name.set_extension(os_string);
+    file_name = json_output_path(&file_name);
     // file_name.extend(".json");
     // file_name.with_extension()
     let file = std::fs::File::options()
@@ -461,6 +459,80 @@ pub fn generate_json(mut file_name: PathBuf) -> AppResult<()> {
     Ok(())
 }
 
+fn sanitize_download_title(title: &str) -> String {
+    let mut sanitized = String::with_capacity(title.len());
+    for ch in title.chars() {
+        match ch {
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => sanitized.push('_'),
+            c if c.is_control() => sanitized.push('_'),
+            _ => sanitized.push(ch),
+        }
+    }
+    while sanitized.contains("..") {
+        sanitized = sanitized.replace("..", "_");
+    }
+    let trimmed = sanitized.trim_start().trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." {
+        return "_".to_string();
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return format!("_{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn expand_download_output(output: &str, title: &str) -> String {
+    if !output.contains("{title}") {
+        return output.to_string();
+    }
+    let safe_title = sanitize_download_title(title).replace('%', "%%");
+    output.replace("{title}", &safe_title)
+}
+
+fn json_output_path(file_name: &std::path::Path) -> PathBuf {
+    let mut out = file_name.to_path_buf();
+    match out.extension().filter(|ext| !ext.is_empty()) {
+        Some(ext) => {
+            let mut combined = ext.to_os_string();
+            combined.push(".json");
+            out.set_extension(combined);
+        }
+        None => {
+            out.set_extension("json");
+        }
+    }
+    out
+}
+
 pub struct Reader<T> {
     read: T,
     buffer: BytesMut,
@@ -513,6 +585,97 @@ impl<T: Read> Reader<T> {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(test)]
+mod cli_safety_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sanitize_and_expand_download_title_blocks_traversal_and_illegal_filename_chars() {
+        let out = expand_download_output(
+            "recordings/{title}_%Y-%m-%d",
+            "../../etc/passwd\\..\\1/2 决赛: <冠军?> *|\" 100%...",
+        );
+        assert!(!out.contains(".."), "path traversal remained: {out}");
+        assert!(
+            out.starts_with("recordings/"),
+            "explicit output directory should be preserved: {out}"
+        );
+        let after_dir = out.strip_prefix("recordings/").unwrap();
+        assert!(
+            !after_dir.contains('/') && !after_dir.contains('\\'),
+            "title injected path separator: {after_dir}"
+        );
+        for illegal in ['<', '>', ':', '"', '|', '?', '*'] {
+            assert!(
+                !after_dir.contains(illegal),
+                "illegal char {illegal} in {after_dir}"
+            );
+        }
+
+        // Trailing dots/spaces stripped when {title} is at the end of the template.
+        let bare = expand_download_output("{title}", "room title. . .   ");
+        assert_eq!(bare, "room title");
+
+        // Degenerate and reserved device names remain safe on Windows & Unix.
+        assert_eq!(sanitize_download_title(".."), "_");
+        assert_eq!(sanitize_download_title("...   "), "_");
+        assert_eq!(sanitize_download_title("CON"), "_CON");
+        assert_eq!(sanitize_download_title("nul.flv"), "_nul.flv");
+
+        // Escaped `%` in title survives chrono strftime formatting in LifecycleFile.
+        let formatted = biliup::downloader::util::format_filename(&expand_download_output(
+            "{title}_%Y",
+            "50% off %",
+        ));
+        assert!(formatted.starts_with("50% off %_"));
+    }
+
+    #[test]
+    fn dump_flv_extensionless_input_writes_single_dot_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = super::tests_flv_fixture();
+
+        let no_ext = dir.path().join("raw_capture");
+        std::fs::write(&no_ext, &valid).unwrap();
+        generate_json(no_ext.clone()).unwrap();
+
+        let expected = dir.path().join("raw_capture.json");
+        let double_dot = dir.path().join("raw_capture..json");
+        assert!(
+            expected.is_file(),
+            "expected {} to exist",
+            expected.display()
+        );
+        assert!(
+            !double_dot.exists(),
+            "extensionless input must not create {}",
+            double_dot.display()
+        );
+
+        assert_eq!(
+            json_output_path(Path::new("trailing_dot.")),
+            PathBuf::from("trailing_dot.json")
+        );
+        assert_eq!(
+            json_output_path(Path::new("video.flv")),
+            PathBuf::from("video.flv.json")
+        );
+    }
+}
+
+#[cfg(test)]
+fn tests_flv_fixture() -> Vec<u8> {
+    let payload = b"\xaf\x01";
+    let mut data = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+    data.push(8);
+    data.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    data.extend_from_slice(&[0; 7]);
+    data.extend_from_slice(payload);
+    data.extend_from_slice(&(11 + payload.len() as u32).to_be_bytes());
+    data
 }
 
 #[cfg(test)]
