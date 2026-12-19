@@ -249,16 +249,7 @@ pub(crate) async fn initialize_upload_context(
     };
 
     // 获取上传线路
-    let fixed_line = match config.lines.as_str() {
-        "bda2" => Some(UploadLine::Bda2),
-        "tx" => Some(UploadLine::Tx),
-        "txa" => Some(UploadLine::Txa),
-        "bldsa" => Some(UploadLine::Bldsa),
-        "alia" => Some(UploadLine::Alia),
-        "estx" => Some(UploadLine::Estx),
-        "akbd" => Some(UploadLine::Akbd),
-        _ => None,
-    };
+    let fixed_line = parse_upload_line(&config.lines);
     let line = select_upload_line(&client.client, fixed_line).await;
 
     Ok(UploadContext {
@@ -267,6 +258,22 @@ pub(crate) async fn initialize_upload_context(
         threads: config.threads as usize,
         client: client.clone(),
     })
+}
+
+fn parse_upload_line(raw: &str) -> Option<UploadLine> {
+    use clap::ValueEnum;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    match UploadLine::from_str(trimmed, true) {
+        Ok(line) => Some(line),
+        Err(_) => {
+            warn!(line = %trimmed, "未知的上传线路配置，回退为 AUTO 自动测速选线");
+            None
+        }
+    }
 }
 
 async fn select_upload_line(client: &reqwest::Client, fixed: Option<UploadLine>) -> Line {
@@ -555,6 +562,19 @@ where
             {
                 warn!(%error, file=?original, "已发布遮挡视频，但隔离原片清理失败");
             }
+        } else if steps.iter().any(|s| matches!(s, HookStep::Remux { .. })) {
+            let retained = crate::server::workbench::segment_path(&event.prev_file_path)
+                .to_string_lossy()
+                .into_owned();
+            let _ = sqlx::query(
+                "INSERT INTO filelist (file, session_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM filelist WHERE file = ? AND session_id = ?)",
+            )
+            .bind(&retained)
+            .bind(ctx.id())
+            .bind(&retained)
+            .bind(ctx.id())
+            .execute(ctx.pool())
+            .await;
         }
         if filtered_after_mask {
             // Size filtering still suppresses upload/postprocessors. Apply it
@@ -1171,7 +1191,7 @@ pub(crate) async fn build_studio(
     // 相对路径按进程工作目录解析，日志里一并打出 cwd，方便定位封面脚本
     // 究竟把封面写到了哪里。
     if !studio.cover.is_empty() {
-        match std::fs::read(&studio.cover) {
+        match tokio::fs::read(&studio.cover).await {
             Ok(bytes) => match bilibili.cover_up(&bytes).await {
                 Ok(url) => studio.cover = url,
                 Err(e) => {
@@ -1226,7 +1246,7 @@ pub(crate) fn studio_from_template(
         .title(title)
         .videos(videos)
         .dolby(upload_config.dolby.unwrap_or_default())
-        // .lossless_music(upload_config.)
+        .lossless_music(upload_config.hires.unwrap_or(0))
         .no_reprint(upload_config.no_reprint.unwrap_or_default())
         .charging_pay(upload_config.charging_pay.unwrap_or_default())
         .up_close_reply(upload_config.up_close_reply.unwrap_or_default())
@@ -1990,6 +2010,242 @@ mosaic_config: Some(value),
         .unwrap();
         assert!(aid_from_submit(&ret).is_err());
     }
+
+    #[tokio::test]
+    async fn parse_and_select_upload_line_cover_all_sixteen_variants_case_insensitively() {
+        use crate::server::common::upload_observation::UploadObservations;
+        use clap::ValueEnum;
+
+        let expected = [
+            ("bldsa", UploadLine::Bldsa, line::bldsa()),
+            ("cnbldsa", UploadLine::Cnbldsa, line::cnbldsa()),
+            ("andsa", UploadLine::Andsa, line::andsa()),
+            ("atdsa", UploadLine::Atdsa, line::atdsa()),
+            ("bda2", UploadLine::Bda2, line::bda2()),
+            ("cnbd", UploadLine::Cnbd, line::cnbd()),
+            ("anbd", UploadLine::Anbd, line::anbd()),
+            ("atbd", UploadLine::Atbd, line::atbd()),
+            ("tx", UploadLine::Tx, line::tx()),
+            ("cntx", UploadLine::Cntx, line::cntx()),
+            ("antx", UploadLine::Antx, line::antx()),
+            ("attx", UploadLine::Attx, line::attx()),
+            ("txa", UploadLine::Txa, line::txa()),
+            ("alia", UploadLine::Alia, line::alia()),
+            ("estx", UploadLine::Estx, line::estx()),
+            ("akbd", UploadLine::Akbd, line::akbd()),
+        ];
+        assert_eq!(UploadLine::value_variants().len(), expected.len());
+
+        let client = reqwest::Client::new();
+        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let observations = UploadObservations::new(pool);
+        let ctx = observed_test_context(observations.clone());
+
+        for (name, variant, expected_line) in expected {
+            let upcdn = expected_line.upcdn();
+            assert!(parse_upload_line(name) == Some(variant.clone()), "{name}");
+            let upper = name.to_ascii_uppercase();
+            assert!(
+                parse_upload_line(&upper) == Some(variant.clone()),
+                "{upper}"
+            );
+            let padded = format!("  {upper}  ");
+            assert!(
+                parse_upload_line(&padded) == Some(variant.clone()),
+                "{padded}"
+            );
+
+            let guard = observe_context(&ctx, "automatic", "automatic-pool", false).unwrap();
+            let obs = guard.observation();
+            let chosen = obs
+                .scope(select_upload_line(&client, parse_upload_line(&upper)))
+                .await;
+            assert_eq!(chosen.upcdn(), upcdn, "variant {name}");
+            let detail = observations.detail_cached(obs.id()).unwrap();
+            let recorded_line = detail
+                .task
+                .upload_line
+                .expect("selected_line should record upload_line");
+            assert_eq!(recorded_line.name.as_deref(), upcdn);
+            assert_eq!(recorded_line.mode, UploadLineMode::Manual);
+            guard.finish("cancelled", None, None);
+        }
+
+        for auto_or_unknown in ["", "   ", "auto", "AUTO", "  Auto ", "nonexistent-line"] {
+            assert!(
+                parse_upload_line(auto_or_unknown).is_none(),
+                "{auto_or_unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_from_template_wires_hires_to_lossless_music() {
+        use crate::server::infrastructure::models::StreamerInfo;
+
+        let date = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let recorder = Recorder::new(
+            None,
+            StreamerInfo::new("test", "https://live.bilibili.com/1", "title", date, ""),
+        );
+        let mut upload_config: UploadStreamer = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "template_name": "hires-test",
+            "title": "test",
+            "tid": 21,
+            "copyright": 1,
+            "tags": ["music"],
+        }))
+        .unwrap();
+
+        upload_config.hires = None;
+        let default_studio = studio_from_template(&upload_config, Vec::new(), &recorder);
+        assert_eq!(default_studio.lossless_music, 0);
+        assert_eq!(
+            serde_json::to_value(&default_studio).unwrap()["lossless_music"],
+            0
+        );
+
+        upload_config.hires = Some(0);
+        let disabled_studio = studio_from_template(&upload_config, Vec::new(), &recorder);
+        assert_eq!(disabled_studio.lossless_music, 0);
+
+        upload_config.hires = Some(1);
+        let enabled_studio = studio_from_template(&upload_config, Vec::new(), &recorder);
+        assert_eq!(enabled_studio.lossless_music, 1);
+        assert_eq!(
+            serde_json::to_value(&enabled_studio).unwrap()["lossless_music"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn remux_hook_skips_early_filelist_insert_and_never_resurrects_deleted_ts() {
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use crate::server::infrastructure::context::Worker;
+        use crate::server::workbench::store;
+
+        let plain_ctx = test_context(Config::default());
+        assert!(!should_skip_early_filelist_insert(
+            &plain_ctx,
+            Path::new("segment.ts")
+        ));
+
+        let mut remux_room = plain_ctx.live_streamer().clone();
+        remux_room.segment_processor = Some(vec![HookStep::Remux {
+            remux: "mp4".into(),
+        }]);
+        let remux_worker = Arc::new(Worker::new(
+            remux_room.clone(),
+            None,
+            Arc::new(std::sync::RwLock::new(Config::default())),
+            Default::default(),
+        ));
+        let remux_ctx = Context::new(
+            1,
+            remux_worker,
+            plain_ctx.pool().clone(),
+            plain_ctx.live_stream().clone(),
+        );
+        assert!(should_skip_early_filelist_insert(
+            &remux_ctx,
+            Path::new("segment.ts")
+        ));
+        assert!(should_skip_early_filelist_insert(
+            &remux_ctx,
+            Path::new("segment.flv")
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ts_path = dir.path().join("seg-remux.ts");
+        let mp4_path = dir.path().join("seg-remux.mp4");
+        let flv_path = dir.path().join("seg-passthrough.flv");
+        // Pre-populate source .ts and remuxed .mp4 so HookStep::Remux exercises its
+        // path-replacement + update_processed_path + rm pipeline deterministically
+        // even on hosts without an external ffmpeg binary in PATH.
+        std::fs::write(&ts_path, vec![0x47_u8; 188 * 8]).unwrap();
+        std::fs::write(
+            &mp4_path,
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+        )
+        .unwrap();
+        std::fs::write(&flv_path, b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00").unwrap();
+
+        let pool = ConnectionManager::new_pool(dir.path().join("remux.sqlite3").to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO stream_sessions (id,name,url,title,date,live_cover_path,started_at,ended_at) VALUES (1,'test','https://www.douyu.com/1','test','2026-10-23 00:00:00','',1,2)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ts_seg = store::insert_segment(&pool, 1, ts_path.to_str().unwrap(), "ts", 0, 0)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE segments SET state='finished', end_ms=400 WHERE id=?")
+            .bind(ts_seg)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut room = remux_room;
+        room.postprocessor = Some(vec![HookStep::Remove("rm".into())]);
+        let noop_template: UploadStreamer = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "template_name": "noop",
+            "uploader": "Noop",
+            "tags": [],
+        }))
+        .unwrap();
+        let worker = Arc::new(Worker::new(
+            room,
+            Some(noop_template),
+            Arc::new(std::sync::RwLock::new(Config {
+                filtering_threshold: 0,
+                ..Default::default()
+            })),
+            Default::default(),
+        ));
+        let ctx = Context::new(1, worker, pool.clone(), plain_ctx.live_stream().clone());
+
+        let (tx, rx) = async_channel::unbounded();
+        tx.send(SegmentInfo::new(ts_path.clone(), None, None, 0))
+            .await
+            .unwrap();
+        tx.send(SegmentInfo::new(flv_path.clone(), None, None, 1))
+            .await
+            .unwrap();
+        drop(tx);
+
+        handle_message(UploaderMessage::SegmentEvent(rx, ctx)).await;
+
+        assert!(
+            !ts_path.exists(),
+            "rm postprocessor should remove source .ts"
+        );
+        assert!(
+            !mp4_path.exists(),
+            "rm postprocessor should remove remuxed .mp4"
+        );
+        let files: Vec<String> =
+            sqlx::query_scalar("SELECT file FROM filelist WHERE session_id = 1 ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            files,
+            vec![
+                crate::server::workbench::segment_path(&mp4_path)
+                    .to_string_lossy()
+                    .into_owned(),
+                crate::server::workbench::segment_path(&flv_path)
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            "filelist must contain only final .mp4 and non-ts passthrough .flv, never resurrecting deleted .ts"
+        );
+    }
 }
 
 /// 上传Actor
@@ -2066,6 +2322,23 @@ fn report_task_exit(result: Result<(), JoinError>) {
     }
 }
 
+fn should_skip_early_filelist_insert(ctx: &Context, path: &Path) -> bool {
+    crate::server::common::processing::masking::is_unmasked(path)
+        || crate::server::common::processing::masking::masking_required(
+            &ctx.config(),
+            &ctx.live_streamer().override_cfg,
+        )
+        || ctx
+            .live_streamer()
+            .segment_processor
+            .as_ref()
+            .is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|s| matches!(s, HookStep::Render { .. } | HookStep::Remux { .. }))
+            })
+}
+
 /// 处理上传消息
 ///
 /// # 参数
@@ -2080,19 +2353,9 @@ async fn handle_message(msg: UploaderMessage) {
         ctx.change_status(Stage::Upload, WorkerStatus::Pending)
             .await;
         let inspect = rx.inspect(|f| {
-            if crate::server::common::processing::masking::is_unmasked(&f.prev_file_path)
-                || crate::server::common::processing::masking::masking_required(
-                    &ctx.config(),
-                    &ctx.live_streamer().override_cfg,
-                )
-                || ctx
-                    .live_streamer()
-                    .segment_processor
-                    .as_ref()
-                    .is_some_and(|steps| steps.iter().any(|s| matches!(s, HookStep::Render { .. })))
-            {
+            if should_skip_early_filelist_insert(&ctx, &f.prev_file_path) {
                 // The processing pipeline records its final published path
-                // after masking, with the recorder/index barrier settled.
+                // after masking/render/remux, with the recorder/index barrier settled.
                 return;
             }
             let pool = ctx.pool().clone();
