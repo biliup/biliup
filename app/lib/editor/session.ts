@@ -28,6 +28,8 @@ import type { ProjectSnapshot, ExportJob, AnalysisJob, TranscriptionState, Setup
 import {apiFetch, handleResponse} from '../api-streamer'
 import type { EditorCommands } from './commands'
 import { createEditorStore } from './project-store'
+import { currentEditorStore } from './state/store/core'
+import { resetSyncedRevision, syncProjectPlayback } from './state/store/sync'
 import type { Result } from './state/connection'
 import type { Handlers } from './commands'
 import {EditorResources} from './resources'
@@ -149,6 +151,7 @@ export class EditorSession {
     next.undo=[...this.history.undo,before]
     this.sources.document(remote.document)
     this.saved=remote;this.history=next;this.failed=false
+    resetSyncedRevision(`biliup:${this.id}`,remote.revision,this.store)
     this.store.set({biliupDirty:false,biliupSaveError:undefined,biliupSaveConflict:false})
     this.publish();void this.proxies.refresh(true);void mutate(key=>typeof key==='string'&&key.startsWith('/v1/editor/projects'))
   }
@@ -480,7 +483,9 @@ export class EditorSession {
   }
   private publish() {
     if (this.disposed) return
-    this.store.set({ snapshot: this.snapshot(), history: this.revisions.state(this.saved!.revision), biliupCanEdit: this.canEdit(), biliupRevision: this.saved!.revision, biliupOrigin: this.saved!.document.origin,biliupSources:Object.fromEntries(this.history!.current.project.media.map(media=>[media.id,this.sources.get(media,this.saved!.document.sources[media.id])])) })
+    const snapshot = this.snapshot()
+    this.store.set({ snapshot, history: this.revisions.state(this.saved!.revision), biliupCanEdit: this.canEdit(), biliupRevision: this.saved!.revision, biliupOrigin: this.saved!.document.origin,biliupSources:Object.fromEntries(this.history!.current.project.media.map(media=>[media.id,this.sources.get(media,this.saved!.document.sources[media.id])])) })
+    if (currentEditorStore() === this.store) syncProjectPlayback(snapshot)
   }
   async open() {
     if(!this.opening)this.opening=this.load().finally(()=>{this.opening=undefined})
@@ -494,6 +499,7 @@ export class EditorSession {
     this.history = createHistory(saved.document.project)
     this.history.current = { ...this.history.current, revision: saved.revision }
     this.failed = false
+    resetSyncedRevision(`biliup:${this.id}`, saved.revision, this.store)
     this.store.set({ ready: true, connection: 'connected', notice: undefined, biliupDirty: false, biliupSaveError: undefined, biliupSaveConflict: false })
     this.publish()
     void this.revisions.head(true).then(()=>{if(!this.disposed)this.publish()}).catch(error=>{if(!this.disposed){this.revisions.failed(error);this.publish()}})
@@ -508,7 +514,7 @@ export class EditorSession {
     void this.refreshFonts().catch(error=>{if(!this.disposed)this.store.set({brandError:error instanceof Error?error.message:String(error)})})
     return this.snapshot()
   }
-  dispose() { this.disposed = true;this.cancelLoudness();this.replacements.clear();this.importAbort.abort();this.proxies.dispose();clearTimeout(this.exportPoll);clearTimeout(this.analysisPoll);clearTimeout(this.modelsPoll);clearTimeout(this.generatePoll);clearTimeout(this.agentPoll) }
+  dispose() { this.disposed = true;resetSyncedRevision(`biliup:${this.id}`,undefined,this.store);this.cancelLoudness();this.replacements.clear();this.importAbort.abort();this.proxies.dispose();clearTimeout(this.exportPoll);clearTimeout(this.analysisPoll);clearTimeout(this.modelsPoll);clearTimeout(this.generatePoll);clearTimeout(this.agentPoll) }
   hasPendingWork() { return this.pending > 0 || this.failed }
   private replacements=new Map<string,{receipt:PreparedReplacement;source:FileSource;attempt?:{revision:number;fingerprint:string}}>()
   private async importAsset(file:File):Promise<{media:Media;source:FileSource}>{
@@ -849,6 +855,7 @@ export class EditorSession {
       this.saved = saved
       void mutate(key=>typeof key==='string'&&key.startsWith('/v1/editor/projects'))
       this.failed = false
+      resetSyncedRevision(`biliup:${this.id}`, saved.revision, this.store)
       this.revisions.record({ revision: saved.revision, at: new Date(saved.updated_at).toISOString(), kind, author: 'user', label, lines: [], current: true })
       this.store.set({ biliupDirty: false, biliupSaveError: undefined, biliupSaveConflict: false, notice: undefined })
       this.publish()
@@ -906,6 +913,7 @@ export class EditorSession {
         const history=createHistory(saved.document.project)
         history.current={...history.current,revision:saved.revision}
         this.saved=saved;this.history=history;this.sources.document(saved.document);this.failed=false
+        resetSyncedRevision(`biliup:${this.id}`,saved.revision,this.store)
         this.waitingAgentUi=undefined
         this.store.set({biliupDirty:false,biliupSaveError:undefined,biliupSaveConflict:false,notice:undefined,agentError:undefined,agentChange:undefined,maskEditing:undefined})
         try{await this.revisions.head(true)}catch(error){this.revisions.failed(error)}

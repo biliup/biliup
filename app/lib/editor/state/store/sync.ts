@@ -2,20 +2,70 @@
 import type { ProjectSnapshot, ImportJob, AnalysisJob } from "@/app/lib/editor/contracts";
 import { playback } from "@/app/ui/editor/preview/playback";
 import { layoutOf } from "@/app/lib/editor/state/project";
-import { state, set, projectOf } from "@/app/lib/editor/state/store/core";
+import { state, set, projectOf, currentEditorStore } from "@/app/lib/editor/state/store/core";
 import { actions } from "@/app/lib/editor/state/store/actions";
 import { retryActivePreviews } from '@/app/ui/editor/preview/resources';
+import type { EditorStore } from "@/app/lib/editor/project-store";
 import type { AppStateShape } from "@/app/lib/editor/state/store/types";
 
-// The newest revision this window has shown, per project. A project's revisions only go up on the
-// server (they're its own since D71, kept in history.db), so a call result at or below it is old
-// news (e.g. it arrived after a reconnect's refetch). The subscription is always applied; the mark only rises.
-const newestRevision = new Map<string, number>();
+type RevisionWatermarks = {
+  readonly server: Map<string, number>;
+  readonly dirty: Map<string, number>;
+};
 
-/** From the subscription: authoritative, always applied. */
-export function applyFromServer(snapshot: ProjectSnapshot | null) {
-  if (snapshot) newestRevision.set(snapshot.dir, Math.max(newestRevision.get(snapshot.dir) ?? -1, snapshot.revision));
-  const switched = snapshot?.dir !== state.snapshot?.dir;
+// Per-store watermarks prevent cross-session leakage and separate authoritative server revisions
+// from unsaved local conflict drafts (whose temporary revisions can exceed the next saved revision).
+const storeWatermarks = new WeakMap<EditorStore, RevisionWatermarks>();
+const fallbackWatermarks: RevisionWatermarks = { server: new Map(), dirty: new Map() };
+
+function watermarksFor(store: EditorStore | undefined = currentEditorStore()): RevisionWatermarks {
+  if (!store) return fallbackWatermarks;
+  let marks = storeWatermarks.get(store);
+  if (!marks) {
+    marks = { server: new Map(), dirty: new Map() };
+    storeWatermarks.set(store, marks);
+  }
+  return marks;
+}
+
+/** Re-anchor or clear synced revision watermarks when opening, reloading, or resolving save conflicts. */
+export function resetSyncedRevision(dir?: string, revision?: number, store: EditorStore | undefined = currentEditorStore()) {
+  const marks = watermarksFor(store);
+  if (dir === undefined) {
+    marks.server.clear();
+    marks.dirty.clear();
+    return;
+  }
+  marks.dirty.delete(dir);
+  if (revision === undefined) marks.server.delete(dir);
+  else marks.server.set(dir, revision);
+}
+
+/** Synchronize the playback transport bounds with a snapshot's timeline layout. */
+export function syncProjectPlayback(snapshot: ProjectSnapshot) {
+  const { frames, end } = layoutOf(projectOf(snapshot));
+  playback.setProject(frames, projectOf(snapshot).canvas.fps, end);
+}
+
+/** From the subscription or an authoritative session transition: always applied. */
+export function applyFromServer(snapshot: ProjectSnapshot | null, options?: { readonly resetRevision?: boolean; readonly dirty?: boolean }) {
+  const marks = watermarksFor();
+  const previousDir = state.snapshot?.dir;
+  const switched = snapshot?.dir !== previousDir;
+  if (switched && previousDir) marks.dirty.delete(previousDir);
+  if (snapshot) {
+    const isDirty = options?.dirty ?? Boolean(state.biliupDirty);
+    if (isDirty && !options?.resetRevision) {
+      marks.dirty.set(snapshot.dir, Math.max(marks.dirty.get(snapshot.dir) ?? -1, snapshot.revision));
+    } else {
+      marks.dirty.delete(snapshot.dir);
+      const previous = options?.resetRevision || switched ? -1 : (marks.server.get(snapshot.dir) ?? -1);
+      marks.server.set(snapshot.dir, Math.max(previous, snapshot.revision));
+    }
+  } else if (previousDir) {
+    marks.server.delete(previousDir);
+    marks.dirty.delete(previousDir);
+  }
   set({
     snapshot,
     ...(switched ? { notice: undefined, importReport: undefined, exportOpen: false, panelRequest: undefined, agentChange: undefined, agentDraft: "", agentMentions: [], agentImages: [], agentQueued: undefined } : {}),
@@ -26,16 +76,21 @@ export function applyFromServer(snapshot: ProjectSnapshot | null) {
   if (switched) playback.reset();
   // D186: the brand state follows the project (its kits, skills and choice).
   if (switched) void actions.brandGet();
-  if (snapshot) {
-    const { frames, end } = layoutOf(projectOf(snapshot));
-    playback.setProject(frames, projectOf(snapshot).canvas.fps, end);
-  }
+  if (snapshot) syncProjectPlayback(snapshot);
 }
 
-/** From a call result: applied only if it is newer than anything shown. */
-export function applyFromCall(snapshot: ProjectSnapshot) {
-  if (snapshot.revision <= (newestRevision.get(snapshot.dir) ?? -1)) return;
-  applyFromServer(snapshot);
+/** From a call result: applied only if it is newer than anything shown (or matches the active authoritative snapshot). */
+export function applyFromCall(snapshot: ProjectSnapshot, options?: { readonly dirty?: boolean }) {
+  const marks = watermarksFor();
+  const isDirty = options?.dirty ?? Boolean(state.biliupDirty);
+  const watermark = isDirty
+    ? Math.max(marks.server.get(snapshot.dir) ?? -1, marks.dirty.get(snapshot.dir) ?? -1)
+    : (marks.server.get(snapshot.dir) ?? -1);
+  const sameCurrentProject = snapshot.revision === watermark
+    && state.snapshot?.dir === snapshot.dir
+    && projectOf(snapshot) === projectOf(state.snapshot);
+  if (snapshot.revision < watermark || (snapshot.revision === watermark && !sameCurrentProject)) return;
+  applyFromServer(snapshot, { dirty: isDirty });
 }
 
 // Finished jobs whose result has been shown (or that finished before this window saw them).
