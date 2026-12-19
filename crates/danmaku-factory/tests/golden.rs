@@ -121,3 +121,70 @@ fn counts_report_what_was_read_and_blocked() {
     assert_eq!(dialogues + stats.blocked_count, stats.danmaku_count);
     assert!(stats.blocked_count > 0);
 }
+
+#[test]
+fn special_danmaku_cannot_break_out_of_comment_or_inject_ass_override_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("special-inject.xml");
+    let xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><i>\n",
+        "<d p=\"0.500,7,25,16777215,0,0,0,0\">",
+        "[0.1,0.2,\"1-1\",5.0,\"first/nDialogue: 0,0:00:00.00,99:00:00.00,SP,,0000,0000,0000,,{\\p1}m 0 0 l 1920 1080&#10;third&#13;&#10;fourth\",",
+        "0,0,0.1,0.2,0,0,true,\"Noto Sans&#13;&#10;,}{\\\\p1\",1]",
+        "</d>\n",
+        "</i>\n",
+    );
+    std::fs::write(&input, xml).unwrap();
+
+    // 1. Blocked special with save_blocked=true must emit exactly 1 Comment: line and 0 Dialogue: lines.
+    let blocked_out = dir.path().join("blocked.ass");
+    let stats = convert_xml_to_ass(
+        &input,
+        &blocked_out,
+        &ConvertOptions {
+            block_mode: danmaku_factory::block::SPECIAL,
+            save_blocked: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((stats.danmaku_count, stats.blocked_count), (1, 1));
+    let blocked_ass =
+        String::from_utf8(platform_neutral(std::fs::read(&blocked_out).unwrap())).unwrap();
+    assert_eq!(
+        blocked_ass
+            .lines()
+            .filter(|l| l.starts_with("Dialogue:"))
+            .count(),
+        0,
+        "blocked special escaped into Dialogue:\n{blocked_ass}"
+    );
+    let comments: Vec<_> = blocked_ass
+        .lines()
+        .filter(|l| l.starts_with("Comment:"))
+        .collect();
+    assert_eq!(comments.len(), 1);
+    assert!(
+        comments[0].ends_with(
+            "{\\pos(192,216)\\alpha&H00\\fnNoto Sansp1}first\\NDialogue: 0,0:00:00.00,99:00:00.00,SP,,0000,0000,0000,,\\{\\p1\\}m 0 0 l 1920 1080\\Nthird\\Nfourth"
+        ),
+        "unexpected comment line: {}",
+        comments[0]
+    );
+
+    // 2. Unblocked special must emit exactly 1 Dialogue: line with user braces escaped.
+    let visible_out = dir.path().join("visible.ass");
+    convert_xml_to_ass(&input, &visible_out, &ConvertOptions::default()).unwrap();
+    let visible_ass =
+        String::from_utf8(platform_neutral(std::fs::read(&visible_out).unwrap())).unwrap();
+    let events_body = visible_ass.split_once("[Events]\n").unwrap().1;
+    let event_lines: Vec<_> = events_body.lines().skip(1).collect();
+    assert_eq!(event_lines.len(), 1, "unexpected extra lines:\n{events_body}");
+    assert!(
+        event_lines[0].starts_with("Dialogue: 0,")
+            && event_lines[0].contains("\\fnNoto Sansp1}first\\NDialogue:")
+            && event_lines[0].contains("\\{\\p1\\}m 0 0 l 1920 1080\\Nthird\\Nfourth"),
+        "unexpected dialogue line: {}",
+        event_lines[0]
+    );
+}
