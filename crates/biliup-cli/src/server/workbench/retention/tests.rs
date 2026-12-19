@@ -1065,6 +1065,180 @@ async fn render_sources_survive_low_disk_and_remove_until_worker_finishes() {
     assert!(!path.exists());
 }
 
+#[tokio::test]
+async fn low_disk_preserves_exporting_clips_and_active_auto_clip_including_group_members() {
+    let (dir, pool) = setup().await;
+    let s_clip = session(&pool, 1_000_000).await;
+    let s_group_clip = session(&pool, 2_000_000).await;
+    let s_ac = session(&pool, 3_000_000).await;
+    let s_group_ac = session(&pool, 4_000_000).await;
+
+    let (_, clip_seg) = segment(&pool, dir.path(), s_clip, "clip.flv", 0, Some(1000), 1000).await;
+    let (_, group_clip_seg) = segment(
+        &pool,
+        dir.path(),
+        s_group_clip,
+        "group-clip.flv",
+        0,
+        Some(1000),
+        1000,
+    )
+    .await;
+    let (_, ac_seg) = segment(&pool, dir.path(), s_ac, "ac.flv", 0, Some(1000), 1000).await;
+    let (_, group_ac_seg) = segment(
+        &pool,
+        dir.path(),
+        s_group_ac,
+        "group-ac.flv",
+        0,
+        Some(1000),
+        1000,
+    )
+    .await;
+
+    let g_clip = group(&pool, &[(s_group_clip, 0)]).await;
+    let g_ac = group(&pool, &[(s_group_ac, 0)]).await;
+
+    let mut conn = pool.acquire().await.unwrap();
+    pin(&mut conn, "clip:direct", s_clip, 0, 1000)
+        .await
+        .unwrap();
+    pin(&mut conn, "clip:group", g_clip, 0, 1000).await.unwrap();
+    pin(&mut conn, "autoclip-job:1", s_ac, 0, i64::MAX)
+        .await
+        .unwrap();
+    pin(&mut conn, "autoclip-job:2", g_ac, 0, i64::MAX)
+        .await
+        .unwrap();
+    drop(conn);
+
+    sqlx::query(
+        "INSERT INTO clips (session_id, in_ms, out_ms, title, state, created_at, updated_at)
+         VALUES (?1, 0, 1000, 'c1', 'exporting', 1, 1),
+                (?2, 0, 1000, 'c2', 'exporting', 1, 1)",
+    )
+    .bind(s_clip)
+    .bind(g_clip)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO auto_clip_jobs (session_id, trigger, state, not_before, created_at)
+         VALUES (?1, 'manual', 'queued', 0, 1),
+                (?2, 'auto', 'running', 0, 1)",
+    )
+    .bind(s_ac)
+    .bind(g_ac)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 即使磁盘可用空间为 0、水位上限极大（进入 referenced = 1 淘汰阶段），也不能删正在导出切片或活跃自动切片的分段
+    assert_eq!(
+        enforce_free_space(&pool, u64::MAX, now_ms(), |_| Ok(0))
+            .await
+            .unwrap(),
+        0
+    );
+    for p in [&clip_seg, &group_clip_seg, &ac_seg, &group_ac_seg] {
+        assert!(p.exists(), "{} 被误删", p.display());
+    }
+
+    // 任务结束后恢复可淘汰状态
+    sqlx::query("UPDATE clips SET state = 'ready'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE auto_clip_jobs SET state = 'done'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        enforce_free_space(&pool, u64::MAX, now_ms(), |_| Ok(0))
+            .await
+            .unwrap(),
+        4
+    );
+    for p in [&clip_seg, &group_clip_seg, &ac_seg, &group_ac_seg] {
+        assert!(gone(p));
+    }
+}
+
+#[tokio::test]
+async fn clip_export_expands_segment_pins_immediately_upon_computing_plan() {
+    use crate::server::workbench::clips::{
+        self, Mode, NewClip, State as ClipState, export::ClipExports,
+    };
+    use crate::server::workbench::index::tests::build_flv;
+
+    let (dir, pool) = setup().await;
+    let s = session(&pool, 1_000_000).await;
+    // build_flv(0, 100, 25, None)：关键帧在 0 / 1000 / 2000 / 3000 ms，段长 3965 ms
+    let flv1 = build_flv(0, 100, 25, None);
+    let flv2 = build_flv(5_000_000, 100, 25, None);
+    let seg1_path = dir.path().join("seg1.flv");
+    let seg2_path = dir.path().join("seg2.flv");
+    std::fs::write(&seg1_path, &flv1.bytes).unwrap();
+    std::fs::write(&seg2_path, &flv2.bytes).unwrap();
+
+    let id1 = store::insert_segment(&pool, s, &path_string(&seg1_path), "flv", 0, 0)
+        .await
+        .unwrap();
+    finish(&pool, id1, &seg1_path, 3965, SegmentState::Finished).await;
+    let id2 = store::insert_segment(&pool, s, &path_string(&seg2_path), "flv", 3965, 0)
+        .await
+        .unwrap();
+    finish(&pool, id2, &seg2_path, 7930, SegmentState::Finished).await;
+
+    // 选 [500, 3500]：新建时仅覆盖 seg1，但算出计划后 cut_in_ms = 0, cut_out_ms = 3965 触及 seg2 边界
+    let clip = clips::insert(
+        &pool,
+        s,
+        &NewClip {
+            marker_id: None,
+            in_ms: 500,
+            out_ms: 3500,
+            title: "expand".into(),
+            created_by: None,
+            created_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pins(&pool, s).await, vec![1, 0]);
+
+    // 用同名文件挡住输出目录创建，使导出在 plan::resolve 之后、quick_cut / finish_export 之前失败退出，
+    // 验证 plan 算完当下就已经把外扩区间写进 segment_pins（而不是等到 finish_export）
+    let clips_root = dir.path().join("clips");
+    std::fs::create_dir_all(&clips_root).unwrap();
+    let blocker = clips_root.join(s.to_string());
+    std::fs::write(&blocker, b"block-dir").unwrap();
+
+    let exports = Arc::new(ClipExports::new(pool.clone(), &clips_root));
+    let exporting = clips::begin_export(&pool, clip.id, Mode::Quick, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    exports.start(exporting);
+    for _ in 0..300 {
+        if clips::get(&pool, clip.id).await.unwrap().unwrap().state != ClipState::Exporting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let failed = clips::get(&pool, clip.id).await.unwrap().unwrap();
+    assert_eq!(failed.state, ClipState::Failed);
+    let pinned_range: (i64, i64) =
+        sqlx::query_as("SELECT from_ms, to_ms FROM segment_pins WHERE owner = ?")
+            .bind(clips::pin_owner(clip.id))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pinned_range, (0, 3965));
+    assert_eq!(pins(&pool, s).await, vec![1, 1]);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn locked_first_part_does_not_strand_later_uploaded_parts() {

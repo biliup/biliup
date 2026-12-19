@@ -770,10 +770,10 @@ async fn without_auto_clip_nothing_is_scheduled_or_started() {
         auto_clip: Some(auto_clip("http://127.0.0.1:9/v1")),
         ..global_flag.clone()
     };
-    session_finished(&pool, &Config::default(), &opted_in, session);
-    session_finished(&pool, &global_flag, &opted_in, session);
-    session_finished(&pool, &disabled, &opted_in, session);
-    session_finished(&pool, &enabled_config, &streamer(json!({})), session);
+    session_finished(&pool, &Config::default(), &opted_in, session).await;
+    session_finished(&pool, &global_flag, &opted_in, session).await;
+    session_finished(&pool, &disabled, &opted_in, session).await;
+    session_finished(&pool, &enabled_config, &streamer(json!({})), session).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(count().await, 0);
 
@@ -812,7 +812,7 @@ async fn without_auto_clip_nothing_is_scheduled_or_started() {
 
     // 打开了、主播也开了：下播后排上自动任务
     let other = add_session(&pool, Some(5_000)).await;
-    session_finished(&pool, &enabled_config, &opted_in, other);
+    session_finished(&pool, &enabled_config, &opted_in, other).await;
     wait_until("排上自动任务", async || {
         jobs::latest(&pool, other)
             .await
@@ -828,4 +828,81 @@ async fn without_auto_clip_nothing_is_scheduled_or_started() {
             .is_some_and(|estimate| estimate["recorded_seconds"] == 0)
     })
     .await;
+}
+
+/// 下播 `session_finished` 返回前必须已完成入队与 `segment_pins` 落库，随后紧接着跑
+/// `retention_hours == 0` 的 `retention::remove` 时分段只能推迟删除（`pending_delete`），不能被提前删盘；
+/// 且 `jobs::insert` / `recover` / `pin_session` 与 `MEDIA_LIFECYCLE.write()` 严格互斥。
+#[tokio::test]
+async fn session_finished_pins_before_returning_and_jobs_serialize_with_media_lifecycle() {
+    use crate::server::workbench::index;
+    use crate::server::workbench::retention::{self, Disposal, MEDIA_LIFECYCLE, Retention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database(dir.path()).await;
+    let session = add_session(&pool, Some(60_000)).await;
+    let video = dir.path().join("live.flv");
+    let xml = video.with_extension("xml");
+    std::fs::write(&video, b"flv-bytes").unwrap();
+    std::fs::write(index::index_path(&video), b"idx").unwrap();
+    std::fs::write(&xml, b"<i></i>").unwrap();
+    let seg_id = add_segment(&pool, session, &video, 0, 60_000).await;
+
+    let enabled_config = Config {
+        retention_hours: 0,
+        auto_clip: Some(auto_clip("http://127.0.0.1:9/v1")),
+        ..Config::default()
+    };
+    let opted_in = streamer(json!({"auto_clip_after_live": true}));
+
+    // 不加任何 sleep：session_finished.await 一返回就立即调投稿后零保留期删除
+    session_finished(&pool, &enabled_config, &opted_in, session).await;
+    let after_upload = Retention::after_upload(pool.clone(), &enabled_config);
+    let outcome = retention::remove(&after_upload, &[&video, &xml])
+        .await
+        .unwrap();
+    assert_eq!(outcome, vec![Disposal::Deferred, Disposal::Deferred]);
+    assert!(video.exists() && xml.exists() && index::index_path(&video).exists());
+    let (state, pin_count): (String, i64) =
+        sqlx::query_as("SELECT state, pin_count FROM segments WHERE id = ?")
+            .bind(seg_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "pending_delete");
+    assert_eq!(pin_count, 1);
+
+    // 验证 jobs::insert / recover / pin_session 均受 MEDIA_LIFECYCLE 写锁阻塞，不会在清理中途偷插 pin
+    let job = jobs::latest(&pool, session).await.unwrap().unwrap();
+    let write_guard = MEDIA_LIFECYCLE.write().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), jobs::pin_session(&pool, &job),)
+            .await
+            .is_err(),
+        "pin_session 必须等待 MEDIA_LIFECYCLE 写锁释放"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), jobs::recover(&pool))
+            .await
+            .is_err(),
+        "recover 必须等待 MEDIA_LIFECYCLE 写锁释放"
+    );
+    let other_session = add_session(&pool, Some(10_000)).await;
+    let manual = NewJob::builder()
+        .session_id(other_session)
+        .trigger(Trigger::Manual)
+        .not_before(0)
+        .created_at(1)
+        .build();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), jobs::insert(&pool, &manual))
+            .await
+            .is_err(),
+        "insert 必须等待 MEDIA_LIFECYCLE 写锁释放"
+    );
+    drop(write_guard);
+
+    jobs::cancel(&pool, session, now_ms()).await.unwrap();
+    assert_eq!(retention::sweep_pending(&pool, now_ms()).await.unwrap(), 1);
+    assert!(!video.exists() && !xml.exists());
 }

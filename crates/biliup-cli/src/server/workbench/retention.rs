@@ -161,6 +161,7 @@ struct Tracked {
     pin_count: i64,
     rendering: bool,
     editing: bool,
+    active_job: bool,
     retain_until: Option<i64>,
 }
 
@@ -174,7 +175,23 @@ async fn tracked(pool: &ConnectionPool, path: &Path) -> sqlx::Result<Option<Trac
                 EXISTS (SELECT 1 FROM render_sources r JOIN render_jobs j ON j.id = r.job_id
                         WHERE r.segment_id = g.id AND j.state IN ('queued','running')) AS rendering,
                 EXISTS (SELECT 1 FROM editor_sources r JOIN segments e ON e.id=r.segment_id
-                        WHERE e.path=g.path) AS editing
+                        WHERE e.path=g.path) AS editing,
+                (EXISTS (
+                    SELECT 1 FROM clips c
+                    WHERE c.state = 'exporting'
+                      AND (c.session_id = g.session_id
+                           OR EXISTS (
+                               SELECT 1 FROM session_group_members gm
+                               WHERE gm.group_session_id = c.session_id
+                                 AND gm.source_session_id = g.session_id)))
+                 OR EXISTS (
+                    SELECT 1 FROM auto_clip_jobs a
+                    WHERE a.state IN ('queued', 'running')
+                      AND (a.session_id = g.session_id
+                           OR EXISTS (
+                               SELECT 1 FROM session_group_members gm
+                               WHERE gm.group_session_id = a.session_id
+                                 AND gm.source_session_id = g.session_id)))) AS active_job
          FROM segments g JOIN stream_sessions s ON s.id = g.session_id
          WHERE g.path = ? AND g.state IN ('recording', 'finished', 'missing', 'pending_delete')
          ORDER BY g.id DESC LIMIT 1",
@@ -206,6 +223,7 @@ pub async fn remove(retention: &Retention, paths: &[&Path]) -> io::Result<Vec<Di
         };
         let referenced = segment.rendering
             || segment.editing
+            || segment.active_job
             || segment.pin_count > 0
             || segment.retain_until.is_some_and(|t| t > now);
         if referenced || retention.keep_for_ms > 0 {
@@ -538,6 +556,22 @@ pub async fn sweep_pending(pool: &ConnectionPool, now: i64) -> sqlx::Result<usiz
            AND NOT EXISTS (SELECT 1 FROM editor_sources r JOIN segments e ON e.id=r.segment_id WHERE e.path=g.path)
            AND NOT EXISTS (SELECT 1 FROM render_sources r JOIN render_jobs j ON j.id = r.job_id
                            WHERE r.segment_id = g.id AND j.state IN ('queued','running'))
+           AND NOT EXISTS (
+               SELECT 1 FROM clips c
+               WHERE c.state = 'exporting'
+                 AND (c.session_id = g.session_id
+                      OR EXISTS (
+                          SELECT 1 FROM session_group_members gm
+                          WHERE gm.group_session_id = c.session_id
+                            AND gm.source_session_id = g.session_id)))
+           AND NOT EXISTS (
+               SELECT 1 FROM auto_clip_jobs a
+               WHERE a.state IN ('queued', 'running')
+                 AND (a.session_id = g.session_id
+                      OR EXISTS (
+                          SELECT 1 FROM session_group_members gm
+                          WHERE gm.group_session_id = a.session_id
+                            AND gm.source_session_id = g.session_id)))
            AND (g.delete_after IS NULL OR g.delete_after <= ?1)
            AND (s.retain_until IS NULL OR s.retain_until <= ?1)
            AND NOT EXISTS (
@@ -598,6 +632,22 @@ where
            AND NOT EXISTS (SELECT 1 FROM editor_sources r JOIN segments e ON e.id=r.segment_id WHERE e.path=g.path)
            AND NOT EXISTS (SELECT 1 FROM render_sources r JOIN render_jobs j ON j.id = r.job_id
                            WHERE r.segment_id = g.id AND j.state IN ('queued','running'))
+           AND NOT EXISTS (
+               SELECT 1 FROM clips c
+               WHERE c.state = 'exporting'
+                 AND (c.session_id = g.session_id
+                      OR EXISTS (
+                          SELECT 1 FROM session_group_members gm
+                          WHERE gm.group_session_id = c.session_id
+                            AND gm.source_session_id = g.session_id)))
+           AND NOT EXISTS (
+               SELECT 1 FROM auto_clip_jobs a
+               WHERE a.state IN ('queued', 'running')
+                 AND (a.session_id = g.session_id
+                      OR EXISTS (
+                          SELECT 1 FROM session_group_members gm
+                          WHERE gm.group_session_id = a.session_id
+                            AND gm.source_session_id = g.session_id)))
          ORDER BY referenced, COALESCE(s.started_at, 0) + g.start_ms, g.id",
     )
     .bind(now)

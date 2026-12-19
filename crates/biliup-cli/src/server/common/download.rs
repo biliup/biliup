@@ -748,6 +748,15 @@ impl DownloadTask {
                 "部分录制分段音频检查失败；失败分段已保留且未进入投稿或后处理"
             );
         }
+        if crate::server::fleet::ha::auto_clip_allowed(ctx) {
+            crate::server::auto_clip::runner::session_finished(
+                ctx.pool(),
+                &ctx.config(),
+                ctx.live_streamer(),
+                ctx.id(),
+            )
+            .await;
+        }
         if let Some(session) = &self.sync_session {
             if let Err(error) =
                 crate::server::common::sync::finish_downloaded_session(session, ctx).await
@@ -767,14 +776,6 @@ impl DownloadTask {
             }
         }
         crate::server::fleet::ha::unit_ended(ctx, processor.output());
-        if crate::server::fleet::ha::auto_clip_allowed(ctx) {
-            crate::server::auto_clip::runner::session_finished(
-                ctx.pool(),
-                &ctx.config(),
-                ctx.live_streamer(),
-                ctx.id(),
-            );
-        }
         // 清理资源
         // 确保状态更新和资源清理
         rooms_handle.wake_download(ctx.worker(), self).await;

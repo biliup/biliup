@@ -421,6 +421,30 @@ impl ClipExports {
         )
         .await
         .map_err(plan_message)?;
+        {
+            // 快速剪的关键帧区间可能外扩进相邻分段，算出计划后立即在读锁下补齐引用，避免导出中途源段被删
+            let _lifecycle = super::super::retention::MEDIA_LIFECYCLE.read().await;
+            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            let active: Option<(i64, i64, i64)> = sqlx::query_as(
+                "SELECT session_id, in_ms, out_ms FROM clips WHERE id = ? AND state = 'exporting'",
+            )
+            .bind(clip.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Some((session_id, in_ms, out_ms)) = active {
+                super::super::retention::pin(
+                    &mut tx,
+                    &super::pin_owner(clip.id),
+                    session_id,
+                    in_ms.min(plan.cut_in_ms),
+                    out_ms.max(plan.cut_out_ms),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+        }
         let dir = self.dir(clip.session_id);
         tokio::fs::create_dir_all(&dir)
             .await
