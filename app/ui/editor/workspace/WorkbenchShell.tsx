@@ -12,6 +12,7 @@ import {CANVAS_PRESETS} from '@/app/lib/editor/state/format'
 import {NumInput} from '../inspector/controls'
 import type {EditorSession} from '@/app/lib/editor/session'
 import {projectEditorHref} from '@/app/lib/workbench'
+import {editorPublicUrl} from '@/app/lib/editor/state/store/urls'
 import {editorText as t,useEditorLanguage,getEditorLanguage,setEditorLanguage} from '@/app/lib/editor/i18n'
 import styles from '../workspace.module.css'
 
@@ -47,10 +48,10 @@ function CreateProject(){
  const [canvas,setCanvas]=useState<Canvas>(DEFAULT_CANVAS),[match,setMatch]=useState(false),[locked,setLocked]=useState(true),[ratio,setRatio]=useState(16/9)
  const preset=CANVAS_PRESETS.find(value=>value.canvas.width===canvas.width&&value.canvas.height===canvas.height&&value.canvas.fps===canvas.fps)?.id??'custom'
  const size=(axis:'width'|'height',value:number|undefined)=>{if(value===undefined)return;const side=canvasSide(value);setCanvas(current=>({...current,[axis]:side,...(locked?(axis==='width'?{height:canvasSide(side/ratio)}:{width:canvasSide(side*ratio)}):{})}))}
- const close=()=>{const p=new URLSearchParams(params.toString());p.delete('new');window.history.replaceState(null,'',`/workbench?${p}`)}
+ const close=()=>{const p=new URLSearchParams(params.toString());p.delete('new');const qs=p.toString();window.history.replaceState(null,'',editorPublicUrl(qs?`/workbench?${qs}`:'/workbench'))}
  return <div className="modal-layer"><form className="modal source-export new-project-dialog" role="dialog" aria-modal="true" aria-label={t('New project')} onSubmit={async e=>{e.preventDefault();if(busy)return;setBusy(true);setError('');try{
    const saved=await saveProject(emptyProject(name||t('Untitled project'),{...canvas,matchFirstClip:match}));await mutate(projectsUrl)
-   window.history.pushState(null,'',projectEditorHref(saved.id))
+   window.history.pushState(null,'',editorPublicUrl(projectEditorHref(saved.id)))
  }catch(e){setError(String(e));setBusy(false)}}}>
   <header className="source-section"><h2>{t('New project')}</h2><button type="button" className="icon-btn" disabled={busy} aria-label={t('Cancel')} onClick={close}><X/></button></header>
   <label>{t('Name')}<input autoFocus className="input workbench-name-input" disabled={busy} value={name} maxLength={256} placeholder={t('Untitled project')} onChange={e=>setName(e.target.value)}/></label>

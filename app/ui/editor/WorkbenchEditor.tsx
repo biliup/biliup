@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useState } from 'react'
 import { useMe } from '@/app/lib/use-me'
 import { EditorSession } from '@/app/lib/editor/session'
 import { projectEditorHref } from '@/app/lib/workbench'
+import { editorPublicUrl } from '@/app/lib/editor/state/store/urls'
 import EditorWorkspace from './EditorWorkspace'
 import {WorkbenchShell} from './workspace/WorkbenchShell'
 import {openRecording} from '@/app/lib/editor/open-recording'
@@ -31,7 +32,7 @@ export default function WorkbenchEditor({sourceId, selectionId, projectId, activ
   sourceId: number|null; selectionId:number|null; projectId: number|null; active: boolean; initialT: number|null;initialEnd:number|null
 }) {
   const {can} = useMe()
-  const close = () => window.history.pushState(null,'','/workbench')
+  const close = () => window.history.pushState(null, '', editorPublicUrl('/workbench'))
   const [owner] = useState(()=>new SessionOwner(()=>can('clip.edit'),close))
   useLayoutEffect(()=>{owner.update(()=>can('clip.edit'),close)})
   const key = projectId ? `project:${projectId}` : null
@@ -48,9 +49,11 @@ export default function WorkbenchEditor({sourceId, selectionId, projectId, activ
 
 function RecordingEntry({owner,sourceId,selectionId,at,allowed}:{owner:SessionOwner;sourceId:number|null;selectionId:number|null;at:number|null;allowed:boolean}){
  useEditorLanguage()
- const [error,setError]=useState(''),[retry,setRetry]=useState(0)
- useEffect(()=>{if(!allowed||!selectionId&&!sourceId)return;let active=true;setError('');void openRecording(owner,selectionId?{selectionId}:{sessionId:sourceId!,atMs:at??undefined}).then(result=>{
-  if(active)window.history.replaceState(null,'',projectEditorHref(result.id,result.at,result.end))
- }).catch(error=>{if(active)setError(error instanceof Error?error.message:String(error))});return()=>{active=false}},[owner,sourceId,selectionId,at,allowed,retry])
- return <div className="splash" role="status">{!allowed?t('This project cannot be edited.'):error?<>{error}<button className="btn" onClick={()=>{setError('');setRetry(n=>n+1)}}>{t('Retry')}</button></>:t('Opening recording…')}</div>
+ const [failure,setFailure]=useState<{key:string;message:string}>(),[retry,setRetry]=useState(0)
+ const requestKey=`${selectionId??''}:${sourceId??''}:${at??''}:${allowed}:${retry}`
+ const error=failure?.key===requestKey?failure.message:''
+ useEffect(()=>{if(!allowed||!selectionId&&!sourceId)return;let active=true;void openRecording(owner,selectionId?{selectionId}:{sessionId:sourceId!,atMs:at??undefined}).then(result=>{
+  if(active)window.history.replaceState(null,'',editorPublicUrl(projectEditorHref(result.id,result.at,result.end)))
+ }).catch(cause=>{if(active)setFailure({key:requestKey,message:cause instanceof Error?cause.message:String(cause)})});return()=>{active=false}},[owner,sourceId,selectionId,at,allowed,retry,requestKey])
+ return <div className="splash" role="status">{!allowed?t('This project cannot be edited.'):error?<>{error}<button className="btn" onClick={()=>{setFailure(undefined);setRetry(n=>n+1)}}>{t('Retry')}</button></>:t('Opening recording…')}</div>
 }

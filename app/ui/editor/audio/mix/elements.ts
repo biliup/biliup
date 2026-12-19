@@ -45,7 +45,16 @@ export {mediaPosition as wanted,seekEditorMedia as seek} from '../../preview/med
 // playing (so the microphone doesn't pick it up). The meters still move; only the speakers go quiet.
 export let outputMuted = false;
 export const liveOutputs = new Set<GainNode>();
+export function unregisterOutput(out: GainNode | undefined) {
+  if (out) liveOutputs.delete(out);
+}
 export function muteOutput(muted: boolean) {
   outputMuted = muted;
-  for (const out of liveOutputs) out.gain.value = muted ? 0 : 1;
+  for (const out of liveOutputs) {
+    if (out.context.state === "closed") {
+      liveOutputs.delete(out);
+      continue;
+    }
+    out.gain.value = muted ? 0 : 1;
+  }
 }

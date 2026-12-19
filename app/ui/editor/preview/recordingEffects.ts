@@ -3,12 +3,13 @@ import {isMaskActiveAt,maskRegions} from '@/app/lib/editor/core/timeline/masks'
 import type {RecordingSource,EditorDocument} from '@/app/lib/editor/project'
 import {apiResourceUrl,assPreview,defaultRecipe,type DanmakuSettings} from '@/app/lib/renders'
 import {currentEditorStore} from '@/app/lib/editor/state/store/core'
-import {mediaUrl} from '@/app/lib/editor/state/store/urls'
+import {editorPublicUrl,mediaUrl} from '@/app/lib/editor/state/store/urls'
 import {loadAssRenderer} from './ass-renderer'
 import {editorText} from '@/app/lib/editor/i18n'
 
 type AssRenderer = import('jassub').default
-const destroyRenderer=(renderer:AssRenderer|undefined)=>{if(renderer)void renderer.destroy().catch(()=>{})}
+const destroyedRenderers=new WeakSet<object>()
+const destroyRenderer=(renderer:AssRenderer|undefined)=>{if(renderer&&!destroyedRenderers.has(renderer)){destroyedRenderers.add(renderer);void renderer.destroy().catch(()=>{})}}
 
 type MaskCanvas = {
  width:number
@@ -170,28 +171,49 @@ export class RecordingEffectsRenderer {
   const active=()=>!signal.aborted&&this.active()&&epoch===this.epoch
   const recipe={...defaultRecipe(),danmaku:structuredClone(settings)}
   const canvas=document.createElement('canvas');this.subtitles=canvas
+  let created:AssRenderer|undefined
+  const cleanup=()=>{
+   if(created){
+    destroyRenderer(created)
+    if(this.preparing===created)this.preparing=undefined
+    if(this.renderer===created)this.renderer=undefined
+    created=undefined
+   }
+   canvas.remove()
+   if(this.subtitles===canvas)this.subtitles=undefined
+  }
   void (async()=>{
    const [data,lib]=await Promise.all([
     assPreview(source.sessionId,recipe,source.sourceStartMs,source.sourceStartMs+source.durationMs,signal,source.segmentId),loadAssRenderer(),
    ])
-   if(!active())return
+   if(!active()){cleanup();return}
    const fonts=await Promise.all(data.font_urls.map(async url=>{
     const response=await fetch(apiResourceUrl(url),{credentials:'include',signal})
     if(!response.ok)throw new Error(editorText("Couldn't load the danmaku font."))
     return new Uint8Array(await response.arrayBuffer())
    }))
-   if(!active())return
+   if(!active()){cleanup();return}
    // JASSUB sizes its worker from the layout box; a detached canvas has zero size.
    Object.assign(canvas.style,{position:'fixed',left:'-100000px',top:'0',width:`${data.width}px`,height:`${data.height}px`,pointerEvents:'none',visibility:'hidden'})
    canvas.setAttribute('aria-hidden','true');document.body.append(canvas)
-   const renderer=new lib.default({canvas,subContent:data.ass,fonts,queryFonts:false,defaultFont:recipe.danmaku.font,workerUrl:'/jassub/worker.js',wasmUrl:'/jassub/jassub-worker.wasm',modernWasmUrl:'/jassub/jassub-worker-modern.wasm'})
+   const renderer=new lib.default({
+    canvas,
+    subContent:data.ass,
+    fonts,
+    queryFonts:false,
+    defaultFont:recipe.danmaku.font,
+    workerUrl:editorPublicUrl('/jassub/worker.js'),
+    wasmUrl:editorPublicUrl('/jassub/jassub-worker.wasm'),
+    modernWasmUrl:editorPublicUrl('/jassub/jassub-worker-modern.wasm'),
+   })
+   created=renderer
    this.preparing=renderer
    await renderer.ready
-   if(!active())return
+   if(!active()){cleanup();return}
    this.preparing=undefined;this.renderer=renderer;this.origin=data.origin_ms;this.refresh()
   })().catch(error=>{
+   cleanup()
    if(!active())return
-   destroyRenderer(this.preparing);this.preparing=undefined;canvas.remove()
    this.report(editorText('Danmaku preview failed: {0}',{0:String(error)}))
   })
  }

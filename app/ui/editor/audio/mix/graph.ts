@@ -6,7 +6,7 @@ import { masterGain, panGains, trackPan } from "@/app/lib/editor/core/audio/audi
 import { masterLimiter, trackStages, type Stage } from "@/app/lib/editor/core/audio/effects";
 
 import type { ProjectModel } from "@/app/lib/editor/state/project";
-import { type Bus, type Route, outputMuted, liveOutputs, UNWIRE_S, RAMP_S } from "@/app/ui/editor/audio/mix/elements";
+import { type Bus, type Route, outputMuted, liveOutputs, unregisterOutput, UNWIRE_S, RAMP_S } from "@/app/ui/editor/audio/mix/elements";
 import { type LimiterNodes, buildLimiter, buildStages, stageShape, setLimiter, loadDenoise } from "@/app/ui/editor/audio/mix/nodes";
 import { getDuckState } from "@/app/ui/editor/audio/ducking";
 import { previewLoudnessGain } from "@/app/ui/editor/audio/loudnessPreview";
@@ -27,6 +27,8 @@ export class MixGraph {
   protected masterTarget = 1;
   /** After the limiter: what the speakers, meters and capture get. */
   protected post: GainNode | undefined;
+  /** Master speaker output gain registered in `liveOutputs` for capture muting. */
+  protected out: GainNode | undefined;
   protected limiter: LimiterNodes | undefined;
   /** Whether the master feeds the limiter (it is wired) and what the project asks for. */
   protected limiterOn = false;
@@ -76,7 +78,6 @@ export class MixGraph {
         out.gain.value = outputMuted ? 0 : 1;
         analyser.connect(out);
         out.connect(ctx.destination);
-        liveOutputs.add(out);
         // The master strip's meters: the output split into its two channels.
         const split = ctx.createChannelSplitter(2);
         const meters = [ctx.createAnalyser(), ctx.createAnalyser()] as const;
@@ -84,7 +85,9 @@ export class MixGraph {
         post.connect(split);
         split.connect(meters[0], 0);
         split.connect(meters[1], 1);
+        liveOutputs.add(out);
         this.ctx = ctx;
+        this.out = out;
         this.post = post;
         this.limiter = limiter;
         this.limiterOn = this.limiterTarget !== undefined;
@@ -337,5 +340,34 @@ export class MixGraph {
   /** The master output's level right now: RMS and peak of the last ~43 ms (0 when nothing plays). */
   level(): { rms: number; peak: number } {
     return this.analyser ? levelOf(this.analyser) : { rms: 0, peak: 0 };
+  }
+
+  protected closeGraph() {
+    const ctx = this.ctx;
+    this.ctx = undefined;
+    for (const id of [...this.buses.keys()]) this.dropBus(id);
+    if (this.out) {
+      unregisterOutput(this.out);
+      this.out.disconnect();
+      this.out = undefined;
+    }
+    if (this.tap) {
+      this.tap.node.disconnect();
+      this.tap.sink.disconnect();
+      this.tap.node.onaudioprocess = null;
+      this.tap = undefined;
+    }
+    this.master?.disconnect();
+    this.master = undefined;
+    this.post?.disconnect();
+    this.post = undefined;
+    this.analyser?.disconnect();
+    this.analyser = undefined;
+    this.masterMeters = undefined;
+    this.limiter = undefined;
+    this.limiterOn = false;
+    void ctx?.close().catch(() => {});
+    void this.spare?.close().catch(() => {});
+    this.spare = undefined;
   }
 }

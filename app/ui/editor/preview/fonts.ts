@@ -4,23 +4,28 @@
 // measures the same in the preview and the export. Every face is loaded at start, so the first
 // frame that uses one isn't drawn with the fallback.
 import { fontFaceCss, FONT_FACES, type FontFile } from "@/app/lib/editor/core/visual/render";
-import {editorText} from '@/app/lib/editor/i18n';
+import { editorText } from '@/app/lib/editor/i18n';
+import { editorBasePath, editorPublicUrl } from '@/app/lib/editor/state/store/urls';
 
-const dmSans = '/editor-fonts/DMSans-Variable.woff2';
-const dmMonoRegular = '/editor-fonts/DMMono-Regular.woff2';
-const dmMonoMedium = '/editor-fonts/DMMono-Medium.woff2';
-
-const URLS: Record<FontFile, string> = { "DMSans-Variable.woff2": dmSans, "DMMono-Regular.woff2": dmMonoRegular, "DMMono-Medium.woff2": dmMonoMedium };
+const FONT_PATHS: Record<FontFile, string> = {
+  "DMSans-Variable.woff2": "/editor-fonts/DMSans-Variable.woff2",
+  "DMMono-Regular.woff2": "/editor-fonts/DMMono-Regular.woff2",
+  "DMMono-Medium.woff2": "/editor-fonts/DMMono-Medium.woff2",
+};
 
 /** Declare the bundled fonts and start loading them; resolves once they're ready. */
-let loaded: Promise<unknown> | undefined;
+let loaded: { base: string; promise: Promise<unknown> } | undefined;
 export function loadFonts(): Promise<unknown> {
-  if (loaded) return loaded;
+  const base = editorBasePath();
+  if (loaded?.base === base) return loaded.promise;
+  document.head.querySelector?.('style[data-fonts="biliup"]')?.remove();
   const style = document.createElement("style");
   style.dataset.fonts = "biliup";
-  style.textContent = fontFaceCss((file) => URLS[file]);
+  style.textContent = fontFaceCss((file) => editorPublicUrl(FONT_PATHS[file]));
   document.head.append(style);
-  return loaded = Promise.all(FONT_FACES.map((f) => document.fonts.load(`${f.weight.split(" ")[0]} 16px "${f.family}"`).catch(() => [])));
+  const promise = Promise.all(FONT_FACES.map((f) => document.fonts.load(`${f.weight.split(" ")[0]} 16px "${f.family}"`).catch(() => [])));
+  loaded = { base, promise };
+  return promise;
 }
 
 // D198: the project's brand kit's font files, for texts and components in the preview (graphics
