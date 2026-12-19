@@ -2,6 +2,7 @@
 import React, { useEffect } from 'react'
 import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
 import PlatformPanel, { digitsToNumber } from './PlatformPanel'
+import { pluginSwitchInitValue } from './index'
 
 type Props = {
   entity: any
@@ -122,7 +123,7 @@ const Huya: React.FC<Props> = props => {
             </div>
           }
           label="虎牙二次编码（huya_imgplus）"
-          initValue={entity?.hasOwnProperty('huya_imgplus') ? entity['huya_imgplus'] : true}
+          initValue={pluginSwitchInitValue(props, 'huya_imgplus')}
           fieldStyle={{
             alignSelf: 'stretch',
             padding: 0,
@@ -141,7 +142,7 @@ const Huya: React.FC<Props> = props => {
           field="huya_use_wup"
           extraText="使用 WUP 协议获取直播流，可能解决部分直播分区每 2 分钟分段的问题。"
           label="使用 WUP 协议（huya_use_wup）"
-          initValue={entity?.hasOwnProperty('huya_use_wup') ? entity['huya_use_wup'] : true}
+          initValue={pluginSwitchInitValue(props, 'huya_use_wup')}
           fieldStyle={{
             alignSelf: 'stretch',
             padding: 0,

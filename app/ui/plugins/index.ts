@@ -22,6 +22,34 @@ export {
   Twitch,
   Youtube,
   SupportedPlatforms,
+  pluginSwitchInitValue,
+}
+
+/**
+ * 平台布尔开关初始值：空间配置 / Fleet 配置（`bare` 为真）下未配置时回落到平台默认开启值（`defaultValue`）；
+ * 直播间「配置覆写」弹窗（`bare` 为假）下，仅当 `initValues`（或 `entity.override`）显式配置了布尔值时才回显，
+ * 未配置时保持 `undefined`，防止保存覆写弹窗时静默写入 `true` 推翻全局配置中的 `false`。
+ */
+function pluginSwitchInitValue(
+  {
+    bare,
+    entity,
+    initValues,
+  }: { bare?: boolean; entity?: Record<string, any>; initValues?: Record<string, any> },
+  field: string,
+  defaultValue = true
+): boolean | undefined {
+  if (bare) {
+    return entity != null && Object.prototype.hasOwnProperty.call(entity, field)
+      ? entity[field]
+      : defaultValue
+  }
+  const source = initValues ?? entity?.override
+  return source != null &&
+    Object.prototype.hasOwnProperty.call(source, field) &&
+    typeof source[field] === 'boolean'
+    ? source[field]
+    : undefined
 }
 
 // 导出所有插件

@@ -2,6 +2,7 @@
 import React, { useEffect } from 'react'
 import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
 import PlatformPanel from './PlatformPanel'
+import { pluginSwitchInitValue } from './index'
 
 type Props = {
   entity: any
@@ -42,11 +43,7 @@ const YouTube: React.FC<Props> = props => {
           }}
         />
         <Form.Switch
-          initValue={
-            entity?.hasOwnProperty('youtube_enable_download_live')
-              ? entity['youtube_enable_download_live']
-              : true
-          }
+          initValue={pluginSwitchInitValue(props, 'youtube_enable_download_live')}
           field="youtube_enable_download_live"
           extraText={
             <div style={{ fontSize: '14px' }}>
@@ -64,11 +61,7 @@ const YouTube: React.FC<Props> = props => {
           }}
         />
         <Form.Switch
-          initValue={
-            entity?.hasOwnProperty('youtube_enable_download_playback')
-              ? entity['youtube_enable_download_playback']
-              : true
-          }
+          initValue={pluginSwitchInitValue(props, 'youtube_enable_download_playback')}
           field="youtube_enable_download_playback"
           extraText={
             <div style={{ fontSize: '14px' }}>

@@ -76,17 +76,35 @@ export async function canonicalPublishClips(clips: Clip[]): Promise<Clip[]> {
 export const downloadUrl = (id: number, format: 'source' | 'mp4') =>
   `${API_BASE}/v1/clips/${id}/download?format=${format}`
 
-const listRefresh = (data?: { clips: Clip[] }) => (data?.clips.some((c) => c.state === 'exporting') ? 1000 : 0)
-const oneRefresh = (clip?: Clip) => (!clip || clip.state === 'exporting' ? 1000 : 0)
+export const listRefresh = (data?: { clips: Clip[] }, error?: unknown) =>
+  !error && data?.clips.some((c) => c.state === 'exporting') ? 1000 : 0
+export const oneRefresh = (clip?: Clip, error?: unknown) =>
+  !error && (!clip || clip.state === 'exporting') ? 1000 : 0
+
+export function resolvePollInterval<T>(
+  key: string | null,
+  data: T | undefined,
+  error: unknown,
+  interval: (data?: T, error?: unknown) => number
+): number {
+  if (key === null) return 0
+  const wanted = interval(data, error)
+  return error ? 0 : wanted
+}
 
 /**
  * 按最新数据决定轮询间隔（导出中每秒一次）。不能把函数直接交给 SWR 的 `refreshInterval`：函数返回 0 后
  * SWR 的定时器就不再续期，之后开始的导出不会被轮询到；传数值时数值一变 SWR 会重新计时。
+ * 请求出错（404 / 403 / 500 等，包括导出中切片被删后 SWR 仍保留旧 `data` 的情况）时立即停轮询。
  */
-export function usePolled<T>(key: string | null, interval: (data?: T) => number, config?: SWRConfiguration<T>) {
+export function usePolled<T>(
+  key: string | null,
+  interval: (data?: T, error?: unknown) => number,
+  config?: SWRConfiguration<T>
+) {
   const [ms, setMs] = useState(0)
   const swr = useSWR<T>(key, fetcher, { ...config, refreshInterval: ms })
-  const wanted = interval(swr.data)
+  const wanted = resolvePollInterval(key, swr.data, swr.error, interval)
   if (wanted !== ms) setMs(wanted)
   return swr
 }
@@ -96,9 +114,9 @@ export function useSessionClips(sessionId: number | null) {
   return usePolled(sessionId === null ? null : clipsUrl(sessionId), listRefresh)
 }
 
-/** 单个切片；导出中轮询，结束后停 */
+/** 单个切片；导出中轮询，结束后或出错时停 */
 export function useClip(id: number) {
-  return usePolled(clipUrl(id), oneRefresh, { revalidateOnFocus: false })
+  return usePolled(clipUrl(id), oneRefresh, { revalidateOnFocus: false, shouldRetryOnError: false })
 }
 
 export function isMp4(clip: Clip): boolean {
