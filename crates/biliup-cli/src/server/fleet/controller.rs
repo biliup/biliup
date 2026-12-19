@@ -45,6 +45,12 @@ use url::Url;
 
 /// 心跳曲线在内存里留多久，与 `SystemMonitor` 同口径
 const CURVE_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// 单次心跳与内存窗口保留的最大采样点数（5 分钟 / 2s = 150 条，预留突发余量同时防止异常包膨胀内存）
+const MAX_HEARTBEAT_SAMPLES: usize = 360;
+/// 节点系统时钟经 NTP 大幅回拨的判定阈值：检测到回拨时重置采样基线，防止曲线长期冻结
+const NTP_STEP_BACK_MS: i64 = 30 * 1000;
+/// 单条会话发送队列上限（超出且无法折叠时主动断开慢消费者并重同步，防止无界堆积内存）
+const SESSION_OUTBOX_CAPACITY: usize = 256;
 /// 在线节点的 `last_seen_at` / `last_summary` 至多这么久落一次盘
 const PERSIST_EVERY_MS: i64 = 60 * 1000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -98,6 +104,43 @@ struct LiveNode {
     config_ack: Option<ConfigAck>,
 }
 
+fn apply_heartbeat_samples(samples: &mut VecDeque<Sample>, heartbeat: &Heartbeat) {
+    let skip = heartbeat
+        .stats
+        .samples
+        .len()
+        .saturating_sub(MAX_HEARTBEAT_SAMPLES);
+    let incoming = &heartbeat.stats.samples[skip..];
+    let ref_ts = incoming
+        .last()
+        .map(|sample| sample.ts)
+        .or((heartbeat.stats.ts > 0).then_some(heartbeat.stats.ts));
+    if let (Some(newest), Some(ref_ts)) = (samples.back().map(|s| s.ts), ref_ts)
+        && ref_ts < newest.saturating_sub(NTP_STEP_BACK_MS)
+    {
+        samples.clear();
+    }
+    let mut cursor = samples.back().map_or(i64::MIN, |sample| sample.ts);
+    for sample in incoming {
+        if sample.ts > cursor {
+            cursor = sample.ts;
+            samples.push_back(*sample);
+        }
+    }
+    // 采样时刻是节点的时钟，按最新一条往前截，不受两台机器的时钟差影响
+    if let Some(latest) = samples.back().map(|sample| sample.ts) {
+        while samples
+            .front()
+            .is_some_and(|sample| sample.ts <= latest.saturating_sub(CURVE_WINDOW_MS))
+        {
+            samples.pop_front();
+        }
+    }
+    while samples.len() > MAX_HEARTBEAT_SAMPLES {
+        samples.pop_front();
+    }
+}
+
 impl LiveNode {
     fn accepts_desired_state(&self) -> bool {
         self.proto >= DESIRED_STATE_SINCE
@@ -118,24 +161,7 @@ impl LiveNode {
     fn apply(&mut self, heartbeat: Heartbeat, now: i64) {
         self.summary = Some(Summary::of(&heartbeat));
         self.interval_ms = heartbeat.stats.interval_ms;
-        let newest = self.samples.back().map_or(i64::MIN, |sample| sample.ts);
-        self.samples.extend(
-            heartbeat
-                .stats
-                .samples
-                .into_iter()
-                .filter(|sample| sample.ts > newest),
-        );
-        // 采样时刻是节点的时钟，按最新一条往前截，不受两台机器的时钟差影响
-        if let Some(latest) = self.samples.back().map(|sample| sample.ts) {
-            while self
-                .samples
-                .front()
-                .is_some_and(|sample| sample.ts <= latest - CURVE_WINDOW_MS)
-            {
-                self.samples.pop_front();
-            }
-        }
+        apply_heartbeat_samples(&mut self.samples, &heartbeat);
         self.rooms = heartbeat.rooms;
         self.min_free_space = heartbeat.min_free_space;
         self.heartbeat_at = now;
@@ -477,6 +503,9 @@ impl Controller {
             .is_some_and(|r| r.reassign);
         let affected = assignments::unassign_node(&self.pool, id, now_ms(), reassign).await?;
         drop(guard);
+        if let Ok(endpoint) = endpoint_id.parse::<EndpointId>() {
+            self.evict_relay_endpoint(endpoint).await;
+        }
         info!(node = id, %endpoint_id, rooms = affected.len(), "fleet node revoked");
         // 「本机」节点就在本进程里：确认它停下、托管行转走之后再返回，调用方接着改派时不会两边同时录
         if let Some(local) = self.local.get().filter(|local| local.node_id() == Some(id)) {
@@ -733,6 +762,7 @@ impl Controller {
             Ok(Ok(preauth)) => preauth,
             Ok(Err(code)) => {
                 close_with(&connection, code);
+                self.evict_relay_endpoint(remote).await;
                 return;
             }
             Err(e) => {
@@ -770,6 +800,7 @@ impl Controller {
         } else if preauth == PreAuth::JoinCandidate {
             warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
             close_with(&connection, CloseCode::Unauthorized);
+            self.evict_relay_endpoint(remote).await;
             return;
         } else {
             self.session(connection.clone(), send, recv, remote, hello, permit)
@@ -807,6 +838,7 @@ impl Controller {
         };
         match outcome {
             Redeem::Joined(node) => {
+                self.evict_relay_token(&proof.token, Some(remote)).await;
                 info!(
                     node = node.id,
                     name = %node.name,
@@ -828,10 +860,12 @@ impl Controller {
             Redeem::InvalidToken => {
                 warn!(remote = %remote.fmt_short(), token = %proof.token, "fleet join rejected: invalid or used token");
                 close_with(&connection, CloseCode::Unauthorized);
+                self.evict_relay_endpoint(remote).await;
             }
             Redeem::Revoked => {
                 warn!(remote = %remote.fmt_short(), "fleet join rejected: key was revoked");
                 close_with(&connection, CloseCode::Revoked);
+                self.evict_relay_endpoint(remote).await;
             }
         }
         Ok(())
@@ -852,11 +886,13 @@ impl Controller {
             Some(_) => {
                 info!(remote = %remote.fmt_short(), "fleet connection from a revoked node");
                 close_with(&connection, CloseCode::Revoked);
+                self.evict_relay_endpoint(remote).await;
                 return Ok(());
             }
             None => {
                 warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
                 close_with(&connection, CloseCode::Unauthorized);
+                self.evict_relay_endpoint(remote).await;
                 return Ok(());
             }
         };
@@ -870,7 +906,7 @@ impl Controller {
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let now = now_ms();
-        let (outbox, mut frames) = mpsc::unbounded_channel();
+        let (outbox, frames) = mpsc::unbounded_channel();
         let ha_outbox = outbox.clone();
         let previous = self.live.lock().unwrap().insert(
             id,
@@ -928,13 +964,26 @@ impl Controller {
                 // 连上就按当前分派下发一次完整的期望状态；节点据此停掉不该再录的（epoch 对账）
                 self.push(id).await;
             }
-            let writer = async {
-                while let Some(message) = frames.recv().await {
+            let (wire_tx, mut wire_rx) = mpsc::channel::<ControllerMessage>(1);
+            let pump = pump_controller_outbox(frames, wire_tx, SESSION_OUTBOX_CAPACITY);
+            let wire_writer = async {
+                while let Some(message) = wire_rx.recv().await {
                     log_outgoing(id, remote, &message);
                     if let Err(e) = protocol::write_frame(&mut send, &message).await {
                         debug!(node = id, error = %e, "could not write fleet frame");
                         break;
                     }
+                }
+            };
+            let writer = async {
+                tokio::select! {
+                    res = pump => {
+                        if res.is_err() {
+                            warn!(node = id, "fleet session outbox overflowed, disconnecting slow peer");
+                            close_with(&connection, CloseCode::Normal);
+                        }
+                    }
+                    () = wire_writer => {}
                 }
             };
             tokio::select! {
@@ -1057,6 +1106,7 @@ impl Controller {
                     }
                     info!(node = id, "fleet node left");
                     close_with(connection, CloseCode::Normal);
+                    self.evict_relay_endpoint(remote).await;
                     // 与移除（`revoke`）一样：它在配对里就解除配对，交还给它的行不再交还
                     if let Some(pairing) = self.ha() {
                         pairing.node_removed(self, id).await;
@@ -1184,6 +1234,168 @@ impl Controller {
         }
         if let Err(e) = self.claim_on_heartbeat(id, seq).await {
             warn!(node=id, error=?e, "could not claim fleet rooms");
+        }
+    }
+
+    async fn evict_relay_endpoint(&self, _endpoint: EndpointId) {
+        if let Some(relay) = self.relay.lock().await.as_ref() {
+            relay.schedule_evict_revoked(Duration::from_millis(250));
+        }
+    }
+
+    async fn evict_relay_token(&self, token_id: &str, except: Option<EndpointId>) {
+        if let Some(relay) = self.relay.lock().await.as_ref() {
+            relay.disconnect_token(token_id, except);
+        }
+    }
+}
+
+struct ControllerOutboxQueue {
+    entries: VecDeque<ControllerMessage>,
+    capacity: usize,
+}
+
+impl ControllerOutboxQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity.min(64)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn pop_front(&mut self) -> Option<ControllerMessage> {
+        self.entries.pop_front()
+    }
+
+    fn push(&mut self, message: ControllerMessage) -> Result<(), ()> {
+        match message {
+            ControllerMessage::DesiredState(desired) => {
+                if let Some(slot) = self.entries.iter_mut().find_map(|item| match item {
+                    ControllerMessage::DesiredState(existing) => Some(existing),
+                    _ => None,
+                }) {
+                    *slot = desired;
+                    return Ok(());
+                }
+                if self.entries.len() >= self.capacity {
+                    return Err(());
+                }
+                self.entries
+                    .push_back(ControllerMessage::DesiredState(desired));
+                Ok(())
+            }
+            ControllerMessage::Relays { relays } => {
+                if let Some(slot) = self.entries.iter_mut().find_map(|item| match item {
+                    ControllerMessage::Relays { relays: existing } => Some(existing),
+                    _ => None,
+                }) {
+                    *slot = relays;
+                    return Ok(());
+                }
+                if self.entries.len() >= self.capacity {
+                    return Err(());
+                }
+                self.entries.push_back(ControllerMessage::Relays { relays });
+                Ok(())
+            }
+            ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                key,
+                room,
+                bytes,
+                at,
+            }) => {
+                if let Some(slot) = self.entries.iter_mut().find(|item| {
+                    matches!(
+                        item,
+                        ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                            key: existing_key,
+                            ..
+                        }) if *existing_key == key
+                    )
+                }) {
+                    *slot = ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                        key,
+                        room,
+                        bytes,
+                        at,
+                    });
+                    return Ok(());
+                }
+                if self.entries.len() >= self.capacity {
+                    return Err(());
+                }
+                self.entries.push_back(ControllerMessage::Ha(
+                    super::ha::wire::HaMessage::UploadProgress {
+                        key,
+                        room,
+                        bytes,
+                        at,
+                    },
+                ));
+                Ok(())
+            }
+            other => {
+                if self.entries.len() >= self.capacity {
+                    return Err(());
+                }
+                self.entries.push_back(other);
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn pump_controller_outbox(
+    mut rx: mpsc::UnboundedReceiver<ControllerMessage>,
+    wire_tx: mpsc::Sender<ControllerMessage>,
+    capacity: usize,
+) -> Result<(), ()> {
+    let mut queue = ControllerOutboxQueue::new(capacity);
+    loop {
+        if queue.is_empty() {
+            let Some(first) = rx.recv().await else {
+                return Ok(());
+            };
+            queue.push(first)?;
+            while let Ok(more) = rx.try_recv() {
+                queue.push(more)?;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            incoming = rx.recv() => {
+                match incoming {
+                    Some(msg) => {
+                        queue.push(msg)?;
+                        while let Ok(more) = rx.try_recv() {
+                            queue.push(more)?;
+                        }
+                    }
+                    None => {
+                        while let Some(msg) = queue.pop_front() {
+                            if wire_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            permit = wire_tx.reserve() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(msg) = queue.pop_front() {
+                            permit.send(msg);
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
         }
     }
 }
@@ -1620,5 +1832,143 @@ mod tests {
             serde_json::json!({ "type": "event", "kind": "x", "at": 1, "value": "kept" });
         let logged = redacted_frame(heartbeat_like.to_string().as_bytes());
         assert!(logged.contains("kept"), "别的帧不动");
+    }
+
+    #[test]
+    fn live_node_apply_caps_samples_and_recovers_from_ntp_step_back() {
+        use crate::server::common::system_stats::SystemStats;
+        use crate::server::fleet::protocol::{PoolUsage, Pools};
+
+        let sample = |ts: i64, cpu: f32| Sample {
+            ts,
+            cpu,
+            rx: 0,
+            tx: 0,
+            disk_read_bytes_per_sec: None,
+            disk_write_bytes_per_sec: None,
+        };
+        let hb_with = |stats_ts: i64, samples: Vec<Sample>| Heartbeat {
+            stats: SystemStats {
+                ts: stats_ts,
+                interval_ms: 2_000,
+                history_ms: 300_000,
+                cpu: None,
+                memory: None,
+                disk: None,
+                interfaces: Vec::new(),
+                samples,
+            },
+            pools: Pools {
+                download: PoolUsage {
+                    capacity: 4,
+                    occupied: 0,
+                },
+                upload: PoolUsage {
+                    capacity: 2,
+                    occupied: 0,
+                },
+            },
+            recording: 0,
+            rooms: Vec::new(),
+            accounts: None,
+            min_free_space: None,
+        };
+
+        let mut samples_buf = VecDeque::new();
+        let oversized: Vec<Sample> = (0..1_000)
+            .map(|i| sample(10_000_000 + i * 100, 12.5))
+            .collect();
+        apply_heartbeat_samples(&mut samples_buf, &hb_with(10_099_900, oversized));
+        assert!(samples_buf.len() <= MAX_HEARTBEAT_SAMPLES);
+        assert_eq!(samples_buf.back().unwrap().ts, 10_099_900);
+
+        // 模拟节点完成 NTP 校准，时钟大幅回拨 2 小时（7_200_000 ms > NTP_STEP_BACK_MS）
+        let stepped_back_ts = 10_099_900 - 7_200_000;
+        apply_heartbeat_samples(
+            &mut samples_buf,
+            &hb_with(
+                stepped_back_ts + 2_000,
+                vec![
+                    sample(stepped_back_ts, 40.0),
+                    sample(stepped_back_ts + 2_000, 45.0),
+                ],
+            ),
+        );
+        assert_eq!(
+            samples_buf.len(),
+            2,
+            "NTP 大幅回拨后应清空未来旧点重新基线化"
+        );
+        assert_eq!(samples_buf.front().unwrap().ts, stepped_back_ts);
+        assert_eq!(samples_buf.back().unwrap().ts, stepped_back_ts + 2_000);
+    }
+
+    #[tokio::test]
+    async fn controller_outbox_coalesces_snapshots_and_enforces_backpressure_cap() {
+        use crate::server::fleet::ha::wire::HaMessage;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        // wire_tx 容量为 1，不消费 wire_rx 以模拟慢对端发送窗口阻塞
+        let (wire_tx, mut wire_rx) = mpsc::channel(1);
+        let pump_handle = tokio::spawn(pump_controller_outbox(rx, wire_tx, 4));
+
+        // 连续推送 100 次 DesiredState 与同场次 UploadProgress：应折叠而不溢出
+        for ver in 1..=100 {
+            tx.send(ControllerMessage::DesiredState(DesiredState {
+                version: ver,
+                ..DesiredState::default()
+            }))
+            .unwrap();
+            tx.send(ControllerMessage::Ha(HaMessage::UploadProgress {
+                key: "room-1:1000".into(),
+                room: 1,
+                bytes: ver * 1024,
+                at: ver as i64,
+            }))
+            .unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            !pump_handle.is_finished(),
+            "状态快照与同场次进度折叠后不应触发溢出"
+        );
+
+        // 读出已放进 wire_tx 的第 1 帧以及折叠后的最新 DesiredState 与最新 UploadProgress
+        let mut seen_latest_desired = false;
+        let mut seen_latest_progress = false;
+        for _ in 0..3 {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(200), wire_rx.recv()).await
+            {
+                match msg {
+                    ControllerMessage::DesiredState(d) if d.version == 100 => {
+                        seen_latest_desired = true;
+                    }
+                    ControllerMessage::Ha(HaMessage::UploadProgress { bytes, .. })
+                        if bytes == 100 * 1024 =>
+                    {
+                        seen_latest_progress = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(seen_latest_desired && seen_latest_progress);
+
+        // 再停止消费 wire_rx，连续塞入超过上限的不可折叠不同场次消息，应触发背压断开 Err(())
+        for idx in 0..10 {
+            let _ = tx.send(ControllerMessage::Ha(HaMessage::SessionEnded {
+                key: format!("s-{idx}"),
+                room: 1,
+                started_at: 0,
+                at: idx,
+                produced: true,
+            }));
+        }
+        let res = tokio::time::timeout(Duration::from_secs(2), pump_handle)
+            .await
+            .expect("pump should terminate on overflow")
+            .unwrap();
+        assert_eq!(res, Err(()));
     }
 }
