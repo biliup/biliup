@@ -352,11 +352,8 @@ export class Mix extends MixGraph {
 
   destroy() {
     this.stop();
-    for (const id of [...this.buses.keys()]) this.dropBus(id);
-    void this.ctx?.close().catch(() => {});
-    this.ctx = undefined;
-    void this.spare?.close().catch(() => {});
-    this.spare = undefined;
+    this.closeGraph();
+    this.last = { state: "none", items: [] };
   }
 
   state(): MixState {

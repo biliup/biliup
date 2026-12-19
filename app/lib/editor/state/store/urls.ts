@@ -5,6 +5,29 @@ import type { AppStateShape } from "@/app/lib/editor/state/store/types";
 import type {Media,Project} from '@/app/lib/editor/core/timeline/types';
 import { state } from "@/app/lib/editor/state/store/core";
 
+/**
+ * Resolve the mount subpath prefix for static editor assets and client history routes.
+ * Honors `NEXT_PUBLIC_BASE_PATH` first, then falls back to the runtime reverse-proxy
+ * prefix preceding `/workbench` or `/editor` (excluding `/streamers/editor` at root).
+ */
+export function editorBasePath(pathname?: string, configuredBasePath?: string): string {
+  const rawEnv = (configuredBasePath ?? process.env.NEXT_PUBLIC_BASE_PATH ?? '').trim();
+  if (rawEnv && rawEnv !== '/') {
+    const trimmed = rawEnv.replace(/\/+$/, '');
+    return /^(?:https?:)?\/\//.test(trimmed) || trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  }
+  const currentPath = pathname ?? (typeof window !== 'undefined' ? window.location?.pathname : undefined) ?? '';
+  const match = /\/(?:workbench|streamers\/editor|editor)(?:\/|\.html$|$)/.exec(currentPath);
+  return match && match.index > 0 ? currentPath.slice(0, match.index).replace(/\/+$/, '') : '';
+}
+
+/** Prefix an application-root path (e.g. `/jassub/worker.js` or `/workbench`) with the active base path. */
+export function editorPublicUrl(path: string, pathname?: string, configuredBasePath?: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const base = editorBasePath(pathname, configuredBasePath);
+  return base ? `${base}${normalized}` : normalized;
+}
+
 /** A short, stable tag for a file path (FNV-1a), so a relinked file gets a different URL. */
 const pathTag = (path: string) => {
   let h = 0x811c9dc5;
@@ -51,7 +74,7 @@ export const proxyUrl = (id: string, key: string) => {
 /** D212: a media item's proxy state in the open project. */
 export const proxyOf = (s: AppStateShape, media: Pick<Media,'id'|'path'>) => s.proxies.find(p => p.mediaId === media.id && p.path === media.path);
 /** A sound of the bundled sound-effects pack (D134), for the Sound effects tab's preview. */
-export const sfxUrl = (file: string) => `/editor-sfx/${encodeURIComponent(file)}`;
+export const sfxUrl = (file: string) => editorPublicUrl(`/editor-sfx/${encodeURIComponent(file)}`);
 /** A file of the user's sound folders (D208), by its id (the server knows its path). */
 export const folderSoundUrl = (id: string) => {
  const project=state.snapshot?.dir.match(/^biliup:(\d+)$/)?.[1];

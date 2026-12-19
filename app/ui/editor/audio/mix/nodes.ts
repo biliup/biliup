@@ -3,7 +3,8 @@
 // and the master limiter (D86).
 import { type Stage, makeupCompensationDb, LIMITER_MARGIN_DB, DENOISE_FLOOR_DB } from "@/app/lib/editor/core/audio/effects";
 import { DENOISE_FFT } from "@/app/lib/editor/core/audio/denoise";
-const denoiseWorkletUrl = '/editor-workers/denoise.js';
+import { editorPublicUrl } from "@/app/lib/editor/state/store/urls";
+const denoiseWorkletPath = '/editor-workers/denoise.js';
 
 /**
  * Noise removal's AudioWorklet module (D246), loaded once per context. Until it has loaded a
@@ -16,7 +17,7 @@ export function loadDenoise(ctx: BaseAudioContext): Promise<boolean> {
   if (known) return known.promise;
   const entry = { ready: false, promise: Promise.resolve(false) };
   entry.promise = ctx.audioWorklet
-    .addModule(denoiseWorkletUrl)
+    .addModule(editorPublicUrl(denoiseWorkletPath))
     .then(() => (entry.ready = true))
     .catch((error: unknown) => {
       console.warn(`noise removal can't play in the preview: ${error instanceof Error ? error.message : String(error)}`);
