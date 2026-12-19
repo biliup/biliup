@@ -1,12 +1,14 @@
 //! Where the desktop app keeps the server's data (`data/`, `ds_update.log`,
 //! `cookies.json` and recordings).
 //!
-//! On Windows the data stays next to the executable, as with the old sidecar,
-//! unless the executable is on the system drive. There the user picks a
-//! directory on first start (the app data directory by default) and the choice
-//! is saved in the app config directory. Other platforms have no drive letters
-//! and install into read-only locations, so they use the app data directory
-//! (or a directory saved in the same settings file).
+//! An explicit `data_dir` in `desktop.json` always wins. Otherwise, on Windows
+//! off the system drive the data stays next to the executable when that
+//! directory is writable, falling back to the app data directory when installed
+//! into a protected location (such as `D:\Program Files\biliup`). On the
+//! Windows system drive the user picks a directory on first start (the app data
+//! directory by default) and the choice is saved in the app config directory.
+//! Other platforms have no drive letters and install into read-only locations,
+//! so they use the app data directory.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -35,29 +37,124 @@ enum Plan {
     Ask,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum InitialDataDir {
+    Ready(PathBuf),
+    NeedsPrompt,
+}
+
 fn plan(
     drive_rules: bool,
     install_on_system_drive: bool,
+    install_dir_writable: bool,
     install_dir: &Path,
     saved: Option<PathBuf>,
     app_data_dir: &Path,
 ) -> Plan {
-    if drive_rules && !install_on_system_drive {
-        return Plan::Use(install_dir.to_path_buf());
+    if let Some(dir) = saved {
+        return Plan::Use(dir);
     }
-    match saved {
-        Some(dir) => Plan::Use(dir),
-        None if drive_rules => Plan::Ask,
-        None => Plan::Use(app_data_dir.to_path_buf()),
+    if drive_rules {
+        if !install_on_system_drive {
+            return if install_dir_writable {
+                Plan::Use(install_dir.to_path_buf())
+            } else {
+                Plan::Use(app_data_dir.to_path_buf())
+            };
+        }
+        return Plan::Ask;
+    }
+    Plan::Use(app_data_dir.to_path_buf())
+}
+
+fn resolve_initial_dir(
+    drive_rules: bool,
+    system_drive: Option<&str>,
+    install_dir: &Path,
+    settings_file: &Path,
+    app_data_dir: &Path,
+) -> Result<InitialDataDir, String> {
+    let saved = load_settings(settings_file).data_dir;
+    let on_sys = on_system_drive(install_dir, system_drive);
+    let install_writable =
+        saved.is_none() && drive_rules && !on_sys && ensure_writable(install_dir).is_ok();
+
+    match plan(
+        drive_rules,
+        on_sys,
+        install_writable,
+        install_dir,
+        saved.clone(),
+        app_data_dir,
+    ) {
+        Plan::Use(dir) if saved.as_ref() == Some(&dir) => {
+            // A saved directory may be on a drive that is currently missing;
+            // report it instead of silently creating an empty one elsewhere.
+            ensure_writable(&dir).map_err(|err| {
+                format!(
+                    "无法使用数据目录 {}：{err}\n如需重新选择，请删除 {} 后重新打开。",
+                    dir.display(),
+                    settings_file.display()
+                )
+            })?;
+            Ok(InitialDataDir::Ready(dir))
+        }
+        Plan::Use(dir) => match ensure_writable(&dir) {
+            Ok(()) => Ok(InitialDataDir::Ready(dir)),
+            Err(_) if drive_rules => Ok(InitialDataDir::NeedsPrompt),
+            Err(err) => Err(format!("无法使用数据目录 {}：{err}", dir.display())),
+        },
+        Plan::Ask => Ok(InitialDataDir::NeedsPrompt),
     }
 }
 
-/// Returns the data directory, asking the user when needed. `Ok(None)` means
-/// the dialog was closed without a choice. `legacy_roots` are only used to
-/// tell the user about old data that will be copied.
-pub fn resolve(
+/// Resolves non-interactive data directories before Tauri spawns plugin,
+/// runtime or WebView threads, so `std::env::set_current_dir` can run while
+/// the process is still single-threaded. Returns `None` when standard OS path
+/// environment variables are unavailable and `AppHandle::path()` is needed.
+pub fn resolve_before_runtime(
+    identifier: &str,
+    install_dir: &Path,
+) -> Option<Result<InitialDataDir, String>> {
+    let (app_data_dir, app_config_dir) = default_app_dirs(identifier)?;
+    let settings_file = app_config_dir.join(SETTINGS_FILE);
+    let system_drive = std::env::var("SystemDrive").ok();
+    Some(resolve_initial_dir(
+        cfg!(windows),
+        system_drive.as_deref(),
+        install_dir,
+        &settings_file,
+        &app_data_dir,
+    ))
+}
+
+/// Resolves non-interactive data directories via `AppHandle::path()` on the
+/// main setup thread before any WebView or background worker is spawned.
+pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDataDir, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("无法确定应用数据目录：{err}"))?;
+    let settings_file = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| format!("无法确定应用配置目录：{err}"))?
+        .join(SETTINGS_FILE);
+    let system_drive = std::env::var("SystemDrive").ok();
+    resolve_initial_dir(
+        cfg!(windows),
+        system_drive.as_deref(),
+        install_dir,
+        &settings_file,
+        &app_data_dir,
+    )
+}
+
+/// Prompts the user to pick a writable data directory and persists the choice.
+/// `Ok(None)` means the dialog was closed without a choice.
+pub fn prompt(
     app: &AppHandle,
-    window: &WebviewWindow,
+    window: Option<&WebviewWindow>,
     install_dir: &Path,
     legacy_roots: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
@@ -71,62 +168,47 @@ pub fn resolve(
         .map_err(|err| format!("无法确定应用配置目录：{err}"))?
         .join(SETTINGS_FILE);
     let system_drive = std::env::var("SystemDrive").ok();
-    let saved = load_settings(&settings_file).data_dir;
-
-    match plan(
-        cfg!(windows),
-        on_system_drive(install_dir, system_drive.as_deref()),
-        install_dir,
-        saved.clone(),
-        &app_data_dir,
-    ) {
-        Plan::Use(dir) if saved.as_ref() == Some(&dir) => {
-            // A saved directory may be on a drive that is currently missing;
-            // report it instead of silently creating an empty one elsewhere.
-            ensure_writable(&dir).map_err(|err| {
-                format!(
-                    "无法使用数据目录 {}：{err}\n如需重新选择，请删除 {} 后重新打开。",
-                    dir.display(),
-                    settings_file.display()
-                )
-            })?;
-            Ok(Some(dir))
+    let on_sys = on_system_drive(install_dir, system_drive.as_deref());
+    let legacy = find_legacy_root(legacy_roots);
+    let Some(dir) = ask(app, window, &app_data_dir, install_dir, on_sys, legacy) else {
+        return Ok(None);
+    };
+    let settings = Settings {
+        data_dir: Some(dir.clone()),
+    };
+    if let Err(err) = save_settings(&settings_file, &settings) {
+        let mut dialog = app
+            .dialog()
+            .message(format!(
+                "无法保存数据目录的选择到 {}：{err}\n本次仍使用 {}，下次启动会再次询问。",
+                settings_file.display(),
+                dir.display()
+            ))
+            .title(DIALOG_TITLE)
+            .kind(MessageDialogKind::Warning);
+        if let Some(window) = window {
+            dialog = dialog.parent(window);
         }
-        Plan::Use(dir) => Ok(Some(dir)),
-        Plan::Ask => {
-            let legacy = find_legacy_root(legacy_roots);
-            let Some(dir) = ask(app, window, &app_data_dir, install_dir, legacy) else {
-                return Ok(None);
-            };
-            let settings = Settings {
-                data_dir: Some(dir.clone()),
-            };
-            if let Err(err) = save_settings(&settings_file, &settings) {
-                app.dialog()
-                    .message(format!(
-                        "无法保存数据目录的选择到 {}：{err}\n本次仍使用 {}，下次启动会再次询问。",
-                        settings_file.display(),
-                        dir.display()
-                    ))
-                    .title(DIALOG_TITLE)
-                    .kind(MessageDialogKind::Warning)
-                    .parent(window)
-                    .blocking_show();
-            }
-            Ok(Some(dir))
-        }
+        dialog.blocking_show();
     }
+    Ok(Some(dir))
 }
 
 fn ask(
     app: &AppHandle,
-    window: &WebviewWindow,
+    window: Option<&WebviewWindow>,
     default_dir: &Path,
     install_dir: &Path,
+    install_on_system_drive: bool,
     legacy_root: Option<&Path>,
 ) -> Option<PathBuf> {
+    let reason = if install_on_system_drive {
+        "biliup 安装在系统盘上"
+    } else {
+        "当前目录无法直接写入数据"
+    };
     let mut message = format!(
-        "biliup 安装在系统盘上，请选择数据目录。数据库、登录信息、日志和录像默认都保存在这里。\n\n\
+        "{reason}，请选择数据目录。数据库、登录信息、日志和录像默认都保存在这里。\n\n\
          默认目录：{}\n安装目录：{}",
         default_dir.display(),
         install_dir.display()
@@ -144,33 +226,37 @@ fn ask(
     message.push_str("\n\n选择会被记住，之后不再询问。");
 
     loop {
-        let choice = app
+        let mut dialog = app
             .dialog()
             .message(&message)
             .title(DIALOG_TITLE)
             .kind(MessageDialogKind::Info)
-            .parent(window)
             // The third button is what closing the dialog maps to on Linux,
             // so it must not commit to a directory.
             .buttons(MessageDialogButtons::YesNoCancelCustom(
                 USE_DEFAULT.into(),
                 USE_INSTALL_DIR.into(),
                 PICK_OTHER.into(),
-            ))
-            .blocking_show_with_result();
+            ));
+        if let Some(window) = window {
+            dialog = dialog.parent(window);
+        }
+        let choice = dialog.blocking_show_with_result();
         let dir = match choice {
             MessageDialogResult::Custom(label) if label == USE_DEFAULT => default_dir.to_path_buf(),
             MessageDialogResult::Custom(label) if label == USE_INSTALL_DIR => {
                 install_dir.to_path_buf()
             }
             MessageDialogResult::Custom(_) => {
-                let picked = app
+                let mut picker = app
                     .dialog()
                     .file()
                     .set_title(DIALOG_TITLE)
-                    .set_directory(default_dir.parent().unwrap_or(default_dir))
-                    .set_parent(window)
-                    .blocking_pick_folder();
+                    .set_directory(default_dir.parent().unwrap_or(default_dir));
+                if let Some(window) = window {
+                    picker = picker.set_parent(window);
+                }
+                let picked = picker.blocking_pick_folder();
                 match picked.and_then(|path| path.into_path().ok()) {
                     Some(dir) => dir,
                     None => continue,
@@ -181,14 +267,50 @@ fn ask(
         match ensure_writable(&dir) {
             Ok(()) => return Some(dir),
             Err(err) => {
-                app.dialog()
+                let mut err_dialog = app
+                    .dialog()
                     .message(format!("无法使用 {}：{err}\n请换一个目录。", dir.display()))
                     .title(DIALOG_TITLE)
-                    .kind(MessageDialogKind::Error)
-                    .parent(window)
-                    .blocking_show();
+                    .kind(MessageDialogKind::Error);
+                if let Some(window) = window {
+                    err_dialog = err_dialog.parent(window);
+                }
+                err_dialog.blocking_show();
             }
         }
+    }
+}
+
+fn default_app_dirs(identifier: &str) -> Option<(PathBuf, PathBuf)> {
+    fn abs_env(key: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(std::env::var_os(key)?);
+        path.is_absolute().then_some(path)
+    }
+
+    #[cfg(windows)]
+    {
+        let roaming = abs_env("APPDATA")?;
+        let dir = roaming.join(identifier);
+        Some((dir.clone(), dir))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let base = abs_env("HOME")?
+            .join("Library")
+            .join("Application Support")
+            .join(identifier);
+        Some((base.clone(), base))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let home = abs_env("HOME");
+        let data = abs_env("XDG_DATA_HOME")
+            .or_else(|| home.as_ref().map(|h| h.join(".local").join("share")))?
+            .join(identifier);
+        let config = abs_env("XDG_CONFIG_HOME")
+            .or_else(|| home.map(|h| h.join(".config")))?
+            .join(identifier);
+        Some((data, config))
     }
 }
 
@@ -208,7 +330,7 @@ fn save_settings(path: &Path, settings: &Settings) -> io::Result<()> {
 
 fn ensure_writable(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let probe = dir.join(".biliup-write-test");
+    let probe = dir.join(format!(".biliup-write-test-{}", std::process::id()));
     fs::write(&probe, b"")?;
     fs::remove_file(probe)
 }
@@ -281,13 +403,13 @@ fn bbup_app_install_dirs() -> Vec<PathBuf> {
 pub fn migrate_legacy_data(legacy_root: &Path, data_root: &Path) -> io::Result<bool> {
     let from = legacy_root.join("data");
     let to = data_root.join("data");
-    if !from.is_dir() || to.exists() || same_dir(&from, &to) {
+    if !from.is_dir() || to.exists() || to.symlink_metadata().is_ok() || same_dir(&from, &to) {
         return Ok(false);
     }
     // Copy to a temporary name first so an interrupted copy is retried on the
     // next start instead of being mistaken for migrated data.
     let partial = data_root.join("data.migrating");
-    if partial.exists() {
+    if partial.exists() || partial.symlink_metadata().is_ok() {
         fs::remove_dir_all(&partial)?;
     }
     copy_dir(&from, &partial)
@@ -302,15 +424,46 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+fn is_directory_reparse_point(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        entry.metadata().is_ok_and(|meta| {
+            meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || is_directory_reparse_point(&entry) {
+            tracing::warn!(
+                path = %entry.path().display(),
+                "skipping symlink or directory reparse point while migrating legacy data"
+            );
+            continue;
+        }
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
-        } else {
+        } else if file_type.is_file() {
             fs::copy(entry.path(), &target)?;
+        } else {
+            tracing::warn!(
+                path = %entry.path().display(),
+                "skipping special file while migrating legacy data"
+            );
         }
     }
     Ok(())
@@ -321,26 +474,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_off_the_system_drive_keeps_data_in_the_install_dir() {
+    fn windows_off_the_system_drive_keeps_data_in_writable_install_dir() {
         let install = Path::new(r"D:\biliup");
-        let saved = Some(PathBuf::from(r"E:\elsewhere"));
+        let appdata = Path::new(r"C:\Users\u\AppData\Roaming\com.biliup.desktop");
         assert_eq!(
-            plan(true, false, install, saved, Path::new("appdata")),
+            plan(true, false, true, install, None, appdata),
             Plan::Use(install.to_path_buf())
         );
+    }
+
+    #[test]
+    fn windows_off_the_system_drive_respects_saved_and_falls_back_when_read_only() {
+        let install = Path::new(r"D:\Program Files\biliup");
+        let appdata = Path::new(r"C:\Users\u\AppData\Roaming\com.biliup.desktop");
+        let saved = PathBuf::from(r"E:\elsewhere");
+
+        assert_eq!(
+            plan(true, false, true, install, Some(saved.clone()), appdata),
+            Plan::Use(saved.clone())
+        );
+        assert_eq!(
+            plan(true, false, false, install, Some(saved.clone()), appdata),
+            Plan::Use(saved)
+        );
+        assert_eq!(
+            plan(true, false, false, install, None, appdata),
+            Plan::Use(appdata.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn resolve_initial_dir_falls_back_when_non_system_install_dir_is_unwritable() {
+        let root = tempfile_dir("non-sys-readonly");
+        let blocker = root.join("ProgramFilesBlocker");
+        fs::write(&blocker, b"not-a-directory").unwrap();
+        let unwritable_install = blocker.join("biliup");
+        let appdata = root.join("appdata");
+        let settings_file = root.join("config").join(SETTINGS_FILE);
+
+        // Make `unwritable_install` look off the system drive relative to a synthetic `Z:` system drive.
+        assert_eq!(
+            resolve_initial_dir(
+                true,
+                Some("Z:"),
+                &unwritable_install,
+                &settings_file,
+                &appdata,
+            )
+            .unwrap(),
+            InitialDataDir::Ready(appdata.clone())
+        );
+        assert!(appdata.is_dir());
+
+        // An explicit `desktop.json` choice overrides both `install_dir` and `appdata`.
+        let custom = root.join("custom-data");
+        save_settings(
+            &settings_file,
+            &Settings {
+                data_dir: Some(custom.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_initial_dir(
+                true,
+                Some("Z:"),
+                &unwritable_install,
+                &settings_file,
+                &appdata,
+            )
+            .unwrap(),
+            InitialDataDir::Ready(custom.clone())
+        );
+        assert!(custom.is_dir());
+
+        // An unusable saved path in `desktop.json` surfaces an explicit error instead of silently switching.
+        let broken_saved = blocker.join("broken-saved");
+        save_settings(
+            &settings_file,
+            &Settings {
+                data_dir: Some(broken_saved),
+            },
+        )
+        .unwrap();
+        let err = resolve_initial_dir(
+            true,
+            Some("Z:"),
+            &unwritable_install,
+            &settings_file,
+            &appdata,
+        )
+        .unwrap_err();
+        assert!(err.contains(SETTINGS_FILE), "unexpected error: {err}");
     }
 
     #[test]
     fn windows_on_the_system_drive_asks_once() {
         let install = Path::new(r"C:\biliup");
         assert_eq!(
-            plan(true, true, install, None, Path::new("appdata")),
+            plan(true, true, true, install, None, Path::new("appdata")),
             Plan::Ask
         );
         assert_eq!(
             plan(
                 true,
                 true,
+                false,
                 install,
                 Some(PathBuf::from(r"C:\data")),
                 Path::new("appdata")
@@ -356,6 +595,7 @@ mod tests {
             plan(
                 false,
                 false,
+                false,
                 install,
                 None,
                 Path::new("/home/u/.local/share/x")
@@ -366,6 +606,7 @@ mod tests {
             plan(
                 false,
                 false,
+                true,
                 install,
                 Some(PathBuf::from("/srv/biliup")),
                 Path::new("x")
@@ -426,6 +667,64 @@ mod tests {
         fs::write(legacy.join("data/data.sqlite3"), b"newer").unwrap();
         assert!(!migrate_legacy_data(&legacy, &data).unwrap());
         assert_eq!(fs::read(data.join("data/data.sqlite3")).unwrap(), b"db");
+    }
+
+    #[test]
+    fn migrates_legacy_data_skips_junctions_and_symlinks_safely() {
+        let legacy = tempfile_dir("legacy-links");
+        let external = tempfile_dir("legacy-external");
+        let data = tempfile_dir("appdata-links");
+        fs::create_dir_all(legacy.join("data/nested")).unwrap();
+        fs::write(legacy.join("data/data.sqlite3"), b"db").unwrap();
+        fs::write(legacy.join("data/nested/42.json"), b"{}").unwrap();
+        fs::write(external.join("huge.flv"), b"video").unwrap();
+
+        #[cfg(windows)]
+        let (ext_link, cycle_link) = {
+            let ext_link = legacy.join("data").join("recordings-junction");
+            let cycle_link = legacy.join("data").join("self-junction");
+            for (link, target) in [(&ext_link, &external), (&cycle_link, &legacy.join("data"))] {
+                let status = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .expect("failed to invoke cmd mklink /J");
+                assert!(status.success(), "mklink /J failed: {status}");
+            }
+            (ext_link, cycle_link)
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&external, legacy.join("data/recordings-junction")).unwrap();
+            symlink(legacy.join("data"), legacy.join("data/self-junction")).unwrap();
+            symlink(
+                legacy.join("does-not-exist"),
+                legacy.join("data/dangling-symlink"),
+            )
+            .unwrap();
+        }
+
+        assert!(migrate_legacy_data(&legacy, &data).unwrap());
+        assert_eq!(fs::read(data.join("data/data.sqlite3")).unwrap(), b"db");
+        assert_eq!(fs::read(data.join("data/nested/42.json")).unwrap(), b"{}");
+        assert!(data
+            .join("data/recordings-junction")
+            .symlink_metadata()
+            .is_err());
+        assert!(data.join("data/self-junction").symlink_metadata().is_err());
+        assert!(!data.join("data.migrating").exists());
+
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(ext_link);
+            let _ = fs::remove_dir(cycle_link);
+        }
+        let _ = fs::remove_dir_all(&legacy);
+        let _ = fs::remove_dir_all(&external);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]
