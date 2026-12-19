@@ -3,9 +3,9 @@ import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
 // One item on a timeline lane (its box, name, length, trim and fade handles) and the volume line
 // of items with sound (D83). Split out of Timeline.tsx.
 import { VolumeX } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { speedLabel } from "@/app/lib/editor/core/timeline/arrange";
-import { type CaptionCard } from "@/app/lib/editor/core/text/captions";
+import { captionCards, type CaptionCard } from "@/app/lib/editor/core/text/captions";
 import { duckDbAt, duckKeysIn, type DuckKey } from "@/app/lib/editor/core/audio/ducking";
 import { SOLID, solidBackground } from "@/app/lib/editor/core/visual/render";
 
@@ -30,18 +30,133 @@ export const DRAG_PX = 3;
 const timelineStats = { itemRenders: 0 };
 (globalThis as { __biliupTimeline?: unknown }).__biliupTimeline = { stats: () => ({ ...timelineStats }) };
 
+export interface TimelineHorizontalWindow {
+  readonly startPx: number;
+  readonly endPx: number;
+}
+
+export function sameHorizontalWindow(
+  a: TimelineHorizontalWindow | undefined,
+  b: TimelineHorizontalWindow | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.startPx === b.startPx && a.endPx === b.endPx;
+}
+
+export function sameCaptionCards(
+  a: ReadonlyArray<CaptionCard> | undefined,
+  b: ReadonlyArray<CaptionCard> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x === y) continue;
+    if (x.from !== y.from || x.to !== y.to || x.clip !== y.clip || x.words.length !== y.words.length) return false;
+    for (let j = 0; j < x.words.length; j++) {
+      const wx = x.words[j]!;
+      const wy = y.words[j]!;
+      if (wx !== wy && (wx.index !== wy.index || wx.text !== wy.text || wx.from !== wy.from || wx.to !== wy.to)) return false;
+    }
+  }
+  return true;
+}
+
+const monotonicCache = new WeakMap<ReadonlyArray<CaptionCard>, boolean>();
+
+function isMonotonicCards(cards: ReadonlyArray<CaptionCard>): boolean {
+  const cached = monotonicCache.get(cards);
+  if (cached !== undefined) return cached;
+  let ok = true;
+  for (let i = 1; i < cards.length; i++) {
+    if (cards[i - 1]!.from > cards[i]!.from || cards[i - 1]!.to > cards[i]!.to) {
+      ok = false;
+      break;
+    }
+  }
+  monotonicCache.set(cards, ok);
+  return ok;
+}
+
+/**
+ * Find the [startIndex, endIndex) slice of monotonic caption cards intersecting [window.startPx, window.endPx]
+ * in timeline lane pixel coordinates, or undefined when `cards` is non-monotonic.
+ */
+export function visibleCaptionCardRange(
+  cards: ReadonlyArray<CaptionCard>,
+  ppf: number,
+  window?: TimelineHorizontalWindow,
+): { readonly startIndex: number; readonly endIndex: number } | undefined {
+  if (!window || !(ppf > 0) || cards.length === 0) {
+    return { startIndex: 0, endIndex: cards.length };
+  }
+  if (!isMonotonicCards(cards)) return undefined;
+  const minFrame = (window.startPx - 2) / ppf;
+  const maxFrame = window.endPx / ppf;
+  let lo = 0;
+  let hi = cards.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cards[mid]!.to < minFrame) lo = mid + 1;
+    else hi = mid;
+  }
+  const startIndex = lo;
+  lo = startIndex;
+  hi = cards.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cards[mid]!.from <= maxFrame) lo = mid + 1;
+    else hi = mid;
+  }
+  return { startIndex, endIndex: lo };
+}
+
+/** Return only the caption cards overlapping the horizontal viewport window (plus overscan). */
+export function visibleCaptionCards(
+  cards: ReadonlyArray<CaptionCard>,
+  ppf: number,
+  window?: TimelineHorizontalWindow,
+): ReadonlyArray<CaptionCard> {
+  if (!window || !(ppf > 0) || cards.length === 0) return cards;
+  const range = visibleCaptionCardRange(cards, ppf, window);
+  if (range) {
+    if (range.startIndex === 0 && range.endIndex === cards.length) return cards;
+    return cards.slice(range.startIndex, range.endIndex);
+  }
+  const minFrame = (window.startPx - 2) / ppf;
+  const maxFrame = window.endPx / ppf;
+  return cards.filter((c) => c.to >= minFrame && c.from <= maxFrame);
+}
+
 type BoxProps = Parameters<typeof ItemBoxView>[0];
 /**
  * Issue #118: an item is drawn again only when something it shows changed, not on every render of
  * the timeline (a key typed in the chat, a job's progress, another item selected). The handlers
  * aren't compared: the timeline's read the latest state when they run.
  */
-const sameBox = (a: BoxProps, b: BoxProps) => {
+export const sameBox = (a: BoxProps, b: BoxProps) => {
   for (const key of Object.keys({ ...a, ...b }) as Array<keyof BoxProps>) {
     const x = a[key];
     const y = b[key];
     if (x === y || (typeof x === "function" && typeof y === "function")) continue;
     if (key === "data" && x && y && Object.keys(x).length === Object.keys(y).length && Object.entries(x as object).every(([k, v]) => (y as Record<string, unknown>)[k] === v)) continue;
+    if (key === "cards" && sameCaptionCards(x as ReadonlyArray<CaptionCard> | undefined, y as ReadonlyArray<CaptionCard> | undefined)) continue;
+    if (key === "cardWindow") {
+      const wa = x as TimelineHorizontalWindow | undefined;
+      const wb = y as TimelineHorizontalWindow | undefined;
+      if (sameHorizontalWindow(wa, wb)) continue;
+      if (a.ppf === b.ppf) {
+        const ca = a.cards ?? (a.item.type === "captions" ? captionCards(a.project, a.item) : undefined);
+        const cb = b.cards ?? (b.item.type === "captions" ? captionCards(b.project, b.item) : undefined);
+        if (ca && cb && sameCaptionCards(ca, cb)) {
+          const ra = visibleCaptionCardRange(ca, a.ppf, wa);
+          const rb = visibleCaptionCardRange(cb, b.ppf, wb);
+          if (ra && rb && ra.startIndex === rb.startIndex && ra.endIndex === rb.endIndex) continue;
+        }
+      }
+    }
     return false;
   }
   return true;
@@ -63,6 +178,7 @@ function ItemBoxView({
   onPointerDown,
   labelInset = 0,
   cards,
+  cardWindow,
   envelope = "none",
   duck,
   renaming = false,
@@ -85,6 +201,8 @@ function ItemBoxView({
   labelInset?: number;
   /** A captions item's cards (D82), drawn as blocks with their words. */
   cards?: ReadonlyArray<CaptionCard>;
+  /** Horizontal viewport window (lane px) used to virtualize caption cards on long recordings. */
+  cardWindow?: TimelineHorizontalWindow;
   /** The volume line (D83) on items with sound: drawn, or drawn with keys to click and drag (the selected item). */
   envelope?: "none" | "show" | "edit";
   /** Its track's duck curve (D85, project frames): drawn as a second, dashed line under the volume line. */
@@ -97,6 +215,7 @@ function ItemBoxView({
 }) {
   useEditorLanguage();
   const media = item.media ? project.media.find((m) => m.id === item.media) : undefined;
+  // eslint-disable-next-line react-hooks/immutability -- synchronous render counter for __biliupTimeline telemetry
   timelineStats.itemRenders++;
   const previewRef = React.useRef<HTMLDivElement>(null);
   const visible = usePreviewVisible(previewRef);
@@ -112,6 +231,14 @@ function ItemBoxView({
   const ticks = sound && beats ? visibleBeats(project, item, beats, ppf) : [];
   // F5 (D148): the item's box keys as diamonds along its bottom edge; a click goes there.
   const marks = item.type === "captions" ? [] : keyFrames(item).filter((f) => f >= 0 && f <= duration);
+  const resolvedCards = useMemo(
+    () => cards ?? (item.type === "captions" ? captionCards(project, item) : undefined),
+    [cards, project, item],
+  );
+  const shownCards = useMemo(
+    () => (resolvedCards ? visibleCaptionCards(resolvedCards, ppf, cardWindow) : undefined),
+    [resolvedCards, ppf, cardWindow],
+  );
   return (
     <div
       className={`clip ${kind} ${className}`}
@@ -132,9 +259,9 @@ function ItemBoxView({
       ) : (
         poster && <div className="strip" style={{ backgroundImage: `url("${poster}")` }} />
       )}
-      {cards && (
-        <div className="caption-cards" data-testid="caption-cards" data-count={cards.length}>
-          {cards.map((c) => (
+      {resolvedCards && shownCards && (
+        <div className="caption-cards" data-testid="caption-cards" data-count={resolvedCards.length}>
+          {shownCards.map((c) => (
             <div key={`${c.from}-${c.words[0]!.index}`} className="caption-card" data-testid="caption-card" data-from={c.from} data-to={c.to} title={c.words.map((w) => w.text).join(" ")} style={{ left: (c.from - start) * ppf, width: Math.max(2, (c.to - c.from) * ppf - 1) }}>
               {c.words.map((w) => w.text).join(" ")}
             </div>
