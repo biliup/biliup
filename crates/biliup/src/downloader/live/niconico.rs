@@ -237,4 +237,15 @@ mod tests {
         });
         assert!(bad_purge.build_streamlink_command().is_err());
     }
+
+    #[test]
+    fn matches_niconico_urls_with_start_anchor() {
+        let plugin = Niconico::new();
+        assert!(plugin.matches("https://live.nicovideo.jp/watch/lv123456"));
+        assert!(plugin.matches("http://www.nicovideo.jp/watch/lv123456"));
+        assert!(plugin.matches("https://nicovideo.jp"));
+        assert!(!plugin.matches("nicovideo.jp/watch/lv123456"));
+        assert!(!plugin.matches("https://example.com/?u=https://live.nicovideo.jp/watch/lv123456"));
+        assert!(!plugin.matches("https://live.nicovideo.jp.evil.example/watch/lv123456"));
+    }
 }

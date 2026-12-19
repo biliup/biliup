@@ -144,12 +144,19 @@ pub struct DouyuRefreshClient {
 
 impl DouyuRefreshClient {
     pub fn new() -> Result<Self, DouyuRefreshError> {
-        let client = Client::builder()
+        Self::with_proxy(None)
+    }
+
+    pub fn with_proxy(proxy: Option<&str>) -> Result<Self, DouyuRefreshError> {
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| DouyuRefreshError::Network)?;
+            .connect_timeout(Duration::from_secs(10));
+        if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
+            let proxy = reqwest::Proxy::all(proxy).map_err(|_| DouyuRefreshError::Network)?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().map_err(|_| DouyuRefreshError::Network)?;
         Ok(Self {
             client,
             safe_auth: Url::parse(SAFE_AUTH_URL).expect("constant URL"),
@@ -1041,5 +1048,39 @@ mod tests {
             DouyuRefreshError::Protocol
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_client_with_proxy_forwards_requests_and_rejects_bad_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(DouyuRefreshClient::with_proxy(Some("://bad-proxy")).is_err());
+
+        let proxy_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_clone = proxy_hits.clone();
+        let proxy_app = axum::Router::new().fallback(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({ "error": 0, "data": { "list": [] } }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = format!("http://{}", listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(listener, proxy_app).await.unwrap();
+        });
+
+        let mut client = DouyuRefreshClient::with_proxy(Some(&proxy_addr)).unwrap();
+        client.probe =
+            Url::parse("http://douyu-proxy-probe.invalid/wgapi/livenc/liveweb/follow/top3")
+                .unwrap();
+        let identity = client
+            .validate("acf_uid=42; acf_auth=valid_token", Some("42"))
+            .await
+            .unwrap();
+        assert_eq!(identity.unwrap().account_id, "42");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        proxy_server.abort();
     }
 }

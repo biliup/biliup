@@ -98,9 +98,16 @@ pub(super) fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
 }
 
 pub(super) async fn validate_cookie(input: &str, _client: &Client) -> LiveResult<bool> {
+    validate_cookie_with_proxy(input, None).await
+}
+
+pub(super) async fn validate_cookie_with_proxy(
+    input: &str,
+    proxy: Option<&str>,
+) -> LiveResult<bool> {
     // The caller's client may follow redirects or carry another account's jar.
     // Keep the old API while using the same isolated authenticated probe as renewal.
-    let client = super::refresh::DouyuRefreshClient::new()
+    let client = super::refresh::DouyuRefreshClient::with_proxy(proxy)
         .map_err(|err| LiveError::custom(err.to_string()))?;
     client
         .validate(input, None)

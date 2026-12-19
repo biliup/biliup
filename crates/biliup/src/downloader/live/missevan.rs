@@ -23,7 +23,7 @@ impl Default for Missevan {
 impl Missevan {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:(?:www|fm)\.)?missevan\.com").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:(?:www|fm)\.)?missevan\.com(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -128,5 +128,18 @@ impl MissevanLive {
             .captures(&text)
             .map(|captures| captures[1].to_string())
             .ok_or_else(|| LiveError::custom("猫耳直播间地址错误"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_missevan_urls_with_start_anchor() {
+        let plugin = Missevan::new();
+        assert!(plugin.matches("https://fm.missevan.com/live/12345"));
+        assert!(plugin.matches("missevan.com/12345"));
+        assert!(!plugin.matches("https://example.com/?u=https://fm.missevan.com/live/12345"));
     }
 }

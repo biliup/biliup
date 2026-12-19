@@ -21,7 +21,7 @@ impl Default for Inke {
 impl Inke {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:(?:www)\.)?inke\.cn").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:(?:www)\.)?inke\.cn(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -131,4 +131,17 @@ struct InkeData {
 #[derive(Deserialize)]
 struct InkeLiveAddr {
     stream_addr: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_inke_urls_with_start_anchor() {
+        let plugin = Inke::new();
+        assert!(plugin.matches("https://www.inke.cn/live.html?uid=12345"));
+        assert!(plugin.matches("inke.cn?uid=12345"));
+        assert!(!plugin.matches("https://example.com/?u=https://www.inke.cn/live.html?uid=12345"));
+    }
 }

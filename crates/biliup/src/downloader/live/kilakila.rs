@@ -25,7 +25,8 @@ impl Default for Kilakila {
 impl Kilakila {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(?:live\.kilakila\.cn|www\.hongdoufm\.com)").unwrap(),
+            re: Regex::new(r"^https?://(?:live\.kilakila\.cn|www\.hongdoufm\.com)(?:[/?#]|$)")
+                .unwrap(),
         }
     }
 }
@@ -156,4 +157,17 @@ struct KilakilaBody {
     title: Option<String>,
     #[serde(rename = "coverUrl", alias = "backPic")]
     cover_url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_kilakila_urls_with_start_anchor() {
+        let plugin = Kilakila::new();
+        assert!(plugin.matches("https://live.kilakila.cn/12345"));
+        assert!(plugin.matches("https://www.hongdoufm.com/room/12345"));
+        assert!(!plugin.matches("https://example.com/?u=https://live.kilakila.cn/12345"));
+    }
 }

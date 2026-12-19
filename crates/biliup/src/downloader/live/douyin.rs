@@ -12,7 +12,7 @@ use reqwest::Client;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -23,11 +23,12 @@ const DOUYIN_UNION_REGISTER_URL: &str = "https://ttwid.bytedance.com/ttwid/union
 const DOUYIN_BASE_URL: &str = "https://www.douyin.com";
 const DOUYIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const DEFAULT_TTWID: &str = "1%7Cu7ogdHsSmHtxbt4hjDCNvcLfVJz78CTM0TTWU8Hio8w%7C1751545220%7C18aac967e501e9d6c13384335ced3523c46a0b1cc4535c7213bc2506a7f462c8";
+const DOUYIN_TTWID_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub struct Douyin {
     re: Regex,
-    /// 进程级 ttwid 缓存，首次成功获取后复用（对应 Python DouyinUtils._douyin_ttwid 类级缓存）
-    ttwid: Mutex<Option<String>>,
+    /// 进程级 ttwid 缓存（带 TTL 过期刷新）
+    ttwid: Mutex<Option<(String, Instant)>>,
 }
 
 impl Default for Douyin {
@@ -39,7 +40,7 @@ impl Default for Douyin {
 impl Douyin {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(?:(?:www|m|live|v)\.)?douyin\.com").unwrap(),
+            re: Regex::new(r"^https?://(?:(?:www|m|live|v)\.)?douyin\.com(?:[/?#]|$)").unwrap(),
             ttwid: Mutex::new(None),
         }
     }
@@ -73,11 +74,11 @@ struct DouyinLive<'a> {
     web_rid: Option<String>,
     room_id: Option<String>,
     sec_uid: Option<String>,
-    ttwid_cache: &'a Mutex<Option<String>>,
+    ttwid_cache: &'a Mutex<Option<(String, Instant)>>,
 }
 
 impl<'a> DouyinLive<'a> {
-    fn new(request: LiveRequest, ttwid_cache: &'a Mutex<Option<String>>) -> Self {
+    fn new(request: LiveRequest, ttwid_cache: &'a Mutex<Option<(String, Instant)>>) -> Self {
         let options = request.options.douyin;
         Self {
             client: request.client,
@@ -151,15 +152,17 @@ impl<'a> DouyinLive<'a> {
         }
     }
 
-    /// 进程内首次成功获取 ttwid 后复用；获取失败回退 DEFAULT_TTWID 但不缓存失败结果
+    /// 进程内缓存 ttwid 并在 TTL 内复用；获取失败回退 DEFAULT_TTWID 但不缓存失败结果
     async fn cached_ttwid(&self) -> String {
         let mut cached = self.ttwid_cache.lock().await;
-        if let Some(ttwid) = cached.as_deref() {
-            return ttwid.to_string();
+        if let Some((ttwid, fetched_at)) = cached.as_ref()
+            && fetched_at.elapsed() < DOUYIN_TTWID_TTL
+        {
+            return ttwid.clone();
         }
         match fetch_ttwid(&self.client).await {
             Some(ttwid) => {
-                *cached = Some(ttwid.clone());
+                *cached = Some((ttwid.clone(), Instant::now()));
                 ttwid
             }
             None => DEFAULT_TTWID.to_string(),
@@ -397,9 +400,11 @@ impl<'a> DouyinLive<'a> {
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
         {
-            return Ok(url
-                .replace("&only_audio=1", "")
-                .replace("http://", "https://"));
+            let normalized = strip_only_audio_param(&url.replace("http://", "https://"));
+            if normalized.contains("rtm_expr_tag=reflow_room_info") {
+                return Err(LiveError::custom("抖音可用直播流为空"));
+            }
+            return Ok(normalized);
         }
 
         let quality_items = ["origin", "uhd", "hd", "sd", "ld", "md"];
@@ -531,6 +536,29 @@ fn capture(input: &str, pattern: &str) -> Option<String> {
         .ok()?
         .captures(input)
         .map(|captures| captures[1].to_string())
+}
+
+fn strip_only_audio_param(raw_url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let Some(query) = parsed.query() else {
+        return parsed.into();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| {
+            let key = part.split('=').next().unwrap_or("");
+            !key.is_empty()
+                && !(key == "only_audio" && (*part == "only_audio=1" || *part == "only_audio"))
+        })
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        parsed.set_query(Some(&kept.join("&")));
+    }
+    parsed.into()
 }
 
 async fn fetch_ttwid(client: &Client) -> Option<String> {
@@ -984,7 +1012,11 @@ mod tests {
     use super::*;
     use crate::downloader::live::{LiveCredentials, LiveOptions, LiveRequest, LiveStatus};
 
-    fn live<'a>(quality: &str, protocol: &str, cache: &'a Mutex<Option<String>>) -> DouyinLive<'a> {
+    fn live<'a>(
+        quality: &str,
+        protocol: &str,
+        cache: &'a Mutex<Option<(String, Instant)>>,
+    ) -> DouyinLive<'a> {
         DouyinLive {
             client: Client::new(),
             url: format!("{DOUYIN_LIVE_URL}123"),
@@ -1149,5 +1181,41 @@ mod tests {
                 panic!("测试直播间当前未开播：{test_url}");
             }
         }
+    }
+
+    #[test]
+    fn true_origin_rejects_reflow_replay_and_strips_leading_only_audio() {
+        let cache = Mutex::new(None);
+        let mut live = live("origin", "flv", &cache);
+        live.douyin_true_origin = true;
+
+        let replay_room = room(
+            r#"{"data":{"ao":{"main":{"flv":"http://cdn.example/live.flv?only_audio=1&rtm_expr_tag=reflow_room_info"}},"origin":{"main":{"flv":"http://cdn.example/live.flv?rtm_expr_tag=reflow_room_info"}}}}"#,
+        );
+        assert!(live.select_stream_url(&replay_room).is_err());
+
+        let sole_param_room =
+            room(r#"{"data":{"ao":{"main":{"flv":"http://cdn.example/live.flv?only_audio=1"}}}}"#);
+        assert_eq!(
+            live.select_stream_url(&sole_param_room).unwrap(),
+            "https://cdn.example/live.flv"
+        );
+
+        let leading_param_room = room(
+            r#"{"data":{"ao":{"main":{"flv":"http://cdn.example/live.flv?only_audio=1&sign=abc&ver=2"}}}}"#,
+        );
+        assert_eq!(
+            live.select_stream_url(&leading_param_room).unwrap(),
+            "https://cdn.example/live.flv?sign=abc&ver=2"
+        );
+    }
+
+    #[test]
+    fn douyin_matches_requires_start_anchor() {
+        let plugin = Douyin::new();
+        assert!(plugin.matches("https://live.douyin.com/123456"));
+        assert!(plugin.matches("https://v.douyin.com/abc/"));
+        assert!(!plugin.matches("https://example.com/?u=https://live.douyin.com/123456"));
+        assert!(!plugin.matches("https://live.douyin.com.evil.example/123456"));
     }
 }

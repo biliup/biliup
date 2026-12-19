@@ -23,7 +23,7 @@ impl Default for YY {
 impl YY {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:www\.)?yy\.com").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:www\.)?yy\.com(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -147,7 +147,7 @@ impl YYLive {
         // =========================================================================
         if raw_stream_url.contains("audio-only=1") || raw_stream_url.contains("video-only=1") {
             tracing::warn!(
-                url = %raw_stream_url, 
+                url = %raw_stream_url,
                 "YY 平台返回了纯音频或纯视频流，主动阻断下载，视为未开播"
             );
             // 直接返回未开播，biliup 会停止拉流，等待下一次轮询，不会产生任何废文件！
@@ -175,15 +175,32 @@ impl YYLive {
     }
 }
 
-fn room_id(url: &str) -> LiveResult<&str> {
-    let Some(part) = url.split("www.yy.com/").nth(1) else {
-        return Err(LiveError::custom("YY 直播间地址错误"));
+fn room_id(url: &str) -> LiveResult<String> {
+    let normalized;
+    let candidate = if url.contains("://") {
+        url
+    } else {
+        normalized = format!("https://{url}");
+        &normalized
     };
-    let rid = part.split('/').next().unwrap_or("");
+    let parsed = url::Url::parse(candidate).map_err(|_| LiveError::custom("YY 直播间地址错误"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LiveError::custom("YY 直播间地址错误"));
+    }
+    if !matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("yy.com" | "www.yy.com")
+    ) {
+        return Err(LiveError::custom("YY 直播间地址错误"));
+    }
+    let rid = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .unwrap_or("");
     if rid.is_empty() {
         return Err(LiveError::custom("YY rid 为空"));
     }
-    Ok(rid)
+    Ok(rid.to_string())
 }
 
 #[cfg(test)]
@@ -196,13 +213,25 @@ mod tests {
 
         assert!(plugin.matches("https://www.yy.com/12345"));
         assert!(plugin.matches("http://yy.com/12345"));
+        assert!(plugin.matches("yy.com/12345"));
         assert!(!plugin.matches("https://example.com/12345"));
+        assert!(!plugin.matches("https://example.com/?url=https://www.yy.com/12345"));
+        assert!(!plugin.matches("https://yy.com.evil.example/12345"));
     }
 
     #[test]
     fn parses_room_id() {
         assert_eq!(room_id("https://www.yy.com/12345").unwrap(), "12345");
+        assert_eq!(room_id("http://yy.com/12345").unwrap(), "12345");
+        assert_eq!(room_id("yy.com/12345").unwrap(), "12345");
         assert_eq!(room_id("https://www.yy.com/12345/foo").unwrap(), "12345");
+        assert_eq!(
+            room_id("https://yy.com/12345?from=search#top").unwrap(),
+            "12345"
+        );
+        assert!(room_id("https://www.yy.com/").is_err());
+        assert!(room_id("https://yy.com").is_err());
         assert!(room_id("https://example.com/12345").is_err());
+        assert!(room_id("https://example.com/www.yy.com/12345").is_err());
     }
 }

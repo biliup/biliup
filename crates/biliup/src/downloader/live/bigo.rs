@@ -23,7 +23,7 @@ impl Default for Bigo {
 impl Bigo {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?www\.bigo\.tv").unwrap(),
+            re: Regex::new(r"^(?:https?://)?www\.bigo\.tv(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -127,4 +127,17 @@ struct BigoData {
     hls_src: Option<String>,
     #[serde(rename = "roomTopic")]
     room_topic: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_bigo_urls_with_start_anchor() {
+        let plugin = Bigo::new();
+        assert!(plugin.matches("https://www.bigo.tv/123456"));
+        assert!(plugin.matches("www.bigo.tv/en/123456"));
+        assert!(!plugin.matches("https://example.com/?u=https://www.bigo.tv/123456"));
+    }
 }
