@@ -1,5 +1,5 @@
 import type {Item,Project} from '@/app/lib/editor/core/timeline/types'
-import {maskRegions} from '@/app/lib/editor/core/timeline/masks'
+import {isMaskActiveAt,maskRegions} from '@/app/lib/editor/core/timeline/masks'
 import type {RecordingSource,EditorDocument} from '@/app/lib/editor/project'
 import {apiResourceUrl,assPreview,defaultRecipe,type DanmakuSettings} from '@/app/lib/renders'
 import {currentEditorStore} from '@/app/lib/editor/state/store/core'
@@ -10,12 +10,52 @@ import {editorText} from '@/app/lib/editor/i18n'
 type AssRenderer = import('jassub').default
 const destroyRenderer=(renderer:AssRenderer|undefined)=>{if(renderer)void renderer.destroy().catch(()=>{})}
 
+type MaskCanvas = {
+ width:number
+ height:number
+ getContext(contextId:'2d'):CanvasRenderingContext2D|null
+}
+
+/** Pad and edge-clamp the cropped region before Canvas2D blur so transparent borders never bleed sharp pixels underneath. */
+export function drawBlurredMaskRegion(
+ ctx:CanvasRenderingContext2D,
+ source:CanvasImageSource,
+ sampleCanvas:MaskCanvas,
+ padCanvas:MaskCanvas,
+ x:number,
+ y:number,
+ w:number,
+ h:number,
+ radius:number
+){
+ const r=Math.max(0,radius)
+ if(r<=0){ctx.drawImage(source,x,y,w,h,x,y,w,h);return}
+ const pad=Math.min(2048,Math.max(1,Math.ceil(r*3.5)+2))
+ const pw=w+pad*2,ph=h+pad*2
+ padCanvas.width=pw;padCanvas.height=ph
+ const padCtx=padCanvas.getContext('2d')!
+ padCtx.imageSmoothingEnabled=false
+ padCtx.drawImage(source,x,y,w,h,pad,pad,w,h)
+ padCtx.drawImage(source,x,y,1,h,0,pad,pad,h)
+ padCtx.drawImage(source,x+w-1,y,1,h,pad+w,pad,pad,h)
+ padCtx.drawImage(padCanvas as unknown as CanvasImageSource,0,pad,pw,1,0,0,pw,pad)
+ padCtx.drawImage(padCanvas as unknown as CanvasImageSource,0,pad+h-1,pw,1,0,pad+h,pw,pad)
+ sampleCanvas.width=pw;sampleCanvas.height=ph
+ const sample=sampleCanvas.getContext('2d')!
+ sample.filter=`blur(${r}px)`
+ sample.drawImage(padCanvas as unknown as CanvasImageSource,0,0)
+ sample.filter='none'
+ ctx.imageSmoothingEnabled=false
+ ctx.drawImage(sampleCanvas as unknown as CanvasImageSource,pad,pad,w,h,x,y,w,h)
+}
+
 /** Native picture masks and source-timed comments feed the existing compositor. */
 export class RecordingEffectsRenderer {
  readonly canvas=document.createElement('canvas')
  private readonly owner=currentEditorStore()
  private readonly dir=this.owner?.getSnapshot().snapshot?.dir
  private readonly sample=document.createElement('canvas')
+ private readonly pad=document.createElement('canvas')
  private subtitles?:HTMLCanvasElement
  private renderer?:AssRenderer
  private preparing?:AssRenderer
@@ -46,7 +86,7 @@ export class RecordingEffectsRenderer {
  dispose(){
   this.disposed=true;this.resetComments()
   for(const image of this.images.values()){image.onload=null;image.onerror=null;image.src=''}
-  this.images.clear();this.canvas.remove()
+  this.images.clear();this.sample.width=0;this.sample.height=0;this.pad.width=0;this.pad.height=0;this.canvas.remove()
  }
  private image(url:string){
   let image=this.images.get(url)
@@ -77,7 +117,7 @@ export class RecordingEffectsRenderer {
    const url=cover?mediaUrl(cover.id,cover.path):undefined
    const image=url?this.image(url):undefined
    if(url)usedImages.add(url)
-   if(r.intervals.length&&!r.intervals.some(span=>localSeconds*1000>=span.from_ms&&localSeconds*1000<span.to_ms))continue
+   if(!isMaskActiveAt(r.intervals,localSeconds,project.canvas.fps))continue
    const x=Math.floor(r.x*width),y=Math.floor(r.y*height),w=Math.max(1,Math.min(width,Math.ceil((r.x+r.width)*width))-x),h=Math.max(1,Math.min(height,Math.ceil((r.y+r.height)*height))-y)
    ctx.save();ctx.globalAlpha=r.opacity
    if(r.effect_type==='solid'){ctx.fillStyle=r.color;ctx.fillRect(x,y,w,h)}
@@ -86,9 +126,9 @@ export class RecordingEffectsRenderer {
    }else if(r.effect_type==='mosaic'||r.effect_type==='smooth_blur'){
     const strength=Math.max(1,Math.round(r.strength))
     this.sample.width=Math.max(1,Math.min(w,Math.floor(w/(strength*scaleX))));this.sample.height=Math.max(1,Math.min(h,Math.floor(h/(strength*scaleY))))
-    sample.imageSmoothingEnabled=r.effect_type==='smooth_blur';sample.drawImage(this.canvas,x,y,w,h,0,0,this.sample.width,this.sample.height)
+    sample.filter='none';sample.imageSmoothingEnabled=r.effect_type==='smooth_blur';sample.drawImage(this.canvas,x,y,w,h,0,0,this.sample.width,this.sample.height)
     ctx.imageSmoothingEnabled=sample.imageSmoothingEnabled;ctx.drawImage(this.sample,x,y,w,h)
-   }else{this.sample.width=w;this.sample.height=h;sample.filter=`blur(${r.strength*Math.sqrt(scaleX*scaleY)}px)`;sample.drawImage(this.canvas,x,y,w,h,0,0,w,h);ctx.drawImage(this.sample,x,y,w,h)}
+   }else{drawBlurredMaskRegion(ctx,this.canvas,this.sample,this.pad,x,y,w,h,r.strength*Math.sqrt(scaleX*scaleY))}
    ctx.restore()
   }
   for(const [url,image] of this.images){if(!usedImages.has(url)){image.onload=null;image.onerror=null;image.src='';this.images.delete(url)}}
