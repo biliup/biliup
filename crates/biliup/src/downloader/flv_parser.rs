@@ -4,7 +4,7 @@ use nom::bits::streaming::take;
 use nom::bytes::streaming::tag;
 use nom::combinator::{flat_map, map, map_res};
 use nom::error::{Error, ErrorKind};
-use nom::multi::{length_data, many_m_n, many0};
+use nom::multi::{length_data, many0};
 use nom::number::streaming::{be_f64, be_i16, be_i24, be_u8, be_u16, be_u24, be_u32};
 use nom::sequence::{pair, terminated};
 use nom::{Err, IResult, Needed, Parser};
@@ -892,8 +892,21 @@ fn script_data_strict_array_at(
     input: &[u8],
     depth: usize,
 ) -> IResult<&[u8], Vec<ScriptDataValue<'_>>> {
-    let (input, count) = be_u32(input)?;
-    many_m_n(1, count as usize, |i| script_data_value_at(i, depth)).parse(input)
+    let (mut input, count) = be_u32(input)?;
+    let count = count as usize;
+    // Each AMF0 value starts with at least a 1-byte type marker: reject counts
+    // exceeding remaining input before allocating so truncated/hostile headers
+    // with `count = u32::MAX` cannot trigger multi-GB allocations.
+    if count > input.len() {
+        return Err(Err::Incomplete(Needed::new(count - input.len())));
+    }
+    let mut values = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let (next, value) = script_data_value_at(input, depth)?;
+        input = next;
+        values.push(value);
+    }
+    Ok((input, values))
 }
 
 #[cfg(test)]
@@ -954,6 +967,70 @@ mod script_data_tests {
             keyframes[0].data,
             ScriptDataValue::StrictArray(vec![ScriptDataValue::Number(1.5)])
         );
+    }
+
+    /// 合法的空严格数组（`count == 0`，如 `keyframes.times = []`）必须正常解析为 `vec![]`，
+    /// 且继续准确消费其后的后续属性，不报错也不丢字段。
+    #[test]
+    fn empty_strict_array_parses_and_preserves_following_fields() {
+        let mut tag = vec![0x02, 0x00, 0x0A];
+        tag.extend_from_slice(b"onMetaData");
+        // ECMA array(2 项): "times" -> StrictArray([]), "duration" -> Number(12.5)
+        tag.extend_from_slice(&[0x08, 0x00, 0x00, 0x00, 0x02]);
+        tag.extend_from_slice(&[0x00, 0x05]);
+        tag.extend_from_slice(b"times");
+        tag.extend_from_slice(&[0x0a, 0x00, 0x00, 0x00, 0x00]); // StrictArray(0)
+        tag.extend_from_slice(&[0x00, 0x08]);
+        tag.extend_from_slice(b"duration");
+        tag.push(0x00);
+        tag.extend_from_slice(&12.5f64.to_be_bytes());
+        tag.extend_from_slice(&[0x00, 0x00, 0x09]);
+
+        let (rest, parsed) = script_data(&tag).expect("empty strict array must succeed");
+        assert!(rest.is_empty());
+        let ScriptDataValue::ECMAArray(items) = parsed.arguments else {
+            panic!("expected ECMAArray, got {:?}", parsed.arguments);
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "times");
+        assert_eq!(items[0].data, ScriptDataValue::StrictArray(vec![]));
+        assert_eq!(items[1].name, "duration");
+        assert_eq!(items[1].data, ScriptDataValue::Number(12.5));
+    }
+
+    /// 严格数组声明了 `count = 3`，但第 2 个元素损坏时，不能像旧版 `many_m_n(1, count)` 那样
+    /// 静默返回前 1 个元素并导致游标错位；同时超大 `count`（如 `u32::MAX`）在短输入上必须返回
+    /// `Incomplete` 而非触发预分配 OOM。
+    #[test]
+    fn strict_array_rejects_partial_malformed_items_and_huge_counts() {
+        use super::script_data_strict_array;
+
+        // count = 2, item[0] = Number(1.0), item[1] = 非法类型标记 0xff + 尾随合法字节
+        let mut malformed = vec![0x00, 0x00, 0x00, 0x02, 0x00];
+        malformed.extend_from_slice(&1.0f64.to_be_bytes());
+        malformed.extend_from_slice(&[0xff, 0x05]);
+        assert!(
+            script_data_strict_array(&malformed).is_err(),
+            "malformed trailing element must fail instead of returning a partial array"
+        );
+
+        // 嵌套在 onMetaData 对象中的半截损坏 StrictArray 也必须整体报错
+        let mut tag = vec![0x02, 0x00, 0x0A];
+        tag.extend_from_slice(b"onMetaData");
+        tag.push(0x03); // Object
+        tag.extend_from_slice(&[0x00, 0x03]);
+        tag.extend_from_slice(b"arr");
+        tag.push(0x0a); // StrictArray
+        tag.extend_from_slice(&malformed);
+        tag.extend_from_slice(&[0x00, 0x00, 0x09]);
+        assert!(script_data(&tag).is_err());
+
+        // count = u32::MAX，输入只有 4 字节头 + 1 字节：立刻返回 Incomplete，不分配数 GB 内存
+        let huge = [0xff, 0xff, 0xff, 0xff, 0x05];
+        assert!(matches!(
+            script_data_strict_array(&huge),
+            Err(nom::Err::Incomplete(_))
+        ));
     }
 }
 
