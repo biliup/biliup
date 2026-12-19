@@ -217,7 +217,33 @@ fn desktop_available() -> bool {
     }
 }
 
-async fn run(command: &mut tokio::process::Command) -> Result<(), String> {
+#[cfg(any(target_os = "windows", test))]
+fn explorer_status_ok(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 1))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_explorer_select_arg(path: &Path) -> Result<std::ffi::OsString, String> {
+    let raw = path.to_str().ok_or_else(|| "文件地址无效".to_owned())?;
+    if raw.is_empty() || raw.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err("文件地址无效".to_owned());
+    }
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = raw.strip_prefix(r"\\?\") {
+        drive.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    Ok(std::ffi::OsString::from(format!(
+        "/select,\"{normalized}\""
+    )))
+}
+
+async fn run_checked(
+    command: &mut tokio::process::Command,
+    ok: fn(std::process::ExitStatus) -> bool,
+) -> Result<(), String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -227,10 +253,15 @@ async fn run(command: &mut tokio::process::Command) -> Result<(), String> {
         .await
         .map_err(|_| "文件管理器未响应".to_owned())?
         .map_err(|_| "无法启动文件管理器".to_owned())?;
-    if !status.success() {
+    if !ok(status) {
         return Err("文件管理器未能打开该文件".to_owned());
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn run(command: &mut tokio::process::Command) -> Result<(), String> {
+    run_checked(command, |status| status.success()).await
 }
 
 async fn open_native(path: &Path) -> Result<(), String> {
@@ -267,10 +298,12 @@ async fn open_native(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        return run(
-            tokio::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display()))
-        )
-        .await;
+        use std::os::windows::process::CommandExt;
+        let arg = windows_explorer_select_arg(path)?;
+        let mut std_cmd = std::process::Command::new("explorer.exe");
+        std_cmd.raw_arg(arg);
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        return run_checked(&mut cmd, |status| explorer_status_ok(status.code())).await;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
