@@ -123,6 +123,168 @@ async fn group_suggestions_keep_source_coordinates_and_accept_into_group() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
 }
 
+#[tokio::test]
+async fn multi_member_group_rerun_and_default_accept_dismiss_from_group_view() {
+    let f = fixture(None).await;
+    sqlx::query("INSERT INTO livestreamers(id,url,remark) VALUES(1,'https://a','a')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let first = add_session(&f.pool).await;
+    let second = add_session(&f.pool).await;
+    let third = add_session(&f.pool).await;
+    sqlx::query("UPDATE stream_sessions SET streamer_id=1 WHERE id IN (?,?,?)")
+        .bind(first)
+        .bind(second)
+        .bind(third)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE stream_sessions SET started_at=700000,ended_at=1300000 WHERE id=?")
+        .bind(second)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE stream_sessions SET started_at=1400000,ended_at=2000000 WHERE id=?")
+        .bind(third)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // first: offset 0; second: offset 699_000; third: offset 1_399_000
+    let s1_pending = suggestions::replace_pending(&f.pool, first, None, &[candidate(10, 40)], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let s2_to_accept = suggestions::replace_pending(&f.pool, second, None, &[candidate(20, 50)], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let s3_to_dismiss = suggestions::replace_pending(&f.pool, third, None, &[candidate(30, 60)], 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let group = crate::server::workbench::session_groups::create(&f.pool, &[first, second, third])
+        .await
+        .unwrap();
+
+    // 1. 组视图不传自定义范围直接接受第 2 个成员场次的候选：返回 201 且切片时间戳精确对齐组时间轴
+    let accepted = json_of(
+        call(
+            &f.app,
+            Some(&f.operator),
+            "POST",
+            &format!(
+                "/v1/sessions/{group}/suggestions/{}/accept",
+                s2_to_accept.id
+            ),
+            None,
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(accepted["clip"]["session_id"], group);
+    assert_eq!(accepted["clip"]["in_ms"], 719_000);
+    assert_eq!(accepted["clip"]["out_ms"], 749_000);
+    assert_eq!(accepted["suggestion"]["state"], "accepted");
+    assert_eq!(accepted["suggestion"]["view_session_id"], group);
+    assert_eq!(accepted["suggestion"]["source_session_id"], second);
+    assert_eq!(accepted["suggestion"]["in_ms"], 719_000);
+
+    // 2. 组视图丢弃第 3 个成员场次的候选：返回 200 且换算为组时间轴，重复丢弃返回 409
+    let dismissed = json_of(
+        call(
+            &f.app,
+            Some(&f.operator),
+            "POST",
+            &format!(
+                "/v1/sessions/{group}/suggestions/{}/dismiss",
+                s3_to_dismiss.id
+            ),
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(dismissed["state"], "dismissed");
+    assert_eq!(dismissed["view_session_id"], group);
+    assert_eq!(dismissed["source_session_id"], third);
+    assert_eq!(dismissed["in_ms"], 1_429_000);
+    assert_eq!(dismissed["out_ms"], 1_459_000);
+    let again = call(
+        &f.app,
+        Some(&f.operator),
+        "POST",
+        &format!(
+            "/v1/sessions/{group}/suggestions/{}/dismiss",
+            s3_to_dismiss.id
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+
+    // 3. 对合并场次重跑 replace_pending：清掉 first 的旧 pending，且不复活 second/third 已处理的候选
+    suggestions::replace_pending(
+        &f.pool,
+        group,
+        None,
+        &[
+            candidate(12, 42),     // 替换 first 旧 pending
+            candidate(720, 748),   // 与 second 已接受重叠 -> 忽略
+            candidate(1430, 1458), // 与 third 已丢弃重叠 -> 忽略
+            candidate(1500, 1530), // 新候选
+        ],
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(
+        suggestions::get(&f.pool, s1_pending.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let listed = json_of(
+        call(
+            &f.app,
+            Some(&f.viewer),
+            "GET",
+            &format!("/v1/sessions/{group}/suggestions"),
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    let items = listed["suggestions"].as_array().unwrap();
+    let states: Vec<(i64, &str)> = items
+        .iter()
+        .map(|item| {
+            (
+                item["in_ms"].as_i64().unwrap(),
+                item["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (12_000, "pending"),
+            (719_000, "accepted"),
+            (1_429_000, "dismissed"),
+            (1_500_000, "pending"),
+        ]
+    );
+}
+
 #[test]
 fn suggestion_routes_are_declared_in_the_policy() {
     for (method, route, permission) in [

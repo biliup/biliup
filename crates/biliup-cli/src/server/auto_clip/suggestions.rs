@@ -11,8 +11,8 @@ use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::workbench::clips::{self, Clip, MAX_CLIPS_PER_SESSION, NewClip};
 use crate::server::workbench::retention;
 use serde::Serialize;
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
 
 /// 没处理的候选多久后过期、撤销引用。
 pub const EXPIRE_AFTER_MS: i64 = 72 * 3_600_000;
@@ -97,10 +97,10 @@ impl Suggestion {
         if view_session_id != self.session_id {
             self.view_session_id = Some(view_session_id);
             self.source_session_id = Some(self.session_id);
-            self.in_ms += offset_ms;
-            self.out_ms += offset_ms;
+            self.in_ms = self.in_ms.saturating_add(offset_ms);
+            self.out_ms = self.out_ms.saturating_add(offset_ms);
             for image in &mut self.evidence.images {
-                *image += offset_ms;
+                *image = image.saturating_add(offset_ms);
             }
         }
         self
@@ -115,8 +115,46 @@ pub fn pin_owner(id: i64) -> String {
     format!("suggestion:{id}")
 }
 
-/// 换掉这一场没处理的候选：删掉旧的 `pending`（撤销引用），与已接受、已丢弃的重叠率超过 0.5 的
-/// 新候选不要，其余插入并引用各自的区间。同一个事务。返回插入的候选（按入点排序）。
+/// 解析场次所在的合并组全集（含组本身与全部成员及其组时间轴偏移），以及 `session_id` 自身在组内的偏移。
+/// 若该场次独立未合并，则仅返回 `[(session_id, 0)]` 与偏移 `0`。
+async fn group_family(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+) -> sqlx::Result<(Vec<(i64, i64)>, i64)> {
+    let group_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM stream_sessions WHERE id = ?1 AND kind = 'group'
+         UNION
+         SELECT group_session_id FROM session_group_members WHERE source_session_id = ?1
+         LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(group_id) = group_id else {
+        return Ok((vec![(session_id, 0)], 0));
+    };
+    let members: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT source_session_id, offset_ms
+         FROM session_group_members
+         WHERE group_session_id = ?
+         ORDER BY ordinal",
+    )
+    .bind(group_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut peers = Vec::with_capacity(1 + members.len());
+    peers.push((group_id, 0));
+    peers.extend(members);
+    let target_offset = peers
+        .iter()
+        .find_map(|&(id, offset)| (id == session_id).then_some(offset))
+        .unwrap_or(0);
+    Ok((peers, target_offset))
+}
+
+/// 换掉这一场（若为合并场次或属于合并场次，则涵盖组内全部关联场次）没处理的候选：
+/// 删掉旧的 `pending`（撤销引用），与组及成员已接受、已丢弃（统一换算到 `session_id` 时间轴）
+/// 重叠率超过 0.5 的新候选不要，其余插入并引用各自的区间。同一个事务。返回插入的候选（按入点排序）。
 pub async fn replace_pending(
     pool: &ConnectionPool,
     session_id: i64,
@@ -126,22 +164,33 @@ pub async fn replace_pending(
 ) -> sqlx::Result<Vec<Suggestion>> {
     let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let mut tx = pool.begin().await?;
-    let stale: Vec<i64> = sqlx::query_scalar(
-        "DELETE FROM clip_suggestions WHERE session_id = ? AND state = 'pending' RETURNING id",
-    )
-    .bind(session_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    for id in stale {
-        retention::unpin(&mut tx, &pin_owner(id)).await?;
+    let (peers, target_offset) = group_family(&mut tx, session_id).await?;
+    for &(peer_id, _) in &peers {
+        let stale: Vec<i64> = sqlx::query_scalar(
+            "DELETE FROM clip_suggestions WHERE session_id = ? AND state = 'pending' RETURNING id",
+        )
+        .bind(peer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in stale {
+            retention::unpin(&mut tx, &pin_owner(id)).await?;
+        }
     }
-    let handled: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT in_ms, out_ms FROM clip_suggestions
-         WHERE session_id = ? AND state IN ('accepted', 'dismissed')",
-    )
-    .bind(session_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut handled = Vec::new();
+    for &(peer_id, peer_offset) in &peers {
+        let shift = peer_offset.saturating_sub(target_offset);
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT in_ms, out_ms FROM clip_suggestions
+             WHERE session_id = ? AND state IN ('accepted', 'dismissed')",
+        )
+        .bind(peer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        handled
+            .extend(rows.into_iter().map(|(in_ms, out_ms)| {
+                (in_ms.saturating_add(shift), out_ms.saturating_add(shift))
+            }));
+    }
     let sql = format!(
         "INSERT INTO clip_suggestions
              (session_id, job_id, in_ms, out_ms, title, reason, confidence, tags, evidence, created_at, updated_at)
@@ -183,17 +232,23 @@ pub async fn replace_pending(
     Ok(inserted)
 }
 
-/// 这一场的全部候选（各种状态），按入点排序。
+/// 这一场的全部候选（各种状态；合并场次一并聚合各成员场次的候选并换算到组时间轴），按入点排序。
 pub async fn list(pool: &ConnectionPool, session_id: i64) -> sqlx::Result<Vec<Suggestion>> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM clip_suggestions WHERE session_id = ? ORDER BY in_ms, out_ms, id"
+        "SELECT {COLUMNS}, COALESCE((
+             SELECT offset_ms FROM session_group_members gm
+             WHERE gm.group_session_id = ?1 AND gm.source_session_id = clip_suggestions.session_id), 0) AS view_offset
+         FROM clip_suggestions
+         WHERE session_id = ?1 OR session_id IN (
+             SELECT source_session_id FROM session_group_members WHERE group_session_id = ?1)
+         ORDER BY in_ms + view_offset, out_ms + view_offset, id"
     );
     sqlx::query(&sql)
         .bind(session_id)
         .fetch_all(pool)
         .await?
         .iter()
-        .map(Suggestion::from_row)
+        .map(|row| Ok(Suggestion::from_row(row)?.in_view(session_id, row.try_get("view_offset")?)))
         .collect()
 }
 
@@ -303,45 +358,49 @@ pub enum DismissOutcome {
     NotPending(Box<Suggestion>),
 }
 
-/// 丢弃：记为 `dismissed` 并撤销引用。之后重跑时与它重复的候选不再给出。
+/// 丢弃：记为 `dismissed` 并撤销引用（支持从合并场次视图丢弃成员场次候选）。之后重跑时与它重复的候选不再给出。
 pub async fn dismiss(
     pool: &ConnectionPool,
     session_id: i64,
     id: i64,
     now: i64,
 ) -> sqlx::Result<DismissOutcome> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
     let mut tx = pool.begin().await?;
-    let sql = format!(
-        "UPDATE clip_suggestions SET state = 'dismissed', updated_at = ?
-         WHERE id = ? AND session_id = ? AND state = 'pending' RETURNING {COLUMNS}"
+    let select_sql = format!(
+        "SELECT {COLUMNS}, COALESCE((SELECT offset_ms FROM session_group_members
+             WHERE group_session_id = ?2 AND source_session_id = clip_suggestions.session_id), 0) AS view_offset
+         FROM clip_suggestions
+         WHERE id = ?1 AND (session_id = ?2 OR session_id IN
+             (SELECT source_session_id FROM session_group_members WHERE group_session_id = ?2))"
     );
-    let row = sqlx::query(&sql)
-        .bind(now)
+    let Some(row) = sqlx::query(&select_sql)
         .bind(id)
         .bind(session_id)
         .fetch_optional(&mut *tx)
-        .await?;
-    let outcome = match row {
-        Some(row) => {
-            retention::unpin(&mut tx, &pin_owner(id)).await?;
-            DismissOutcome::Dismissed(Box::new(Suggestion::from_row(&row)?))
-        }
-        None => {
-            let sql =
-                format!("SELECT {COLUMNS} FROM clip_suggestions WHERE id = ? AND session_id = ?");
-            match sqlx::query(&sql)
-                .bind(id)
-                .bind(session_id)
-                .fetch_optional(&mut *tx)
-                .await?
-            {
-                Some(row) => DismissOutcome::NotPending(Box::new(Suggestion::from_row(&row)?)),
-                None => DismissOutcome::NotFound,
-            }
-        }
+        .await?
+    else {
+        return Ok(DismissOutcome::NotFound);
     };
+    let offset: i64 = row.try_get("view_offset")?;
+    let current = Suggestion::from_row(&row)?.in_view(session_id, offset);
+    if current.state != SuggestionState::Pending {
+        return Ok(DismissOutcome::NotPending(Box::new(current)));
+    }
+    let update_sql = format!(
+        "UPDATE clip_suggestions SET state = 'dismissed', updated_at = ?
+         WHERE id = ? AND state = 'pending' RETURNING {COLUMNS}"
+    );
+    let updated = sqlx::query(&update_sql)
+        .bind(now)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    retention::unpin(&mut tx, &pin_owner(id)).await?;
     tx.commit().await?;
-    Ok(outcome)
+    Ok(DismissOutcome::Dismissed(Box::new(
+        Suggestion::from_row(&updated)?.in_view(session_id, offset),
+    )))
 }
 
 /// 建了 72 小时还没处理的候选记为 `expired` 并撤销引用。返回几条。

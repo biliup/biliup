@@ -64,29 +64,14 @@ pub async fn list_suggestions(
     Path(id): Path<i64>,
 ) -> Result<Json<SuggestionList>, Rejection> {
     require_session(&pool, id).await?;
-    let mut owners = session_groups::timeline(&pool, id)
+    let suggestions = suggestions::list(&pool, id).await.map_err(internal)?;
+    let editor_uses = crate::server::workbench::editor::suggestions::list(&pool, id)
         .await
-        .map_err(internal)?;
-    if !owners.iter().any(|m| m.source_session_id == id) {
-        owners.push(session_groups::TimelineMember {
-            source_session_id: id,
-            offset_ms: 0,
-        });
-    }
-    let mut suggestions = Vec::new();
-    for owner in owners {
-        suggestions.extend(
-            suggestions::list(&pool, owner.source_session_id)
-                .await
-                .map_err(internal)?
-                .into_iter()
-                .map(|s| s.in_view(id, owner.offset_ms)),
-        );
-    }
-    suggestions.sort_by_key(|s| (s.in_ms, s.id));
-    let editor_uses = crate::server::workbench::editor::suggestions::list(&pool,id).await
-        .map_err(|error| reject(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()))?;
-    Ok(Json(SuggestionList { suggestions, editor_uses }))
+        .map_err(|error| reject(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(SuggestionList {
+        suggestions,
+        editor_uses,
+    }))
 }
 
 /// `POST …/accept` 的请求体：都可以不给，不给就用候选自己的。
@@ -172,19 +157,11 @@ pub async fn dismiss_suggestion(
     Path((id, sid)): Path<(i64, i64)>,
 ) -> Result<Json<Suggestion>, Rejection> {
     require_session(&pool, id).await?;
-    let current = suggestions::get(&pool, sid)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
-    let offset = session_groups::view_offset(&pool, id, current.session_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
-    match suggestions::dismiss(&pool, current.session_id, sid, now_ms())
+    match suggestions::dismiss(&pool, id, sid, now_ms())
         .await
         .map_err(internal)?
     {
-        DismissOutcome::Dismissed(suggestion) => Ok(Json(suggestion.in_view(id, offset))),
+        DismissOutcome::Dismissed(suggestion) => Ok(Json(*suggestion)),
         DismissOutcome::NotFound => Err(not_found()),
         DismissOutcome::NotPending(suggestion) => Err(not_pending(&suggestion)),
     }
