@@ -20,6 +20,10 @@ use tokio::sync::oneshot;
 const DEFAULT_PORT: u16 = 19159;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Synchronous fallback bound inside `RunEvent::Exit` when the event loop is
+/// torn down directly without going through `CloseRequested` / `ExitRequested`
+/// (kept well below Windows's 5 s `HungAppTimeout` / `WM_ENDSESSION` limit).
+const EXIT_PUMP_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_LABEL: &str = "main";
 /// Where Tauri serves the bundled `static/` directory.
 #[cfg(windows)]
@@ -42,8 +46,87 @@ struct Server {
     logging: Mutex<Option<Logging>>,
 }
 
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+enum StartupWorkdir {
+    Ready {
+        install_dir: PathBuf,
+        data_dir: PathBuf,
+    },
+    Deferred {
+        install_dir: PathBuf,
+    },
+    NeedsPrompt {
+        install_dir: PathBuf,
+    },
+    Failed(String),
+}
+
+fn switch_working_dir(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .and_then(|()| std::env::set_current_dir(data_dir))
+        .map_err(|err| format!("无法使用数据目录 {}：{err}", data_dir.display()))
+}
+
+/// Resolves and switches into the data directory before `tauri::Builder` creates
+/// any plugin, runtime or WebView threads, avoiding multi-threaded `chdir`.
+fn prepare_workdir_before_runtime(identifier: &str) -> StartupWorkdir {
+    let Some(install_dir) = install_dir() else {
+        return StartupWorkdir::Failed("无法确定程序所在目录".into());
+    };
+    match data_dir::resolve_before_runtime(identifier, &install_dir) {
+        Some(Ok(data_dir::InitialDataDir::Ready(data_dir))) => {
+            match switch_working_dir(&data_dir) {
+                Ok(()) => StartupWorkdir::Ready {
+                    install_dir,
+                    data_dir,
+                },
+                Err(message) => StartupWorkdir::Failed(message),
+            }
+        }
+        Some(Ok(data_dir::InitialDataDir::NeedsPrompt)) => {
+            StartupWorkdir::NeedsPrompt { install_dir }
+        }
+        Some(Err(message)) => StartupWorkdir::Failed(message),
+        None => StartupWorkdir::Deferred { install_dir },
+    }
+}
+
+fn build_main_window<M: Manager<tauri::Wry>>(manager: &M) -> tauri::Result<WebviewWindow> {
+    WebviewWindowBuilder::new(manager, WINDOW_LABEL, WebviewUrl::default())
+        .title("biliup")
+        .inner_size(1280.0, 800.0)
+        .build()
+}
+
+fn spawn_server_startup(
+    app: AppHandle,
+    window: WebviewWindow,
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+) {
+    let resource_dir = app.path().resource_dir().ok();
+    let ffmpeg = bundled_ffmpeg(resource_dir.clone());
+    let render_tools = bundled_render_tools(resource_dir);
+    std::thread::spawn(move || {
+        let legacy_roots = data_dir::legacy_roots(&install_dir);
+        start(
+            &app,
+            &window,
+            &data_dir,
+            &legacy_roots,
+            ffmpeg,
+            render_tools,
+        );
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+    let context = tauri::generate_context!();
+    let startup_dir = prepare_workdir_before_runtime(&context.config().identifier);
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
@@ -52,40 +135,104 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::default())
-                .title("biliup")
-                .inner_size(1280.0, 800.0)
-                .build()?;
-            let app = app.handle().clone();
-            // The data directory dialog blocks, which must not happen on the
-            // main thread.
-            std::thread::spawn(move || {
-                let Some(install_dir) = install_dir() else {
-                    show_error(&window, "无法确定程序所在目录");
-                    return;
-                };
-                let legacy_roots = data_dir::legacy_roots(&install_dir);
-                match data_dir::resolve(&app, &window, &install_dir, &legacy_roots) {
-                    Ok(Some(data_dir)) => {
-                        let resource_dir = app.path().resource_dir().ok();
-                        let ffmpeg = bundled_ffmpeg(resource_dir.clone());
-                        let render_tools = bundled_render_tools(resource_dir);
-                        start(&app, &window, &data_dir, &legacy_roots, ffmpeg, render_tools)
+        .setup(move |app| {
+            let startup_dir = match startup_dir {
+                StartupWorkdir::Deferred { install_dir } => {
+                    match data_dir::resolve_with_app(app.handle(), &install_dir) {
+                        Ok(data_dir::InitialDataDir::Ready(data_dir)) => {
+                            match switch_working_dir(&data_dir) {
+                                Ok(()) => StartupWorkdir::Ready {
+                                    install_dir,
+                                    data_dir,
+                                },
+                                Err(message) => StartupWorkdir::Failed(message),
+                            }
+                        }
+                        Ok(data_dir::InitialDataDir::NeedsPrompt) => {
+                            StartupWorkdir::NeedsPrompt { install_dir }
+                        }
+                        Err(message) => StartupWorkdir::Failed(message),
                     }
-                    Ok(None) => app.exit(0),
-                    Err(message) => show_error(&window, &message),
                 }
-            });
+                other => other,
+            };
+
+            match startup_dir {
+                StartupWorkdir::Ready {
+                    install_dir,
+                    data_dir,
+                } => {
+                    let window = build_main_window(app)?;
+                    spawn_server_startup(app.handle().clone(), window, install_dir, data_dir);
+                }
+                StartupWorkdir::Failed(message) => {
+                    let window = build_main_window(app)?;
+                    show_error(&window, &message);
+                }
+                StartupWorkdir::NeedsPrompt { install_dir } => {
+                    // Prompt before creating any WebView window; apply `set_current_dir`
+                    // on the main thread prior to building the WebView and starting the server.
+                    let app_handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        let legacy_roots = data_dir::legacy_roots(&install_dir);
+                        let picked =
+                            data_dir::prompt(&app_handle, None, &install_dir, &legacy_roots);
+                        let main_app = app_handle.clone();
+                        let _ = app_handle.run_on_main_thread(move || match picked {
+                            Ok(Some(data_dir)) => match switch_working_dir(&data_dir) {
+                                Ok(()) => {
+                                    if let Ok(window) = build_main_window(&main_app) {
+                                        spawn_server_startup(
+                                            main_app,
+                                            window,
+                                            install_dir,
+                                            data_dir,
+                                        );
+                                    }
+                                }
+                                Err(message) => {
+                                    if let Ok(window) = build_main_window(&main_app) {
+                                        show_error(&window, &message);
+                                    }
+                                }
+                            },
+                            Ok(None) => main_app.exit(0),
+                            Err(message) => {
+                                if let Ok(window) = build_main_window(&main_app) {
+                                    show_error(&window, &message);
+                                }
+                            }
+                        });
+                    });
+                }
+                StartupWorkdir::Deferred { .. } => unreachable!(),
+            }
             Ok(())
         })
-        .build(tauri::generate_context!());
+        .build(context);
 
     match app {
-        Ok(app) => app.run(|app, event| {
-            if let RunEvent::Exit = event {
+        Ok(app) => app.run(|app, event| match event {
+            RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == WINDOW_LABEL => {
+                if request_async_shutdown(app) {
+                    api.prevent_close();
+                }
+            }
+            RunEvent::ExitRequested {
+                code: None, api, ..
+            } => {
+                if request_async_shutdown(app) {
+                    api.prevent_exit();
+                }
+            }
+            RunEvent::Exit => {
                 stop_server(app);
             }
+            _ => {}
         }),
         Err(err) => {
             eprintln!("[biliup] failed to start the desktop app: {err}");
@@ -94,8 +241,9 @@ pub fn run() {
     }
 }
 
-/// Moves into the data directory, migrates legacy data and starts the server.
-/// Failures are shown in the window instead of aborting the app.
+/// Migrates legacy data and starts the server inside the already-prepared
+/// working directory (`data_dir`). Failures are shown in the window instead of
+/// aborting the app.
 fn start(
     app: &AppHandle,
     window: &WebviewWindow,
@@ -104,11 +252,7 @@ fn start(
     ffmpeg: Option<PathBuf>,
     render_tools: Option<PathBuf>,
 ) {
-    // The server keeps data/, ds_update.log and recordings relative to the
-    // working directory, and the log file is opened relative to it as well.
-    if let Err(err) =
-        fs::create_dir_all(data_dir).and_then(|()| std::env::set_current_dir(data_dir))
-    {
+    if let Err(err) = fs::create_dir_all(data_dir) {
         show_error(
             window,
             &format!("无法使用数据目录 {}：{err}", data_dir.display()),
@@ -178,7 +322,7 @@ fn start(
         auth: false,
         secure_session_cookie: false,
         config: None,
-        user_cookie: PathBuf::from("cookies.json"),
+        user_cookie: data_dir.join("cookies.json"),
         work_dir: None,
         log_handle: logging.handle(),
         ffmpeg,
@@ -244,8 +388,62 @@ fn start(
     });
 }
 
-/// Stops the server and waits for it to finish, so recordings are closed and
-/// the log is flushed before the process exits.
+/// Starts asynchronous server shutdown without blocking the main UI message pump.
+/// Returns `true` when an embedded server is active and exit should wait for
+/// the background shutdown task to call `app.exit(0)`.
+fn request_async_shutdown(app: &AppHandle) -> bool {
+    let Some(server) = app.try_state::<Server>() else {
+        return false;
+    };
+    let has_running_server = server
+        .task
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if !has_running_server && SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return true;
+    }
+    if !has_running_server {
+        return false;
+    }
+    if SHUTTING_DOWN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+            let _ = window.hide();
+        }
+        let app = app.clone();
+        async_runtime::spawn(async move {
+            shutdown_server_with_timeout(&app, SHUTDOWN_TIMEOUT).await;
+            app.exit(0);
+        });
+    }
+    true
+}
+
+async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
+    let Some(server) = app.try_state::<Server>() else {
+        return;
+    };
+    if let Some(stop) = take(&server.stop) {
+        let _ = stop.send(());
+    }
+    if let Some(task) = take(&server.task) {
+        match tokio::time::timeout(timeout, task).await {
+            Ok(_) => tracing::info!("biliup server stopped"),
+            Err(_) => tracing::warn!(
+                "biliup server did not stop within {} s, exiting anyway",
+                timeout.as_secs()
+            ),
+        }
+    }
+    drop(take(&server.logging));
+}
+
+/// Fallback cleanup inside `RunEvent::Exit` when the event loop is terminated
+/// directly without `CloseRequested`. Bounded by `EXIT_PUMP_TIMEOUT` (2 s) so
+/// the main UI message pump is never blocked for 10 s.
 fn stop_server(app: &AppHandle) {
     let Some(server) = app.try_state::<Server>() else {
         return;
@@ -255,12 +453,12 @@ fn stop_server(app: &AppHandle) {
     }
     if let Some(task) = take(&server.task) {
         let stopped =
-            async_runtime::block_on(async { tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await });
+            async_runtime::block_on(async { tokio::time::timeout(EXIT_PUMP_TIMEOUT, task).await });
         match stopped {
             Ok(_) => tracing::info!("biliup server stopped"),
             Err(_) => tracing::warn!(
                 "biliup server did not stop within {} s, exiting anyway",
-                SHUTDOWN_TIMEOUT.as_secs()
+                EXIT_PUMP_TIMEOUT.as_secs()
             ),
         }
     }
@@ -320,7 +518,9 @@ fn bundled_ffmpeg(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 fn bundled_render_tools(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
-    let path = dunce::simplified(&resource_dir?).to_path_buf().join(BUNDLED_RENDER_TOOLS);
+    let path = dunce::simplified(&resource_dir?)
+        .to_path_buf()
+        .join(BUNDLED_RENDER_TOOLS);
     Some(path).filter(|path| path.is_dir())
 }
 
@@ -367,6 +567,12 @@ mod tests {
     #[test]
     fn percent_encoding_round_trips_through_decode_uri_component() {
         assert_eq!(percent_encode("a b/ç%"), "a%20b%2F%C3%A7%25");
+    }
+
+    #[test]
+    fn exit_pump_fallback_timeout_stays_below_windows_hung_threshold() {
+        assert!(EXIT_PUMP_TIMEOUT <= Duration::from_secs(3));
+        assert!(EXIT_PUMP_TIMEOUT < SHUTDOWN_TIMEOUT);
     }
 
     #[test]
