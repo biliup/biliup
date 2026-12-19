@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicI64;
 
 mod analyze;
 mod footage;
+mod recovery;
 
 const KEY: &str = "sk-test-0123456789abcdef";
 
@@ -799,15 +800,30 @@ async fn without_auto_clip_nothing_is_scheduled_or_started() {
     runner.poke();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!runner.is_started());
-    assert_eq!(state().await, JobState::Running, "没配置时不收尾上次的任务");
+    assert_eq!(state().await, JobState::Canceled, "没配置时取消遗留任务并释放引用");
 
-    // 配置了没打开：上次没跑完的放回排队，但不起调度任务、不跑
+    // 配置了没打开：遗留的排队与运行中任务同样取消并释放引用，不起调度任务、不跑
+    let second = jobs::insert(
+        &pool,
+        &NewJob::builder()
+            .session_id(session)
+            .trigger(Trigger::Auto)
+            .not_before(0)
+            .created_at(2)
+            .build(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let runner = runner_with(disabled);
     runner.recover().await;
     runner.poke();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!runner.is_started());
-    assert_eq!(state().await, JobState::Queued);
+    assert_eq!(
+        jobs::get(&pool, second.id).await.unwrap().unwrap().state,
+        JobState::Canceled
+    );
     assert!(!dir.path().join("ac").exists());
 
     // 打开了、主播也开了：下播后排上自动任务
