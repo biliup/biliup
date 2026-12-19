@@ -533,6 +533,13 @@ pub async fn get_session_keyframes(
     }
 }
 
+/// 同一客户端会话最多同时持有的 DVR 回看连接数，超出时自动淘汰该客户端最老的一路。
+pub const PER_CLIENT_DVR_LIMIT: usize = 4;
+/// 单个媒体分块向客户端/反代写出的最大等待时间；超时视为僵尸连接并立即释放全局槽位。
+pub const DVR_CHUNK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// 单条 DVR 回看流的最长存活时间（兜底回收长时间挂起的连接）。
+pub const MAX_DVR_STREAM_LIFETIME: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
 #[derive(Debug, Default, Deserialize)]
 pub struct MediaQuery {
     /// Lightweight playback uses an existing index and ends the response at the segment boundary.
@@ -540,6 +547,267 @@ pub struct MediaQuery {
     pub cached_only: bool,
     /// 场次时间（毫秒）；从不晚于它的最近关键帧起播。缺省 0。
     pub from: Option<i64>,
+    /// 客户端会话标识（配合重连或同会话多开上限淘汰旧连接）。
+    #[serde(default)]
+    pub session: Option<String>,
+    /// 单条回看连接标识；同一客户端复用同一 `conn` 时立即替换旧流。
+    #[serde(default)]
+    pub conn: Option<String>,
+    /// 重连/拖动切换标记（`1` 或 `true`）：优先淘汰本客户端已有的最老回看连接。
+    #[serde(default)]
+    pub reconnect: Option<String>,
+}
+
+impl MediaQuery {
+    pub fn is_reconnect(&self) -> bool {
+        matches!(
+            self.reconnect.as_deref().map(str::trim),
+            Some("1") | Some("true")
+        )
+    }
+}
+
+fn valid_dvr_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn dvr_client_key(
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    query_session: Option<&str>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let session_tok = query_session.filter(|s| valid_dvr_id(s));
+    for header_val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some(sid) = part.trim().strip_prefix("biliup.sid=")
+                && !sid.is_empty()
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(b"dvr-sid:");
+                hasher.update(sid.as_bytes());
+                if let Some(tok) = session_tok {
+                    hasher.update(b":");
+                    hasher.update(tok.as_bytes());
+                }
+                let digest = hasher.finalize();
+                let mut hex = String::with_capacity(36);
+                hex.push_str("sid:");
+                for b in &digest[..16] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                return Some(hex);
+            }
+        }
+    }
+    match (peer, session_tok) {
+        (Some(addr), Some(tok)) => Some(format!("ip:{}:s:{tok}", addr.ip().to_canonical())),
+        (Some(addr), None) => Some(format!("ip:{}", addr.ip().to_canonical())),
+        (None, Some(tok)) => Some(format!("s:{tok}")),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone)]
+struct SharedDvrPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl SharedDvrPermit {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+
+    fn release(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+
+    fn is_held(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+struct DvrLeaseEntry {
+    id: u64,
+    client: String,
+    session_id: i64,
+    conn: Option<String>,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: SharedDvrPermit,
+}
+
+impl DvrLeaseEntry {
+    fn evict(&self) {
+        self.permit.release();
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone, Default)]
+struct DvrLeases {
+    inner: Arc<std::sync::Mutex<(u64, Vec<DvrLeaseEntry>)>>,
+}
+
+fn dvr_leases() -> &'static DvrLeases {
+    static LEASES: OnceLock<DvrLeases> = OnceLock::new();
+    LEASES.get_or_init(DvrLeases::default)
+}
+
+impl DvrLeases {
+    fn prepare_for_client(
+        &self,
+        client: &str,
+        session_id: i64,
+        conn: Option<&str>,
+        is_reconnect: bool,
+        enforce_per_client_cap: bool,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1.retain(|e| e.permit.is_held());
+
+        if let Some(conn_id) = conn {
+            let mut matched = Vec::new();
+            guard.1.retain(|e| {
+                if e.client == client && e.conn.as_deref() == Some(conn_id) {
+                    matched.push((e.permit.clone(), e.cancel.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (permit, cancel) in &matched {
+                permit.release();
+                cancel.cancel();
+            }
+            if !matched.is_empty() {
+                return;
+            }
+        }
+
+        let client_count = guard.1.iter().filter(|e| e.client == client).count();
+        let should_evict_oldest =
+            is_reconnect || (enforce_per_client_cap && client_count >= PER_CLIENT_DVR_LIMIT);
+        if should_evict_oldest
+            && let Some(pos) = guard
+                .1
+                .iter()
+                .position(|e| e.client == client && e.session_id == session_id)
+                .or_else(|| guard.1.iter().position(|e| e.client == client))
+        {
+            let evicted = guard.1.remove(pos);
+            evicted.evict();
+        }
+    }
+
+    fn register(
+        &self,
+        client: Option<String>,
+        session_id: i64,
+        conn: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+        permit: SharedDvrPermit,
+    ) -> DvrLeaseGuard {
+        let lease_id = client.map(|client| {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0 += 1;
+            let id = guard.0;
+            guard.1.push(DvrLeaseEntry {
+                id,
+                client,
+                session_id,
+                conn,
+                cancel: cancel.clone(),
+                permit: permit.clone(),
+            });
+            id
+        });
+        DvrLeaseGuard {
+            leases: self.clone(),
+            lease_id,
+            cancel,
+            permit,
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1.retain(|e| e.id != id && e.permit.is_held());
+    }
+}
+
+struct DvrLeaseGuard {
+    leases: DvrLeases,
+    lease_id: Option<u64>,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: SharedDvrPermit,
+}
+
+impl Drop for DvrLeaseGuard {
+    fn drop(&mut self) {
+        self.permit.release();
+        self.cancel.cancel();
+        if let Some(id) = self.lease_id {
+            self.leases.remove(id);
+        }
+    }
+}
+
+struct DvrBodyStream {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
+    _guard: DvrLeaseGuard,
+}
+
+impl futures::Stream for DvrBodyStream {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+#[derive(Clone)]
+struct DvrStreamOptions {
+    pub client_key: Option<String>,
+    pub leases: DvrLeases,
+    pub write_timeout: std::time::Duration,
+    pub max_lifetime: std::time::Duration,
+}
+
+impl Default for DvrStreamOptions {
+    fn default() -> Self {
+        Self {
+            client_key: None,
+            leases: dvr_leases().clone(),
+            write_timeout: DVR_CHUNK_WRITE_TIMEOUT,
+            max_lifetime: MAX_DVR_STREAM_LIFETIME,
+        }
+    }
 }
 
 /// `GET /v1/sessions/{id}/media?from=<t_ms>`：DVR 回看流。
@@ -551,18 +819,51 @@ pub struct MediaQuery {
 pub async fn get_session_media(
     State(pool): State<ConnectionPool>,
     Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Query(query): Query<MediaQuery>,
 ) -> Response {
-    media_response(&pool, id, query, dvr_limit()).await
+    let peer_addr = peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr);
+    let client_key = dvr_client_key(&headers, peer_addr, query.session.as_deref());
+    media_response_with_options(
+        &pool,
+        id,
+        query,
+        dvr_limit(),
+        DvrStreamOptions {
+            client_key,
+            ..DvrStreamOptions::default()
+        },
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn media_response(
     pool: &ConnectionPool,
     id: i64,
     query: MediaQuery,
     limit: &Arc<Semaphore>,
 ) -> Response {
+    media_response_with_options(pool, id, query, limit, DvrStreamOptions::default()).await
+}
+
+async fn media_response_with_options(
+    pool: &ConnectionPool,
+    id: i64,
+    query: MediaQuery,
+    limit: &Arc<Semaphore>,
+    options: DvrStreamOptions,
+) -> Response {
     let from = query.from.unwrap_or(0).max(0);
+    let is_reconnect = query.is_reconnect();
+    let has_explicit_session = query.session.as_deref().is_some_and(valid_dvr_id);
+    let conn_id = query
+        .conn
+        .as_deref()
+        .filter(|c| valid_dvr_id(c))
+        .map(str::to_owned);
+
     let dvr = match dvr::open(pool, id, from, query.cached_only).await {
         Ok(dvr) => dvr,
         Err(OpenError::NotFound) => return not_found(),
@@ -584,6 +885,17 @@ async fn media_response(
         }
         Err(e) => return internal(e),
     };
+
+    if let Some(client) = options.client_key.as_deref() {
+        options.leases.prepare_for_client(
+            client,
+            id,
+            conn_id.as_deref(),
+            is_reconnect,
+            has_explicit_session,
+        );
+    }
+
     let Ok(permit) = limit.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -603,11 +915,49 @@ async fn media_response(
     let content_type = dvr.content_type();
     let start_ms = dvr.start_ms;
     let segment_id = dvr.segment_id;
-    // 许可随响应体活：客户端断开、响应结束即释放
-    let stream = dvr.into_stream().map(move |chunk| {
-        let _ = &permit;
-        chunk
+
+    let shared_permit = SharedDvrPermit::new(permit);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let guard = options.leases.register(
+        options.client_key,
+        id,
+        conn_id,
+        cancel.clone(),
+        shared_permit.clone(),
+    );
+
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let write_timeout = options.write_timeout;
+    let max_lifetime = options.max_lifetime;
+    tokio::spawn(async move {
+        let mut upstream = std::pin::pin!(dvr.into_stream());
+        let deadline = tokio::time::Instant::now() + max_lifetime;
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                item = upstream.next() => item,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            let send_result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(()),
+                _ = tokio::time::sleep_until(deadline) => Err(()),
+                _ = tokio::time::sleep(write_timeout) => Err(()),
+                res = tx.send(chunk) => res.map_err(|_| ()),
+            };
+            if send_result.is_err() {
+                break;
+            }
+        }
+        shared_permit.release();
     });
+
+    let stream = DvrBodyStream { rx, _guard: guard };
     let mut response = Body::from_stream(stream).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -1297,5 +1647,155 @@ mod tests {
         drop(viewer_stream);
         drop(others);
         assert_eq!(f.dvr_limit.available_permits(), MAX_DVR_CONNECTIONS);
+    }
+
+    #[tokio::test]
+    async fn dvr_reconnect_lease_eviction_write_timeout_and_max_lifetime_release_slots() {
+        let f = fixture().await;
+        let limit = Arc::new(Semaphore::new(2));
+        let leases = DvrLeases::default();
+
+        // 1. 两个客户端占满 2 路槽位；客户端 A 以 reconnect=1 重连时自动淘汰自身旧流，不会挤掉客户端 B，也不报 429
+        let resp_a1 = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(0),
+                session: Some("tab-a".into()),
+                conn: Some("tab-a.1".into()),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:client-a".into()),
+                leases: leases.clone(),
+                write_timeout: Duration::from_secs(5),
+                max_lifetime: Duration::from_secs(60),
+            },
+        )
+        .await;
+        assert_eq!(resp_a1.status(), StatusCode::OK);
+
+        let resp_b1 = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(0),
+                session: Some("tab-b".into()),
+                conn: Some("tab-b.1".into()),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:client-b".into()),
+                leases: leases.clone(),
+                write_timeout: Duration::from_secs(5),
+                max_lifetime: Duration::from_secs(60),
+            },
+        )
+        .await;
+        assert_eq!(resp_b1.status(), StatusCode::OK);
+        assert_eq!(limit.available_permits(), 0);
+
+        // 客户端 C（无已有租约）在满池时请求返回 429，不能抢占 A 或 B
+        let resp_c = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(0),
+                reconnect: Some("1".into()),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:client-c".into()),
+                leases: leases.clone(),
+                write_timeout: Duration::from_secs(5),
+                max_lifetime: Duration::from_secs(60),
+            },
+        )
+        .await;
+        assert_eq!(resp_c.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 客户端 A 重连：淘汰 resp_a1（即使调用方仍持有 resp_a1 未 drop），立即拿到槽位返回 200
+        let resp_a2 = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(1000),
+                session: Some("tab-a".into()),
+                conn: Some("tab-a.2".into()),
+                reconnect: Some("1".into()),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:client-a".into()),
+                leases: leases.clone(),
+                write_timeout: Duration::from_secs(5),
+                max_lifetime: Duration::from_secs(60),
+            },
+        )
+        .await;
+        assert_eq!(resp_a2.status(), StatusCode::OK);
+        drop((resp_a1, resp_a2, resp_b1));
+        assert_eq!(limit.available_permits(), 2);
+
+        // 2. 反代僵死不读取响应块：触发单块写出超时自动归还信号量许可
+        let stalled = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(0),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:stalled".into()),
+                leases: leases.clone(),
+                write_timeout: Duration::from_millis(60),
+                max_lifetime: Duration::from_secs(60),
+            },
+        )
+        .await;
+        assert_eq!(stalled.status(), StatusCode::OK);
+        assert_eq!(limit.available_permits(), 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while limit.available_permits() < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("写出超时后即使响应句柄未 drop 也必须释放 DVR 槽位");
+        drop(stalled);
+
+        // 3. 到达最大流寿命后自动结束录制尾随流并释放槽位
+        let short_lived = media_response_with_options(
+            &f.pool,
+            f.session,
+            MediaQuery {
+                from: Some(1500),
+                ..MediaQuery::default()
+            },
+            &limit,
+            DvrStreamOptions {
+                client_key: Some("sid:lifetime".into()),
+                leases,
+                write_timeout: Duration::from_secs(5),
+                max_lifetime: Duration::from_millis(80),
+            },
+        )
+        .await;
+        assert_eq!(short_lived.status(), StatusCode::OK);
+        let mut stream = short_lived.into_body().into_data_stream();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = stream.next().await {
+                chunk.unwrap();
+            }
+        })
+        .await
+        .expect("达到最大寿命后 DVR 尾随流必须自动收尾");
+        drop(stream);
+        assert_eq!(limit.available_permits(), 2);
     }
 }

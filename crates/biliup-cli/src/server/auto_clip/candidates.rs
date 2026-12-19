@@ -155,7 +155,10 @@ fn time_of(value: Option<&Value>) -> Option<i64> {
         Value::Number(n) => n
             .as_f64()
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v * 1000.0).round() as i64),
+            .and_then(|v| {
+                let ms = (v * 1000.0).round();
+                (ms.is_finite() && ms <= super::prompt::MAX_CLOCK_MS as f64).then_some(ms as i64)
+            }),
         _ => None,
     }
 }
@@ -291,36 +294,52 @@ impl Snapper {
         })
     }
 
-    /// 入点吸附到之前（含）最近的关键帧（同一分段里），出点吸附到之后（含）最近的关键帧或分段末尾。
+    /// 入点吸附到之前（含）最近的关键帧（同一分段里），出点吸附到之后（含）最近的关键帧或分段末尾，
+    /// 并对未建索引的超长尾段截断及复核 `max_ms` / `MAX_CLIP_MS` 时长上限。
     pub async fn snap(
         &self,
         pool: &ConnectionPool,
         session_id: i64,
         in_ms: i64,
         out_ms: i64,
-    ) -> Option<(i64, i64)> {
-        let first = self.covering(in_ms, false)?;
-        let last = self.covering(out_ms, true)?;
+        max_ms: i64,
+    ) -> Result<(i64, i64), Rejection> {
+        let max_limit = max_ms
+            .max(0)
+            .min(crate::server::workbench::clips::MAX_CLIP_MS);
+        let first = self.covering(in_ms, false).ok_or(Rejection::Unreadable)?;
+        let last = self.covering(out_ms, true).ok_or(Rejection::Unreadable)?;
         let keyframes = session_keyframes(pool, session_id, first.start_ms, out_ms)
             .await
-            .ok()?;
+            .map_err(|_| Rejection::Unreadable)?;
         let snapped_in = keyframes
             .iter()
             .filter(|k| k.segment_id == first.id && k.t_ms <= in_ms)
             .map(|k| k.t_ms)
-            .max()?;
+            .max()
+            .ok_or(Rejection::Unreadable)?;
         let last_end = last.end_ms.unwrap_or(last.start_ms);
         let after = session_keyframes(pool, session_id, out_ms, last_end)
             .await
-            .ok()?;
-        let snapped_out = after
+            .map_err(|_| Rejection::Unreadable)?;
+        let max_allowed_out = snapped_in.saturating_add(max_limit);
+        let snapped_out = match after
             .iter()
             .filter(|k| k.segment_id == last.id && k.t_ms >= out_ms)
             .map(|k| k.t_ms)
             .min()
-            .unwrap_or(last_end)
-            .min(last_end);
-        (snapped_out > snapped_in).then_some((snapped_in, snapped_out))
+        {
+            Some(next_kf) => next_kf.min(last_end),
+            // 尾段没有后续关键帧时，若分段末尾超过时长上限，截断在允许的最大出点（只要仍覆盖模型给的 out_ms）
+            None => last_end.min(max_allowed_out),
+        };
+        if snapped_out <= snapped_in {
+            return Err(Rejection::Unreadable);
+        }
+        if snapped_out < out_ms || snapped_out.saturating_sub(snapped_in) > max_limit {
+            return Err(Rejection::BadLength);
+        }
+        Ok((snapped_in, snapped_out))
     }
 }
 
@@ -357,3 +376,61 @@ pub fn merge(mut all: Vec<Candidate>, max: usize) -> Vec<Candidate> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod snap_bounds_tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use crate::server::workbench::index::tests::build_flv;
+
+    #[tokio::test]
+    async fn snap_rejects_sparse_keyframes_exceeding_max_ms_and_clamps_unindexed_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_sessions (id, name, url, title, date, live_cover_path, started_at, ended_at)
+             VALUES (1, 'a', 'https://a', 't', '2026-09-24 00:00:00', '', 1000, 100000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 分段 1：真实 FLV 仅在 0ms 和 4000ms 有关键帧；max_ms = 3000ms 时吸附至 [0, 4000] 超限必须拒绝
+        let seg1_path = dir.path().join("seg1.flv");
+        let flv1 = build_flv(0, 101, 100, None);
+        std::fs::write(&seg1_path, &flv1.bytes).unwrap();
+
+        // 分段 2：[10000ms, 100000ms] 仅段首 10000ms 一个关键帧（尾段无后续关键帧），按 max_ms=3000ms 截断至 13000ms
+        let seg2_path = dir.path().join("seg2.flv");
+        let flv2 = build_flv(0, 10, 100, None);
+        std::fs::write(&seg2_path, &flv2.bytes).unwrap();
+
+        for (p, start, end) in [(&seg1_path, 0i64, 5_000i64), (&seg2_path, 10_000, 100_000)] {
+            sqlx::query(
+                "INSERT INTO segments (session_id, path, container, state, start_ms, end_ms, gap_before_ms)
+                 VALUES (1, ?, 'flv', 'finished', ?, ?, 0)",
+            )
+            .bind(p.to_string_lossy().into_owned())
+            .bind(start)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let snapper = Snapper::load(&pool, 1).await.unwrap();
+        assert_eq!(
+            snapper.snap(&pool, 1, 500, 2_500, 3_000).await,
+            Err(Rejection::BadLength),
+            "关键帧外扩至 4000ms 突破 3000ms 上限应被拒绝"
+        );
+        assert_eq!(
+            snapper.snap(&pool, 1, 10_500, 12_000, 3_000).await,
+            Ok((10_000, 13_000)),
+            "无后续关键帧的超长尾段应按 max_ms 截断而非拉长到 100000ms"
+        );
+    }
+}
