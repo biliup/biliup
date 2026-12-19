@@ -41,7 +41,13 @@ pub async fn parse_flv(
     mut preview: Option<PreviewSink>,
 ) -> crate::downloader::error::Result<()> {
     // println!("parse_flv Segment: {:?}", segment);
-    let _previous_tag_size = connection.read_frame(4).await?;
+    let previous_tag_size = connection.read_frame(4).await?;
+    if truncated(&previous_tag_size, 4) {
+        return Err(crate::downloader::error::Error::NomIncomplete(
+            "PreviousTagSize0".to_string(),
+            nom::Needed::new(4 - previous_tag_size.len()),
+        ));
+    }
 
     let mut out = FlvFile::new(file)?;
     segment.set_size_position(9 + 4);
@@ -52,17 +58,24 @@ pub async fn parse_flv(
         );
     }
     let mut gop = GopCache::default();
+    let mut segment_ts_base = 0u64;
     let result = read_tags(
         &mut connection,
         &mut out,
         &mut segment,
         &mut preview,
         &mut gop,
+        &mut segment_ts_base,
     )
     .await;
-    // 连接因 EOF、读超时或解析错误结束时，缓存里还留着最后一个 GOP（都是完整读到并解析过的 tag）：
-    // 先写出再返回原结果，否则每次断流、重连、下播都会丢掉最后 1–10 秒
-    let drained = gop.write_to(&mut out, &mut segment);
+    // 连接因 EOF、读超时、网络错误或解析错误结束时，若已有媒体帧（或缓存 GOP 中含媒体帧），
+    // 先写出最后一个 GOP 再返回原结果；若全程仅收到文件头或纯脚本 tag，则不写出空文件。
+    let drained = if out.has_media_tag() || gop.has_media_tags() {
+        gop.write_to(&mut out, &mut segment, segment_ts_base)
+    } else {
+        gop.tags.clear();
+        Ok(())
+    };
     match (result, drained) {
         (Ok(()), drained) => Ok(drained?),
         (Err(e), Err(drained)) => {
@@ -89,18 +102,30 @@ fn track_index(tag_type: TagType) -> Option<usize> {
 /// 写盘循环的 GOP 缓存：tag 先攒着，遇到下一个关键帧或连接结束时整组落盘。
 #[derive(Default)]
 struct GopCache {
-    tags: Vec<(TagHeader, Bytes, Bytes)>,
-    /// 此前写出的最大时间戳（0 即还没写出过时间戳非 0 的 tag）。
-    prev_timestamp: u32,
-    /// 音频、视频各自上一个写出的时间戳，见 [`track_index`]。
-    prev_track_timestamp: [Option<u32>; 2],
+    tags: Vec<(u64, TagHeader, Bytes, Bytes)>,
+    /// 此前写出的最大单调时间戳（64 位毫秒，0 即还没写出过时间戳非 0 的 tag）。
+    prev_timestamp: u64,
+    /// 音频、视频各自上一个写出的单调时间戳，见 [`track_index`]。
+    prev_track_timestamp: [Option<u64>; 2],
 }
 
 impl GopCache {
+    fn has_media_tags(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|(_, h, _, _)| matches!(h.tag_type, TagType::Audio | TagType::Video))
+    }
+
+    fn reset_for_segment(&mut self, base_pts: u64) {
+        self.prev_timestamp = base_pts;
+        self.prev_track_timestamp = [None, None];
+    }
+
     fn write_to(
         &mut self,
         out: &mut FlvFile<'_>,
         segment: &mut Segmentable,
+        segment_ts_base: u64,
     ) -> std::io::Result<()> {
         let Self {
             tags,
@@ -108,30 +133,165 @@ impl GopCache {
             prev_track_timestamp,
         } = self;
         // drain：中途写失败时剩下的 tag 也一并丢弃，不会在收尾时再写一遍造成重复
-        for (mut tag_header, flv_tag_data, previous_tag_size_bytes) in tags.drain(..) {
-            // 音视频各自保持单调；脚本 tag 不早于此前写出的任何 tag
+        for (mut pts_ms, mut tag_header, flv_tag_data, previous_tag_size_bytes) in tags.drain(..) {
+            // 音视频各自保持 64 位时间轴单调；脚本 tag 不早于此前写出的任何 tag
             let track = track_index(tag_header.tag_type);
             let floor = match track {
                 Some(track) => prev_track_timestamp[track],
                 None => Some(*prev_timestamp),
             };
             if let Some(floor) = floor
-                && tag_header.timestamp < floor
+                && pts_ms < floor
             {
                 warn!(
-                    "Non-monotonous DTS in output stream; previous: {floor}, current: {}; clamping to previous",
-                    tag_header.timestamp
+                    "Non-monotonous DTS in output stream; previous: {floor}, current: {pts_ms}; clamping to previous",
                 );
-                tag_header.timestamp = floor;
+                pts_ms = floor;
             }
             if let Some(track) = track {
-                prev_track_timestamp[track] = Some(tag_header.timestamp);
+                prev_track_timestamp[track] = Some(pts_ms);
             }
+            tag_header.timestamp = pts_ms.saturating_sub(segment_ts_base) as u32;
             out.write_tag(&tag_header, &flv_tag_data, &previous_tag_size_bytes)?;
             segment.increase_size((11 + tag_header.data_size + 4) as u64);
-            *prev_timestamp = (*prev_timestamp).max(tag_header.timestamp);
+            *prev_timestamp = (*prev_timestamp).max(pts_ms);
         }
         Ok(())
+    }
+}
+
+/// 高水位起始阈值（`2^31` ms ≈ 24.85 天）：若连接建立后首批真实媒体帧的原始 32 位时间戳
+/// 已处于上半区（如推流端已连续运行近 49.7 天即将自然回绕，或带负 CTS 偏移 `0xFFFF_FFF0`），
+/// 将流内时间轴基准平移至 `HIGH_ORIGIN_BASE_MS` 起算，避免首段落盘 `.flv` 立即遭遇 32 位溢出。
+const HIGH_EPOCH_THRESHOLD: u32 = 0x8000_0000;
+const HIGH_ORIGIN_BASE_MS: u64 = 1_000;
+/// 32 位毫秒时间戳自然回绕（`0xFFFF_FFFF -> 0`）区间：前帧位于高区且后帧位于低区时按模 `2^32` 累加前向步长。
+const WRAP_PREV_MIN: u32 = 0xC000_0000;
+const WRAP_NEXT_MAX: u32 = 0x4000_0000;
+/// 切新分段时若段内累计时间跨度已达 `2^31` ms，则将新分段输出时间戳基准重对齐至 1s 附近。
+const SEGMENT_REBASE_THRESHOLD: u64 = 0x8000_0000;
+
+#[derive(Clone, Copy, Default)]
+struct TrackClock {
+    seen_media_frame: bool,
+    prev_raw: Option<u32>,
+    prev_pts: u64,
+}
+
+struct RewindNotice {
+    prev_pts: u64,
+    raw_timestamp: u32,
+    delta_added: u64,
+}
+
+#[derive(Default)]
+struct TimelineState {
+    tracks: [TrackClock; 2],
+    high_origin_raw: Option<u32>,
+    started_low: bool,
+}
+
+impl TimelineState {
+    fn advance(
+        &mut self,
+        tag_type: TagType,
+        raw: u32,
+        is_seq_header: bool,
+    ) -> (u64, Option<RewindNotice>) {
+        let Some(track) = track_index(tag_type) else {
+            if let Some(max_pts) = self
+                .tracks
+                .iter()
+                .filter(|t| t.seen_media_frame)
+                .map(|t| t.prev_pts)
+                .max()
+            {
+                return (max_pts, None);
+            }
+            if raw >= HIGH_EPOCH_THRESHOLD && !self.started_low {
+                let origin = *self.high_origin_raw.get_or_insert(raw);
+                let delta = raw.wrapping_sub(origin) as i32;
+                let pts = (HIGH_ORIGIN_BASE_MS as i64 + delta as i64).max(0) as u64;
+                return (pts, None);
+            }
+            return (raw as u64, None);
+        };
+
+        if !self.tracks[track].seen_media_frame {
+            if is_seq_header {
+                let pts = if let Some(origin) = self.high_origin_raw {
+                    let delta = raw.wrapping_sub(origin) as i32;
+                    if raw == 0 && !(0..=600_000).contains(&delta) {
+                        0
+                    } else {
+                        (HIGH_ORIGIN_BASE_MS as i64 + delta as i64).max(0) as u64
+                    }
+                } else if raw >= HIGH_EPOCH_THRESHOLD && !self.started_low {
+                    let origin = *self.high_origin_raw.get_or_insert(raw);
+                    let delta = raw.wrapping_sub(origin) as i32;
+                    (HIGH_ORIGIN_BASE_MS as i64 + delta as i64).max(0) as u64
+                } else {
+                    raw as u64
+                };
+                let clock = &mut self.tracks[track];
+                let pts = pts.max(clock.prev_pts);
+                clock.prev_pts = pts;
+                return (pts, None);
+            }
+
+            let other = self.tracks[1 - track];
+            let pts = if let Some(origin) = self.high_origin_raw {
+                let delta = raw.wrapping_sub(origin) as i32;
+                (HIGH_ORIGIN_BASE_MS as i64 + delta as i64).max(0) as u64
+            } else if raw >= HIGH_EPOCH_THRESHOLD {
+                if self.started_low
+                    && let Some(other_raw) = other.prev_raw
+                    && (other_raw.wrapping_sub(raw) as i32) >= 0
+                {
+                    let behind = other_raw.wrapping_sub(raw) as u64;
+                    other.prev_pts.saturating_sub(behind)
+                } else {
+                    self.high_origin_raw = Some(raw);
+                    HIGH_ORIGIN_BASE_MS
+                }
+            } else {
+                self.started_low = true;
+                raw as u64
+            };
+            let clock = &mut self.tracks[track];
+            let pts = pts.max(clock.prev_pts);
+            clock.seen_media_frame = true;
+            clock.prev_raw = Some(raw);
+            clock.prev_pts = pts;
+            return (pts, None);
+        }
+
+        let clock = &mut self.tracks[track];
+        let prev_raw = clock.prev_raw.unwrap_or(raw);
+        let prev_pts = clock.prev_pts;
+        let forward_step = if raw >= prev_raw {
+            let step = raw - prev_raw;
+            (step <= 0x7FFF_FFFF).then_some(step as u64)
+        } else if prev_raw >= WRAP_PREV_MIN && raw < WRAP_NEXT_MAX {
+            let step = raw.wrapping_sub(prev_raw);
+            (step <= 0x7FFF_FFFF).then_some(step as u64)
+        } else {
+            None
+        };
+        let (pts, rewind) = match forward_step {
+            Some(step) => (prev_pts + step, None),
+            None => (
+                prev_pts,
+                Some(RewindNotice {
+                    prev_pts,
+                    raw_timestamp: raw,
+                    delta_added: prev_raw.wrapping_sub(raw) as u64,
+                }),
+            ),
+        };
+        clock.prev_raw = Some(raw);
+        clock.prev_pts = pts;
+        (pts, rewind)
     }
 }
 
@@ -213,16 +373,15 @@ async fn read_tags(
     segment: &mut Segmentable,
     preview: &mut Option<PreviewSink>,
     gop: &mut GopCache,
+    segment_ts_base: &mut u64,
 ) -> crate::downloader::error::Result<()> {
     let mut on_meta_data = None;
     let mut aac_sequence_header = None;
     let mut video_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
     let mut create_new = false;
-    // Keep timestamp correction per media track. A restart of one encoder must
-    // not shift the timestamps of the other track, which may still be running.
-    let mut timestamp_offsets: [u32; 2] = [0, 0];
-    // 音频、视频各自上一个 tag 矫正后的时间戳，见 [`track_index`]
-    let mut prev_track_timestamp: [Option<u32>; 2] = [None, None];
+    // Keep 64-bit monotonic timestamp tracking per media track so 32-bit wraparound
+    // (~49.7 days) or high-watermark jumps never freeze subsequent timestamps.
+    let mut timeline = TimelineState::default();
     // 已经正常解析过 tag：流确实是 FLV，之后 CDN 切换、断流时的残缺数据按「跳过 / 正常结束」处理，
     // 不让一次抖动中断整场录制。一个有效 tag 都还没有时保持原样报错（地址不对、根本不是 FLV 流）。
     let mut seen_valid_tag = false;
@@ -230,8 +389,6 @@ async fn read_tags(
     loop {
         let tag_header_bytes = connection.read_frame(11).await?;
         if tag_header_bytes.is_empty() {
-            // let mut rdr = Cursor::new(tag_header_bytes);
-            // println!("{}", rdr.read_u32::<BigEndian>().unwrap());
             break;
         }
         if seen_valid_tag && truncated(&tag_header_bytes, 11) {
@@ -263,29 +420,7 @@ async fn read_tags(
         }
 
         let (_, mut tag_header) = map_parse_err(tag_header(&tag_header_bytes), "tag header")?;
-        // 上游 CDN（如斗鱼）在流分发切片或重连时时间戳可能断裂或重置回 0。
-        // 通过按轨道累加 offset 矫正时间戳，保证输出流的时间戳单调递增，避免下游播放与分段逻辑异常。
-        // 只在同一轨道回退时累加：跨轨道比较会把每次音视频交错都当成断裂，offset 越积越大，
-        // 录像时间轴被越拉越长。脚本 tag 没有轨道，使用当前最大的轨道 offset，保持在共享时间轴上。
-        // 这里只算出矫正结果，tag 解析成功后才记账：被跳过的残缺 tag（常见的是 CDN 切换瞬间
-        // 时间戳为 0 的空 tag）不能把 offset 带偏。
         let raw_timestamp = tag_header.timestamp;
-        let track = track_index(tag_header.tag_type);
-        let script_offset = timestamp_offsets.iter().copied().max().unwrap_or_default();
-        let offset = track.map_or(script_offset, |track| timestamp_offsets[track]);
-        let mut timestamp = raw_timestamp.wrapping_add(offset);
-        let mut offset_after = offset;
-        let mut rewound_from = None;
-        if let Some(track) = track
-            && let Some(prev) = prev_track_timestamp[track]
-            && timestamp < prev
-        {
-            rewound_from = Some(prev);
-            offset_after = offset.wrapping_add(prev - timestamp);
-            timestamp = prev;
-        }
-        tag_header.timestamp = timestamp;
-        // write_tag_header(&mut out, &tag_header)?;
 
         let data_size = tag_header.data_size as usize;
         let bytes = connection.read_frame(data_size).await?;
@@ -307,7 +442,7 @@ async fn read_tags(
                 2. 或在平台设置中将视频编码改为 AVC (H.264)、HEVC 或 AV1"
             )));
         }
-        // out.write(&bytes)?;
+        let mut is_seq_header = false;
         let parsed = 'parse: {
             let (i, flv_tag_data) =
                 match map_parse_err(tag_data(tag_header.tag_type, data_size)(&bytes), "tag data") {
@@ -325,10 +460,9 @@ async fn read_tags(
                             Err(e) => break 'parse Err(e),
                         };
                         if packet_header.packet_type == AACPacketType::SequenceHeader {
+                            is_seq_header = true;
                             if aac_sequence_header.is_some() {
                                 warn!("Unexpected aac sequence header tag. {tag_header:?}");
-                                // panic!("Unexpected aac_sequence_header tag.");
-                                // create_new = true;
                             }
                             aac_sequence_header =
                                 Some((tag_header, bytes.clone(), previous_tag_size.clone()))
@@ -353,6 +487,7 @@ async fn read_tags(
                     // H.264 / HEVC / AV1 的序列头一律参与轮转：编码配置变了就另开分段，
                     // 老式 codec id 12/13 与 Enhanced-FLV 的 hvc1 / av01 都走这一条路。
                     if video_data.is_sequence_header() {
+                        is_seq_header = true;
                         if let Some((_, binary_data, _)) = &video_sequence_header {
                             warn!("Unexpected video sequence header tag. {tag_header:?}");
                             if bytes != binary_data {
@@ -394,7 +529,7 @@ async fn read_tags(
                 }
             })
         };
-        let flv_tag = match parsed {
+        let mut flv_tag = match parsed {
             Ok(flv_tag) => flv_tag,
             // tag 头完整、长度可信，只是内容解析不了（CDN 切换瞬间的空 tag、残缺的包头）：
             // 丢掉这一个 tag 接着录。帧边界由 tag 头里的长度保证，不会因此错位
@@ -410,25 +545,19 @@ async fn read_tags(
         };
         seen_valid_tag = true;
         consecutive_malformed = 0;
-        if let Some(prev) = rewound_from {
+
+        // tag 解析成功后再推进 64 位轨道时钟：被跳过的残缺 tag 不会污染时间轴。
+        let (pts_ms, rewind) = timeline.advance(tag_header.tag_type, raw_timestamp, is_seq_header);
+        if let Some(notice) = rewind {
             warn!(
-                "Non-monotonous DTS in upstream stream; previous: {prev}, current: {}; adjusting offset by +{}",
-                raw_timestamp.wrapping_add(offset),
-                offset_after.wrapping_sub(offset)
+                "Non-monotonous DTS in upstream stream; previous: {}, raw: {}, adjusting by +{}",
+                notice.prev_pts, notice.raw_timestamp, notice.delta_added
             );
         }
-        if let Some(track) = track {
-            timestamp_offsets[track] = offset_after;
-        }
-        if let Some(track) = track {
-            prev_track_timestamp[track] = Some(timestamp);
-        }
+        tag_header.timestamp = pts_ms as u32;
+        flv_tag.header = tag_header;
+
         // 直播预览旁路：在解析点、进 GOP 缓存之前就推给 hub，让预览端按 tag 实时收到。
-        // 写盘循环要等到下一个关键帧才把整个 GOP 一起落盘，若在那里旁路，预览端会每个
-        // GOP 间隔收到一次整 GOP 的突发、其余时间颗粒不进，播放器缓冲刚好在下一个突发到达时
-        // 耗尽，链路上稍有 RTT / 抖动就 waiting（#1713 ForgQi 异地实测「非常卡」的根因）。
-        // 与写盘同一份字节，只是 push：不 await、不返回错误，预览端的状况不改变这里的控制流。
-        // 放在解析之后：被跳过的残缺 tag 也不旁路给预览端。
         if let Some(sink) = preview.as_mut() {
             let tag_type = tag_header.tag_type as u8;
             sink.push(
@@ -449,16 +578,19 @@ async fn read_tags(
                     },
                 ..
             } => {
-                let timestamp = flv_tag.header.timestamp as u64;
-                if gop.prev_timestamp == 0 && timestamp != 0 {
-                    segment.set_start_time(Duration::from_millis(timestamp));
+                if gop.prev_timestamp == 0 && pts_ms != 0 {
+                    segment.set_start_time(Duration::from_millis(pts_ms));
                 }
-                segment.set_time_position(Duration::from_millis(timestamp));
-                gop.write_to(out, segment)?;
+                segment.set_time_position(Duration::from_millis(pts_ms));
+                gop.write_to(out, segment, *segment_ts_base)?;
 
                 if segment.needed() || create_new {
-                    segment.set_start_time(Duration::from_millis(timestamp));
+                    segment.set_start_time(Duration::from_millis(pts_ms));
                     segment.set_size_position(9 + 4);
+                    if pts_ms.saturating_sub(*segment_ts_base) >= SEGMENT_REBASE_THRESHOLD {
+                        *segment_ts_base = pts_ms.saturating_sub(HIGH_ORIGIN_BASE_MS);
+                    }
+                    gop.reset_for_segment(pts_ms);
 
                     // 开启新分段时补齐已捕获的头部标签。这些头部并非所有直播流都具备
                     // （例如纯视频流没有 AAC 序列头，部分流缺少 onMetaData 脚本标签），
@@ -468,6 +600,7 @@ async fn read_tags(
                         on_meta_data.as_ref()
                     {
                         gop.tags.push((
+                            pts_ms,
                             *meta_header,
                             meta_bytes.clone(),
                             previous_meta_tag_size.clone(),
@@ -479,14 +612,23 @@ async fn read_tags(
                     if let Some((aac_header, aac_bytes, aac_prev_tag_size)) =
                         aac_sequence_header.as_ref()
                     {
-                        gop.tags
-                            .push((*aac_header, aac_bytes.clone(), aac_prev_tag_size.clone()));
+                        gop.tags.push((
+                            pts_ms,
+                            *aac_header,
+                            aac_bytes.clone(),
+                            aac_prev_tag_size.clone(),
+                        ));
                     }
-                    // 新分段带上当前的视频序列头（H.264 / HEVC / AV1 的编码配置记录）。序列头变化
-                    // 触发的轮转里，变化后的那个 tag 跟着上一个 GOP 写进了旧文件，新文件必须补一份，
-                    // 否则新分段没有解码配置。
-                    if let Some(video_header) = video_sequence_header.as_ref() {
-                        gop.tags.push(video_header.clone());
+                    // 新分段带上当前的视频序列头（H.264 / HEVC / AV1 的编码配置记录）。
+                    if let Some((video_header, video_bytes, video_prev_tag_size)) =
+                        video_sequence_header.as_ref()
+                    {
+                        gop.tags.push((
+                            pts_ms,
+                            *video_header,
+                            video_bytes.clone(),
+                            video_prev_tag_size.clone(),
+                        ));
                     } else {
                         warn!(
                             "video sequence header not found before segmenting; new segment may be unplayable."
@@ -497,11 +639,11 @@ async fn read_tags(
                     create_new = false;
                 }
                 gop.tags
-                    .push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    .push((pts_ms, tag_header, bytes.clone(), previous_tag_size.clone()));
             }
             _ => {
                 gop.tags
-                    .push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    .push((pts_ms, tag_header, bytes.clone(), previous_tag_size.clone()));
             }
         }
     }
@@ -556,13 +698,13 @@ impl Connection {
             // self.resp.chunk()
             match timeout(Duration::from_secs(30), self.resp.chunk()).await? {
                 Ok(Some(chunk)) => {
-                    // let n = chunk.len();
-                    // println!("Chunk: {:?}", chunk);
                     self.buffer.put(chunk);
-                    // self.buffer.put_slice(&buf[..n]);
                 }
-                _ => {
+                Ok(None) => {
                     return Ok(self.buffer.split().freeze());
+                }
+                Err(err) => {
+                    return Err(err.into());
                 }
             }
             // let n = match self.resp.read(&mut buf).await {
@@ -865,7 +1007,7 @@ mod tests {
         let file_stem = dir.path().join("rec");
         let file = LifecycleFile::new(file_stem.to_str().unwrap(), "flv");
         let result = super::parse_flv(connection, file, Segmentable::new(None, None), None).await;
-        let data = std::fs::read(dir.path().join("rec.flv")).unwrap();
+        let data = std::fs::read(dir.path().join("rec.flv")).unwrap_or_default();
         (result, data)
     }
 
@@ -1589,5 +1731,239 @@ mod tests {
                 .any(|w| w == &second_header[..]),
             "the new segment must carry the new sequence header"
         );
+    }
+
+    /// 回归测试（V1-P1-02）：推流端连续运行约 49.7 天发生 32 位毫秒时间戳自然回绕
+    /// （`0xFFFF_FFD0 -> 0xFFFF_FFF8 -> 0x0000_0020 -> ...`，音视频交错跨过 `u32::MAX`），
+    /// 后续所有帧的时间戳必须按真实帧间隔持续单调递增，绝不能永久钳死在同一高水位值上，
+    /// 且按时长切段（`Segmentable`）必须照常工作。
+    #[tokio::test]
+    async fn timestamp_wraparound_at_u32_max_keeps_advancing_and_segments_by_time() {
+        use crate::downloader::util::{LifecycleFile, Segmentable};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let mut body = vec![0, 0, 0, 0];
+        push_tag(&mut body, 18, 0, &META);
+        push_tag(&mut body, 9, 0, &AVC_SEQUENCE_HEADER);
+        push_tag(&mut body, 8, 0, &AAC_SEQUENCE_HEADER);
+
+        let start = 0xFFFF_FFD0u32;
+        for i in 0..100u32 {
+            let v_ts = start.wrapping_add(i * 40);
+            let a_ts = v_ts.wrapping_add(20);
+            let video: &[u8] = if i % 10 == 0 {
+                &[0x17, 0x01, 0, 0, 0, 0xaa]
+            } else {
+                &[0x27, 0x01, 0, 0, 0, 0xbb]
+            };
+            push_tag(&mut body, 9, v_ts, video);
+            push_tag(&mut body, 8, a_ts, &[0xaf, 0x01, 0x21]);
+        }
+
+        // 1) 不分段录制：落盘时间戳严格按帧间隔单调递增，不能锁死在回绕前高水位值
+        let (result, data) = record_unsegmented(body.clone().into()).await;
+        result.expect("49.7-day timestamp wraparound must succeed");
+        let written = tag_timestamps(&data, 13);
+        let (audio, video) = assert_tracks_monotonic(&written);
+        // 1 个序列头 + 100 个媒体帧
+        assert_eq!(video.len(), 101);
+        assert_eq!(audio.len(), 101);
+        for pair in video[1..].windows(2) {
+            assert_eq!(
+                pair[1] - pair[0],
+                40,
+                "video timestamps must advance by +40ms across u32 wraparound: {video:?}"
+            );
+        }
+        for pair in audio[1..].windows(2) {
+            assert_eq!(
+                pair[1] - pair[0],
+                40,
+                "audio timestamps must advance by +40ms across u32 wraparound: {audio:?}"
+            );
+        }
+
+        // 2) 按时长（1 秒）切段：4 秒流跨过 u32::MAX 时必须正常切出多段
+        let http_resp = http::Response::builder().status(200).body(body).unwrap();
+        let connection = super::Connection::new(reqwest::Response::from(http_resp));
+        let dir = tempfile::tempdir().unwrap();
+        let segments = Arc::new(Mutex::new(0usize));
+        let file =
+            LifecycleFile::with_hook(dir.path().join("wrap_seg").to_str().unwrap(), "flv", {
+                let segments = segments.clone();
+                move |_: &str| *segments.lock().unwrap() += 1
+            });
+        let segment = Segmentable::new(Some(Duration::from_secs(1)), None);
+        super::parse_flv(connection, file, segment, None)
+            .await
+            .unwrap();
+        let seg_count = *segments.lock().unwrap();
+        assert!(
+            seg_count >= 3,
+            "4s stream across u32::MAX split every 1s must produce >= 3 segments, got {seg_count}"
+        );
+    }
+
+    /// 回归测试（V1-P1-02）：中段出现接近 `u32::MAX` 的单包高水位跳变（`1000 -> 0xFFFF_FFF0 -> 20 -> 60`）
+    /// 或从 0 累积跨越完整 32 位周期（`> 2^32` ms）切段时，后续帧时间戳绝不能被永久钳死。
+    #[tokio::test]
+    async fn high_watermark_spike_and_full_epoch_wrap_never_freeze_subsequent_frames() {
+        use crate::downloader::util::{LifecycleFile, Segmentable};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // 场景 A：1000ms -> 0xFFFF_FFF0 高水位包 -> 20ms -> 60ms -> 100ms
+        let mut spike_body = vec![0, 0, 0, 0];
+        push_tag(&mut spike_body, 18, 0, &META);
+        push_tag(&mut spike_body, 9, 0, &AVC_SEQUENCE_HEADER);
+        let key = &[0x17, 0x01, 0, 0, 0, 0xaa];
+        for ts in [1000u32, 0xFFFF_FFF0, 20, 60, 100, 140] {
+            push_tag(&mut spike_body, 9, ts, key);
+        }
+        let (result, data) = record_unsegmented(spike_body.into()).await;
+        result.unwrap();
+        let (_, video) = assert_tracks_monotonic(&tag_timestamps(&data, 13));
+        // 序列头 + 6 帧关键帧；最后三帧必须严格递增 +40ms
+        assert_eq!(video.len(), 7);
+        assert_eq!(video[4] - video[3], 40, "{video:?}");
+        assert_eq!(video[5] - video[4], 40, "{video:?}");
+        assert_eq!(video[6] - video[5], 40, "{video:?}");
+
+        // 场景 B：从 0 开始逐步累积跨过 2^32 ms 并切段重对齐基准
+        let mut epoch_body = vec![0, 0, 0, 0];
+        push_tag(&mut epoch_body, 18, 0, &META);
+        push_tag(&mut epoch_body, 9, 0, &AVC_SEQUENCE_HEADER);
+        for ts in [
+            0u32,
+            0x5000_0000,
+            0xA000_0000,
+            0xFFFF_FFF0,
+            20,
+            60,
+            100,
+            140,
+            65_140,
+            65_180,
+        ] {
+            push_tag(&mut epoch_body, 9, ts, key);
+        }
+        let http_resp = http::Response::builder()
+            .status(200)
+            .body(epoch_body)
+            .unwrap();
+        let connection = super::Connection::new(reqwest::Response::from(http_resp));
+        let dir = tempfile::tempdir().unwrap();
+        let seg_paths: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::default();
+        let file = LifecycleFile::with_hook(dir.path().join("epoch").to_str().unwrap(), "flv", {
+            let seg_paths = seg_paths.clone();
+            let dir = dir.path().to_path_buf();
+            move |name: &str| {
+                let mut paths = seg_paths.lock().unwrap();
+                let dst = dir.join(format!("epoch-{:04}.flv", paths.len()));
+                std::fs::rename(name, &dst).unwrap();
+                paths.push(dst);
+            }
+        });
+        super::parse_flv(
+            connection,
+            file,
+            Segmentable::new(Some(Duration::from_secs(60)), None),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let paths = seg_paths.lock().unwrap();
+        assert_eq!(
+            paths.len(),
+            3,
+            "expected split before wrap, post-wrap segment, and post-wrap +65s split, got {}",
+            paths.len()
+        );
+        let mid_bytes = std::fs::read(&paths[1]).unwrap();
+        let (_, mid_video) = assert_tracks_monotonic(&tag_timestamps(&mid_bytes, 13));
+        // 序列头 + [0xFFFF_FFF0, 20, 60, 100, 140]：回绕后连续 4 帧严格递增 +40ms
+        assert!(mid_video.len() >= 5, "{mid_video:?}");
+        let n = mid_video.len();
+        assert_eq!(mid_video[n - 1] - mid_video[n - 2], 40, "{mid_video:?}");
+        assert_eq!(mid_video[n - 2] - mid_video[n - 3], 40, "{mid_video:?}");
+        assert_eq!(mid_video[n - 3] - mid_video[n - 4], 40, "{mid_video:?}");
+
+        let tail_bytes = std::fs::read(&paths[2]).unwrap();
+        let (_, tail_video) = assert_tracks_monotonic(&tag_timestamps(&tail_bytes, 13));
+        let tn = tail_video.len();
+        assert!(tn >= 2, "{tail_video:?}");
+        assert_eq!(
+            tail_video[tn - 1] - tail_video[tn - 2],
+            40,
+            "{tail_video:?}"
+        );
+    }
+
+    /// 回归测试（V1-P1-03）：底层响应体读取报 `reqwest::Error`（如连接重置）时不能被静默吞没为正常 EOF，
+    /// 必须向上返回 `Error::ReqwestError`，同时此前已完整读入缓存的 GOP 仍正常落盘。
+    #[tokio::test]
+    async fn connection_read_frame_propagates_network_error_while_flushing_cached_gop() {
+        let good = gop_flv_body(3);
+        let reset_stream = futures::stream::iter([
+            Ok::<_, std::io::Error>(good.clone()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "simulated tcp reset",
+            )),
+        ]);
+        let (result, data) = record_unsegmented(reqwest::Body::wrap_stream(reset_stream)).await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::downloader::error::Error::ReqwestError(_))
+            ),
+            "network stream error must propagate as ReqwestError, got {result:?}"
+        );
+        assert_eq!(keyframes(&data), 3);
+        assert_eq!(&data[13..], &good[4..]);
+    }
+
+    /// 回归测试（V1-P1-03）：仅收到 13 字节 FLV 文件头、仅收到 `onMetaData` 脚本 tag（无音视频媒体帧）、
+    /// 或 `PreviousTagSize0` 截断即断流时，不得生成 `.flv` 文件、不得残留 `.part` 文件，也不得触发分段钩子。
+    #[tokio::test]
+    async fn header_only_and_script_only_streams_do_not_promote_part_or_fire_hook() {
+        use crate::downloader::util::{LifecycleFile, Segmentable};
+        use std::sync::{Arc, Mutex};
+
+        let mut script_only = vec![0, 0, 0, 0];
+        push_tag(&mut script_only, 18, 0, &META);
+
+        for (case_name, body, expect_ok) in [
+            ("header-only", vec![0u8, 0, 0, 0], true),
+            ("script-only", script_only, true),
+            ("truncated-prev-tag-size0", vec![0u8, 0], false),
+        ] {
+            let http_resp = http::Response::builder().status(200).body(body).unwrap();
+            let connection = super::Connection::new(reqwest::Response::from(http_resp));
+            let dir = tempfile::tempdir().unwrap();
+            let stem = dir.path().join("empty_guard");
+            let hooked: Arc<Mutex<Vec<String>>> = Arc::default();
+            let file = LifecycleFile::with_hook(stem.to_str().unwrap(), "flv", {
+                let hooked = hooked.clone();
+                move |name: &str| hooked.lock().unwrap().push(name.to_string())
+            });
+
+            let res = super::parse_flv(connection, file, Segmentable::new(None, None), None).await;
+            assert_eq!(res.is_ok(), expect_ok, "{case_name}: {res:?}");
+            assert!(
+                hooked.lock().unwrap().is_empty(),
+                "{case_name}: hook must not fire when zero media tags were written"
+            );
+            assert!(
+                !dir.path().join("empty_guard.flv").exists(),
+                "{case_name}: empty .flv must not be promoted"
+            );
+            assert!(
+                !dir.path().join("empty_guard.flv.part").exists(),
+                "{case_name}: temporary .part must not remain"
+            );
+        }
     }
 }

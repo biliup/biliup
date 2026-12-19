@@ -26,10 +26,18 @@ LOGIN_FUNCTIONS = [
 
 # FLV file header (9 bytes, audio + video) followed by PreviousTagSize0.
 FLV_HEADER = b"FLV\x01\x05\x00\x00\x00\x09" + b"\x00\x00\x00\x00"
+# Minimal valid FLV stream containing one H.264 sequence-header keyframe tag.
+MINIMAL_VIDEO_FLV = (
+    FLV_HEADER
+    + b"\x09\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00"
+    + b"\x17\x00\x00\x00\x00"
+    + b"\x00\x00\x00\x10"
+)
 
 ROUTES = {
     "/empty.flv": b"",
     "/header-only.flv": FLV_HEADER,
+    "/minimal.flv": MINIMAL_VIDEO_FLV,
     # A tag header needs 11 bytes; the stream ends after 5.
     "/truncated.flv": FLV_HEADER + b"\x09\x00\x00\x10\x00",
     # A complete script tag whose 3-byte body is not valid AMF data.
@@ -155,22 +163,30 @@ def test_download_plain_function_rejects_bad_segment(server, tmp_path):
         stream_gears.download(f"{server}/header-only.flv", {}, str(tmp_path / "out"), 42)
 
 
+def test_header_only_flv_does_not_promote_empty_segment(server, tmp_path):
+    names = []
+    download(f"{server}/header-only.flv", tmp_path, file_name_callback_fn=names.append)
+    assert names == []
+    assert not (tmp_path / "out.flv").exists()
+    assert not (tmp_path / "out.flv.part").exists()
+
+
 def test_callback_accepts_lambda(server, tmp_path):
     names = []
-    download(f"{server}/header-only.flv", tmp_path, file_name_callback_fn=lambda n: names.append(n))
+    download(f"{server}/minimal.flv", tmp_path, file_name_callback_fn=lambda n: names.append(n))
     assert names == [str(tmp_path / "out.flv")]
     assert (tmp_path / "out.flv").is_file()
 
 
 def test_callback_accepts_bound_method(server, tmp_path):
     names = []
-    download(f"{server}/header-only.flv", tmp_path, file_name_callback_fn=names.append)
+    download(f"{server}/minimal.flv", tmp_path, file_name_callback_fn=names.append)
     assert names == [str(tmp_path / "out.flv")]
 
 
 def test_callback_must_be_callable(server, tmp_path):
     with pytest.raises(TypeError, match="callable"):
-        download(f"{server}/header-only.flv", tmp_path, file_name_callback_fn=42)
+        download(f"{server}/minimal.flv", tmp_path, file_name_callback_fn=42)
 
 
 def test_callback_exception_is_reraised(server, tmp_path):
@@ -178,7 +194,7 @@ def test_callback_exception_is_reraised(server, tmp_path):
         raise ValueError(f"boom {name}")
 
     with pytest.raises(ValueError, match="boom"):
-        download(f"{server}/header-only.flv", tmp_path, file_name_callback_fn=callback)
+        download(f"{server}/minimal.flv", tmp_path, file_name_callback_fn=callback)
     # The download itself finished before the callback error was re-raised.
     assert (tmp_path / "out.flv").is_file()
 
@@ -203,7 +219,7 @@ def test_py_segment_fields_are_readable():
     ids=["dict-time", "dict-size", "dict-empty", "object", "object-size-only"],
 )
 def test_segment_accepts_dict_and_object(server, tmp_path, segment):
-    download(f"{server}/header-only.flv", tmp_path, segment=segment)
+    download(f"{server}/minimal.flv", tmp_path, segment=segment)
     assert (tmp_path / "out.flv").is_file()
 
 
