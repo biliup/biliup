@@ -39,6 +39,9 @@ enum BatchVerdict {
 /// 也让窗口一开就能立刻开录（网络频率仍由批量缓存 TTL 限制）。
 const QUICK_ROTATE_SLEEP: Duration = Duration::from_secs(1);
 
+/// `RoomsActor` 消息缓冲容量，避免单槽通道在并发平台轮询与管理请求下串行拥塞。
+const ACTOR_CHANNEL_CAPACITY: usize = 64;
+
 #[derive(Debug)]
 struct MonitorTask {
     handle: JoinHandle<()>,
@@ -52,7 +55,9 @@ struct MonitorTask {
 pub struct Monitor {
     /// 消息发送器
     sender: tokio::sync::mpsc::Sender<ActorMessage>,
-    /// Actor任务句柄
+    /// Actor 后台任务句柄
+    actor_handle: JoinHandle<()>,
+    /// 数据库连接池
     pool: ConnectionPool,
     /// 上传消息发送器，下载任务产生分段后会通过它交给上传流程。
     uploader: Sender<UploaderMessage>,
@@ -71,18 +76,24 @@ pub struct Monitor {
 impl Drop for Monitor {
     /// 监控器销毁时的清理逻辑
     fn drop(&mut self) {
-        for monitor in self.monitors.get_mut().unwrap().values() {
+        let monitors = self
+            .monitors
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for monitor in monitors.values() {
             monitor.handle.abort();
         }
-        let sender = self.sender.clone();
-        tokio::spawn(async move {
-            let msg = ActorMessage::Shutdown;
-            let _ = sender.send(msg).await;
-            info!("RoomsHandle killed")
-        });
-        // 终止监控任务
-        // self.kill.abort();
-        // self.rooms_handle.kill.abort();
+        if self.sender.try_send(ActorMessage::Shutdown).is_ok() {
+            info!("RoomsHandle killed");
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sender = self.sender.clone();
+            handle.spawn(async move {
+                let _ = sender.send(ActorMessage::Shutdown).await;
+                info!("RoomsHandle killed");
+            });
+        } else {
+            self.actor_handle.abort();
+        }
     }
 }
 
@@ -97,13 +108,14 @@ impl Monitor {
         pool: ConnectionPool,
     ) -> Self {
         // 创建消息通道
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, receiver) = tokio::sync::mpsc::channel(ACTOR_CHANNEL_CAPACITY);
         let mut actor = RoomsActor::new(receiver);
         // 启动Actor任务
-        let _kill = tokio::spawn(async move { actor.run().await });
+        let actor_handle = tokio::spawn(async move { actor.run().await });
 
         Self {
             sender,
+            actor_handle,
             pool,
             uploader,
             download_slots,
@@ -435,17 +447,134 @@ impl Monitor {
     }
 
     pub async fn release_if_idle(&self, id: i64, original: Option<&str>) -> bool {
-        let (reply, result) = oneshot::channel();
-        let _ = self
+        struct ReleaseGuard<'a> {
+            monitor: &'a Monitor,
+            claim: Option<(i64, Arc<Worker>, bool)>,
+        }
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if let Some((id, worker, was_queued)) = self.claim.take()
+                    && was_queued
+                {
+                    if self
+                        .monitor
+                        .sender
+                        .try_send(ActorMessage::FinishReleaseIdle {
+                            id,
+                            worker: worker.clone(),
+                            deleted_from_db: false,
+                            requeue: true,
+                            respond_to: None,
+                        })
+                        .is_err()
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    {
+                        let sender = self.monitor.sender.clone();
+                        handle.spawn(async move {
+                            let _ = sender
+                                .send(ActorMessage::FinishReleaseIdle {
+                                    id,
+                                    worker,
+                                    deleted_from_db: false,
+                                    requeue: true,
+                                    respond_to: None,
+                                })
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
+
+        let original_owned = original.map(str::to_owned);
+        let (claim_tx, claim_rx) = oneshot::channel();
+        if self
             .sender
-            .send(ActorMessage::ReleaseIdle(
+            .send(ActorMessage::BeginReleaseIdle {
                 id,
-                original.map(str::to_owned),
-                self.pool.clone(),
-                reply,
-            ))
-            .await;
-        result.await.unwrap_or(false)
+                original: original_owned.clone(),
+                respond_to: claim_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(claim) = claim_rx.await else {
+            return false;
+        };
+
+        let mut guard = match claim {
+            ReleaseClaim::Busy => return false,
+            ReleaseClaim::Absent => ReleaseGuard {
+                monitor: self,
+                claim: None,
+            },
+            ReleaseClaim::Claimed { worker, was_queued } => ReleaseGuard {
+                monitor: self,
+                claim: Some((id, worker, was_queued)),
+            },
+        };
+
+        // 在 Actor 外部执行 SQL 删除，不阻塞其他平台的轮询与队列查询；
+        // Claimed 房间已临时移出轮询队列，因此不会被 NextRoom 并发检出。
+        let delete_result =
+            sqlx::query("DELETE FROM livestreamers WHERE id=? AND (? IS NULL OR url=?)")
+                .bind(id)
+                .bind(&original_owned)
+                .bind(&original_owned)
+                .execute(&self.pool)
+                .await;
+
+        let claimed = guard.claim.take();
+        match delete_result {
+            Ok(result) => {
+                if let Some((id, worker, was_queued)) = claimed {
+                    let deleted_from_db = result.rows_affected() > 0;
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let _ = self
+                        .sender
+                        .send(ActorMessage::FinishReleaseIdle {
+                            id,
+                            worker,
+                            deleted_from_db,
+                            requeue: !deleted_from_db && was_queued,
+                            respond_to: Some(done_tx),
+                        })
+                        .await;
+                    if let Ok(Some(platform_name)) = done_rx.await {
+                        self.notify_platform_available(&platform_name);
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                warn!(id, %error, "could not release idle fleet room");
+                if let Some((id, worker, was_queued)) = claimed {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let _ = self
+                        .sender
+                        .send(ActorMessage::FinishReleaseIdle {
+                            id,
+                            worker,
+                            deleted_from_db: false,
+                            requeue: was_queued,
+                            respond_to: Some(done_tx),
+                        })
+                        .await;
+                    if let Ok(Some(platform_name)) = done_rx.await {
+                        self.notify_platform_available(&platform_name);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn notify_platform_available(&self, platform_name: &str) {
+        if let Some(task) = self.monitors.read().unwrap().get(platform_name) {
+            task.available.notify_one();
+        }
     }
 
     /// 删除指定ID的工作器
@@ -680,6 +809,15 @@ impl Monitor {
     }
 }
 
+enum ReleaseClaim {
+    Busy,
+    Absent,
+    Claimed {
+        worker: Arc<Worker>,
+        was_queued: bool,
+    },
+}
+
 /// Actor消息枚举
 /// 定义RoomsActor可以处理的消息类型
 enum ActorMessage {
@@ -705,8 +843,20 @@ enum ActorMessage {
     ),
     /// 添加工作器
     AddPlugin(oneshot::Sender<()>, Arc<dyn LivePlugin + Send + Sync>),
-    /// 删除工作器
-    ReleaseIdle(i64, Option<String>, ConnectionPool, oneshot::Sender<bool>),
+    /// 预占空闲房间准备释放（不阻塞 Actor 执行 SQL）
+    BeginReleaseIdle {
+        id: i64,
+        original: Option<String>,
+        respond_to: oneshot::Sender<ReleaseClaim>,
+    },
+    /// 完成或回滚空闲房间释放
+    FinishReleaseIdle {
+        id: i64,
+        worker: Arc<Worker>,
+        deleted_from_db: bool,
+        requeue: bool,
+        respond_to: Option<oneshot::Sender<Option<String>>>,
+    },
     Del {
         respond_to: oneshot::Sender<Option<Arc<Worker>>>,
         id: i64,
@@ -791,48 +941,31 @@ impl RoomsActor {
                     let plugin = self.add(worker);
                     let _ = respond_to.send(plugin);
                 }
-                ActorMessage::ReleaseIdle(id, original, pool, reply) => {
-                    let idle = self.get_worker(id).is_none_or(|w| {
-                        let status = w.downloader_status.read().unwrap();
-                        original
-                            .as_ref()
-                            .is_none_or(|url| *url == w.live_streamer.url)
-                            && (matches!(*status, WorkerStatus::Idle)
-                                || (original.is_some() && matches!(*status, WorkerStatus::Pause)))
-                            && matches!(*w.uploader_status.read().unwrap(), WorkerStatus::Idle)
-                    });
-                    // 与 NextRoom 串行：先删本地登记再移出检测队列。写盘失败则仍由本机监控。
-                    let released = if idle {
-                        match sqlx::query(
-                            "DELETE FROM livestreamers WHERE id=? AND (? IS NULL OR url=?)",
-                        )
-                        .bind(id)
-                        .bind(&original)
-                        .bind(&original)
-                        .execute(&pool)
-                        .await
-                        {
-                            Ok(result) => {
-                                if result.rows_affected() > 0 {
-                                    self.del(id).await;
-                                }
-                                true
-                            }
-                            Err(error) => {
-                                warn!(id, %error, "could not release idle fleet room");
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    let _ = reply.send(released);
+                ActorMessage::BeginReleaseIdle {
+                    id,
+                    original,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(self.begin_release_idle(id, original.as_deref()));
+                }
+                ActorMessage::FinishReleaseIdle {
+                    id,
+                    worker,
+                    deleted_from_db,
+                    requeue,
+                    respond_to,
+                } => {
+                    let woken_platform =
+                        self.finish_release_idle(id, &worker, deleted_from_db, requeue);
+                    if let Some(respond_to) = respond_to {
+                        let _ = respond_to.send(woken_platform);
+                    }
                 }
                 ActorMessage::Del { respond_to, id } => {
                     // `let _ =` 忽略发送时的任何错误
                     // 如果使用`select!`宏取消等待响应，可能会发生这种情况
 
-                    let _ = respond_to.send(self.del(id).await);
+                    let _ = respond_to.send(self.del(id));
                 }
                 ActorMessage::WakeWaker {
                     respond_to,
@@ -987,17 +1120,63 @@ impl RoomsActor {
 
     /// 移出工作队列
     fn pop(&mut self, id: i64) {
+        if !self.pop_if_queued(id) {
+            warn!("移出工作队列 failed: No room found with id {}", id);
+        }
+    }
+
+    fn pop_if_queued(&mut self, id: i64) -> bool {
         for (_name, queue) in self.platforms.iter_mut() {
             if let Some(pos) = queue.iter().position(|w| w.id() == id) {
                 queue.remove(pos); // 只删掉这个队列中第一个匹配的 worker
-                return;
+                return true;
             }
         }
-        warn!("移出工作队列 failed: No room found with id {}", id);
+        false
+    }
+
+    fn begin_release_idle(&mut self, id: i64, original: Option<&str>) -> ReleaseClaim {
+        let Some(worker) = self.get_worker(id) else {
+            return ReleaseClaim::Absent;
+        };
+        let idle = {
+            let status = worker.downloader_status.read().unwrap();
+            original.is_none_or(|url| url == worker.live_streamer.url)
+                && (matches!(*status, WorkerStatus::Idle)
+                    || (original.is_some() && matches!(*status, WorkerStatus::Pause)))
+                && matches!(*worker.uploader_status.read().unwrap(), WorkerStatus::Idle)
+        };
+        if !idle {
+            return ReleaseClaim::Busy;
+        }
+        let was_queued = self.pop_if_queued(id);
+        ReleaseClaim::Claimed { worker, was_queued }
+    }
+
+    fn finish_release_idle(
+        &mut self,
+        id: i64,
+        expected: &Arc<Worker>,
+        deleted_from_db: bool,
+        requeue: bool,
+    ) -> Option<String> {
+        let current = self.get_worker(id)?;
+        if !Arc::ptr_eq(&current, expected) {
+            return None;
+        }
+        if deleted_from_db {
+            self.del(id);
+            return None;
+        }
+        if requeue {
+            let plugin = self.push_back(id, Some(expected), None, false)?;
+            return Some(plugin.name().to_owned());
+        }
+        None
     }
 
     /// 删除指定ID的工作器
-    async fn del(&mut self, id: i64) -> Option<Arc<Worker>> {
+    fn del(&mut self, id: i64) -> Option<Arc<Worker>> {
         let worker = self.get_worker(id)?;
         let plugin = self.matches(&worker.live_streamer.url)?;
         let platform_name = plugin.name();
@@ -1238,7 +1417,7 @@ mod tests {
         actor.next("a").unwrap();
         let old_task = recording_task();
         assert!(original.start_download(old_task.clone(), &original.monitor_changes()));
-        actor.del(1).await.unwrap();
+        actor.del(1).unwrap();
 
         let replacement = worker(1, "https://a.example/1");
         actor.add(replacement.clone()).unwrap();
@@ -1256,7 +1435,7 @@ mod tests {
         ));
         assert!(actor.platforms["a"].is_empty());
 
-        actor.del(1).await.unwrap();
+        actor.del(1).unwrap();
         assert!(
             actor
                 .push_back(1, Some(&replacement), Some(&new_task), false)
@@ -1582,5 +1761,155 @@ mod tests {
             .unwrap();
         managers.del_room(1).await;
         cdn.abort();
+    }
+
+    #[test]
+    fn dropping_monitor_outside_tokio_runtime_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drop.sqlite3");
+        let (monitor_on_plain_thread, monitor_after_shutdown) = rt.block_on(async {
+            let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+                .await
+                .unwrap();
+            let (uploader, _) = async_channel::bounded(1);
+            let m1 = Arc::new(Monitor::new(
+                uploader.clone(),
+                Arc::new(Slots::new(1)),
+                pool.clone(),
+            ));
+            let (probed, _) = mpsc::unbounded_channel();
+            m1.add_plugin(Arc::new(OfflinePlatform { name: "a", probed }))
+                .await;
+            m1.add(worker(1, "https://a.example/1")).await.unwrap();
+
+            let m2 = Monitor::new(uploader, Arc::new(Slots::new(1)), pool);
+            (m1, m2)
+        });
+
+        // 1. Drop on a plain OS thread where Handle::try_current() returns Err.
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            drop(monitor_on_plain_thread);
+        })
+        .join()
+        .expect("dropping Monitor outside Tokio runtime must not panic");
+
+        // 2. Drop after the runtime itself has already shut down.
+        rt.shutdown_background();
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(monitor_after_shutdown);
+    }
+
+    #[tokio::test]
+    async fn release_if_idle_decouples_sqlite_delete_from_rooms_actor_and_recovers_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("actor.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO livestreamers (id, url, remark) VALUES \
+             (1, 'https://a.example/1', 'r1'), (2, 'https://b.example/2', 'r2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (uploader, _) = async_channel::bounded(1);
+        let monitor = Arc::new(Monitor::new(
+            uploader,
+            Arc::new(Slots::new(2)),
+            pool.clone(),
+        ));
+        // Hold probe gate on platform "a" so room 1 stays Idle in queue until released.
+        let gate_a = Arc::new(tokio::sync::Semaphore::new(0));
+        monitor.set_probe_gate(gate_a.clone());
+        let (probed_tx, mut probed_rx) = mpsc::unbounded_channel();
+        for name in ["a", "b"] {
+            monitor
+                .add_plugin(Arc::new(OfflinePlatform {
+                    name,
+                    probed: probed_tx.clone(),
+                }))
+                .await;
+        }
+        monitor.add(worker(1, "https://a.example/1")).await.unwrap();
+        monitor.add(worker(2, "https://b.example/2")).await.unwrap();
+
+        // Acquire an immediate write lock on a separate SQLite connection (busy_timeout=5s)
+        // so `DELETE FROM livestreamers` inside `release_if_idle` blocks waiting on the lock.
+        let blocker = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db)
+            .busy_timeout(Duration::from_secs(5));
+        let mut lock_conn = sqlx::ConnectOptions::connect(&blocker).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut lock_conn)
+            .await
+            .unwrap();
+
+        let m_release = monitor.clone();
+        let mut release_fut = tokio::spawn(async move {
+            m_release
+                .release_if_idle(1, Some("https://a.example/1"))
+                .await
+        });
+        // Give `release_if_idle` time to claim room 1 and park on the SQLite write lock.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !release_fut.is_finished(),
+            "SQLite DELETE should still be blocked"
+        );
+
+        // While SQLite DELETE is blocked, `RoomsActor` must remain responsive!
+        let all = tokio::time::timeout(Duration::from_millis(500), monitor.get_all())
+            .await
+            .expect("RoomsActor must not stall while SQLite DELETE is blocked");
+        assert_eq!(all.len(), 2);
+
+        // Room 1 was claimed for release, so opening probe gate must probe room 2, NOT room 1!
+        gate_a.add_permits(2);
+        let probed_url = tokio::time::timeout(Duration::from_secs(2), probed_rx.recv())
+            .await
+            .expect("other platform should still be scheduled")
+            .unwrap();
+        assert_eq!(probed_url, "https://b.example/2");
+
+        // Release the write lock so `release_if_idle` finishes deleting room 1.
+        sqlx::query("ROLLBACK")
+            .execute(&mut lock_conn)
+            .await
+            .unwrap();
+        drop(lock_conn);
+
+        let released = tokio::time::timeout(Duration::from_secs(5), &mut release_fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(released);
+        assert!(monitor.get_worker(1).await.is_none());
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM livestreamers WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // Verify DB error path re-queues the claimed room back into monitoring.
+        sqlx::query("DROP TABLE livestreamers")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !monitor
+                .release_if_idle(2, Some("https://b.example/2"))
+                .await
+        );
+        assert!(monitor.get_worker(2).await.is_some());
+
+        pool.close().await;
     }
 }
