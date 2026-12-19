@@ -5,7 +5,8 @@ import useSWR from 'swr'
 import {X} from 'lucide-react'
 import {fetcher,type StudioEntity,type BiliType} from '@/app/lib/api-streamer'
 import {useTypeTree} from '@/app/lib/use-streamers'
-import {fetchUploadQueueTask,uploadTaskProgress,uploadStateLabel} from '@/app/lib/upload-queue'
+import {fetchUploadQueueTask,uploadTaskProgress,uploadStateLabel,type UploadQueueTask} from '@/app/lib/upload-queue'
+import {isUploadTaskActive} from '@/app/ui/upload-queue/UploadTaskList'
 import {previewOutput,submitOutput,captureOutputCover,uploadOutputCover,publicationLabels,type Publication,type PublishFields,type PublishPreview,type CoverSelection,type OutputCover as Cover} from '@/app/lib/output-publish'
 import {type OutputEntry} from '@/app/lib/outputs'
 import {GlobalDialog} from '@/app/ui/editor/controls/GlobalDialog'
@@ -17,6 +18,31 @@ const archiveManager='https://member.bilibili.com/platform/upload-manager/articl
 const localDate=(seconds:number|null)=>{if(!seconds)return '';const date=new Date(seconds*1000);return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}
 const leafTypes=(types:BiliType[]):{id:number;name:string}[]=>types.flatMap(type=>type.children?.length?leafTypes(type.children):[{id:type.id,name:type.name}])
 
+/** 解析英文逗号 `,` 或中文逗号 `，` 分隔的标签输入，去首尾空白、去重且绝不产生空串标签 */
+export function parseTagInput(raw:string):string[]{
+ const seen=new Set<string>()
+ const tags:string[]=[]
+ for(const part of raw.split(/[,，]/)){
+  const trimmed=part.trim()
+  if(trimmed&&!seen.has(trimmed)){seen.add(trimmed);tags.push(trimmed)}
+ }
+ return tags
+}
+
+export function formatTagInput(tags:readonly string[]):string{
+ return parseTagInput(tags.join(',')).join(', ')
+}
+
+export function publicationPollInterval(
+ data:UploadQueueTask|undefined,
+ receipt:Pick<Publication,'state'>,
+ error?:unknown
+):number{
+ if(error)return 0
+ if(data)return isUploadTaskActive(data)?1500:0
+ return receipt.state==='uploading'||receipt.state==='submitting'?1500:0
+}
+
 export function PublishOutput({entry,onClose,onSubmitted}:{entry:OutputEntry;onClose:()=>void;onSubmitted:()=>void}){
  useEditorLanguage()
  const {data:templates,error:templateError}=useSWR<StudioEntity[]>('/v1/upload/streamers',fetcher)
@@ -24,25 +50,30 @@ export function PublishOutput({entry,onClose,onSubmitted}:{entry:OutputEntry;onC
  const [template,setTemplate]=useState<number>(),[fields,setFields]=useState<Partial<PublishFields>>({}),[preview,setPreview]=useState<PublishPreview>(),[reviewed,setReviewed]=useState(false)
  const [confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[submitted,setSubmitted]=useState<Publication>()
  const [coverChoice,setCoverChoice]=useState<CoverSelection>({source:'template'}),[cover,setCover]=useState<Cover|null>(null)
- const [loadedCover,setLoadedCover]=useState<string>()
- const working=useRef(false),mounted=useRef(true)
+ const [loadedCover,setLoadedCover]=useState<string>(),[tagDraft,setTagDraft]=useState<string|null>(null)
+ const working=useRef(false),mounted=useRef(true),composingRef=useRef(false)
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
  const run=async(work:()=>Promise<void>)=>{if(working.current)return false;working.current=true;setBusy(true);setError('');try{await work();return mounted.current}catch(error){if(mounted.current)setError(error instanceof Error?error.message:String(error));return false}finally{working.current=false;if(mounted.current)setBusy(false)}}
+ const resolvedFields=():Partial<PublishFields>=>tagDraft!==null?{...fields,tags:parseTagInput(tagDraft)}:fields
  const choose=(id:number)=>void run(async()=>{
-  setTemplate(id);setFields({});setPreview(undefined);setReviewed(false);setConfirmed(false);setCoverChoice({source:'template'});setCover(null)
+  setTemplate(id);setFields({});setTagDraft(null);setPreview(undefined);setReviewed(false);setConfirmed(false);setCoverChoice({source:'template'});setCover(null)
   const next=await previewOutput(entry.kind,entry.id,id,{},{source:'template'})
   if(mounted.current){setPreview(next);setCover(next.cover);setReviewed(false);setError(next.cover_error??'')}
  })
  const refresh=()=>void run(async()=>{
   if(!template)return
-  const next=await previewOutput(entry.kind,entry.id,template,fields,coverChoice)
-  if(mounted.current){setPreview(next);setCover(next.cover);setReviewed(true);setConfirmed(false)}
+  const nextFields=resolvedFields()
+  if(tagDraft!==null)setFields(nextFields)
+  const next=await previewOutput(entry.kind,entry.id,template,nextFields,coverChoice)
+  if(mounted.current){setPreview(next);setCover(next.cover);setTagDraft(null);setReviewed(true);setConfirmed(false)}
  })
  const change=(patch:Partial<PublishFields>)=>{setFields(current=>({...current,...patch}));setReviewed(false);setConfirmed(false)}
  const chooseCover=(choice:CoverSelection)=>void run(async()=>{
   if(!template)return
+  const nextFields=resolvedFields()
+  if(tagDraft!==null)setFields(nextFields)
   setCoverChoice(choice);setCover(null);setReviewed(false);setConfirmed(false)
-  const next=await previewOutput(entry.kind,entry.id,template,fields,choice)
+  const next=await previewOutput(entry.kind,entry.id,template,nextFields,choice)
   if(mounted.current){setPreview(next);setCover(next.cover);setError(next.cover_error??'')}
  })
  const prepareCover=(work:()=>Promise<Cover>)=>run(async()=>{
@@ -68,7 +99,7 @@ export function PublishOutput({entry,onClose,onSubmitted}:{entry:OutputEntry;onC
    {studio&&<><fieldset className={styles.publishFields} disabled={busy||reviewed}>
     <label className={styles.publishField}>{t('Title')}<input className="input" value={studio.title} maxLength={80} onChange={event=>change({title:event.target.value})}/></label>
     <label className={styles.publishField}>{t('Description')}<textarea className="input" rows={4} value={studio.desc} maxLength={2000} onChange={event=>change({desc:event.target.value})}/></label>
-    <label className={styles.publishField}>{t('Tags')}<input className="input" value={studio.tags.join(',')} onChange={event=>change({tags:event.target.value.split(/[,，]/)})}/></label>
+    <label className={styles.publishField}>{t('Tags')}<input className="input" value={reviewed?formatTagInput(studio.tags):(tagDraft??formatTagInput(studio.tags))} onCompositionStart={()=>{composingRef.current=true}} onCompositionEnd={event=>{composingRef.current=false;const raw=event.currentTarget.value;setTagDraft(raw);change({tags:parseTagInput(raw)})}} onChange={event=>{const raw=event.target.value;setTagDraft(raw);if(!composingRef.current)change({tags:parseTagInput(raw)})}} onBlur={event=>{if(tagDraft!==null){const clean=parseTagInput(event.currentTarget.value);change({tags:clean});setTagDraft(clean.join(', '))}}}/></label>
     <div className={styles.publishColumns}>
      <label className={styles.publishField}>{t('Category')}<select className="input" value={studio.tid} onChange={event=>change({tid:Number(event.target.value),tid_v2:null})}><option value={preview?.studio.tid}>{t('Template category')} · {preview?.studio.tid}</option>{typeTree?.map((group:{value:number;label:string;children?:BiliType[]})=><optgroup label={group.label} key={group.value}>{(group.children?.length?leafTypes(group.children):[{id:group.value,name:group.label}]).map(child=><option value={child.id} key={child.id}>{child.name}</option>)}</optgroup>)}</select></label>
      <label className={styles.publishField}>{t('Copyright')}<select className="input" value={studio.copyright} onChange={event=>change({copyright:Number(event.target.value)})}><option value={1}>{t('Original')}</option><option value={2}>{t('Reprint')}</option></select></label>
@@ -89,7 +120,10 @@ export function PublishOutput({entry,onClose,onSubmitted}:{entry:OutputEntry;onC
  </section></GlobalDialog>
 }
 function PublicationResult({receipt}:{receipt:Publication}){
- const {data,error}=useSWR(receipt.task_id?['output-upload',receipt.task_id]:null,()=>fetchUploadQueueTask(receipt.task_id!),{refreshInterval:1500})
+ const [pollMs,setPollMs]=useState(0)
+ const {data,error}=useSWR(receipt.task_id?['output-upload',receipt.task_id]:null,()=>fetchUploadQueueTask(receipt.task_id!),{refreshInterval:pollMs,refreshWhenHidden:false})
+ const wantedPollMs=publicationPollInterval(data,receipt,error)
+ if(wantedPollMs!==pollMs)setPollMs(wantedPollMs)
  return <div className={styles.publishResult}>
   <strong>{data?uploadStateLabel(data.state):t(publicationLabels[receipt.state])}</strong>
   {data&&<><p>{uploadTaskProgress(data)}</p>{data.error&&<p role="alert">{data.error}</p>}{data.bvid&&<a className="btn" href={'https://www.bilibili.com/video/'+encodeURIComponent(data.bvid)} target="_blank" rel="noreferrer">{t('View submission')}</a>}</>}
