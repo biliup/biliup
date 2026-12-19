@@ -118,23 +118,23 @@ jobs:
           node-version: '20'
       - name: Build frontend
         run: |
-          npm install
+          npm ci
           npm run build
       - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       # actions-rs/cargo 已归档多年，改用 cross 官方安装方式
       - name: Install cross
         if: matrix.cross
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cross
 
       - name: Install Android NDK
         if: matrix.build == 'aarch64-android'
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: r26d
@@ -142,7 +142,7 @@ jobs:
 
       - name: Install cargo-ndk
         if: matrix.build == 'aarch64-android'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-ndk
 
@@ -251,10 +251,31 @@ jobs:
               fi
           done
       - name: Upload binaries to release
-        uses: svenstaro/upload-release-action@v2
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: dist/*
           file_glob: true
           tag: ${{ needs.prepare.outputs.tag }}
           overwrite: true
+
+  # GITHUB_TOKEN 创建/更新的 Release 不会触发独立的 on: release 工作流，由发版流水线直接串联下游发布
+  desktop:
+    name: Desktop (Windows)
+    needs: [prepare, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/desktop-publish.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+
+  npm:
+    name: Publish to npm
+    needs: [prepare, publish]
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}

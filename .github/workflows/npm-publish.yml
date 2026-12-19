@@ -3,6 +3,16 @@ name: npm
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag，如 v1.2.9'
+        required: true
+        type: string
+      dry_run:
+        description: '只打包、冒烟测试并 npm publish --dry-run，不发布（不需要 NPM_TOKEN）'
+        type: boolean
+        default: false
   # 补发某个已有 Release（如本工作流加入之前的 v1.2.9），或勾选 dry_run 只打包验证
   workflow_dispatch:
     inputs:
@@ -24,8 +34,8 @@ concurrency:
 jobs:
   publish:
     name: Publish to npm
-    # 预发布不发 npm，与 release.yml / ci.yml 只认严格版本号 tag 一致
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    # 草稿或预发布不发 npm，与 release.yml / ci.yml 只认严格版本号 tag 一致
+    if: github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)
     runs-on: ubuntu-latest
     # Release 建好时二进制还没构建完（release.yml 由 tag push 触发，v1.2.9 用了约 2 小时 20 分钟），prepare 最多等 300 分钟
     timeout-minutes: 330
@@ -35,7 +45,7 @@ jobs:
       id-token: write
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
 

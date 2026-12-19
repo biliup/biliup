@@ -15,20 +15,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       # biliup-cli 通过 rust-embed 嵌入 out/ 前端产物，需要先构建
       - name: Build frontend
         run: |
-          npm install
+          npm ci
           node --test npm/tests/*.test.cjs
           npm run build
           node --test scripts/tests/recording-import.test.mjs
+      # 仅对本次 PR 新增或修改的 JS/TS 文件执行 ESLint 架构与质量规则校验
+      - name: Lint changed frontend files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          mapfile -d '' files < <(git diff -z --name-only --diff-filter=ACMR "${{ github.event.pull_request.base.sha }}...HEAD" -- '*.js' '*.jsx' '*.ts' '*.tsx' '*.mjs')
+          if [ "${#files[@]}" -gt 0 ]; then
+            npx eslint --no-warn-ignored "${files[@]}"
+          else
+            echo "No JS/TS files changed in this PR; skipping ESLint."
+          fi
       - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # target/ 不再跨运行搬运，避免旧测试二进制/测试残留被复用；只有 master 写入缓存
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
           cache-bin: false
@@ -66,6 +79,68 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Verify package versions
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+            const workspaceToml = fs.readFileSync("Cargo.toml", "utf8");
+            const wsVer = workspaceToml.split(/^\[workspace\.package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopToml = fs.readFileSync("tauri-app/src-tauri/Cargo.toml", "utf8");
+            const desktopCargoVer = desktopToml.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopPkgVer = readJson("tauri-app/package.json").version;
+            const tauriConfVer = readJson("tauri-app/src-tauri/tauri.conf.json").version;
+            const rootWebPkgVer = readJson("package.json").version;
+            const npmPkg = readJson("npm/biliup/package.json");
+            if (!wsVer || wsVer !== desktopCargoVer || wsVer !== desktopPkgVer || wsVer !== tauriConfVer) {
+              throw new Error(`Version mismatch: Cargo.toml=${wsVer}, tauri-app/src-tauri/Cargo.toml=${desktopCargoVer}, tauri-app/package.json=${desktopPkgVer}, tauri.conf.json=${tauriConfVer}`);
+            }
+            if (!/^\d+\.\d+\.\d+/.test(rootWebPkgVer || "")) {
+              throw new Error(`Invalid version in package.json: ${rootWebPkgVer}`);
+            }
+            const npmAllowed = new Set(["0.0.0", wsVer]);
+            if (!npmAllowed.has(npmPkg.version)) {
+              throw new Error(`npm/biliup/package.json version (${npmPkg.version}) must be 0.0.0 template or match Cargo.toml (${wsVer})`);
+            }
+            for (const [dep, ver] of Object.entries(npmPkg.optionalDependencies || {})) {
+              if (ver !== npmPkg.version) {
+                throw new Error(`npm/biliup/package.json optionalDependencies[${dep}]=${ver} does not match ${npmPkg.version}`);
+              }
+            }
+            console.log(`Verified aligned version ${wsVer}`);
+          '
       - name: cargo metadata --locked
         run: cargo metadata --locked --format-version 1 --manifest-path tauri-app/src-tauri/Cargo.toml > /dev/null
+
+  desktop-tests:
+    name: Desktop Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tauri-app/src-tauri -> target
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          if apt-cache show libayatana-appindicator3-dev >/dev/null 2>&1; then
+            indicator_pkg=libayatana-appindicator3-dev
+          else
+            indicator_pkg=libappindicator3-dev
+          fi
+          sudo apt-get install -y libwebkit2gtk-4.1-dev "$indicator_pkg" librsvg2-dev patchelf
+      - name: Run desktop Rust tests
+        run: cargo test --manifest-path tauri-app/src-tauri/Cargo.toml --locked

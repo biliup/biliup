@@ -15,7 +15,7 @@ RUN set -eux; \
 WORKDIR /biliup
 
 RUN set -eux; \
-	npm install; \
+	npm ci; \
 	npm run build;
 
 
