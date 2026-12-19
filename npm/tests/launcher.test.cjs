@@ -27,6 +27,243 @@ test('preserves arguments, output and the binary exit status', async () => {
   assert.equal(Buffer.concat(output).toString(), 'argument with spaces\n')
 })
 
+async function runLinuxLibcProbe({
+  arch = 'x64',
+  lddContent = null,
+  reportMode = 'undefined-process-report',
+  existingPaths = [],
+  dirEntries = {},
+  packages = ['@biliup/linux-x64-gnu', '@biliup/linux-x64-musl', '@biliup/linux-arm64-gnu'],
+}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-libc-probe-'))
+  const fakeModules = path.join(tmp, 'node_modules')
+  const preload = path.join(tmp, 'preload.cjs')
+
+  try {
+    for (const pkgName of packages) {
+      const pkgDir = path.join(fakeModules, ...pkgName.split('/'))
+      fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true })
+      fs.writeFileSync(
+        path.join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkgName, version: '1.3.8' }),
+      )
+      fs.writeFileSync(path.join(pkgDir, 'bin', 'biliup'), '#!/bin/sh\n')
+    }
+
+    const configJson = JSON.stringify({
+      arch,
+      lddContent,
+      reportMode,
+      existingPaths,
+      dirEntries,
+      fakeModules,
+    })
+
+    fs.writeFileSync(
+      preload,
+      `'use strict'
+const childProcess = require('node:child_process')
+const { EventEmitter } = require('node:events')
+const fs = require('node:fs')
+const Module = require('node:module')
+const path = require('node:path')
+
+const cfg = ${configJson}
+
+Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+Object.defineProperty(process, 'arch', { value: cfg.arch, configurable: true })
+
+const origReadFileSync = fs.readFileSync.bind(fs)
+fs.readFileSync = function (file, ...rest) {
+  if (file === '/usr/bin/ldd') {
+    if (typeof cfg.lddContent === 'string') return cfg.lddContent
+    const err = new Error('ENOENT: no such file or directory, open /usr/bin/ldd')
+    err.code = 'ENOENT'
+    throw err
+  }
+  return origReadFileSync(file, ...rest)
+}
+
+const existingSet = new Set(cfg.existingPaths)
+const origExistsSync = fs.existsSync.bind(fs)
+fs.existsSync = function (file) {
+  if (
+    file === '/etc/alpine-release' ||
+    file === '/lib' ||
+    file === '/usr/lib' ||
+    String(file).startsWith('/lib/') ||
+    String(file).startsWith('/usr/lib/')
+  ) {
+    return existingSet.has(file)
+  }
+  return origExistsSync(file)
+}
+
+const origReaddirSync = fs.readdirSync.bind(fs)
+fs.readdirSync = function (dir, ...rest) {
+  if (dir === '/lib' || dir === '/usr/lib') {
+    if (Object.prototype.hasOwnProperty.call(cfg.dirEntries, dir)) {
+      return cfg.dirEntries[dir]
+    }
+    const err = new Error('ENOENT: no such file or directory, scandir ' + dir)
+    err.code = 'ENOENT'
+    throw err
+  }
+  return origReaddirSync(dir, ...rest)
+}
+
+if (cfg.reportMode === 'glibc') {
+  Object.defineProperty(process, 'report', {
+    value: {
+      excludeNetwork: false,
+      getReport: () => ({
+        header: { reportVersion: 3, osName: 'Linux', glibcVersionRuntime: '2.39' },
+      }),
+    },
+    configurable: true,
+  })
+} else if (cfg.reportMode === 'musl') {
+  Object.defineProperty(process, 'report', {
+    value: {
+      excludeNetwork: false,
+      getReport: () => ({
+        header: { reportVersion: 3, osName: 'Linux', nodejsVersion: process.version },
+      }),
+    },
+    configurable: true,
+  })
+} else if (cfg.reportMode === 'undefined-process-report') {
+  Object.defineProperty(process, 'report', { value: undefined, configurable: true })
+} else if (cfg.reportMode === 'undefined-report-return') {
+  Object.defineProperty(process, 'report', {
+    value: { excludeNetwork: false, getReport: () => undefined },
+    configurable: true,
+  })
+} else if (cfg.reportMode === 'missing-header') {
+  Object.defineProperty(process, 'report', {
+    value: { excludeNetwork: false, getReport: () => ({}) },
+    configurable: true,
+  })
+} else if (cfg.reportMode === 'throwing-report') {
+  Object.defineProperty(process, 'report', {
+    value: {
+      getReport: () => {
+        throw new Error('report disabled')
+      },
+    },
+    configurable: true,
+  })
+}
+
+const origResolveFilename = Module._resolveFilename
+Module._resolveFilename = function (request, parent, isMain, options) {
+  if (request.startsWith('@biliup/')) {
+    const candidate = path.join(cfg.fakeModules, ...request.split('/'))
+    if (origExistsSync(candidate)) return candidate
+    const err = new Error("Cannot find module '" + request + "'")
+    err.code = 'MODULE_NOT_FOUND'
+    throw err
+  }
+  return origResolveFilename.call(this, request, parent, isMain, options)
+}
+
+childProcess.spawn = function (binPath) {
+  const rel = path.relative(cfg.fakeModules, binPath).split(path.sep).join('/')
+  process.stdout.write(rel + '\\n')
+  const fakeChild = new EventEmitter()
+  fakeChild.kill = () => true
+  process.nextTick(() => fakeChild.emit('exit', 0, null))
+  return fakeChild
+}
+`,
+    )
+
+    const env = { ...process.env }
+    delete env.BILIUP_BINARY_PATH
+    const child = spawn(process.execPath, ['--require', preload, launcher, '--version'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const stdout = []
+    const stderr = []
+    child.stdout.on('data', (chunk) => stdout.push(chunk))
+    child.stderr.on('data', (chunk) => stderr.push(chunk))
+    const [code] = await once(child, 'exit')
+    return {
+      code,
+      stdout: Buffer.concat(stdout).toString().trim(),
+      stderr: Buffer.concat(stderr).toString().trim(),
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+test('detects glibc and musl accurately from process.report when ldd is absent', async () => {
+  const glibcX64 = await runLinuxLibcProbe({ arch: 'x64', reportMode: 'glibc' })
+  assert.equal(glibcX64.code, 0)
+  assert.equal(glibcX64.stdout, '@biliup/linux-x64-gnu/bin/biliup')
+
+  const glibcArm64 = await runLinuxLibcProbe({ arch: 'arm64', reportMode: 'glibc' })
+  assert.equal(glibcArm64.code, 0)
+  assert.equal(glibcArm64.stdout, '@biliup/linux-arm64-gnu/bin/biliup')
+
+  const muslX64 = await runLinuxLibcProbe({ arch: 'x64', reportMode: 'musl' })
+  assert.equal(muslX64.code, 0)
+  assert.equal(muslX64.stdout, '@biliup/linux-x64-musl/bin/biliup')
+})
+
+test('defaults to glibc in minimal Linux containers without ldd, process.report, or musl loader', async () => {
+  for (const reportMode of [
+    'undefined-process-report',
+    'undefined-report-return',
+    'missing-header',
+    'throwing-report',
+  ]) {
+    const x64 = await runLinuxLibcProbe({
+      arch: 'x64',
+      reportMode,
+      dirEntries: { '/lib': ['x86_64-linux-gnu'], '/usr/lib': ['libc.so.6'] },
+    })
+    assert.equal(x64.code, 0, `expected exit 0 on x64 for ${reportMode}: ${x64.stderr}`)
+    assert.equal(x64.stdout, '@biliup/linux-x64-gnu/bin/biliup')
+
+    const arm64 = await runLinuxLibcProbe({
+      arch: 'arm64',
+      reportMode,
+      dirEntries: { '/lib': ['aarch64-linux-gnu'] },
+    })
+    assert.equal(arm64.code, 0, `expected exit 0 on arm64 for ${reportMode}: ${arm64.stderr}`)
+    assert.equal(arm64.stdout, '@biliup/linux-arm64-gnu/bin/biliup')
+  }
+})
+
+test('detects musl via dynamic linker or alpine-release when ldd and process.report are absent', async () => {
+  const byLoaderPath = await runLinuxLibcProbe({
+    arch: 'x64',
+    reportMode: 'undefined-process-report',
+    existingPaths: ['/lib/ld-musl-x86_64.so.1'],
+  })
+  assert.equal(byLoaderPath.code, 0)
+  assert.equal(byLoaderPath.stdout, '@biliup/linux-x64-musl/bin/biliup')
+
+  const byUsrLibScan = await runLinuxLibcProbe({
+    arch: 'x64',
+    reportMode: 'undefined-report-return',
+    dirEntries: { '/usr/lib': ['ld-musl-x86_64.so.1'] },
+  })
+  assert.equal(byUsrLibScan.code, 0)
+  assert.equal(byUsrLibScan.stdout, '@biliup/linux-x64-musl/bin/biliup')
+
+  const byAlpineRelease = await runLinuxLibcProbe({
+    arch: 'x64',
+    reportMode: 'throwing-report',
+    existingPaths: ['/etc/alpine-release'],
+  })
+  assert.equal(byAlpineRelease.code, 0)
+  assert.equal(byAlpineRelease.stdout, '@biliup/linux-x64-musl/bin/biliup')
+})
+
 test('reports a missing binary as a normal failure', async () => {
   const child = spawn(process.execPath, [launcher], {
     env: { ...process.env, BILIUP_BINARY_PATH: path.join(os.tmpdir(), 'biliup-missing-binary') },
