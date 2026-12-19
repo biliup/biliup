@@ -16,13 +16,30 @@ pub struct StatelessClient {
     pub headers: HeaderMap,
 }
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl StatelessClient {
     pub fn new(headers: HeaderMap, proxy: Option<&str>) -> Self {
+        Self::new_with_timeouts(
+            headers,
+            proxy,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_READ_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn new_with_timeouts(
+        headers: HeaderMap,
+        proxy: Option<&str>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Self {
         let client = reqwest::Client::proxy_builder(proxy)
             .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:60.1) Gecko/20100101 Firefox/60.1")
             .default_headers(headers)
-            // .timeout(Duration::new(60, 0))
-            .connect_timeout(Duration::from_secs(60))
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .build()
             .unwrap();
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(5);
@@ -65,6 +82,20 @@ pub struct StatefulClient {
 
 impl StatefulClient {
     pub fn new(headers: HeaderMap, proxy: Option<&str>) -> Self {
+        Self::new_with_timeouts(
+            headers,
+            proxy,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_READ_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn new_with_timeouts(
+        headers: HeaderMap,
+        proxy: Option<&str>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Self {
         let cookie_store = reqwest_cookie_store::CookieStore::default();
         let cookie_store = CookieStoreMutex::new(cookie_store);
         let cookie_store = Arc::new(cookie_store);
@@ -75,8 +106,8 @@ impl StatefulClient {
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108",
                 )
                 .default_headers(headers)
-                .connect_timeout(Duration::from_secs(60))
-                // .timeout(Duration::new(60, 0))
+                .connect_timeout(connect_timeout)
+                .read_timeout(read_timeout)
                 .build()
                 .unwrap(),
             cookie_store,
@@ -109,4 +140,49 @@ fn generate_buvid() -> String {
         .join("");
 
     format!("Y{hash_string}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatefulClient, StatelessClient};
+    use reqwest::header::HeaderMap;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn stateless_and_stateful_clients_enforce_read_timeout_on_stalled_peers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // 发送部分响应头后保持半开静默，模拟挂死的远端连接
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n").await;
+                held.push(socket);
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let url = format!("http://{addr}/stalled");
+        let stateless = StatelessClient::new_with_timeouts(
+            HeaderMap::new(),
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+        );
+        let err = stateless.client.get(&url).send().await.unwrap_err();
+        assert!(err.is_timeout(), "expected read timeout, got {err:?}");
+
+        let stateful = StatefulClient::new_with_timeouts(
+            HeaderMap::new(),
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+        );
+        let err = stateful.client.get(&url).send().await.unwrap_err();
+        assert!(err.is_timeout(), "expected read timeout, got {err:?}");
+
+        server.abort();
+    }
 }
