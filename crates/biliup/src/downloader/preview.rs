@@ -22,7 +22,7 @@
 
 use bytes::Bytes;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -56,6 +56,8 @@ pub const BROADCAST_CAPACITY_SEGMENTED: usize = 256;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// GOP 快照的字节上限；超过则丢弃本 GOP 的快照数据，新订阅者等下一个关键帧。
 pub const MAX_GOP_BYTES: usize = 8 * 1024 * 1024;
+/// MPEG-TS 分片跨网络读块嗅探编码的累积上限（64 KiB 足以覆盖 PAT/PMT 与首个视频参数集）。
+const MAX_TS_PROBE_BYTES: usize = 64 * 1024;
 
 /// 旁路出来的容器格式，决定 HTTP 响应的 `Content-Type` 与前端播放器的模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +258,8 @@ struct SlotsInner {
     capacity: usize,
     /// 按拿到槽位的先后排列，队首最早
     holders: Mutex<VecDeque<PreviewTicket>>,
+    /// 写入端热路径用的无锁活跃槽位计数（不必每次 `push` 抢 `holders` 互斥锁）
+    holder_count: AtomicUsize,
 }
 
 impl SlotsInner {
@@ -270,6 +274,7 @@ impl PreviewSlots {
             scope,
             capacity,
             holders: Mutex::new(VecDeque::with_capacity(capacity)),
+            holder_count: AtomicUsize::new(0),
         }))
     }
 
@@ -281,13 +286,18 @@ impl PreviewSlots {
         self.0.capacity
     }
 
+    /// 写入端热路径无锁检查是否有人占着该路槽位。
+    pub(crate) fn has_holders(&self) -> bool {
+        self.0.holder_count.load(Ordering::Acquire) > 0
+    }
+
     /// 占着槽位的连接数；已被服务端结束（挤掉 / 释放 / 租约丢失）、正在收尾的连接不算
     pub fn occupied(&self) -> usize {
-        self.0
-            .holders()
-            .iter()
-            .filter(|t| t.ended_by().is_none())
-            .count()
+        let mut holders = self.0.holders();
+        holders.retain(|t| t.ended_by().is_none());
+        let count = holders.len();
+        self.0.holder_count.store(count, Ordering::Release);
+        count
     }
 
     /// 为 `ticket` 占一个槽位。满员时：`evict` 为真就挤掉最早进来的那条，把位置让给它；
@@ -303,9 +313,11 @@ impl PreviewSlots {
         let mut evicted = None;
         if holders.len() >= self.0.capacity {
             if !evict {
+                self.0.holder_count.store(holders.len(), Ordering::Release);
                 return Err(holders.len());
             }
             let Some(oldest) = holders.pop_front() else {
+                self.0.holder_count.store(0, Ordering::Release);
                 return Err(0);
             };
             oldest.end(TicketEnd::Evicted(self.0.scope));
@@ -315,6 +327,7 @@ impl PreviewSlots {
             });
         }
         holders.push_back(ticket.clone());
+        self.0.holder_count.store(holders.len(), Ordering::Release);
         drop(holders);
         Ok((
             PreviewSlot {
@@ -338,6 +351,10 @@ impl Drop for PreviewSlot {
         if let Some(i) = holders.iter().position(|t| t.id() == self.ticket) {
             holders.remove(i);
         }
+        holders.retain(|t| t.ended_by().is_none());
+        self.slots
+            .holder_count
+            .store(holders.len(), Ordering::Release);
     }
 }
 
@@ -376,6 +393,8 @@ struct Shared {
     requests: RwLock<Option<(u64, std_mpsc::Sender<SnapshotRequest>)>>,
     generation: AtomicU64,
     subscribers: PreviewSlots,
+    /// `HubState::Unavailable` 的无锁镜像，供写入端热路径判断是否完全不可订阅
+    unavailable: AtomicBool,
 }
 
 /// 一路录制的预览 hub，`Clone` 得到的是同一个 hub 的另一个句柄。
@@ -456,6 +475,7 @@ impl PreviewHub {
             requests: RwLock::new(None),
             generation: AtomicU64::new(0),
             subscribers: PreviewSlots::new(SlotScope::Room, max_subscribers),
+            unavailable: AtomicBool::new(false),
         }))
     }
 
@@ -468,6 +488,7 @@ impl PreviewHub {
 
     /// 标记为不可预览（例如 mesio 判出 fMP4 容器）。
     pub fn mark_unavailable(&self, reason: impl Into<String>) {
+        self.0.unavailable.store(true, Ordering::Release);
         *self.0.state.write().unwrap() = HubState::Unavailable(reason.into());
     }
 
@@ -520,6 +541,7 @@ impl PreviewHub {
         let (request_tx, request_rx) = std_mpsc::channel();
         let generation = self.0.generation.fetch_add(1, Ordering::Relaxed) + 1;
         *self.0.requests.write().unwrap() = Some((generation, request_tx));
+        self.0.unavailable.store(false, Ordering::Release);
         *self.0.state.write().unwrap() = HubState::Available {
             format,
             codecs: None,
@@ -540,6 +562,9 @@ impl PreviewHub {
             history_bytes: 0,
             snapshot_window: SNAPSHOT_WINDOW,
             fmp4_init: mp4::InitInfo::default(),
+            ts_probe: Vec::new(),
+            ts_probe_done: false,
+            ts_video_stream: None,
             ring_used: false,
         }
     }
@@ -689,6 +714,11 @@ pub struct PreviewSink {
     snapshot_window: Duration,
     /// fMP4：从 init segment 读出的视频轨信息，用于判定分片首帧是否关键帧
     fmp4_init: mp4::InitInfo,
+    /// MPEG-TS：跨网络读块拼接前 `MAX_TS_PROBE_BYTES` 字节用于嗅探编码（防止首个 chunk 只有 PAT/PMT 或未对齐 188 字节）
+    ts_probe: Vec<u8>,
+    ts_probe_done: bool,
+    /// MPEG-TS：跨分片记住已解析出的 PMT 视频 `(stream_type, pid)`，即使后续分片省略 PMT 也能嗅探出编码
+    ts_video_stream: Option<(u8, u16)>,
     /// 广播缓冲里有没有数据；有且订阅者归零时换新通道释放
     ring_used: bool,
 }
@@ -721,9 +751,49 @@ impl PreviewSink {
         self.tx.receiver_count()
     }
 
+    /// 该路预览是否允许任何订阅（含服务端解码器快照）。`max_subscribers == 0` 或 `Unavailable` 时恒为 `false`。
+    pub fn can_accept_subscribers(&self) -> bool {
+        self.hub.subscribers.capacity() > 0 && !self.hub.unavailable.load(Ordering::Acquire)
+    }
+
+    /// 当前是否有活跃或排队等待关键帧的订阅者（实时接收端或已占槽位的订阅请求）。
+    pub fn has_subscribers(&self) -> bool {
+        self.can_accept_subscribers()
+            && (self.tx.receiver_count() > 0 || self.hub.subscribers.has_holders())
+    }
+
+    /// 供逐帧拼包的调用方（如 `httpflv`）在拼包拷贝前先判断是否需要推送该分块：
+    /// 文件头与序列头始终保留（体积微小且提供 `/v1/streamers` 的 `codecs` 状态），
+    /// 而关键帧与普通媒体帧在 0 订阅者时可直接跳过拼包与 GOP 驻留。
+    pub fn wants_chunk(&self, kind: ChunkKind) -> bool {
+        matches!(kind, ChunkKind::Header | ChunkKind::SequenceHeader(_)) || self.has_subscribers()
+    }
+
+    /// 0 订阅者跳过媒体帧时同步释放此前残留的广播环、16 MiB 历史窗口与当前 GOP 缓冲。
+    pub fn release_idle_buffers(&mut self) {
+        if self.has_subscribers() {
+            return;
+        }
+        if self.ring_used && self.tx.receiver_count() == 0 {
+            self.tx = broadcast::channel(self.format.broadcast_capacity()).0;
+            self.ring_used = false;
+        }
+        if !self.history.is_empty() {
+            self.drop_history();
+            self.history.shrink_to_fit();
+        }
+        if !self.gop.is_empty() || self.gop_ready {
+            self.gop.clear();
+            self.gop.shrink_to_fit();
+            self.gop_bytes = 0;
+            self.gop_ready = false;
+        }
+    }
+
     /// Media is incomplete/unsupported, so neither browsers nor server decoders
     /// should subscribe. Browser-only codec limits use mark_browser_unavailable.
     pub fn mark_unavailable(&self, reason: impl Into<String>) {
+        self.hub.unavailable.store(true, Ordering::Release);
         *self.hub.state.write().unwrap() = HubState::Unavailable(reason.into());
     }
 
@@ -737,6 +807,10 @@ impl PreviewSink {
     /// 作为 GOP 起点，其余追加——新订阅者由此从关键帧起播，而不是从分段边界起。
     /// 读不出 flags 的分片按关键帧处理（宁可多给也不能让预览永远起不来）。
     pub fn push_fmp4_segment(&mut self, segment: Bytes) {
+        if !self.can_accept_subscribers() {
+            self.release_idle_buffers();
+            return;
+        }
         let frags = mp4::fragments(&segment, &self.fmp4_init);
         if frags.is_empty() {
             self.push(ChunkKind::Keyframe, segment);
@@ -752,20 +826,85 @@ impl PreviewSink {
     }
 
     /// 推送一个 MPEG-TS 分片的起始块：嗅探第一个视频 PES 是否从 IDR 起，是（或说不准）
-    /// 就作为 GOP 起点，否则追加到前一个 GOP。
+    /// 就作为 GOP 起点，否则追加到前一个 GOP；若首块尚未包含完整 PMT + 视频参数集，
+    /// 则跨后续流分块继续累积嗅探。
     pub fn push_ts_segment_start(&mut self, chunk: Bytes) {
-        if let Some(codecs) = ts::video_codec(&chunk) {
+        self.ts_probe.clear();
+        self.ts_probe_done = false;
+        if let Some(info) = ts::video_stream_info(&chunk) {
+            self.ts_video_stream = Some(info);
+        }
+        if let Some(codecs) = ts::video_codec_with_stream(&chunk, self.ts_video_stream) {
             self.set_codecs(Some(codecs));
+            self.ts_probe_done = true;
+        } else {
+            self.feed_ts_probe(&chunk);
         }
         let kind = match ts::segment_starts_with_idr(&chunk) {
             Some(false) => ChunkKind::Media,
             _ => ChunkKind::Keyframe,
         };
-        self.push(kind, chunk);
+        self.push_inner(kind, chunk, true);
+    }
+
+    /// 推送同一个 MPEG-TS 分片的后续网络读块，在尚未解出编码串时继续跨块拼接嗅探。
+    pub fn push_ts_chunk(&mut self, chunk: Bytes) {
+        if self.format == PreviewFormat::MpegTs && !self.ts_probe_done {
+            self.feed_ts_probe(&chunk);
+        }
+        self.push_inner(ChunkKind::Media, chunk, true);
+    }
+
+    fn feed_ts_probe(&mut self, chunk: &[u8]) {
+        if self.ts_probe_done || chunk.is_empty() {
+            return;
+        }
+        let remaining = MAX_TS_PROBE_BYTES.saturating_sub(self.ts_probe.len());
+        let take = chunk.len().min(remaining);
+        if take == 0 {
+            self.finish_ts_probe();
+            return;
+        }
+        let had_prefix = !self.ts_probe.is_empty();
+        self.ts_probe.extend_from_slice(&chunk[..take]);
+        if let Some(info) = ts::video_stream_info(&self.ts_probe) {
+            self.ts_video_stream = Some(info);
+        }
+        if (had_prefix || self.ts_video_stream.is_some())
+            && let Some(codecs) = ts::video_codec_with_stream(&self.ts_probe, self.ts_video_stream)
+        {
+            self.set_codecs(Some(codecs));
+            self.finish_ts_probe();
+            return;
+        }
+        if self.ts_probe.len() >= MAX_TS_PROBE_BYTES {
+            self.finish_ts_probe();
+        }
+    }
+
+    fn finish_ts_probe(&mut self) {
+        self.ts_probe_done = true;
+        self.ts_probe.clear();
+        self.ts_probe.shrink_to_fit();
     }
 
     /// 推送一个分块。热路径：不 await、不加锁等待、不返回错误。
     pub fn push(&mut self, kind: ChunkKind, chunk: Bytes) {
+        self.push_inner(kind, chunk, false);
+    }
+
+    fn push_inner(&mut self, kind: ChunkKind, chunk: Bytes, ts_probed: bool) {
+        if !ts_probed
+            && self.format == PreviewFormat::MpegTs
+            && matches!(kind, ChunkKind::Media)
+            && !self.ts_probe_done
+        {
+            self.feed_ts_probe(&chunk);
+        }
+        let has_receivers = self.tx.receiver_count() > 0;
+        let has_subscribers =
+            self.can_accept_subscribers() && (has_receivers || self.hub.subscribers.has_holders());
+
         match kind {
             ChunkKind::Header => {
                 if self.format == PreviewFormat::Fmp4 {
@@ -786,14 +925,21 @@ impl PreviewSink {
                     {
                         *slot = codecs;
                     }
-                    self.header = Some(chunk.clone());
-                    self.broadcast(chunk);
+                    if has_receivers {
+                        self.header = Some(chunk.clone());
+                        self.broadcast(chunk);
+                    } else {
+                        self.release_broadcast_ring_if_idle();
+                        self.header = Some(chunk);
+                    }
                 } else {
                     self.header = Some(chunk);
                 }
                 return;
             }
             ChunkKind::SequenceHeader(slot) => {
+                let to_broadcast = has_receivers.then(|| chunk.clone());
+                let mut changed_media_config = false;
                 match self.sequence_headers.iter_mut().find(|(s, _)| *s == slot) {
                     Some(entry) => {
                         // 序列头内容变了（换分辨率 / 编码参数）：之前的 GOP 与新序列头不配，
@@ -810,44 +956,85 @@ impl PreviewSink {
                             entry.1 != chunk
                         };
                         if changed {
-                            entry.1 = chunk.clone();
-                            self.drop_history();
-                            if slot == flv::TAG_VIDEO || slot == flv::TAG_AUDIO {
-                                self.gop.clear();
-                                self.gop_bytes = 0;
-                                self.gop_ready = false;
-                            }
+                            entry.1 = chunk;
+                            changed_media_config = true;
                         }
                     }
-                    None => self.sequence_headers.push((slot, chunk.clone())),
+                    None => self.sequence_headers.push((slot, chunk)),
+                }
+                if changed_media_config {
+                    self.drop_history();
+                    if slot == flv::TAG_VIDEO || slot == flv::TAG_AUDIO {
+                        self.gop.clear();
+                        self.gop_bytes = 0;
+                        self.gop_ready = false;
+                    }
                 }
                 if self.format == PreviewFormat::Flv {
                     self.set_codecs(flv::codecs_from_sequence_headers(&self.sequence_headers));
                 }
-                self.broadcast(chunk);
+                if let Some(chunk) = to_broadcast {
+                    self.broadcast(chunk);
+                } else {
+                    self.release_broadcast_ring_if_idle();
+                }
             }
             ChunkKind::Keyframe => {
+                if !self.can_accept_subscribers() {
+                    self.release_idle_buffers();
+                    return;
+                }
                 let now = Instant::now();
-                self.archive_gop(now);
+                self.archive_gop(now, has_subscribers);
                 self.gop_ready = true;
                 self.gop_started = now;
-                self.retain(chunk.clone());
-                self.broadcast(chunk);
+                if has_receivers {
+                    self.retain(chunk.clone());
+                    self.broadcast(chunk);
+                } else {
+                    self.release_broadcast_ring_if_idle();
+                    self.retain(chunk);
+                }
             }
             ChunkKind::Media => {
-                if self.gop_ready {
-                    self.retain(chunk.clone());
+                if !self.can_accept_subscribers() {
+                    self.release_idle_buffers();
+                    return;
                 }
-                self.broadcast(chunk);
+                if !has_subscribers && !self.history.is_empty() {
+                    self.drop_history();
+                    self.history.shrink_to_fit();
+                }
+                if has_receivers {
+                    if self.gop_ready {
+                        self.retain(chunk.clone());
+                    }
+                    self.broadcast(chunk);
+                } else {
+                    self.release_broadcast_ring_if_idle();
+                    if self.gop_ready {
+                        self.retain(chunk);
+                    }
+                }
             }
         }
-        if self.gop_ready {
+        if self.gop_ready && has_subscribers {
             self.serve_requests();
         }
     }
 
-    /// 关键帧到来：把当前 GOP 收进历史，再按时长与字节上限修剪历史。
-    fn archive_gop(&mut self, now: Instant) {
+    /// 关键帧到来：有活跃订阅者时把当前 GOP 收进历史并按时长/字节上限修剪；
+    /// 0 订阅者时不保留多 GOP 历史（避免每路常驻 16 MiB `MAX_SNAPSHOT_BYTES` 缓冲）。
+    fn archive_gop(&mut self, now: Instant, keep_history: bool) {
+        if !keep_history {
+            self.gop.clear();
+            self.gop_bytes = 0;
+            if !self.history.is_empty() {
+                self.drop_history();
+                self.history.shrink_to_fit();
+            }
+            return;
+        }
         if self.gop_ready && !self.gop.is_empty() && !self.snapshot_window.is_zero() {
             self.history_bytes += self.gop_bytes;
             self.history.push_back(Gop {
@@ -909,6 +1096,13 @@ impl PreviewSink {
         }
     }
 
+    fn release_broadcast_ring_if_idle(&mut self) {
+        if self.ring_used && self.tx.receiver_count() == 0 {
+            self.tx = broadcast::channel(self.format.broadcast_capacity()).0;
+            self.ring_used = false;
+        }
+    }
+
     /// 没有订阅者时 `send` 直接返回 `Err`、不存任何东西；有订阅者时满了覆盖最旧的分块。
     ///
     /// 缓冲里的分块在最后一个订阅者走后不会自动释放（tokio broadcast 只在被覆盖时丢），
@@ -916,10 +1110,7 @@ impl PreviewSink {
     /// 之后的 `subscribe()` 拿的是新通道，对订阅者透明。
     fn broadcast(&mut self, chunk: Bytes) {
         if self.tx.receiver_count() == 0 {
-            if self.ring_used {
-                self.tx = broadcast::channel(self.format.broadcast_capacity()).0;
-                self.ring_used = false;
-            }
+            self.release_broadcast_ring_if_idle();
             return;
         }
         self.ring_used = true;
@@ -1010,8 +1201,8 @@ pub mod ts {
         packet.get(start..)
     }
 
-    /// PMT 中的视频编码类型。没有完整 PMT 时保持未知，避免将 HEVC 的 NAL 当成 AVC。
-    fn video_stream_type(chunk: &[u8]) -> Option<u8> {
+    /// PMT 中的视频流编码类型与 PID。没有完整 PMT 时保持未知，避免将 HEVC 的 NAL 当成 AVC。
+    pub(super) fn video_stream_info(chunk: &[u8]) -> Option<(u8, u16)> {
         for packet in chunk.chunks_exact(PACKET) {
             if packet[1] & 0x40 == 0 {
                 continue;
@@ -1040,8 +1231,10 @@ pub mod ts {
             let mut offset = 12 + info_len;
             while offset + 5 <= end - 4 {
                 let stream_type = section[offset];
+                let elementary_pid =
+                    (u16::from(section[offset + 1] & 0x1f) << 8) | u16::from(section[offset + 2]);
                 if stream_type == 0x1b || stream_type == 0x24 {
-                    return Some(stream_type);
+                    return Some((stream_type, elementary_pid));
                 }
                 let es_len = (usize::from(section[offset + 3] & 0x0f) << 8)
                     | usize::from(section[offset + 4]);
@@ -1051,7 +1244,11 @@ pub mod ts {
         None
     }
 
-    fn first_video_es(chunk: &[u8]) -> Option<Vec<u8>> {
+    fn video_stream_type(chunk: &[u8]) -> Option<u8> {
+        video_stream_info(chunk).map(|(stream_type, _)| stream_type)
+    }
+
+    fn video_es_for_codec(chunk: &[u8], pmt_pid: u16) -> Option<Vec<u8>> {
         let mut es = Vec::new();
         let mut video_pid = None;
         for packet in chunk.chunks_exact(PACKET) {
@@ -1060,18 +1257,41 @@ pub mod ts {
             };
             let pusi = packet[1] & 0x40 != 0;
             let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
-            if video_pid.is_none()
-                && pusi
-                && data.starts_with(&[0, 0, 1])
-                && data.get(3).is_some_and(|id| (0xe0..=0xef).contains(id))
-            {
-                video_pid = Some(pid);
-                es.extend_from_slice(data.get(9 + usize::from(*data.get(8)?)..)?);
-            } else if video_pid == Some(pid) {
-                if pusi {
-                    break;
+            if video_pid.is_none() {
+                if pusi
+                    && (pid == pmt_pid || pmt_pid == 0)
+                    && data.starts_with(&[0, 0, 1])
+                    && data.get(3).is_some_and(|id| (0xe0..=0xef).contains(id))
+                {
+                    let Some(&hdr_len) = data.get(8) else {
+                        continue;
+                    };
+                    if let Some(body) = data.get(9 + usize::from(hdr_len)..) {
+                        video_pid = Some(pid);
+                        es.extend_from_slice(body);
+                    }
+                } else if pusi
+                    && data.starts_with(&[0, 0, 1])
+                    && data.get(3).is_some_and(|id| (0xe0..=0xef).contains(id))
+                {
+                    let Some(&hdr_len) = data.get(8) else {
+                        continue;
+                    };
+                    if let Some(body) = data.get(9 + usize::from(hdr_len)..) {
+                        video_pid = Some(pid);
+                        es.extend_from_slice(body);
+                    }
                 }
-                es.extend_from_slice(data);
+            } else if video_pid == Some(pid) {
+                if pusi && data.starts_with(&[0, 0, 1]) {
+                    if let Some(&hdr_len) = data.get(8)
+                        && let Some(body) = data.get(9 + usize::from(hdr_len)..)
+                    {
+                        es.extend_from_slice(body);
+                    }
+                } else {
+                    es.extend_from_slice(data);
+                }
             }
             if es.len() >= 64 * 1024 {
                 break;
@@ -1080,10 +1300,17 @@ pub mod ts {
         video_pid.map(|_| es)
     }
 
-    /// 在第一个视频 PES 的参数集中读取实际 profile / level，音轨参数交给播放器解复用器。
+    /// 在视频 PES 的参数集中读取实际 profile / level，音轨参数交给播放器解复用器。
     pub fn video_codec(chunk: &[u8]) -> Option<String> {
-        let stream_type = video_stream_type(chunk)?;
-        let es = first_video_es(chunk)?;
+        video_codec_with_stream(chunk, None)
+    }
+
+    pub(super) fn video_codec_with_stream(
+        chunk: &[u8],
+        fallback_stream: Option<(u8, u16)>,
+    ) -> Option<String> {
+        let (stream_type, pmt_pid) = video_stream_info(chunk).or(fallback_stream)?;
+        let es = video_es_for_codec(chunk, pmt_pid)?;
         for i in 0..es.len().saturating_sub(4) {
             if es.get(i..i + 3) != Some(&[0, 0, 1]) {
                 continue;
@@ -2506,6 +2733,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_keeps_recent_gops_within_the_window() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         sink.push(ChunkKind::Header, Bytes::from_static(&flv::FILE_HEADER));
         sink.push(ChunkKind::SequenceHeader(9), Bytes::from_static(b"avc"));
@@ -2581,6 +2809,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_with_depth_trims_the_snapshot() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         sink.push(ChunkKind::Header, Bytes::from_static(&flv::FILE_HEADER));
         sink.push(ChunkKind::Keyframe, key(1));
@@ -2652,6 +2881,7 @@ mod tests {
     #[test]
     fn gops_older_than_the_window_are_dropped_at_the_next_keyframe() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub
             .attach(PreviewFormat::Flv)
             .with_snapshot_window(Duration::from_millis(30));
@@ -2672,6 +2902,7 @@ mod tests {
     #[test]
     fn snapshot_history_is_bounded_by_bytes() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         let big = Bytes::from(vec![0u8; MAX_SNAPSHOT_BYTES / 4 + 1]);
         for i in 0..6u8 {
@@ -2690,6 +2921,7 @@ mod tests {
     #[test]
     fn changed_sequence_header_drops_older_gops_but_a_repeat_does_not() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         sink.push(ChunkKind::SequenceHeader(9), Bytes::from_static(b"avc"));
         sink.push(ChunkKind::Keyframe, key(1));
@@ -2714,6 +2946,7 @@ mod tests {
     #[test]
     fn flv_codecs_come_from_avc_hevc_and_av1_headers_and_timestamp_only_repeats_keep_gops() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         let video = |time, body: &[u8]| flv::tag_chunk(flv::TAG_VIDEO, time, body);
         let avc = [0x17, 0, 0, 0, 0, 1, 0x64, 0, 0x28];
@@ -2760,6 +2993,7 @@ mod tests {
     #[test]
     fn oversized_gop_also_drops_the_history() {
         let hub = PreviewHub::new(4);
+        let (_viewer_slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
         let mut sink = hub.attach(PreviewFormat::Flv);
         sink.push(ChunkKind::Keyframe, key(1));
         sink.push(ChunkKind::Keyframe, key(2));
@@ -3124,6 +3358,117 @@ mod tests {
         }
         assert_eq!(sink.receiver_count(), 0);
         assert_eq!(sink.tx.len(), 0);
+    }
+
+    #[test]
+    fn zero_subscribers_skip_history_retention_and_frame_cloning() {
+        let hub = PreviewHub::new(4);
+        let mut sink = hub.attach(PreviewFormat::Flv);
+        let big_media = Bytes::from(vec![0x5a; 1024 * 1024]);
+
+        // 0 订阅者时推入多个大 GOP：多 GOP 历史（16 MiB 窗口）必须为 0，且 Bytes 不被广播克隆
+        for i in 0..16u8 {
+            assert!(!sink.has_subscribers());
+            assert!(!sink.wants_chunk(ChunkKind::Keyframe));
+            assert!(!sink.wants_chunk(ChunkKind::Media));
+            assert!(sink.wants_chunk(ChunkKind::SequenceHeader(9)));
+            sink.push(ChunkKind::Keyframe, key(i));
+            let unique_chunk = Bytes::from(vec![i; 4096]);
+            sink.push(ChunkKind::Media, unique_chunk);
+            assert!(
+                sink.history.is_empty() && sink.history_bytes == 0,
+                "0 subscribers must never accumulate multi-GOP history"
+            );
+            // 存入当前 GOP 的分块引用计数保持唯一（未被 broadcast 额外 clone）
+            assert!(sink.gop.last().unwrap().is_unique());
+        }
+
+        // 有活跃订阅者时正常开启历史窗口累积；订阅者全部离开后立即清空历史窗口并释放内存
+        let (slot, _) = hub.reserve(&PreviewTicket::new(), false).unwrap();
+        assert!(sink.has_subscribers());
+        sink.push(ChunkKind::Keyframe, key(20));
+        sink.push(ChunkKind::Media, big_media.clone());
+        sink.push(ChunkKind::Keyframe, key(21));
+        // 订阅激活后，此前保留的最近 1 个当前 GOP（key(15)）与新完成的 key(20) GOP 一同进入历史窗口
+        assert_eq!(sink.history.len(), 2);
+        assert!(sink.history_bytes > 1024 * 1024);
+
+        drop(slot);
+        assert!(!sink.has_subscribers());
+        sink.push(ChunkKind::Media, inter(22));
+        assert!(sink.history.is_empty());
+        assert_eq!(sink.history_bytes, 0);
+
+        // release_idle_buffers（供 httpflv 跳过媒体帧时调用）连当前 GOP 一并清空归零
+        sink.release_idle_buffers();
+        assert_eq!(sink.snapshot_bytes(), 0);
+        assert!(sink.gop.is_empty());
+
+        // 不可预览（max_subscribers == 0）的 hub：即使直接 push 关键帧也完全不驻留任何 GOP 字节
+        let disabled_hub = PreviewHub::new(0);
+        let mut disabled_sink = disabled_hub.attach(PreviewFormat::Flv);
+        disabled_sink.push(ChunkKind::Keyframe, key(1));
+        disabled_sink.push(ChunkKind::Media, big_media);
+        assert_eq!(disabled_sink.snapshot_bytes(), 0);
+        assert!(disabled_sink.gop.is_empty());
+    }
+
+    #[test]
+    fn ts_codec_sniff_spans_multiple_and_unaligned_stream_chunks() {
+        fn packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> Vec<u8> {
+            let mut p = vec![
+                0x47,
+                ((pid >> 8) as u8 & 0x1f) | if pusi { 0x40 } else { 0 },
+                pid as u8,
+                0x10 | (cc & 0x0f),
+            ];
+            p.extend_from_slice(payload);
+            p.resize(188, 0xff);
+            p
+        }
+
+        // PAT + PMT 位于前两个 TS 包，视频 PES 头在第 3 个包（仅含 AUD），SPS 落在第 4 个续传包
+        let pat = packet(
+            0x0000,
+            true,
+            0,
+            &[
+                0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0,
+                0, 0,
+            ],
+        );
+        let pmt = packet(
+            0x0100,
+            true,
+            0,
+            &[
+                0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b,
+                0xe1, 0x01, 0xf0, 0x00, 0, 0, 0, 0,
+            ],
+        );
+        let pes_head = packet(
+            0x0101,
+            true,
+            0,
+            &[
+                0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0, 0, 0, 1, 0x09, 0xf0,
+            ],
+        );
+        let pes_sps = packet(0x0101, false, 1, &[0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac]);
+        let full_segment = [pat, pmt, pes_head, pes_sps].concat();
+
+        // 按非 188 字节对齐的碎片网络块送入：首块只有 250 字节（连 PMT 都没收全）
+        let hub = PreviewHub::new(4);
+        let mut sink = hub.attach(PreviewFormat::MpegTs);
+        sink.push_ts_segment_start(Bytes::copy_from_slice(&full_segment[..250]));
+        assert_eq!(hub.status().codecs, None);
+
+        sink.push_ts_chunk(Bytes::copy_from_slice(&full_segment[250..410]));
+        assert_eq!(hub.status().codecs, None);
+
+        sink.push_ts_chunk(Bytes::copy_from_slice(&full_segment[410..]));
+        assert_eq!(hub.status().codecs.as_deref(), Some("avc1.640028"));
+        assert!(sink.ts_probe_done && sink.ts_probe.is_empty());
     }
 }
 

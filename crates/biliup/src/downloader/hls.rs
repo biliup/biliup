@@ -465,10 +465,10 @@ async fn download_to_file(
                 );
             }
             if segment_start {
-                // 分片起点：嗅探首个视频 PES 是否从 IDR 起，决定要不要作为新 GOP 的起点
+                // 分片起点：嗅探首个视频 PES 是否从 IDR 起，并在首块不含完整参数集时开启跨块编码嗅探
                 sink.push_ts_segment_start(chunk);
             } else {
-                sink.push(ChunkKind::Media, chunk);
+                sink.push_ts_chunk(chunk);
             }
         }
         segment_start = false;
@@ -1402,5 +1402,112 @@ mod tests {
             ts_segment(0)
         );
         srv.abort();
+    }
+
+    /// HLS-TS 分片由 HTTP 分块传输（chunk #0 仅含 PAT/PMT 或未按 188 字节对齐，视频 PES + SPS
+    /// 落在后续网络读块中）时，预览端仍能跨块嗅探出视频编码串。
+    #[tokio::test]
+    async fn ts_playlist_sniffs_video_codec_across_multiple_http_chunks() {
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> Vec<u8> {
+            let mut p = vec![
+                0x47,
+                ((pid >> 8) as u8 & 0x1f) | if pusi { 0x40 } else { 0 },
+                pid as u8,
+                0x10 | (cc & 0x0f),
+            ];
+            p.extend_from_slice(payload);
+            p.resize(188, 0xff);
+            p
+        }
+
+        let pat = ts_packet(
+            0x0000,
+            true,
+            0,
+            &[
+                0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0,
+                0, 0,
+            ],
+        );
+        let pmt = ts_packet(
+            0x0100,
+            true,
+            0,
+            &[
+                0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b,
+                0xe1, 0x01, 0xf0, 0x00, 0, 0, 0, 0,
+            ],
+        );
+        let video_pes_start = ts_packet(
+            0x0101,
+            true,
+            0,
+            &[
+                0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0, 0, 0, 1, 0x09, 0xf0,
+            ],
+        );
+        let video_pes_sps = ts_packet(
+            0x0101,
+            false,
+            1,
+            &[0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac, 0, 0, 1, 0x65, 0x88],
+        );
+        let full_ts = [pat, pmt, video_pes_start, video_pes_sps].concat();
+        // 切成非 188 字节对齐的 4 个分块（chunk #0 只有 200 字节，连 PMT 都不完整）
+        let pieces = vec![
+            full_ts[..200].to_vec(),
+            full_ts[200..376].to_vec(),
+            full_ts[376..590].to_vec(),
+            full_ts[590..].to_vec(),
+        ];
+
+        let playlist = b"#EXTM3U\n\
+            #EXT-X-TARGETDURATION:2\n\
+            #EXTINF:2.0,\n\
+            0.ts\n\
+            #EXT-X-ENDLIST\n"
+            .to_vec();
+
+        let app = axum::Router::new()
+            .route(
+                "/index.m3u8",
+                axum::routing::get(move || {
+                    let playlist = playlist.clone();
+                    async move { playlist }
+                }),
+            )
+            .route(
+                "/0.ts",
+                axum::routing::get(move || {
+                    let pieces = pieces.clone();
+                    async move {
+                        let stream = futures::stream::iter(pieces).then(|piece| async move {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(piece))
+                        });
+                        axum::body::Body::from_stream(stream)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (result, files, status) = record_files_from(
+            &format!("http://{addr}/index.m3u8"),
+            crate::downloader::util::Segmentable::default(),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1, full_ts);
+        assert_eq!(
+            status.format,
+            Some(crate::downloader::preview::PreviewFormat::MpegTs)
+        );
+        assert_eq!(status.codecs.as_deref(), Some("avc1.64001f"));
     }
 }
