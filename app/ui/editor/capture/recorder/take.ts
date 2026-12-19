@@ -2,7 +2,7 @@
 import type { MultiLayout } from "@/app/lib/editor/contracts";
 import { muteOutput } from "@/app/ui/editor/audio/audio";
 import { playback, getPlayback } from "@/app/ui/editor/preview/playback";
-import { actions, getState, subscribeApp,projectOf } from "@/app/lib/editor/state/store";
+import { actions, getState, projectOf } from "@/app/lib/editor/state/store";
 import { type TakeMode, type Resolution, type PartKind, type RecorderState, set, stopStream, state, errorText, MIN_TAKE_MS } from "@/app/ui/editor/capture/recorder/state";
 import { openParts, openStreams } from "@/app/ui/editor/capture/recorder/streams";
 import { closeMonitor, closePreview, watchMeter } from "@/app/ui/editor/capture/recorder/devices";
@@ -95,7 +95,7 @@ function endTake(r: Running, patch: Partial<RecorderState>) {
   // An agent's take that didn't make it: the agent hears why.
   if (r.options.agent && !r.answered) {
     r.answered = true;
-    void actions.agentScreenTake(r.options.agent.id, { problem: patch.message?.kind === "discarded" ? (r.cancelled ? "The user cancelled the recording." : "The take was too short.") : patch.message?.text ?? "The recording didn't work." },r.dir);
+    void actions.agentScreenTake(r.options.agent.id, { problem: r.cancelled ? "The user cancelled the recording." : patch.message?.kind === "discarded" ? "The take was too short." : patch.message?.text ?? "The recording didn't work." },r.dir);
   }
   if (running !== r) return;
   running = undefined;
@@ -111,17 +111,65 @@ const sleep = (ms: number, r: Running) =>
     r.countdown = setTimeout(resolve, ms);
   });
 
+function discardChunks(r: Running) {
+  r.chunks.length = 0;
+  if (r.parts) {
+    for (const p of r.parts) p.chunks.length = 0;
+  }
+}
+
+function stopRecordersImmediately(r: Running) {
+  for (const rec of recordersOf(r)) {
+    rec.ondataavailable = null;
+    rec.onstart = null;
+    rec.onstop = null;
+    rec.onerror = null;
+    if (rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {}
+    }
+    stopStream(rec.stream);
+  }
+  r.recorder = undefined;
+  r.parts = undefined;
+}
+
 function release(r: Running) {
-  closeMonitor();
+  const current = !running || running === r;
+  if (current) closeMonitor(false, true);
   for (const s of r.streams) stopStream(s);
-  for (const c of r.cleanups) c();
+  if (r.cameraStream) {
+    stopStream(r.cameraStream);
+    r.cameraStream = undefined;
+  }
+  for (const c of r.cleanups.splice(0)) c();
+  r.streams.length = 0;
   // The timeline played for timing: back to where the take starts (saved, discarded or cancelled).
   if (r.playing) {
     if(ownsTake(r)){playback.pause();playback.seek(r.frame);}
     r.playing = false;
   }
-  muteOutput(false);
-  if (state.screenLive) set({ screenLive: undefined });
+  if (current) {
+    muteOutput(false);
+    if (state.screenLive) {
+      stopStream(state.screenLive);
+      set({ screenLive: undefined });
+    }
+  }
+}
+
+function abortRunning(r: Running, patch: Partial<RecorderState>) {
+  r.cancelled = true;
+  r.finished = true;
+  r.opening = false;
+  clearTimeout(r.autoStop);
+  clearTimeout(r.countdown);
+  r.wake?.();
+  discardChunks(r);
+  stopRecordersImmediately(r);
+  release(r);
+  endTake(r, patch);
 }
 
 /** The recorder (the first one of a multi-source take) started: the timer, a timed stop, the timeline playing. */
@@ -158,7 +206,7 @@ function startParts(r: Running, streams: Map<PartKind, MediaStream>) {
   r.parts = recs;
   for (const p of recs) {
     p.recorder.ondataavailable = (e) => {
-      if (e.data.size) p.chunks.push(e.data);
+      if (!r.cancelled && !r.finished && e.data.size) p.chunks.push(e.data);
     };
     p.recorder.onstart = (e) => {
       // The event's own time (the page's clock): when this recorder's file begins.
@@ -199,6 +247,7 @@ export async function startTake(options: TakeOptions) {
     const text=editorText('This project is not available for recording.');
     refuse(text);return set({message:{kind:'error',text}});
   }
+  if (running && !ownsTake(running)) cancelTakeFor(running.owner);
   if (running || state.phase !== "idle") return refuse(editorText("Another recording is running."));
   if (!owner||!snapshot) {
     refuse("No project is open.");
@@ -206,7 +255,12 @@ export async function startTake(options: TakeOptions) {
   }
   const r: Running = { owner, options, dir: snapshot.dir, frame: Math.round(getPlayback().frame),fps:projectOf(snapshot).canvas.fps, streams: [], cleanups: [], recorder: undefined, chunks: [], cancelled: false, startMs: 0, pauseMs: undefined, pausedTotal: 0, playing: false, countdown: undefined, wake: undefined, autoStop: undefined, answered: false, awaited: false, parts: undefined, finished: false, opening:true };
   running = r;
-  if(options.agent)r.cleanups.push(subscribeApp(watchAgentTake));
+  r.cleanups.push(
+    r.owner.subscribe(() => {
+      if (r.options.agent) watchAgentTake();
+      if (running === r && !r.cancelled && !r.finished && !ownsTake(r)) cancelTakeFor(r.owner);
+    })
+  );
   closeMonitor();
   const multi = isMulti(options);
   set({ phase: "countdown", mode: options.mode, count: options.countdown || undefined, message: undefined, recordedMs: undefined, startedAt: undefined, agentId: options.agent?.id, paused: false, pausedMs: 0, pausedAt: undefined, parts: multi ? options.parts : undefined });
@@ -214,6 +268,13 @@ export async function startTake(options: TakeOptions) {
   if(!ownsTake(r))r.cancelled=true;
   if (typeof stream === "string" || r.cancelled) {
     r.opening=false;
+    if (typeof stream !== "string") {
+      if (stream instanceof Map) {
+        for (const s of stream.values()) stopStream(s);
+      } else {
+        stopStream(stream);
+      }
+    }
     release(r);
     return endTake(r, typeof stream === "string" ? { message: { kind: "error", text: stream } } : {});
   }
@@ -246,7 +307,7 @@ export async function startTake(options: TakeOptions) {
   }
   r.recorder = recorder;
   recorder.ondataavailable = (e) => {
-    if (e.data.size) r.chunks.push(e.data);
+    if (!r.cancelled && !r.finished && e.data.size) r.chunks.push(e.data);
   };
   recorder.onstart = () => recordingStarted(r, performance.now());
   recorder.onerror=event=>{r.failure=errorText((event as Event&{error?:unknown}).error??new Error('Recording interrupted'));if(recorder.state!=='inactive')recorder.stop()}
@@ -312,14 +373,28 @@ export function cancelTake() {
   // Keep ownership until a pending native picker returns, then release its tracks. A new take
   // must not start while the old picker can still hand back a camera or display stream.
   if(r.opening){for(const stream of r.streams)stopStream(stream);return}
-  clearTimeout(r.countdown);
-  r.wake?.();
-  const live = recordersOf(r).filter((x) => x.state !== "inactive");
-  if (live.length) for (const x of live) x.stop();
-  else {
-    // The devices may still be opening: startTake releases what they give once it sees `cancelled`.
-    release(r);
-    endTake(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
+  abortRunning(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
+}
+
+/** Tear down any active or pending capture owned by `owner` when leaving the workspace or switching projects. */
+export function cancelTakeFor(owner?: EditorStore) {
+  const r = running;
+  if (r && (!owner || r.owner === owner)) {
+    closePreview(true);
+    if (!r.finished) {
+      abortRunning(r, { message: undefined, recordedMs: undefined, offsets: undefined });
+    } else {
+      if (r.options.agent) r.answered = true;
+      discardChunks(r);
+      release(r);
+      endTake(r, { message: undefined, recordedMs: undefined, offsets: undefined });
+    }
+    return;
+  }
+  if (!r && (!owner || !currentEditorStore() || currentEditorStore() === owner)) {
+    closePreview(true);
+    closeMonitor(false, true);
+    muteOutput(false);
   }
 }
 
@@ -328,12 +403,19 @@ async function finish(r: Running, ms: number, mimeType: string) {
   r.finished=true
   release(r);
   const recordedMs = Math.round(ms);
-  if (r.cancelled) return endTake(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
-  if ((!r.failure&&recordedMs < MIN_TAKE_MS) || !r.chunks.length) return endTake(r, { recordedMs, message: { kind:r.failure?'error':'discarded', text:r.failure??"That take was under a second, so it was discarded." } });
+  if (r.cancelled) {
+    discardChunks(r);
+    return endTake(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
+  }
+  if ((!r.failure&&recordedMs < MIN_TAKE_MS) || !r.chunks.length) {
+    discardChunks(r);
+    return endTake(r, { recordedMs, message: { kind:r.failure?'error':'discarded', text:r.failure??"That take was under a second, so it was discarded." } });
+  }
   set({ phase: "saving", startedAt: undefined, recordedMs });
   const { options } = r;
   const audioOnly = options.mode === "voiceover" || options.mode === "system";
   const blob = new Blob(r.chunks, { type: mimeType.split(";")[0] || (audioOnly ? "audio/webm" : "video/webm") });
+  discardChunks(r);
   if (options.agent) {
     const takeId=options.agent.id.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
     const recovery=await retainCaptureDraft({multi:false,fps:r.fps,dir:r.dir,name:r.device,parts:[{blob,kind:'screen',device:r.device,offsetMs:0,recordedMs}]},takeId,true);
@@ -369,17 +451,25 @@ async function finishParts(r: Running) {
   const first = Math.min(...parts.map((p) => p.startMs ?? Infinity));
   const lengthOf = (p: PartRec) => Math.max(0,(p.stopMs ?? 0) - (p.startMs ?? p.stopMs ?? 0) - r.pausedTotal);
   const recordedMs = parts.length?Math.round(Math.min(...parts.map(lengthOf))):0;
-  if (r.cancelled) return endTake(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
-  if (!parts.length || (!r.failure&&recordedMs < MIN_TAKE_MS)) return endTake(r, { recordedMs, message: { kind:r.failure?'error':'discarded', text:r.failure??"That take was under a second, so it was discarded." } });
+  if (r.cancelled) {
+    discardChunks(r);
+    return endTake(r, { message: { kind: "discarded", text: "Cancelled. Nothing was kept." } });
+  }
+  if (!parts.length || (!r.failure&&recordedMs < MIN_TAKE_MS)) {
+    discardChunks(r);
+    return endTake(r, { recordedMs, message: { kind:r.failure?'error':'discarded', text:r.failure??"That take was under a second, so it was discarded." } });
+  }
   const offsets: Partial<Record<PartKind, number>> = {};
   for (const p of parts) offsets[p.kind] = Math.round(((p.startMs ?? first) - first) * 10) / 10;
   set({ phase: "saving", startedAt: undefined, recordedMs, offsets });
   const { options } = r;
   const deviceOf = (kind: PartKind) =>
     kind === "screen" ? r.device : kind === "camera" ? state.cameras.find((c) => c.id === options.camera)?.label : kind === "voiceover" ? state.mics.find((m) => m.id === options.mic)?.label : undefined;
+  const builtParts = parts.map((p) => ({ blob: new Blob(p.chunks, { type: (p.recorder.mimeType || p.mime).split(";")[0] || (p.kind === "screen" || p.kind === "camera" ? "video/webm" : "audio/webm") }), kind: p.kind, device: deviceOf(p.kind), offsetMs: offsets[p.kind] ?? 0, recordedMs: lengthOf(p) }));
+  discardChunks(r);
   const result = await saveCaptureDraft({
     multi:true,fps:r.fps,
-    parts: parts.map((p) => ({ blob: new Blob(p.chunks, { type: (p.recorder.mimeType || p.mime).split(";")[0] || (p.kind === "screen" || p.kind === "camera" ? "video/webm" : "audio/webm") }), kind: p.kind, device: deviceOf(p.kind), offsetMs: offsets[p.kind] ?? 0, recordedMs: lengthOf(p) })),
+    parts: builtParts,
     name: parts.some((p) => p.kind === "screen") ? r.device : undefined,
     placeAt: r.frame,
     layout: options.layout,
