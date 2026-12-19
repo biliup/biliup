@@ -585,9 +585,184 @@ async fn write_cover(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     tokio::fs::rename(&part, path).await
 }
 
+const MAX_COVER_REDIRECTS: usize = 5;
+const LIVE_COVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const LIVE_COVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+pub(crate) fn is_public_cover_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        std::net::IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_cover_ip(std::net::IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            (s[0] & 0xe000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
+        }
+    }
+}
+
+fn parse_cover_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "封面地址无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+        || url.port_or_known_default().is_none()
+    {
+        return Err("封面地址必须是合法的 HTTP(S) 地址".into());
+    }
+    Ok(url)
+}
+
+async fn resolve_public_cover_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !is_public_cover_ip(ip) {
+            return Err("封面地址不能指向本机、内网或保留网络".into());
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "无法解析封面域名".to_string())?
+        .collect();
+    if addresses.is_empty() || addresses.iter().any(|addr| !is_public_cover_ip(addr.ip())) {
+        return Err("封面地址不能指向本机、内网或保留网络".into());
+    }
+    Ok(addresses)
+}
+
+async fn fetch_live_cover_with<F, Fut>(
+    raw_url: &str,
+    referer: &str,
+    mut resolve: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>,
+{
+    let deadline = tokio::time::Instant::now() + LIVE_COVER_TIMEOUT;
+    let mut url = parse_cover_url(raw_url)?;
+    for hop in 0..=MAX_COVER_REDIRECTS {
+        let host = url
+            .host_str()
+            .ok_or_else(|| "封面地址无效".to_string())?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "封面端口无效".to_string())?;
+        let addresses = tokio::time::timeout_at(deadline, resolve(host.clone(), port))
+            .await
+            .map_err(|_| "封面 DNS 解析超时".to_string())??;
+        if addresses.is_empty() {
+            return Err("无法解析封面地址".into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("下载超时".into());
+        }
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(remaining)
+            .timeout(remaining)
+            .user_agent(LIVE_COVER_UA);
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &addresses);
+        }
+        let http = builder
+            .build()
+            .map_err(|_| "初始化封面请求失败".to_string())?;
+        let mut request = http.get(url.clone());
+        if let Ok(value) = HeaderValue::from_str(referer) {
+            request = request.header(header::REFERER, value);
+        }
+        let mut response = tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| "下载超时".to_string())?
+            .map_err(|e| e.without_url().to_string())?;
+        let status = response.status();
+        if status.is_redirection() {
+            if hop == MAX_COVER_REDIRECTS {
+                return Err("封面重定向次数过多".into());
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "封面重定向无效".to_string())?;
+            let joined = url
+                .join(location)
+                .map_err(|_| "封面重定向无效".to_string())?;
+            let next = parse_cover_url(joined.as_str())?;
+            if url.scheme() == "https" && next.scheme() != "https" {
+                return Err("封面重定向不允许降级为 HTTP".into());
+            }
+            url = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let declared_len = response.content_length().or_else(|| {
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)?
+                .to_str()
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+        if declared_len.is_some_and(|len| len > thumb::MAX_JPEG_BYTES as u64) {
+            return Err("封面超过 5 MB 上限".into());
+        }
+        let initial_cap = declared_len.map_or(0, |len| {
+            (len as usize).min(thumb::MAX_JPEG_BYTES).min(64 * 1024)
+        });
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| "下载超时".to_string())?
+            .map_err(|e| e.without_url().to_string())?
+        {
+            let next_len = bytes.len().saturating_add(chunk.len());
+            if next_len > thumb::MAX_JPEG_BYTES {
+                return Err("封面超过 5 MB 上限".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if image_type(&bytes).is_none() {
+            return Err("下载内容不是支持的图片格式".into());
+        }
+        return Ok(bytes);
+    }
+    Err("封面重定向次数过多".into())
+}
+
 async fn live_cover(
     pool: &ConnectionPool,
-    client: &StatelessClient,
+    _client: &StatelessClient,
     session_id: i64,
 ) -> Result<Vec<u8>, Rejection> {
     let row: Option<(String, String)> =
@@ -602,33 +777,16 @@ async fn live_cover(
             "这一场没有记下直播间封面，改用取帧或上传图片".into(),
         ));
     };
-    let fetch = async {
-        let response = client
-            .client
-            .get(&url)
-            .header(header::REFERER, room)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await?
-            .error_for_status()?;
-        response.bytes().await
-    };
-    match fetch.await {
-        Ok(bytes) if bytes.len() <= thumb::MAX_JPEG_BYTES && image_type(&bytes).is_some() => {
-            Ok(bytes.to_vec())
-        }
-        Ok(_) => Err((
+    fetch_live_cover_with(&url, &room, |host, port| async move {
+        resolve_public_cover_host(&host, port).await
+    })
+    .await
+    .map_err(|reason| {
+        (
             StatusCode::CONFLICT,
-            "直播间封面下载下来不是图片或太大，改用取帧或上传图片".into(),
-        )),
-        Err(e) => Err((
-            StatusCode::CONFLICT,
-            format!(
-                "直播间封面下载失败（{}），改用取帧或上传图片",
-                e.without_url()
-            ),
-        )),
-    }
+            format!("直播间封面下载失败（{reason}），改用取帧或上传图片"),
+        )
+    })
 }
 
 const COVER_TOO_LARGE: &str = "封面图片最大 5 MB，压缩或裁小一点再上传";
@@ -785,3 +943,289 @@ pub async fn delete_clip_cover(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod live_cover_tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::get;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn private_loopback_link_local_and_mapped_ips_are_rejected() {
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            "::ffff:127.0.0.1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "fc00::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ] {
+            assert!(!is_public_cover_ip(blocked), "{blocked} must be blocked");
+        }
+        for allowed in [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+        ] {
+            assert!(is_public_cover_ip(allowed), "{allowed} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_cover_blocks_loopback_and_private_ssrf_before_connecting() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let internal_app = Router::new().fallback(get(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Bytes::from_static(b"\x89PNG\r\n\x1a\n00000000")
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, internal_app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("data.sqlite3").to_str().unwrap())
+            .await
+            .unwrap();
+        let client = StatelessClient::default();
+
+        for ssrf_url in [
+            format!("http://127.0.0.1:{}/cover.png", addr.port()),
+            format!("http://localhost:{}/cover.png", addr.port()),
+            format!("http://[::1]:{}/cover.png", addr.port()),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://10.0.0.1/cover.png".to_string(),
+            "http://192.168.1.1/cover.png".to_string(),
+        ] {
+            let session_id: i64 = sqlx::query_scalar(
+                "INSERT INTO stream_sessions (name, url, title, date, live_cover_path, started_at, ended_at)
+                 VALUES ('主播', 'https://live.bilibili.com/9', '直播', '2026-09-24 00:00:00', ?, 1, 2)
+                 RETURNING id",
+            )
+            .bind(&ssrf_url)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+            let (status, message) = live_cover(&pool, &client, session_id).await.unwrap_err();
+            assert_eq!(status, StatusCode::CONFLICT, "{ssrf_url}");
+            assert!(
+                message.contains("内网") || message.contains("下载失败"),
+                "{message}"
+            );
+
+            let clip = clips::insert(
+                &pool,
+                session_id,
+                &clips::NewClip {
+                    marker_id: None,
+                    in_ms: 0,
+                    out_ms: 1000,
+                    title: "ssrf".into(),
+                    created_by: None,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+            #[derive(Clone, FromRef)]
+            struct CoverTestState {
+                pool: ConnectionPool,
+                exports: Arc<ClipExports>,
+                client: StatelessClient,
+            }
+            let app = Router::new()
+                .route("/v1/clips/{cid}/cover", cover_route())
+                .with_state(CoverTestState {
+                    pool: pool.clone(),
+                    exports: Arc::new(ClipExports::new(pool.clone(), dir.path().join("clips"))),
+                    client: client.clone(),
+                });
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/clips/{}/cover", clip.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"live\":true}"))
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{ssrf_url}");
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "内网/环回地址必须在建连前被拦截"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_cover_aborts_oversized_streams_and_blocks_redirect_ssrf() {
+        let internal_hits = Arc::new(AtomicUsize::new(0));
+        let internal_hits_clone = internal_hits.clone();
+        let internal_app = Router::new().fallback(get(move || {
+            let hits = internal_hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Bytes::from_static(b"\x89PNG\r\n\x1a\n00000000")
+            }
+        }));
+        let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal_addr = internal_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(internal_listener, internal_app).await.unwrap() });
+
+        let declared_chunks = Arc::new(AtomicUsize::new(0));
+        let stream_chunks = Arc::new(AtomicUsize::new(0));
+        let seen_referer = Arc::new(std::sync::Mutex::new(None));
+        let declared_clone = declared_chunks.clone();
+        let stream_clone = stream_chunks.clone();
+        let referer_clone = seen_referer.clone();
+
+        let cdn_app = Router::new()
+            .route(
+                "/ok.png",
+                get(move |headers: HeaderMap| {
+                    let referer_slot = referer_clone.clone();
+                    async move {
+                        *referer_slot.lock().unwrap() = headers
+                            .get(header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+                        png.extend_from_slice(&[0u8; 64]);
+                        ([("content-type", "image/png")], png)
+                    }
+                }),
+            )
+            .route(
+                "/redirect-internal",
+                get(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            header::LOCATION,
+                            format!("http://{internal_addr}/secret.png"),
+                        )],
+                    )
+                }),
+            )
+            .route(
+                "/declared-huge.jpg",
+                get(move || {
+                    let produced = declared_clone.clone();
+                    async move {
+                        let stream = futures::stream::iter((0..16usize).map(move |_| {
+                            produced.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(Bytes::from(vec![0xff; 1024 * 1024]))
+                        }));
+                        (
+                            [(
+                                header::CONTENT_LENGTH,
+                                (thumb::MAX_JPEG_BYTES + 1024 * 1024).to_string(),
+                            )],
+                            Body::from_stream(stream),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/stream-huge.jpg",
+                get(move || {
+                    let produced = stream_clone.clone();
+                    async move {
+                        // 共 50 MiB 分块流（无 Content-Length），客户端必须在刚越过 5 MiB 时立即断开
+                        let stream = futures::stream::iter((0..50usize).map(move |idx| {
+                            produced.fetch_add(1, Ordering::SeqCst);
+                            let mut chunk = vec![0u8; 1024 * 1024];
+                            if idx == 0 {
+                                chunk[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+                            }
+                            Ok::<_, std::io::Error>(Bytes::from(chunk))
+                        }));
+                        Body::from_stream(stream)
+                    }
+                }),
+            );
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(cdn_listener, cdn_app).await.unwrap() });
+
+        let resolver = move |host: String, port: u16| async move {
+            if host == "cdn.public.example" {
+                Ok(vec![std::net::SocketAddr::new(cdn_addr.ip(), port)])
+            } else {
+                resolve_public_cover_host(&host, port).await
+            }
+        };
+
+        // 1. 合法公网图片（带 Referer）成功下载
+        let ok = fetch_live_cover_with(
+            &format!("http://cdn.public.example:{}/ok.png", cdn_addr.port()),
+            "https://live.bilibili.com/9",
+            resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!(image_type(&ok), Some("image/png"));
+        assert_eq!(
+            seen_referer.lock().unwrap().as_deref(),
+            Some("https://live.bilibili.com/9")
+        );
+
+        // 2. 公网 URL 302 跳转到环回内网地址：在跳转目标建连前拦截
+        let err = fetch_live_cover_with(
+            &format!(
+                "http://cdn.public.example:{}/redirect-internal",
+                cdn_addr.port()
+            ),
+            "https://live.bilibili.com/9",
+            resolver,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("内网"), "{err}");
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Content-Length 超 5 MiB：在读取响应体前直接拒绝
+        let err = fetch_live_cover_with(
+            &format!(
+                "http://cdn.public.example:{}/declared-huge.jpg",
+                cdn_addr.port()
+            ),
+            "https://live.bilibili.com/9",
+            resolver,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("5 MB"), "{err}");
+
+        // 4. 无 Content-Length 的 50 MiB 分块流：刚超过 5 MiB 立即中断，绝不全量缓冲进内存
+        let err = fetch_live_cover_with(
+            &format!(
+                "http://cdn.public.example:{}/stream-huge.jpg",
+                cdn_addr.port()
+            ),
+            "https://live.bilibili.com/9",
+            resolver,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("5 MB"), "{err}");
+        let produced = stream_chunks.load(Ordering::SeqCst);
+        assert!(
+            (6..20).contains(&produced),
+            "50 MiB 分块流应在超过 5 MiB 后立即中断，实际生成了 {produced} 个 1 MiB 块"
+        );
+    }
+}
