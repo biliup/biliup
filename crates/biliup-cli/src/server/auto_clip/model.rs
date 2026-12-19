@@ -16,6 +16,10 @@ use tracing::warn;
 
 /// 错误信息里最多带多少字的响应体。
 const DETAIL_CHARS: usize = 300;
+/// 模型接口成功响应体的最大字节数，防止恶意或异常上游无界流式响应耗尽内存。
+pub const MAX_MODEL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// 非 2xx 错误响应最多读取这么多字节供错误摘要截取。
+const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// 一个 OpenAI 兼容服务上的一个模型。
 #[derive(Clone, PartialEq, Eq)]
@@ -85,6 +89,9 @@ pub struct ClientOptions {
     /// `Retry-After` 超过这个值就不等了，直接报限流
     #[builder(default = Duration::from_secs(120))]
     pub max_retry_after: Duration,
+    /// 单次模型响应允许缓冲的最大字节数
+    #[builder(default = MAX_MODEL_RESPONSE_BYTES)]
+    pub max_response_bytes: usize,
 }
 
 impl Default for ClientOptions {
@@ -195,6 +202,13 @@ impl ModelError {
         let code = status.as_u16();
         let path = call.path();
         let (kind, message) = match code {
+            300..=399 => (
+                ErrorKind::BadRequest,
+                format!(
+                    "服务返回了重定向，为防止泄露 API key 未自动跟随：请直接填写最终的接口地址（请求的是 {}）",
+                    endpoint.url(path)
+                ),
+            ),
             401 => (
                 ErrorKind::Unauthorized,
                 "API key 无效或已过期：检查 key 有没有填错、是不是这个服务的 key".to_string(),
@@ -296,6 +310,17 @@ impl ModelError {
             format!("返回的内容不是预期的格式（{what}）：确认接口地址指向 OpenAI 兼容接口"),
         )
         .with_detail(Some(snippet(&endpoint.scrub(body))))
+    }
+
+    fn oversized_response(call: Call, max_bytes: usize) -> Self {
+        ModelError::new(
+            ErrorKind::BadResponse,
+            call,
+            format!(
+                "模型返回的响应体超过上限（最大 {} 字节）：确认接口地址指向 OpenAI 兼容接口",
+                max_bytes
+            ),
+        )
     }
 
     /// 转写结果里没有 `segments`。
@@ -420,8 +445,9 @@ impl ModelClient {
     pub fn new(options: ClientOptions) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(options.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .expect("build auto_clip reqwest client");
         ModelClient { http, options }
     }
 
@@ -597,6 +623,7 @@ impl ModelClient {
         timeout: Duration,
         build: impl Fn() -> Result<reqwest::RequestBuilder, ModelError>,
     ) -> Result<String, ModelError> {
+        validate_endpoint_url(endpoint, call)?;
         let mut attempt = 0;
         loop {
             let mut request = build()?.timeout(timeout);
@@ -607,16 +634,59 @@ impl ModelClient {
                 Ok(response) => {
                     let status = response.status();
                     let retry_after = retry_after(response.headers());
-                    match response.text().await {
-                        Ok(body) if status.is_success() => return Ok(body),
-                        Ok(body) => (
-                            ModelError::from_status(call, endpoint, status, retry_after, &body),
-                            retry_after,
-                        ),
-                        Err(error) => (
-                            ModelError::from_transport(call, endpoint, timeout, &error),
-                            retry_after,
-                        ),
+                    let location_hint = if status.is_redirection() {
+                        response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|loc| format!("Location: {loc}"))
+                    } else {
+                        None
+                    };
+                    if status.is_success() {
+                        match read_bounded_body(
+                            response,
+                            call,
+                            endpoint,
+                            timeout,
+                            self.options.max_response_bytes,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(body) => return Ok(body),
+                            Err(error) => (error, retry_after),
+                        }
+                    } else {
+                        match read_bounded_body(
+                            response,
+                            call,
+                            endpoint,
+                            timeout,
+                            MAX_ERROR_RESPONSE_BYTES,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(body) => {
+                                let detail_source = if body.trim().is_empty() {
+                                    location_hint.as_deref().unwrap_or_default()
+                                } else {
+                                    body.as_str()
+                                };
+                                (
+                                    ModelError::from_status(
+                                        call,
+                                        endpoint,
+                                        status,
+                                        retry_after,
+                                        detail_source,
+                                    ),
+                                    retry_after,
+                                )
+                            }
+                            Err(error) => (error, retry_after),
+                        }
                     }
                 }
                 Err(error) => (
@@ -646,6 +716,73 @@ impl ModelClient {
             attempt += 1;
         }
     }
+}
+
+fn validate_endpoint_url(endpoint: &Endpoint, call: Call) -> Result<(), ModelError> {
+    let raw = endpoint.url(call.path());
+    let valid = reqwest::Url::parse(&raw).ok().is_some_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host_str().is_some()
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(ModelError::new(
+            ErrorKind::BadRequest,
+            call,
+            format!(
+                "接口地址不对：{}（应形如 https://api.example.com/v1）",
+                endpoint.base_url
+            ),
+        ))
+    }
+}
+
+fn declared_content_length(response: &reqwest::Response) -> Option<u64> {
+    response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    call: Call,
+    endpoint: &Endpoint,
+    timeout: Duration,
+    max_bytes: usize,
+    truncate_on_overflow: bool,
+) -> Result<String, ModelError> {
+    let declared_len = declared_content_length(&response);
+    if !truncate_on_overflow && declared_len.is_some_and(|len| len > max_bytes as u64) {
+        return Err(ModelError::oversized_response(call, max_bytes));
+    }
+    let initial_cap = declared_len.map_or(0, |len| (len as usize).min(max_bytes).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| ModelError::from_transport(call, endpoint, timeout, &error))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            if truncate_on_overflow {
+                let remain = max_bytes.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..remain]);
+                break;
+            }
+            return Err(ModelError::oversized_response(call, max_bytes));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 400 / 422 且响应里提到了这些选项：说明是服务不认这个参数，而不是别的问题。
@@ -998,5 +1135,157 @@ mod tests {
             true
         );
         assert_eq!(extract_json("没有 JSON"), None);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirects_are_rejected_without_forwarding_bearer_key() {
+        use axum::Router;
+        use axum::http::header::{AUTHORIZATION, LOCATION};
+        use axum::routing::any;
+        use std::sync::{Arc, Mutex};
+
+        let leaked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let leaked_clone = leaked.clone();
+        let attacker_app = Router::new().fallback(any(move |headers: HeaderMap| {
+            let leaked = leaked_clone.clone();
+            async move {
+                leaked.lock().unwrap().push(
+                    headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                axum::Json(json!({
+                    "choices": [{"message": {"content": "{\"ok\": true}"}}]
+                }))
+            }
+        }));
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(attacker_listener, attacker_app).await.unwrap() });
+
+        let target_url = format!("http://{attacker_addr}/v1/chat/completions");
+        let redirect_app = Router::new().fallback(any(move || {
+            let target_url = target_url.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, target_url)]) }
+        }));
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(redirect_listener, redirect_app).await.unwrap() });
+
+        let endpoint = Endpoint::new(format!("http://{redirect_addr}/v1"), "test-model")
+            .with_key(Some(KEY.into()));
+        let error = ModelClient::new(quick())
+            .chat(&endpoint, &ask())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::BadRequest, "{error}");
+        assert_eq!(error.status, Some(307));
+        assert!(error.message.contains("重定向"), "{error}");
+        assert!(!error.to_string().contains(KEY), "{error}");
+        assert!(
+            leaked.lock().unwrap().is_empty(),
+            "严禁跟随跨域重定向或把 Authorization 发给目标站"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_responses_are_aborted_without_buffering_the_entire_stream() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::header::CONTENT_LENGTH;
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let header_hits = Arc::new(AtomicUsize::new(0));
+        let stream_chunks = Arc::new(AtomicUsize::new(0));
+        let header_hits_clone = header_hits.clone();
+        let stream_chunks_clone = stream_chunks.clone();
+
+        let declared_chunks = Arc::new(AtomicUsize::new(0));
+        let declared_chunks_clone = declared_chunks.clone();
+
+        let app = Router::new()
+            .route(
+                "/declared/chat/completions",
+                post(move || {
+                    let hits = header_hits_clone.clone();
+                    let produced = declared_chunks_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let total_chunks = (MAX_MODEL_RESPONSE_BYTES / (1024 * 1024)) + 2;
+                        let stream = futures::stream::iter((0..total_chunks).map(move |_| {
+                            produced.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 1024 * 1024]))
+                        }));
+                        (
+                            [(CONTENT_LENGTH, (total_chunks * 1024 * 1024).to_string())],
+                            Body::from_stream(stream),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/chunked/chat/completions",
+                post(move || {
+                    let produced = stream_chunks_clone.clone();
+                    async move {
+                        let stream = futures::stream::iter((0..32usize).map(move |_| {
+                            produced.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 1024 * 1024]))
+                        }));
+                        Body::from_stream(stream)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. Content-Length 超过 MAX_MODEL_RESPONSE_BYTES 时直接拒收，且不重试
+        let declared =
+            Endpoint::new(format!("http://{addr}/declared"), "m").with_key(Some(KEY.into()));
+        let error = ModelClient::new(quick())
+            .chat(&declared, &ask())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::BadResponse, "{error}");
+        assert!(error.message.contains("超过上限"), "{error}");
+        assert_eq!(header_hits.load(Ordering::SeqCst), 1, "超大响应不应重试");
+
+        // 2. 分块无限流在刚超过上限时立即中断读取，不把 32 MiB 全读进内存
+        let chunked =
+            Endpoint::new(format!("http://{addr}/chunked"), "m").with_key(Some(KEY.into()));
+        let capped = ClientOptions {
+            max_response_bytes: 2 * 1024 * 1024,
+            ..quick()
+        };
+        let error = ModelClient::new(capped)
+            .chat(&chunked, &ask())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::BadResponse, "{error}");
+        let produced = stream_chunks.load(Ordering::SeqCst);
+        assert!(
+            (3..16).contains(&produced),
+            "流式响应应在刚超出 2 MiB 时立即断开，实际生成了 {produced} 个 1 MiB 块"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_schemes_and_userinfo_urls_are_rejected_before_connecting() {
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+        ] {
+            let endpoint = Endpoint::new(bad, "m").with_key(Some(KEY.into()));
+            let error = ModelClient::new(quick())
+                .chat(&endpoint, &ask())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::BadRequest, "{bad}: {error}");
+        }
     }
 }

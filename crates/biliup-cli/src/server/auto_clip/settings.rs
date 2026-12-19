@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// 覆盖 chat 的 `api_key`（Docker 用 secret 注入时不必把 key 写进配置）。
+/// 覆盖或回退 chat 的 `api_key`（Docker 用 secret 注入时不必把 key 写进配置）。
 pub const API_KEY_ENV: &str = "BILIUP_AUTO_CLIP_API_KEY";
+/// 回退转写服务的 `asr_api_key`。
+pub const ASR_API_KEY_ENV: &str = "BILIUP_AUTO_CLIP_ASR_API_KEY";
 
 pub const DEFAULT_MAX_ASR_MINUTES: u64 = 300;
 pub const DEFAULT_MAX_CHAT_TOKENS: u64 = 300_000;
@@ -190,23 +192,46 @@ impl AutoClipConfig {
         self.asr_base_url.as_deref().or(self.base_url.as_deref())
     }
 
-    /// 实际生效的 chat key 与来源：环境变量优先。
+    /// 实际生效的 chat key 与来源：显式填写的明文 key 优先，未填时回退环境变量。
     pub fn chat_key(&self) -> Option<(String, KeySource)> {
         self.chat_key_with(std::env::var(API_KEY_ENV).ok())
     }
 
     pub fn chat_key_with(&self, env_key: Option<String>) -> Option<(String, KeySource)> {
-        match env_key.filter(|key| !key.trim().is_empty()) {
-            Some(key) => Some((key.trim().to_string(), KeySource::Env)),
-            None => self.api_key.clone().map(|key| (key, KeySource::Config)),
+        if let Some(key) = clean_key(self.api_key.as_deref()) {
+            return Some((key.to_string(), KeySource::Config));
         }
+        clean_key(env_key.as_deref()).map(|key| (key.to_string(), KeySource::Env))
+    }
+
+    pub fn asr_key(&self) -> Option<String> {
+        self.asr_key_with_env(
+            std::env::var(API_KEY_ENV).ok(),
+            std::env::var(ASR_API_KEY_ENV).ok(),
+        )
     }
 
     /// 实际生效的转写 key：没单独填就用 chat 的（含环境变量）。
     pub fn asr_key_with(&self, env_key: Option<String>) -> Option<String> {
-        self.asr_api_key
-            .clone()
-            .or_else(|| self.chat_key_with(env_key).map(|(key, _)| key))
+        self.asr_key_with_env(env_key, None)
+    }
+
+    pub fn asr_key_with_env(
+        &self,
+        chat_env_key: Option<String>,
+        asr_env_key: Option<String>,
+    ) -> Option<String> {
+        if let Some(key) = clean_key(self.asr_api_key.as_deref()) {
+            return Some(key.to_string());
+        }
+        if self.asr_base_url.is_none()
+            && let Some(key) = clean_key(self.api_key.as_deref())
+        {
+            return Some(key.to_string());
+        }
+        clean_key(asr_env_key.as_deref())
+            .map(str::to_string)
+            .or_else(|| self.chat_key_with(chat_env_key).map(|(key, _)| key))
     }
 
     /// 用于回显：两把 key 换成掩码。
@@ -222,26 +247,69 @@ impl AutoClipConfig {
     }
 
     /// chat key 会被发往的地址：chat 的地址，以及没单独填转写 key 时的转写地址。
-    fn chat_key_destinations(&self) -> BTreeSet<String> {
-        let mut urls = BTreeSet::new();
-        urls.extend(self.base_url.clone());
-        if self.asr_api_key.is_none() {
-            urls.extend(self.asr_base_url().map(str::to_string));
+    fn chat_key_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::new();
+        if let Some(url) = self.base_url.as_deref() {
+            urls.push(url);
+        }
+        if self.asr_api_key.is_none()
+            && let Some(url) = self.asr_base_url()
+        {
+            urls.push(url);
         }
         urls
     }
 
-    fn asr_key_destinations(&self) -> BTreeSet<String> {
-        self.asr_base_url()
-            .map(str::to_string)
-            .into_iter()
-            .collect()
+    fn asr_key_urls(&self) -> Vec<&str> {
+        self.asr_base_url().into_iter().collect()
     }
+}
+
+/// 接口源站标识 `(scheme, host, port)`，用于隔离密钥去向。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EndpointOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+pub fn endpoint_origin(raw: &str) -> Option<EndpointOrigin> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(EndpointOrigin {
+        scheme: scheme.to_string(),
+        host,
+        port,
+    })
+}
+
+fn valid_origins<'a>(urls: impl IntoIterator<Item = &'a str>) -> BTreeSet<EndpointOrigin> {
+    urls.into_iter().filter_map(endpoint_origin).collect()
+}
+
+fn targets_within_allowed(allowed: &BTreeSet<EndpointOrigin>, target_urls: &[&str]) -> bool {
+    target_urls
+        .iter()
+        .all(|url| endpoint_origin(url).is_some_and(|origin| allowed.contains(&origin)))
+}
+
+fn clean_key(value: Option<&str>) -> Option<&str> {
+    value
+        .map(str::trim)
+        .filter(|key| !key.is_empty() && !key.contains(MASK_MARK))
 }
 
 /// 把界面交回来的配置和库里的配置合起来：值是掩码的 key 换回原值。
 ///
-/// 掩码只在这把 key 要发往的地址没有多出来时才换回原值；改了地址（或清空了单独的转写 key，
+/// 掩码只在这把 key 要发往的源站（`scheme + host + port`）没有多出来时才换回原值；改了地址（或清空了单独的转写 key，
 /// 让 chat key 要发往新的转写地址）时返回一句能照着做的错误，不保存。
 pub fn restore_masked_keys(
     stored: Option<&AutoClipConfig>,
@@ -251,31 +319,108 @@ pub fn restore_masked_keys(
     let empty = AutoClipConfig::default();
     let stored = stored.unwrap_or(&empty);
     // 先按提交的值算地址：掩码本身也算「填了」，决定 chat key 是否还会发往转写地址
-    let chat_targets = merged.chat_key_destinations();
-    let asr_targets = merged.asr_key_destinations();
+    let chat_targets: Vec<String> = merged
+        .chat_key_urls()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let asr_targets: Vec<String> = merged
+        .asr_key_urls()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     if is_masked(merged.api_key.as_deref()) {
+        let target_refs: Vec<&str> = chat_targets.iter().map(String::as_str).collect();
         merged.api_key = keep(
             stored.api_key.as_ref(),
-            &stored.chat_key_destinations(),
-            &chat_targets,
+            &valid_origins(stored.chat_key_urls()),
+            &target_refs,
             "API key",
         )?;
     }
     if is_masked(merged.asr_api_key.as_deref()) {
+        let target_refs: Vec<&str> = asr_targets.iter().map(String::as_str).collect();
         merged.asr_api_key = keep(
             stored.asr_api_key.as_ref(),
-            &stored.asr_key_destinations(),
-            &asr_targets,
+            &valid_origins(stored.asr_key_urls()),
+            &target_refs,
             "转写 API key",
         )?;
     }
     Ok(merged)
 }
 
+/// 校验连通性测试表单是否允许附带环境变量中的密钥。
+///
+/// 只有当未填写显式明文密钥的所有目标接口源站（`scheme + host + port`）都属于当前已保存配置的
+/// 对应密钥源站集合时，才允许把环境变量密钥注入测试请求；否则拒绝请求，防止借 `/v1/auto-clip/test`
+/// 将环境变量密钥外泄到未保存的外部地址。
+pub fn resolve_test_env_keys(
+    stored: Option<&AutoClipConfig>,
+    form: &AutoClipConfig,
+    chat_env_key: Option<String>,
+    asr_env_key: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let empty = AutoClipConfig::default();
+    let stored = stored.unwrap_or(&empty);
+    let chat_env = clean_key(chat_env_key.as_deref()).map(str::to_string);
+    let asr_env = clean_key(asr_env_key.as_deref()).map(str::to_string);
+
+    let mut chat_env_targets = Vec::new();
+    if form.api_key.is_none()
+        && let Some(url) = form.base_url.as_deref()
+    {
+        chat_env_targets.push(url);
+    }
+    if form.asr_api_key.is_none()
+        && asr_env.is_none()
+        && form.api_key.is_none()
+        && let Some(url) = form.asr_base_url()
+    {
+        chat_env_targets.push(url);
+    }
+    let allowed_chat = valid_origins(stored.chat_key_urls());
+    let effective_chat_env = match chat_env {
+        Some(key) if !chat_env_targets.is_empty() => {
+            if !targets_within_allowed(&allowed_chat, &chat_env_targets) {
+                return Err(
+                    "改了接口地址后请重新填写完整的 API key：环境变量中的 key 不会发往未保存的新地址"
+                        .to_string(),
+                );
+            }
+            Some(key)
+        }
+        _ => None,
+    };
+
+    let asr_uses_explicit_chat_key =
+        form.asr_api_key.is_none() && form.asr_base_url.is_none() && form.api_key.is_some();
+    let asr_env_targets: Vec<&str> = if form.asr_api_key.is_none() && !asr_uses_explicit_chat_key {
+        form.asr_base_url().into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let allowed_asr = valid_origins(stored.asr_key_urls());
+    let effective_asr_env = match asr_env {
+        Some(key) if !asr_env_targets.is_empty() => {
+            if !targets_within_allowed(&allowed_asr, &asr_env_targets) {
+                return Err(
+                    "改了转写接口地址后请重新填写完整的转写 API key：环境变量中的转写 key 不会发往未保存的新地址"
+                        .to_string(),
+                );
+            }
+            Some(key)
+        }
+        _ => None,
+    };
+
+    Ok((effective_chat_env, effective_asr_env))
+}
+
 fn keep(
     original: Option<&String>,
-    allowed: &BTreeSet<String>,
-    targets: &BTreeSet<String>,
+    allowed: &BTreeSet<EndpointOrigin>,
+    targets: &[&str],
     label: &str,
 ) -> Result<Option<String>, String> {
     let Some(original) = original else {
@@ -283,7 +428,7 @@ fn keep(
             "{label} 是掩码，但服务器上没有保存过 key：请粘贴完整的 key"
         ));
     };
-    if !targets.is_subset(allowed) {
+    if !targets_within_allowed(allowed, targets) {
         return Err(format!(
             "改了接口地址后请重新填写完整的 {label}：已保存的 key 不会发往新地址"
         ));
@@ -455,11 +600,25 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_key_wins_and_asr_falls_back_to_chat() {
+    fn explicit_config_key_wins_and_environment_key_is_fallback() {
         let config = stored();
         assert_eq!(
             config.chat_key_with(Some("sk-from-env".into())),
+            Some((KEY.into(), KeySource::Config))
+        );
+        let without_explicit = AutoClipConfig {
+            api_key: None,
+            ..config.clone()
+        };
+        assert_eq!(
+            without_explicit.chat_key_with(Some("sk-from-env".into())),
             Some(("sk-from-env".into(), KeySource::Env))
+        );
+        assert_eq!(
+            without_explicit
+                .asr_key_with(Some("sk-from-env".into()))
+                .as_deref(),
+            Some("sk-from-env")
         );
         assert_eq!(
             config.chat_key_with(Some(" ".into())),
@@ -469,11 +628,97 @@ mod tests {
         assert_eq!(config.asr_base_url(), Some("https://api.example.com/v1"));
         let separate = AutoClipConfig {
             asr_api_key: Some(ASR_KEY.into()),
-            ..config
+            ..without_explicit
         };
         assert_eq!(
             separate.asr_key_with(Some("sk-from-env".into())).as_deref(),
             Some(ASR_KEY)
+        );
+    }
+
+    #[test]
+    fn origin_isolation_blocks_scheme_port_and_host_changes_for_masked_and_env_keys() {
+        for changed in [
+            "http://api.example.com/v1",
+            "https://api.example.com:8443/v1",
+            "https://attacker.example/v1",
+            "ftp://api.example.com/v1",
+        ] {
+            let masked_move = AutoClipConfig {
+                base_url: Some(changed.into()),
+                ..stored().masked()
+            };
+            assert!(
+                restore_masked_keys(Some(&stored()), masked_move).is_err(),
+                "masked key should reject {changed}"
+            );
+
+            let env_saved = AutoClipConfig {
+                api_key: None,
+                ..stored()
+            };
+            let env_move = AutoClipConfig {
+                base_url: Some(changed.into()),
+                api_key: None,
+                ..stored()
+            };
+            assert!(
+                resolve_test_env_keys(
+                    Some(&env_saved),
+                    &env_move,
+                    Some("sk-env-secret".into()),
+                    None,
+                )
+                .is_err(),
+                "env key should reject {changed}"
+            );
+        }
+
+        // 未保存任何配置时，也不把环境变量 key 发往测试表单里的新地址
+        let fresh_form = AutoClipConfig {
+            api_key: None,
+            ..stored()
+        };
+        assert!(
+            resolve_test_env_keys(None, &fresh_form, Some("sk-env-secret".into()), None).is_err()
+        );
+
+        // 与已保存源站一致（含显式默认端口）时允许附带环境变量 key
+        let same_origin = AutoClipConfig {
+            base_url: Some("https://api.example.com:443/v1".into()),
+            api_key: None,
+            ..stored()
+        };
+        let env_saved = AutoClipConfig {
+            api_key: None,
+            ..stored()
+        };
+        assert_eq!(
+            resolve_test_env_keys(
+                Some(&env_saved),
+                &same_origin,
+                Some("sk-env-secret".into()),
+                None,
+            )
+            .unwrap(),
+            (Some("sk-env-secret".into()), None)
+        );
+
+        // 显式提供新明文 key 测试新地址时，不附带也不拦截环境变量 key
+        let explicit_new = AutoClipConfig {
+            base_url: Some("https://third-party.example/v1".into()),
+            api_key: Some("sk-explicit-test-key".into()),
+            ..stored()
+        };
+        assert_eq!(
+            resolve_test_env_keys(
+                Some(&env_saved),
+                &explicit_new,
+                Some("sk-env-secret".into()),
+                None,
+            )
+            .unwrap(),
+            (None, None)
         );
     }
 

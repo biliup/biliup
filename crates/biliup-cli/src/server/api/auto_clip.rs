@@ -16,7 +16,7 @@ use crate::server::auto_clip::jobs::{self, Job, NewJob, Trigger};
 use crate::server::auto_clip::probe::{self, CheckStatus, ProbeReport, Targets};
 use crate::server::auto_clip::runner::{self, Basis};
 use crate::server::auto_clip::settings::{
-    self, API_KEY_ENV, AutoClipConfig, KeySource, Thumbnails, display_host,
+    self, API_KEY_ENV, ASR_API_KEY_ENV, AutoClipConfig, KeySource, Thumbnails, display_host,
 };
 use crate::server::config::Config;
 use crate::server::errors::ApiError;
@@ -36,11 +36,31 @@ pub async fn test_auto_clip(
     State(pool): State<ConnectionPool>,
     Json(form): Json<AutoClipConfig>,
 ) -> Result<Json<ProbeReport>, (StatusCode, Json<ApiError>)> {
+    test_auto_clip_with_env(
+        &config,
+        &pool,
+        form,
+        std::env::var(API_KEY_ENV).ok(),
+        std::env::var(ASR_API_KEY_ENV).ok(),
+    )
+    .await
+}
+
+pub(crate) async fn test_auto_clip_with_env(
+    config: &Arc<RwLock<Config>>,
+    pool: &ConnectionPool,
+    form: AutoClipConfig,
+    chat_env_key: Option<String>,
+    asr_env_key: Option<String>,
+) -> Result<Json<ProbeReport>, (StatusCode, Json<ApiError>)> {
     let stored = config.read().unwrap().auto_clip.clone();
     let form = form.normalized().unwrap_or_default();
     let form = settings::restore_masked_keys(stored.as_ref(), form)
         .map_err(|message| (StatusCode::BAD_REQUEST, Json(ApiError::new(message))))?;
-    let targets = Targets::from_config(&form, std::env::var(API_KEY_ENV).ok());
+    let (chat_env, asr_env) =
+        settings::resolve_test_env_keys(stored.as_ref(), &form, chat_env_key, asr_env_key)
+            .map_err(|message| (StatusCode::BAD_REQUEST, Json(ApiError::new(message))))?;
+    let targets = Targets::from_config_with_env(&form, chat_env, asr_env);
     let report = probe::run(&probe::client_for(&form), &targets).await;
     info!(
         base_url = ?report.chat_base_url,
@@ -52,7 +72,7 @@ pub async fn test_auto_clip(
         asr = ?report.asr.status,
         "自动切片连通性测试"
     );
-    if let Err(error) = probe::save(&pool, &report).await {
+    if let Err(error) = probe::save(pool, &report).await {
         warn!(%error, "保存自动切片连通性测试结果失败");
     }
     Ok(Json(report))

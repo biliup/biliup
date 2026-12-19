@@ -111,19 +111,31 @@ pub struct Targets {
 
 impl Targets {
     pub fn from_config(config: &AutoClipConfig, env_key: Option<String>) -> Self {
+        Self::from_config_with_env(config, env_key, None)
+    }
+
+    pub fn from_config_with_env(
+        config: &AutoClipConfig,
+        chat_env_key: Option<String>,
+        asr_env_key: Option<String>,
+    ) -> Self {
         let chat = config
             .base_url
             .as_ref()
             .zip(config.chat_model.as_ref())
             .map(|(url, model)| {
-                Endpoint::new(url, model.clone())
-                    .with_key(config.chat_key_with(env_key.clone()).map(|(key, _)| key))
+                Endpoint::new(url, model.clone()).with_key(
+                    config
+                        .chat_key_with(chat_env_key.clone())
+                        .map(|(key, _)| key),
+                )
             });
         let asr = config
             .asr_base_url()
             .zip(config.asr_model.as_ref())
             .map(|(url, model)| {
-                Endpoint::new(url, model.clone()).with_key(config.asr_key_with(env_key.clone()))
+                Endpoint::new(url, model.clone())
+                    .with_key(config.asr_key_with_env(chat_env_key, asr_env_key))
             });
         Targets {
             chat,
@@ -456,14 +468,15 @@ mod tests {
     async fn the_asr_endpoint_can_be_a_separate_service() {
         let chat = FakeServer::start(Scenario::Ok).await;
         let asr = FakeServer::start(Scenario::Ok).await;
-        let config = AutoClipConfig {
+        let env_backed = AutoClipConfig {
+            api_key: None,
             asr_base_url: Some(asr.base_url().to_string()),
             asr_api_key: Some("asr-key-000000000000".into()),
             ..config(chat.base_url())
         };
         let report = run(
-            &client_for(&config),
-            &Targets::from_config(&config, Some("sk-env-key-0000000000".into())),
+            &client_for(&env_backed),
+            &Targets::from_config(&env_backed, Some("sk-env-key-0000000000".into())),
         )
         .await;
         assert_eq!(report.asr.status, CheckStatus::Ok);
@@ -478,12 +491,25 @@ mod tests {
             asr_requests[0].authorization.as_deref(),
             Some("Bearer asr-key-000000000000")
         );
-        // 环境变量覆盖 chat 的 key
+        // 未显式填 chat key 时回退到环境变量
         assert_eq!(
             chat.requests()[0].authorization.as_deref(),
             Some("Bearer sk-env-key-0000000000")
         );
-        assert!(report.matches_asr(&config));
+        assert!(report.matches_asr(&env_backed));
+
+        // 显式填了 chat key 时优先用表单明文 key，不被环境变量覆盖
+        let explicit_chat = FakeServer::start(Scenario::Ok).await;
+        let explicit = config(explicit_chat.base_url());
+        run(
+            &client_for(&explicit),
+            &Targets::from_config(&explicit, Some("sk-env-key-0000000000".into())),
+        )
+        .await;
+        assert_eq!(
+            explicit_chat.requests()[0].authorization.as_deref(),
+            Some(&*format!("Bearer {KEY}"))
+        );
     }
 
     #[tokio::test]
