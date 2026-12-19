@@ -521,6 +521,50 @@ pub fn builtin_plugins() -> Vec<Arc<dyn LivePlugin + Send + Sync>> {
     ]
 }
 
+pub fn validate_external_http_url(raw: &str) -> LiveResult<&str> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(LiveError::custom("无效的外部 HTTP(S) URL"));
+    }
+
+    let rest = if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &raw[8..]
+    } else if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &raw[7..]
+    } else {
+        return Err(LiveError::custom("不支持的外部 URL 协议"));
+    };
+
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return Err(LiveError::custom("外部 HTTP(S) URL 缺少有效主机名"));
+    }
+
+    let parsed = url::Url::parse(raw)
+        .map_err(|err| LiveError::custom(format!("无效的外部 HTTP(S) URL: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LiveError::custom(format!(
+            "不支持的外部 URL 协议: {}",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(LiveError::custom("外部 HTTP(S) URL 缺少有效主机名"));
+    }
+
+    Ok(raw)
+}
+
 pub fn media_ext_from_url(input: &str) -> Option<String> {
     fn clean_ext(val: &str) -> Option<String> {
         let ext = val
@@ -558,4 +602,52 @@ pub fn media_ext_from_url(input: &str) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod external_url_validator_tests {
+    use super::validate_external_http_url;
+
+    #[test]
+    fn accepts_valid_http_and_https_urls() {
+        for valid in [
+            "http://example.com",
+            "https://example.com/live?token=1&sig=2",
+            "http://127.0.0.1:8080/live.flv",
+            "http://[::1]:8080/live.m3u8",
+            "https://www.youtube.com/@频道/live",
+        ] {
+            assert_eq!(validate_external_http_url(valid).unwrap(), valid);
+        }
+    }
+
+    #[test]
+    fn rejects_flags_whitespace_controls_non_http_and_missing_host() {
+        for invalid in [
+            "",
+            "-o",
+            "--exec=id",
+            "--exec=id https://example.com",
+            "-https://example.com",
+            " https://example.com",
+            "https://example.com ",
+            "https://example.com --exec=id",
+            "https://example.com/live\n--exec=id",
+            "https://example.com/live\r--exec=id",
+            "https://example.com/live\tfoo",
+            "https://example.com/live\0",
+            "https://example.com/live\x7f",
+            "file:///etc/passwd",
+            "ftp://example.com/video.mp4",
+            "rtmp://example.com/live",
+            "javascript:alert(1)",
+            "http://",
+            "https:///path",
+        ] {
+            assert!(
+                validate_external_http_url(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
 }

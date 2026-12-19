@@ -1,6 +1,7 @@
 use super::{
     DanmakuSource, DownloaderHint, LiveError, LivePlugin, LiveRequest, LiveResult, LiveStatus,
     LiveStream, RuntimeOptions, YtDlpBackend, YtDlpOptions, media_ext_from_url,
+    validate_external_http_url,
 };
 use crate::tools;
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use tokio::fs;
+use tokio::process::Command;
 
 pub struct Youtube {
     re: Regex,
@@ -40,7 +42,7 @@ impl LivePlugin for Youtube {
     }
 
     fn matches(&self, url: &str) -> bool {
-        self.re.is_match(url)
+        validate_external_http_url(url).is_ok() && self.re.is_match(url)
     }
 
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus> {
@@ -120,6 +122,7 @@ impl YoutubeLive {
     }
 
     async fn check_stream(&self) -> LiveResult<LiveStatus> {
+        validate_external_http_url(&self.url)?;
         // RSS 订阅链接走原生 XML 解析（对齐 Python youtube.py 的 _fetch_rss_video_ids），
         // 其余 URL（普通视频 / 频道 / 播放列表 / 搜索结果）走 yt-dlp --flat-playlist 轻量枚举。
         let info = if is_rss_url(&self.url) {
@@ -139,7 +142,7 @@ impl YoutubeLive {
             EntryDecision::Select(entry) => entry,
             EntryDecision::Skip | EntryDecision::Stop => return Ok(LiveStatus::Offline),
         };
-        let selection = self.selection(&entry);
+        let selection = self.selection(&entry)?;
         if selection.is_live && selection.stream_url.is_none() {
             return Ok(LiveStatus::Offline);
         }
@@ -196,6 +199,20 @@ impl YoutubeLive {
     // ---------- yt-dlp 提取 ----------
 
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        let mut command = self.build_ytdlp_command(url, flat)?;
+        let output = command.output().await.map_err(|err| {
+            LiveError::custom(format!("运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"))
+        })?;
+
+        if !output.status.success() {
+            return Ok(None);
+        }
+
+        parse_ytdlp_stdout(&output.stdout)
+    }
+
+    fn build_ytdlp_command(&self, url: &str, flat: bool) -> LiveResult<Command> {
+        let url = validate_external_http_url(url)?;
         let mut command = tools::command("yt-dlp");
         command
             .stdin(Stdio::null())
@@ -211,19 +228,18 @@ impl YoutubeLive {
             command.arg("--flat-playlist");
         }
 
-        if let Some(cookie_file) = &self.cookie_file {
-            command.arg("--cookies").arg(cookie_file);
+        if let Some(cookie_file) = self
+            .cookie_file
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            let mut arg = std::ffi::OsString::from("--cookies=");
+            arg.push(cookie_file.as_os_str());
+            command.arg(arg);
         }
 
-        let output = command.arg(url).output().await.map_err(|err| {
-            LiveError::custom(format!("运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"))
-        })?;
-
-        if !output.status.success() {
-            return Ok(None);
-        }
-
-        parse_ytdlp_stdout(&output.stdout)
+        command.arg("--").arg(url);
+        Ok(command)
     }
 
     async fn archive_ids(&self) -> HashSet<String> {
@@ -245,6 +261,7 @@ impl YoutubeLive {
     /// - `playlist_id=UUSHxxx`     仅 Shorts
     /// - `playlist_id=UULVxxx`     仅直播回放
     async fn fetch_rss_entries(&self) -> LiveResult<Option<Value>> {
+        validate_external_http_url(&self.url)?;
         // RSS 是公开接口；cookie 文件仅交给 yt-dlp 按域名规则使用。
         let req = self
             .client
@@ -370,9 +387,11 @@ impl YoutubeLive {
             .and_then(Value::as_str)
             .is_none()
             && let Some(url) = string_field(&candidate, &["webpage_url", "url"])
-            && let Some(resolved) = self.extract_info(&url, true).await?
         {
-            candidate = resolved;
+            let url = validate_external_http_url(&url)?;
+            if let Some(resolved) = self.extract_info(url, true).await? {
+                candidate = resolved;
+            }
         }
 
         let Some(upload_date) = candidate
@@ -438,39 +457,47 @@ impl YoutubeLive {
 
     async fn resolve_entry(&self, entry: Value) -> LiveResult<Option<Value>> {
         if entry.get("_type").and_then(Value::as_str) != Some("url") {
+            if let Some(url) = string_field(&entry, &["webpage_url", "original_url", "url"]) {
+                validate_external_http_url(&url)?;
+            }
             return Ok(Some(entry));
         }
 
         let Some(url) = string_field(&entry, &["webpage_url", "url"]) else {
             return Ok(None);
         };
+        let url = validate_external_http_url(&url)?;
 
         // 命中的 flat 条目单条完整提取，获得下载所需字段（对齐 youtube.py:292-293）
-        self.extract_info(&url, false).await
+        self.extract_info(url, false).await
     }
 
-    fn selection(&self, entry: &Value) -> YoutubeSelection {
-        let webpage_url = string_field(entry, &["webpage_url", "original_url", "url"])
-            .unwrap_or_else(|| self.url.clone());
+    fn selection(&self, entry: &Value) -> LiveResult<YoutubeSelection> {
+        let webpage_url = match string_field(entry, &["webpage_url", "original_url", "url"]) {
+            Some(url) => validate_external_http_url(&url)?.to_string(),
+            None => validate_external_http_url(&self.url)?.to_string(),
+        };
         let title =
             string_field(entry, &["fulltitle", "title"]).unwrap_or_else(|| self.name.clone());
-        let thumbnail = string_field(entry, &["thumbnail"]).unwrap_or_default();
+        let thumbnail = string_field(entry, &["thumbnail"])
+            .filter(|url| validate_external_http_url(url).is_ok())
+            .unwrap_or_default();
         let is_live = entry.get("live_status").and_then(Value::as_str) == Some("is_live");
         let stream_url = is_live.then(|| self.stream_url(entry)).flatten();
 
-        YoutubeSelection {
+        Ok(YoutubeSelection {
             webpage_url: webpage_url.clone(),
             download_url: Some(webpage_url),
             title,
             thumbnail,
             stream_url,
             is_live,
-        }
+        })
     }
 
     fn stream_url(&self, entry: &Value) -> Option<String> {
         if let Some(manifest_url) = entry.get("manifest_url").and_then(Value::as_str)
-            && !manifest_url.is_empty()
+            && validate_external_http_url(manifest_url).is_ok()
         {
             return Some(manifest_url.to_string());
         }
@@ -487,7 +514,7 @@ impl YoutubeLive {
                     format
                         .get("url")
                         .and_then(Value::as_str)
-                        .filter(|url| !url.is_empty())
+                        .filter(|url| validate_external_http_url(url).is_ok())
                         .map(str::to_string)
                 })
             })
@@ -543,6 +570,9 @@ fn is_youtube_live_url(url: &str) -> bool {
 
 /// 判断是否为 YouTube RSS 订阅链接。
 fn is_rss_url(url: &str) -> bool {
+    if validate_external_http_url(url).is_err() {
+        return false;
+    }
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
@@ -625,12 +655,14 @@ fn parse_rss_xml(xml: &str) -> Result<Vec<RssEntry>, LiveError> {
                         if let Some(entry) = current.as_mut() {
                             for attr in e.attributes().flatten() {
                                 if attr.key.local_name().as_ref() == b"href" {
-                                    entry.webpage_url = attr
+                                    let href = attr
                                         .unescape_value()
                                         .map_err(|e| {
                                             LiveError::custom(format!("RSS XML 解析错误: {e}"))
                                         })?
                                         .into_owned();
+                                    validate_external_http_url(&href)?;
+                                    entry.webpage_url = href;
                                 }
                             }
                         }
@@ -642,12 +674,15 @@ fn parse_rss_xml(xml: &str) -> Result<Vec<RssEntry>, LiveError> {
                         if in_media_group && let Some(entry) = current.as_mut() {
                             for attr in e.attributes().flatten() {
                                 if attr.key.local_name().as_ref() == b"url" {
-                                    entry.thumbnail = attr
+                                    let thumb_url = attr
                                         .unescape_value()
                                         .map_err(|e| {
                                             LiveError::custom(format!("RSS XML 解析错误: {e}"))
                                         })?
                                         .into_owned();
+                                    if validate_external_http_url(&thumb_url).is_ok() {
+                                        entry.thumbnail = thumb_url;
+                                    }
                                 }
                             }
                         }
@@ -668,12 +703,19 @@ fn parse_rss_xml(xml: &str) -> Result<Vec<RssEntry>, LiveError> {
                             && !entry.id.is_empty()
                         {
                             if entry.webpage_url.is_empty() {
-                                entry.webpage_url =
+                                let fallback_url =
                                     format!("https://www.youtube.com/watch?v={}", entry.id);
+                                validate_external_http_url(&fallback_url)?;
+                                entry.webpage_url = fallback_url;
+                            } else {
+                                validate_external_http_url(&entry.webpage_url)?;
                             }
                             if entry.thumbnail.is_empty() {
-                                entry.thumbnail =
+                                let fallback_thumb =
                                     format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.id);
+                                if validate_external_http_url(&fallback_thumb).is_ok() {
+                                    entry.thumbnail = fallback_thumb;
+                                }
                             }
                             entries.push(entry);
                         }
@@ -1140,5 +1182,137 @@ mod tests {
         let playlist = live.fetch_rss_entries().await.unwrap().unwrap();
         assert_eq!(playlist["entries"][0]["id"], "test");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_flag_injection_and_non_http_urls() {
+        use crate::downloader::live::{LiveCredentials, LiveOptions};
+
+        let plugin = Youtube::new();
+        for malicious in [
+            "--exec=id https://www.youtube.com/watch?v=test",
+            "--exec=id https://example.com",
+            "-o /tmp/pwn",
+            "https://www.youtube.com/watch?v=test --exec=id",
+            "https://www.youtube.com/watch?v=test\n--exec=id",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !plugin.matches(malicious),
+                "Youtube::matches must reject {malicious:?}"
+            );
+            let req = LiveRequest {
+                client: reqwest::Client::new(),
+                url: malicious.to_string(),
+                name: "test".to_string(),
+                options: LiveOptions::default(),
+                credentials: LiveCredentials::default(),
+            };
+            assert!(
+                plugin.check_stream(req).await.is_err(),
+                "Youtube::check_stream must reject {malicious:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rss_xml_rejects_malicious_link_href_and_video_id() {
+        for bad_href in [
+            "--exec=calc",
+            "-o /tmp/pwn",
+            "--exec=id https://www.youtube.com/watch?v=abc",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>abc123</yt:videoId>
+    <title>Malicious</title>
+    <link rel="alternate" href="{bad_href}"/>
+  </entry>
+</feed>"#
+            );
+            assert!(
+                parse_rss_xml(&xml).is_err(),
+                "parse_rss_xml must reject href={bad_href:?}"
+            );
+        }
+
+        let bad_id_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>abc --exec=calc</yt:videoId>
+    <title>Malicious ID</title>
+  </entry>
+</feed>"#;
+        assert!(parse_rss_xml(bad_id_xml).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_malicious_playlist_entry_urls() {
+        let mut live = youtube_live(false, true, true);
+        for bad_entry in [
+            json!({"_type": "url", "id": "evil1", "url": "--exec=calc"}),
+            json!({"_type": "url", "id": "evil2", "webpage_url": "file:///etc/passwd"}),
+            json!({"_type": "url", "id": "evil3", "url": "--exec=id https://example.com"}),
+            json!({"_type": "video", "id": "evil4", "webpage_url": "--exec=calc"}),
+        ] {
+            assert!(
+                live.resolve_entry(bad_entry.clone()).await.is_err(),
+                "resolve_entry must reject {bad_entry}"
+            );
+            assert!(
+                live.selection(&bad_entry).is_err(),
+                "selection must reject {bad_entry}"
+            );
+        }
+
+        live.after_date = Some("20240101".to_string());
+        let playlist = json!({
+            "_type": "playlist",
+            "entries": [
+                {"_type": "url", "id": "evil", "url": "--exec=calc"}
+            ]
+        });
+        assert!(
+            live.select_entry(&playlist, &HashSet::new(), &|entry| live
+                .resolve_entry(entry))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ytdlp_command_places_double_dash_before_url_and_binds_cookie_flag() {
+        let mut live = youtube_live(false, true, true);
+        live.cookie_file = Some(std::path::PathBuf::from("--exec=calc"));
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+
+        for flat in [true, false] {
+            let cmd = live.build_ytdlp_command(url, flat).unwrap();
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let dash_pos = args.iter().position(|arg| arg == "--").unwrap();
+            assert_eq!(&args[dash_pos..], &["--", url]);
+            assert!(
+                args[..dash_pos]
+                    .iter()
+                    .any(|arg| arg == "--cookies=--exec=calc")
+            );
+            assert_eq!(
+                args[..dash_pos].iter().any(|arg| arg == "--flat-playlist"),
+                flat
+            );
+        }
+
+        for invalid in ["--exec=id https://example.com", "-v", "file:///etc/passwd"] {
+            assert!(live.build_ytdlp_command(invalid, true).is_err());
+            assert!(live.build_ytdlp_command(invalid, false).is_err());
+        }
     }
 }
