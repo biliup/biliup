@@ -8,6 +8,8 @@
 //! - Send "PING" heartbeat every 40 seconds
 //! - Parse PRIVMSG for chat messages
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use regex::Regex;
 
@@ -16,6 +18,9 @@ use crate::message::{ChatMessage, DanmakuEvent};
 use crate::protocols::{
     ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext, RegistrationData,
 };
+
+const TWITCH_IRC_PING: &str = "PING :tmi.twitch.tv\r\n";
+const TWITCH_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(40);
 
 /// Twitch IRC protocol implementation.
 pub struct Twitch {
@@ -94,7 +99,7 @@ impl Platform for Twitch {
     }
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
-        HeartbeatConfig::none()
+        HeartbeatConfig::text(TWITCH_IRC_PING, TWITCH_HEARTBEAT_INTERVAL)
     }
 
     fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
@@ -225,5 +230,17 @@ PING :tmi.twitch.tv\r\n\
         assert!(result.events.is_empty());
         assert!(result.ack_is_text);
         assert_eq!(result.ack.as_deref(), Some(&b"PONG :tmi.twitch.tv"[..]));
+    }
+
+    #[test]
+    fn heartbeat_config_sends_irc_ping_every_40_seconds() {
+        use crate::protocols::HeartbeatData;
+
+        let hb = Twitch::new().heartbeat_config();
+        assert_eq!(hb.interval, Duration::from_secs(40));
+        match hb.data {
+            Some(HeartbeatData::Text(text)) => assert_eq!(text, "PING :tmi.twitch.tv\r\n"),
+            other => panic!("expected text IRC PING heartbeat, got {other:?}"),
+        }
     }
 }
