@@ -1,6 +1,6 @@
 //! Douyu live danmaku protocol implementation.
 //!
-//! Douyu uses STT (Serialized Text Transfer) format over WebSocket:
+//! Douyu uses STT (Serialized Text Transfer) format over TCP / WebSocket:
 //! - Binary header: length (4 bytes LE) + length (4 bytes LE) + type (4 bytes LE)
 //! - Body: STT-encoded text + null terminator
 //! - Message types: loginreq, joingroup, chatmsg, dgb (gift), uenter
@@ -24,8 +24,14 @@ const TCP_URL: &str = "tcp://danmuproxy.douyu.com:8601";
 const FALLBACK_TCP_URL: &str = "tcp://danmuproxy.douyu.com:8602";
 const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-/// Message type code.
+/// Message type code (client -> server = 689, server -> client = 690).
 const MSG_TYPE: u32 = 689; // 0x02b1
+
+/// Minimum payload length field in Douyu header (`len2:4 + msg_type:4 = 8`).
+const MIN_PACKET_LEN_FIELD: usize = 8;
+
+/// Maximum single Douyu packet length field (1 MiB) to guard against corrupted headers.
+const MAX_PACKET_LEN_FIELD: usize = 1 << 20;
 
 /// Heartbeat packet: type@=mrkl/
 const HEARTBEAT: &[u8] = &[
@@ -35,17 +41,17 @@ const HEARTBEAT: &[u8] = &[
     0x74, 0x79, 0x70, 0x65, 0x40, 0x3d, 0x6d, 0x72, 0x6b, 0x6c, 0x2f, 0x00, // type@=mrkl/\0
 ];
 
-/// Color mapping for Douyu danmaku.
+/// Map Douyu `col` (`1..=6`) color indices to standard Douyu RGB palette values,
+/// defaulting `0` and unrecognized/missing indices to white (`0xFFFFFF`).
 fn color_from_code(code: Option<&str>) -> u32 {
-    match code {
-        Some("0") => 16777215, // white
-        Some("1") => 16717077, // red
-        Some("2") => 2000880,  // green
-        Some("3") => 8046667,  // blue
-        Some("4") => 16744192, // orange
-        Some("5") => 10172916, // purple
-        Some("6") => 16738740, // pink
-        _ => DEFAULT_COLOR,
+    match code.map(str::trim) {
+        Some("1") => 0xFF1515,                 // 16717077: red
+        Some("2") => 0x1E87F0,                 // 2000880:  blue
+        Some("3") => 0x7AC84B,                 // 8046667:  green
+        Some("4") => 0xFF7F00,                 // 16744192: orange
+        Some("5") => 0x9B39F4,                 // 10172916: purple
+        Some("6") => 0xFF69B4,                 // 16738740: pink
+        Some("0") | None | _ => DEFAULT_COLOR, // 0xFFFFFF: white
     }
 }
 
@@ -58,10 +64,16 @@ impl Douyu {
         Self
     }
 
-    /// Extract room ID from URL.
+    /// Extract room ID from URL (`douyu.com/<id>` or `?rid=<id>`).
     fn extract_room_id(url: &str) -> Option<String> {
-        let re = Regex::new(r"douyu\.com/(\d+)").ok()?;
-        re.captures(url)
+        let query_re = Regex::new(r"[?&]rid=(\d+)").ok()?;
+        if let Some(id) = query_re.captures(url).and_then(|c| c.get(1)) {
+            return Some(id.as_str().to_string());
+        }
+
+        let path_re = Regex::new(r"douyu\.com/(\d+)").ok()?;
+        path_re
+            .captures(url)
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string())
     }
@@ -96,42 +108,70 @@ impl Douyu {
         packet
     }
 
-    /// Parse messages from raw data.
+    /// Parse all concatenated Douyu binary packets (and any multi-STT segments inside a body)
+    /// from a single WebSocket or TCP frame.
     fn parse_messages(data: &[u8]) -> Vec<DanmakuEvent> {
         let mut events = Vec::new();
+        if data.is_empty() {
+            return events;
+        }
 
-        // Find all messages (they end with null byte and start with "type@=")
-        let mut start = 0;
-        while start < data.len() {
-            // Skip header (12 bytes)
-            if start + 12 > data.len() {
-                break;
+        // Plain STT fallback if raw text without 12-byte binary header is passed.
+        if data.starts_with(b"type@=") {
+            for segment in data.split(|&b| b == 0).filter(|part| !part.is_empty()) {
+                let text = String::from_utf8_lossy(segment);
+                if let Some(event) = Self::parse_stt_message(&text) {
+                    events.push(event);
+                }
             }
+            return events;
+        }
 
-            let length = u32::from_le_bytes([
+        let mut start = 0;
+        while start + 12 <= data.len() {
+            let len1 = u32::from_le_bytes([
                 data[start],
                 data[start + 1],
                 data[start + 2],
                 data[start + 3],
             ]) as usize;
+            let len2 = u32::from_le_bytes([
+                data[start + 4],
+                data[start + 5],
+                data[start + 6],
+                data[start + 7],
+            ]) as usize;
 
-            if start + 4 + length > data.len() {
+            if !(MIN_PACKET_LEN_FIELD..=MAX_PACKET_LEN_FIELD).contains(&len1) || len1 != len2 {
+                debug!(
+                    offset = start,
+                    len1,
+                    len2,
+                    remaining = data.len() - start,
+                    "Stopping Douyu multi-packet scan on invalid header length"
+                );
                 break;
             }
 
-            // Extract body (skip header, remove null terminator)
-            let body_start = start + 12;
-            let body_end = start + 4 + length - 1; // -1 for null terminator
-
-            if body_end > body_start
-                && body_end <= data.len()
-                && let Ok(text) = std::str::from_utf8(&data[body_start..body_end])
-                && let Some(event) = Self::parse_stt_message(text)
-            {
-                events.push(event);
+            let Some(frame_end) = start.checked_add(4).and_then(|n| n.checked_add(len1)) else {
+                break;
+            };
+            if frame_end > data.len() {
+                break;
             }
 
-            start += 4 + length;
+            let body_bytes = &data[start + 12..frame_end];
+            for segment in body_bytes
+                .split(|&b| b == 0)
+                .filter(|part| !part.is_empty())
+            {
+                let text = String::from_utf8_lossy(segment);
+                if let Some(event) = Self::parse_stt_message(&text) {
+                    events.push(event);
+                }
+            }
+
+            start = frame_end;
         }
 
         events
@@ -273,6 +313,10 @@ mod tests {
             Douyu::extract_room_id("https://douyu.com/789"),
             Some("789".to_string())
         );
+        assert_eq!(
+            Douyu::extract_room_id("https://www.douyu.com/topic/LPL?rid=288016"),
+            Some("288016".to_string())
+        );
     }
 
     #[tokio::test]
@@ -313,7 +357,107 @@ mod tests {
         if let Some(DanmakuEvent::Chat(chat)) = event {
             assert_eq!(chat.name, Some("TestUser".to_string()));
             assert_eq!(chat.content, "Hello World");
-            assert_eq!(chat.color, 16717077); // red
+            assert_eq!(chat.color, 16717077); // red (0xFF1515)
+        }
+    }
+
+    #[test]
+    fn douyu_color_indices_map_to_rgb_palette_and_default_to_white() {
+        let expected = [
+            (Some("0"), 0xFFFFFF),
+            (Some("1"), 0xFF1515),
+            (Some("2"), 0x1E87F0),
+            (Some("3"), 0x7AC84B),
+            (Some("4"), 0xFF7F00),
+            (Some("5"), 0x9B39F4),
+            (Some("6"), 0xFF69B4),
+            (Some(" 3 "), 0x7AC84B),
+            (Some("7"), 0xFFFFFF),
+            (Some("-1"), 0xFFFFFF),
+            (Some(""), 0xFFFFFF),
+            (None, 0xFFFFFF),
+        ];
+
+        for (col, rgb) in expected {
+            let mapped = color_from_code(col);
+            assert_eq!(mapped, rgb, "unexpected color for col={col:?}");
+            assert!(
+                mapped > 0x0000FF,
+                "Douyu color index {col:?} must not map to near-black raw index {mapped:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_packet_ws_frame_decodes_all_concatenated_packets() {
+        let douyu = Douyu::new();
+        let mut combined = Vec::new();
+        // Leading non-event control packet (`loginres`) must not cause early return.
+        combined.extend_from_slice(&Douyu::build_packet("type@=loginres/userid@=0/"));
+        combined.extend_from_slice(&Douyu::build_packet(
+            "type@=chatmsg/nn@=Alice/uid@=101/txt@=First message/col@=1/",
+        ));
+        combined.extend_from_slice(&Douyu::build_packet(
+            "type@=dgb/nn@=Bob/uid@=202/gfn@=火箭/gfcnt@=2/",
+        ));
+        combined.extend_from_slice(&Douyu::build_packet("type@=uenter/nn@=Carol/uid@=303/"));
+        combined.extend_from_slice(&Douyu::build_packet(
+            "type@=chatmsg/nn@=Dave/uid@=404/txt@=Trailing @S slash @A at/col@=5/",
+        ));
+
+        let decoded = douyu.decode_message(&combined).unwrap();
+        assert_eq!(decoded.events.len(), 4);
+
+        match &decoded.events[0] {
+            DanmakuEvent::Chat(c) => {
+                assert_eq!(c.name.as_deref(), Some("Alice"));
+                assert_eq!(c.uid, Some(101));
+                assert_eq!(c.content, "First message");
+                assert_eq!(c.color, 0xFF1515);
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+        match &decoded.events[1] {
+            DanmakuEvent::Gift(g) => {
+                assert_eq!(g.name, "Bob");
+                assert_eq!(g.gift_name, "火箭");
+                assert_eq!(g.num, 2);
+            }
+            other => panic!("expected Gift, got {other:?}"),
+        }
+        match &decoded.events[2] {
+            DanmakuEvent::Enter(e) => {
+                assert_eq!(e.name, "Carol");
+                assert_eq!(e.uid, Some(303));
+            }
+            other => panic!("expected Enter, got {other:?}"),
+        }
+        match &decoded.events[3] {
+            DanmakuEvent::Chat(c) => {
+                assert_eq!(c.name.as_deref(), Some("Dave"));
+                assert_eq!(c.content, "Trailing / slash @ at");
+                assert_eq!(c.color, 0x9B39F4);
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_or_zero_length_trailing_packet_preserves_decoded_prefix_without_hanging() {
+        let mut combined = Douyu::build_packet("type@=chatmsg/nn@=Alice/txt@=Valid/col@=0/");
+        // Append a malformed zero-length header (`len1 = 0, len2 = 0, type = 690`).
+        combined.extend_from_slice(&0u32.to_le_bytes());
+        combined.extend_from_slice(&0u32.to_le_bytes());
+        combined.extend_from_slice(&690u32.to_le_bytes());
+
+        let decoded = Douyu::new().decode_message(&combined).unwrap();
+        assert_eq!(decoded.events.len(), 1);
+        match &decoded.events[0] {
+            DanmakuEvent::Chat(c) => {
+                assert_eq!(c.content, "Valid");
+                assert_eq!(c.color, 0xFFFFFF);
+            }
+            other => panic!("expected Chat, got {other:?}"),
         }
     }
 }

@@ -34,7 +34,9 @@ fn decode_at_depth(input: &str, depth: usize) -> SttValue {
             }
         }
 
-        if !list.is_empty() {
+        if !dict.is_empty() {
+            SttValue::Map(dict)
+        } else if !list.is_empty() {
             SttValue::List(list)
         } else {
             SttValue::Map(dict)
@@ -54,15 +56,36 @@ fn decode_at_depth(input: &str, depth: usize) -> SttValue {
     }
 }
 
-/// Decode special characters in STT string.
+/// Decode special characters in STT string (`@S` -> `/`, `@A` -> `@`) in a single pass.
 fn decode_string(s: &str) -> String {
-    s.replace("@S", "/").replace("@A", "@")
+    if !s.contains('@') {
+        return s.to_string();
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '@' {
+            match chars.next() {
+                Some('A') => out.push('@'),
+                Some('S') => out.push('/'),
+                Some(other) => {
+                    out.push('@');
+                    out.push(other);
+                }
+                None => out.push('@'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Encode a string for STT format.
 #[allow(dead_code)]
 fn encode_string(s: &str) -> String {
-    s.replace("@", "@A").replace("/", "@S")
+    s.replace('@', "@A").replace('/', "@S")
 }
 
 /// STT value types.
@@ -130,9 +153,26 @@ mod tests {
 
     #[test]
     fn escaped_literal_escape_sequences_round_trip() {
-        let text = "literal @S and @A / @";
-        let input = format!("txt@={}/", encode_string(text));
-        assert_eq!(decode(&input).get_str("txt"), Some(text));
+        for text in ["literal @S and @A / @", "@S", "@A", "/@", "@/", "@@S"] {
+            let input = format!("txt@={}/", encode_string(text));
+            assert_eq!(decode(&input).get_str("txt"), Some(text));
+        }
+    }
+
+    #[test]
+    fn mixed_bare_segment_does_not_discard_parsed_map_entries() {
+        let input = "type@=chatmsg/nn@=Alice/txt@=hello/col@=2/trailing_flag/";
+        let result = decode(input);
+        assert_eq!(result.get_str("type"), Some("chatmsg"));
+        assert_eq!(result.get_str("nn"), Some("Alice"));
+        assert_eq!(result.get_str("txt"), Some("hello"));
+        assert_eq!(result.get_str("col"), Some("2"));
+
+        let list_only = decode("alpha/beta/gamma/");
+        match list_only {
+            SttValue::List(items) => assert_eq!(items.len(), 3),
+            other => panic!("expected SttValue::List, got {other:?}"),
+        }
     }
 
     #[test]
