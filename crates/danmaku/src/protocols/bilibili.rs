@@ -22,7 +22,7 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::codec::protobuf::{ProtoReader, ProtoValue};
 use crate::codec::{MAX_DECOMPRESSED_SIZE, decompress_limited};
@@ -30,7 +30,7 @@ use crate::error::{DanmakuError, Result};
 use crate::message::{
     ChatMessage, DEFAULT_COLOR, DanmakuEvent, GiftMessage, GuardBuyMessage, SuperChatMessage,
 };
-use crate::protocols::wbi::WbiSigner;
+use crate::protocols::wbi::{WbiSigner, shared_http_client};
 use crate::protocols::{
     ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
     RecordingDecodeResult, RegistrationData,
@@ -81,7 +81,10 @@ mod ver {
 /// Room init API response.
 #[derive(Debug, Deserialize)]
 struct RoomInitResponse {
-    data: RoomInitData,
+    code: i64,
+    #[serde(default)]
+    message: String,
+    data: Option<RoomInitData>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,13 +142,11 @@ pub struct Bilibili {
 }
 
 impl Bilibili {
-    /// Create a new Bilibili protocol handler.
+    /// Create a new Bilibili protocol handler reusing the shared HTTP client and TTL-cached WBI signer.
     pub fn new() -> Self {
-        let client = reqwest::Client::new();
-        let wbi_signer = WbiSigner::new(client.clone());
         Self {
-            client,
-            wbi_signer,
+            client: shared_http_client().clone(),
+            wbi_signer: WbiSigner::shared(),
             super_chat_ids: Mutex::default(),
         }
     }
@@ -249,14 +250,29 @@ impl Bilibili {
             .timeout(Duration::from_secs(5))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
 
-        Ok(resp.data.room_id)
+        if resp.code != 0 {
+            return Err(DanmakuError::Decode(format!(
+                "Bilibili room_init returned error code {}: {}",
+                resp.code, resp.message
+            )));
+        }
+
+        let data = resp
+            .data
+            .ok_or_else(|| DanmakuError::Decode("Missing data in room_init response".into()))?;
+        Ok(data.room_id)
     }
 
     /// Get danmaku connection info with WBI signing.
-    async fn get_danmu_info(&self, room_id: u64, headers: &HeaderMap) -> Result<(String, String)> {
+    async fn get_danmu_info(
+        &self,
+        room_id: u64,
+        headers: &HeaderMap,
+    ) -> Result<(String, Vec<String>, String)> {
         // Build params
         let mut params = BTreeMap::new();
         params.insert("id".to_string(), room_id.to_string());
@@ -265,8 +281,11 @@ impl Bilibili {
 
         // Sign with WBI
         if let Err(e) = self.wbi_signer.sign(&mut params, headers).await {
-            debug!("WBI signing failed: {}, using default WebSocket URL", e);
-            return Ok((DEFAULT_WS_URL.to_string(), String::new()));
+            warn!(
+                "WBI signing failed: {}, falling back to default WebSocket URL",
+                e
+            );
+            return Ok((DEFAULT_WS_URL.to_string(), Vec::new(), String::new()));
         }
 
         // Build URL with signed params
@@ -291,6 +310,7 @@ impl Bilibili {
             .timeout(Duration::from_secs(5))
             .send()
             .await?
+            .error_for_status()?
             .text()
             .await?;
 
@@ -305,11 +325,11 @@ impl Bilibili {
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            debug!(
-                "getDanmuInfo returned error code {}: {}, using default WebSocket URL",
+            warn!(
+                "getDanmuInfo returned error code {}: {}, falling back to default WebSocket URL",
                 code, msg
             );
-            return Ok((DEFAULT_WS_URL.to_string(), String::new()));
+            return Ok((DEFAULT_WS_URL.to_string(), Vec::new(), String::new()));
         }
 
         // Parse successful response
@@ -323,19 +343,25 @@ impl Bilibili {
             .unwrap_or("")
             .to_string();
 
-        let ws_url = data
+        let mut ws_urls: Vec<String> = data
             .get("host_list")
             .and_then(|v| v.as_array())
-            .and_then(|list| list.first())
-            .and_then(|host| {
+            .into_iter()
+            .flatten()
+            .filter_map(|host| {
                 let h = host.get("host")?.as_str()?;
                 let p = host.get("wss_port")?.as_u64()?;
                 Some(format!("wss://{}:{}/sub", h, p))
             })
-            .unwrap_or_else(|| DEFAULT_WS_URL.to_string());
+            .collect();
 
-        debug!("Got token and WebSocket URL: {}", ws_url);
-        Ok((ws_url, token))
+        if !ws_urls.iter().any(|u| u == DEFAULT_WS_URL) {
+            ws_urls.push(DEFAULT_WS_URL.to_string());
+        }
+
+        let primary_ws_url = ws_urls.remove(0);
+        debug!("Got token and WebSocket URL: {}", primary_ws_url);
+        Ok((primary_ws_url, ws_urls, token))
     }
 
     /// Build authentication packet.
@@ -353,8 +379,8 @@ impl Bilibili {
         build_packet(&json_data, op::AUTH)
     }
 
-    /// Decode a single packet, handling compression.
-    fn decode_packet(data: &[u8]) -> Vec<DecodedPacket> {
+    /// Decode a single packet, handling compression and rejecting malformed frame headers.
+    fn decode_packet(data: &[u8]) -> Result<Vec<DecodedPacket>> {
         let mut decompression_budget = MAX_DECOMPRESSED_SIZE;
         Self::decode_packet_at_depth(data, 0, &mut decompression_budget)
     }
@@ -363,79 +389,113 @@ impl Bilibili {
         data: &[u8],
         depth: u8,
         decompression_budget: &mut usize,
-    ) -> Vec<DecodedPacket> {
+    ) -> Result<Vec<DecodedPacket>> {
         let mut packets = Vec::new();
         let mut offset = 0;
 
-        while offset + 16 <= data.len() {
+        while offset < data.len() {
+            let remaining = data.len() - offset;
+            if remaining < 16 {
+                warn!(
+                    offset,
+                    remaining,
+                    "Malformed Bilibili frame header: truncated trailing bytes; disconnecting stream"
+                );
+                return Err(DanmakuError::Decode(format!(
+                    "Malformed Bilibili frame header: truncated {remaining} bytes at offset {offset}"
+                )));
+            }
+
             let packet_len = BigEndian::read_u32(&data[offset..offset + 4]) as usize;
             let header_len = BigEndian::read_u16(&data[offset + 4..offset + 6]) as usize;
             let version = BigEndian::read_u16(&data[offset + 6..offset + 8]);
             let operation = BigEndian::read_u32(&data[offset + 8..offset + 12]);
             let _sequence = BigEndian::read_u32(&data[offset + 12..offset + 16]);
 
-            // 声明长度必须至少覆盖 16 字节包头，否则该帧不可信：
-            // packet_len < 16 时反向切片会 panic，packet_len == 0 还会死循环
-            if header_len < 16 || packet_len < header_len {
-                debug!(
-                    "Malformed packet length {}, dropping remaining {} bytes",
+            if header_len < 16
+                || packet_len < header_len
+                || packet_len > MAX_DECOMPRESSED_SIZE
+                || packet_len > remaining
+            {
+                warn!(
+                    offset,
                     packet_len,
-                    data.len() - offset
+                    header_len,
+                    remaining,
+                    "Malformed Bilibili packet length; disconnecting desynced stream"
                 );
-                break;
-            }
-
-            if packet_len > data.len() - offset {
-                break;
+                return Err(DanmakuError::Decode(format!(
+                    "Malformed Bilibili packet header at offset {offset}: packet_len={packet_len}, header_len={header_len}, remaining={remaining}"
+                )));
             }
 
             let body = &data[offset + header_len..offset + packet_len];
 
             match version {
                 ver::ZLIB | ver::BROTLI if depth >= MAX_DECODE_DEPTH => {
-                    debug!(
+                    warn!(
                         "Packet nesting exceeds depth {}, dropping",
                         MAX_DECODE_DEPTH
                     );
                 }
                 ver::ZLIB => {
-                    // Zlib compressed
-                    if let Ok(decompressed) = decompress_zlib(body, *decompression_budget) {
-                        *decompression_budget -= decompressed.len();
-                        packets.extend(Self::decode_packet_at_depth(
-                            &decompressed,
-                            depth + 1,
-                            decompression_budget,
-                        ));
-                    }
+                    let decompressed = decompress_zlib(body, *decompression_budget)?;
+                    *decompression_budget -= decompressed.len();
+                    packets.extend(Self::decode_packet_at_depth(
+                        &decompressed,
+                        depth + 1,
+                        decompression_budget,
+                    )?);
                 }
                 ver::BROTLI => {
-                    // Brotli compressed
-                    if let Ok(decompressed) = decompress_brotli(body, *decompression_budget) {
-                        *decompression_budget -= decompressed.len();
-                        packets.extend(Self::decode_packet_at_depth(
-                            &decompressed,
-                            depth + 1,
-                            decompression_budget,
-                        ));
-                    }
+                    let decompressed = decompress_brotli(body, *decompression_budget)?;
+                    *decompression_budget -= decompressed.len();
+                    packets.extend(Self::decode_packet_at_depth(
+                        &decompressed,
+                        depth + 1,
+                        decompression_budget,
+                    )?);
                 }
                 ver::RAW_JSON | ver::POPULARITY => {
-                    // Raw data
                     packets.push(DecodedPacket {
                         operation,
                         body: body.to_vec(),
                     });
                 }
                 _ => {
-                    debug!("Unknown protocol version: {}", version);
+                    if operation == op::HEARTBEAT_REPLY {
+                        debug!(
+                            version,
+                            "Ignoring Bilibili heartbeat reply with unknown protocol_version"
+                        );
+                    } else if (operation == op::NOTIFICATION || operation == op::AUTH_REPLY)
+                        && std::str::from_utf8(body)
+                            .is_ok_and(|s| serde_json::from_str::<Value>(s).is_ok())
+                    {
+                        warn!(
+                            version,
+                            operation,
+                            "Unknown Bilibili protocol_version carries uncompressed JSON; decoding best-effort"
+                        );
+                        packets.push(DecodedPacket {
+                            operation,
+                            body: body.to_vec(),
+                        });
+                    } else {
+                        warn!(
+                            version,
+                            operation,
+                            body_len = body.len(),
+                            "Unsupported Bilibili protocol_version; skipping packet"
+                        );
+                    }
                 }
             }
 
             offset += packet_len;
         }
 
-        packets
+        Ok(packets)
     }
 
     /// Parse a notification (op=5) without losing the original JSON.
@@ -772,18 +832,30 @@ impl Platform for Bilibili {
         };
 
         // Get danmaku info
-        let (ws_url, token) = self.get_danmu_info(room_id, &headers).await?;
+        let (ws_url, fallback_urls, token) = self.get_danmu_info(room_id, &headers).await?;
+        if uid != 0 && token.is_empty() {
+            return Err(DanmakuError::Decode(
+                "Failed to acquire Bilibili danmaku auth token for authenticated session".into(),
+            ));
+        }
 
         // Build auth packet
         let auth_packet = Self::build_auth_packet(uid, room_id, &token);
 
         Ok(ConnectionInfo::new(ws_url)
+            .with_fallback_ws_urls(fallback_urls)
             .with_registration(vec![RegistrationData::Binary(auth_packet)])
             .with_headers(headers))
     }
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
         HeartbeatConfig::binary(HEARTBEAT.to_vec(), Duration::from_secs(30))
+            .with_read_timeout(Some(Duration::from_secs(90)))
+            .with_ws_ping(Duration::from_secs(30), Duration::from_secs(15))
+    }
+
+    fn should_disconnect_on_decode_error(&self, _err: &DanmakuError) -> bool {
+        true
     }
 
     fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
@@ -825,7 +897,7 @@ impl Bilibili {
         save_raw: bool,
     ) -> Result<Vec<Notification>> {
         let mut notifications = Vec::new();
-        for packet in Self::decode_packet(msg) {
+        for packet in Self::decode_packet(msg)? {
             match packet.operation {
                 op::NOTIFICATION => {
                     if let Some(notification) =
@@ -871,7 +943,7 @@ struct DecodedPacket {
 }
 
 /// Build a packet with the given body and operation code.
-fn build_packet(body: &[u8], operation: u32) -> Vec<u8> {
+pub(crate) fn build_packet(body: &[u8], operation: u32) -> Vec<u8> {
     let packet_len = 16 + body.len();
     let mut packet = Vec::with_capacity(packet_len);
 
@@ -903,7 +975,7 @@ fn generate_fake_buvid3() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos();
 
     // Generate UUID-like string
@@ -1253,7 +1325,7 @@ mod tests {
         let body = br#"{"cmd":"TEST"}"#;
         let packet = build_packet(body, op::NOTIFICATION);
 
-        let decoded = Bilibili::decode_packet(&packet);
+        let decoded = Bilibili::decode_packet(&packet).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].operation, op::NOTIFICATION);
         assert_eq!(decoded[0].body, body);
@@ -1307,36 +1379,41 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// packet_len=0：修复前反向切片 panic（若跳过切片还会因 offset 不前进死循环）。
     #[test]
-    fn malformed_zero_length_packet_does_not_panic_or_hang() {
+    fn malformed_zero_length_packet_returns_err() {
         let mut packet = build_packet(br#"{"cmd":"TEST"}"#, op::NOTIFICATION);
         packet[0..4].copy_from_slice(&0u32.to_be_bytes());
 
-        assert!(Bilibili::decode_packet(&packet).is_empty());
+        assert!(Bilibili::decode_packet(&packet).is_err());
+        assert!(Bilibili::new().decode_message(&packet).is_err());
     }
 
-    /// packet_len < 16（小于包头长度）：修复前 &data[offset+16..offset+packet_len] 直接 panic。
     #[test]
-    fn malformed_short_length_packet_does_not_panic() {
+    fn malformed_short_or_out_of_bounds_packet_returns_err() {
         let mut packet = build_packet(br#"{"cmd":"TEST"}"#, op::NOTIFICATION);
-        packet[0..4].copy_from_slice(&8u32.to_be_bytes());
+        for bad_len in [8u32, 15, 1000, u32::MAX] {
+            packet[0..4].copy_from_slice(&bad_len.to_be_bytes());
+            assert!(
+                Bilibili::decode_packet(&packet).is_err(),
+                "expected Err for packet_len={bad_len}"
+            );
+            assert!(Bilibili::new().decode_message(&packet).is_err());
+        }
 
-        assert!(Bilibili::decode_packet(&packet).is_empty());
+        // Truncated < 16-byte header also returns Err so desynced stream disconnects.
+        assert!(Bilibili::decode_packet(&packet[..10]).is_err());
     }
 
-    /// 合法包之后跟畸形头：保留已解析的包，丢弃不可信的剩余数据。
     #[test]
-    fn valid_packet_before_malformed_header_is_preserved() {
+    fn trailing_malformed_header_after_valid_packet_returns_err() {
         let body = br#"{"cmd":"TEST"}"#;
         let mut data = build_packet(body, op::NOTIFICATION);
         let mut garbage = build_packet(b"x", op::NOTIFICATION);
         garbage[0..4].copy_from_slice(&3u32.to_be_bytes());
         data.extend_from_slice(&garbage);
 
-        let decoded = Bilibili::decode_packet(&data);
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].body, body);
+        assert!(Bilibili::decode_packet(&data).is_err());
+        assert!(Bilibili::new().decode_message(&data).is_err());
     }
 
     /// 正常一层压缩嵌套（真实协议形态）仍能解码。
@@ -1346,7 +1423,7 @@ mod tests {
         let inner = build_packet(body, op::NOTIFICATION);
         let packet = build_packet_with_version(&zlib_compress(&inner), op::NOTIFICATION, ver::ZLIB);
 
-        let decoded = Bilibili::decode_packet(&packet);
+        let decoded = Bilibili::decode_packet(&packet).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].body, body);
     }
@@ -1367,16 +1444,16 @@ mod tests {
     }
 
     #[test]
-    fn extended_headers_are_respected_and_invalid_headers_are_dropped() {
+    fn extended_headers_are_respected_and_invalid_headers_return_err() {
         let body = br#"{"cmd":"TEST"}"#;
         let mut packet = build_packet(body, op::NOTIFICATION);
         packet.splice(16..16, [0, 0, 0, 0]);
         packet[..4].copy_from_slice(&((20 + body.len()) as u32).to_be_bytes());
         packet[4..6].copy_from_slice(&20u16.to_be_bytes());
-        assert_eq!(Bilibili::decode_packet(&packet)[0].body, body);
+        assert_eq!(Bilibili::decode_packet(&packet).unwrap()[0].body, body);
         for header_len in [0u16, 15, u16::MAX] {
             packet[4..6].copy_from_slice(&header_len.to_be_bytes());
-            assert!(Bilibili::decode_packet(&packet).is_empty());
+            assert!(Bilibili::decode_packet(&packet).is_err());
         }
     }
 
@@ -1388,6 +1465,69 @@ mod tests {
             data = build_packet_with_version(&zlib_compress(&data), op::NOTIFICATION, ver::ZLIB);
         }
 
-        assert!(Bilibili::decode_packet(&data).is_empty());
+        assert!(Bilibili::decode_packet(&data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_protocol_version_is_handled_gracefully_without_losing_following_packets() {
+        let protocol = Bilibili::new();
+        let json_chat = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [0, 1, 25, 16777215, 0],
+                "best-effort-v4-json",
+                [1001, "Alice"]
+            ]
+        })
+        .to_string();
+        let normal_chat = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [0, 1, 25, 16777215, 0],
+                "normal-v0-json",
+                [1002, "Bob"]
+            ]
+        })
+        .to_string();
+
+        let mut stream = Vec::new();
+        // 1) Unknown version (e.g. 99) with unknown binary payload -> skipped cleanly via packet_len.
+        stream.extend_from_slice(&build_packet_with_version(
+            b"\x28\xb5\x2f\xfd\x00\x58\x01\x00",
+            op::NOTIFICATION,
+            99,
+        ));
+        // 2) Unknown version (e.g. 4) carrying plain UTF-8 JSON -> decoded best-effort.
+        stream.extend_from_slice(&build_packet_with_version(
+            json_chat.as_bytes(),
+            op::NOTIFICATION,
+            4,
+        ));
+        // 3) Standard version 0 packet immediately following -> decoded cleanly.
+        stream.extend_from_slice(&build_packet_with_version(
+            normal_chat.as_bytes(),
+            op::NOTIFICATION,
+            ver::RAW_JSON,
+        ));
+
+        let decoded = protocol.decode_message(&stream).unwrap();
+        let texts: Vec<&str> = decoded
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                DanmakuEvent::Chat(c) => Some(c.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["best-effort-v4-json", "normal-v0-json"]);
+    }
+
+    #[test]
+    fn bilibili_heartbeat_config_enables_read_timeout_and_ws_ping() {
+        let hb = Bilibili::new().heartbeat_config();
+        assert_eq!(hb.interval, Duration::from_secs(30));
+        assert_eq!(hb.read_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(hb.ws_ping_interval, Some(Duration::from_secs(30)));
+        assert_eq!(hb.ws_pong_timeout, Some(Duration::from_secs(15)));
     }
 }
