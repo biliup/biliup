@@ -1,12 +1,19 @@
 use crate::server::errors::{AppError, AppResult};
 use error_stack::ResultExt;
 use sqlx::migrate::{Migration, Migrator};
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Pool, Sqlite};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
 use tracing::{info, warn};
+
+/// 文件数据库默认连接池上限（WAL 支持一写多读并发）。
+const FILE_DB_MAX_CONNECTIONS: u32 = 8;
+/// SQLite 锁等待超时，避免短暂写事务竞争直接触发 `SQLITE_BUSY`。
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// SQLite连接池类型别名
 pub type ConnectionPool = Pool<Sqlite>;
@@ -102,14 +109,41 @@ impl ConnectionManager {
     }
 
     async fn connect(path: &str) -> AppResult<ConnectionPool> {
+        if is_in_memory_sqlite(path) {
+            let trimmed = path.trim();
+            let db_url = if trimmed.starts_with("sqlite:") {
+                trimmed
+            } else {
+                "sqlite::memory:"
+            };
+            let connect_options = SqliteConnectOptions::from_str(db_url)
+                .change_context(AppError::Custom(
+                    "error while parsing in-memory database connection options".to_string(),
+                ))?
+                .busy_timeout(SQLITE_BUSY_TIMEOUT)
+                .foreign_keys(true);
+            // `:memory:` 库按连接隔离：必须固定为单连接且禁止空闲回收，避免池内连接看到各自独立的空库。
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .min_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_with(connect_options)
+                .await
+                .change_context(AppError::Custom(
+                    "error while initializing the database connection pool".to_string(),
+                ))?;
+            return Ok(pool);
+        }
+
         // 创建所有父级目录（如果不存在）
-        if let Some(parent) = Path::new(path).parent() {
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .change_context(AppError::Unknown)
                 .attach_with(|| path.to_string())?; // 创建 data/ 目录
         }
-
-        let db_url = format!("sqlite://{path}");
 
         // 创建数据库文件（如果不存在）
         let mut options = std::fs::OpenOptions::new();
@@ -128,31 +162,27 @@ impl ConnectionManager {
             .change_context(AppError::Unknown)?;
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Upgrades add long-lived passport credentials to existing DBs too.
-            // Tighten existing database and SQLite sidecars before connecting.
-            for file in [
-                path.to_owned(),
-                format!("{path}-wal"),
-                format!("{path}-shm"),
-            ] {
-                match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && file != path => {}
-                    Err(error) => return Err(error).change_context(AppError::Unknown),
-                }
-            }
-        }
+        tighten_sqlite_permissions(path)?;
 
-        // 创建连接池，最大连接数设为2
+        let connect_options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .foreign_keys(true);
+
         let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect(&db_url)
+            .max_connections(FILE_DB_MAX_CONNECTIONS)
+            .connect_with(connect_options)
             .await
             .change_context(AppError::Custom(
                 "error while initializing the database connection pool".to_string(),
             ))?;
+
+        #[cfg(unix)]
+        tighten_sqlite_permissions(path)?;
+
         Ok(pool)
     }
 
@@ -337,6 +367,33 @@ impl ConnectionManager {
         );
         Ok(())
     }
+}
+
+fn is_in_memory_sqlite(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.eq_ignore_ascii_case(":memory:")
+        || trimmed.eq_ignore_ascii_case("sqlite::memory:")
+        || trimmed.eq_ignore_ascii_case("sqlite://:memory:")
+        || trimmed.contains("mode=memory")
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_permissions(path: &str) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Upgrades add long-lived passport credentials to existing DBs too.
+    // Tighten existing database and SQLite sidecars before and after WAL activation.
+    for file in [
+        path.to_owned(),
+        format!("{path}-wal"),
+        format!("{path}-shm"),
+    ] {
+        match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && file != path => {}
+            Err(error) => return Err(error).change_context(AppError::Unknown),
+        }
+    }
+    Ok(())
 }
 
 /// 同一份迁移内容以 CRLF 检出时 sqlx 会记下的校验和。
@@ -1181,6 +1238,77 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!override_json.contains("file_size"), "{override_json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_pool_enables_wal_busy_timeout_and_expanded_max_connections() {
+        use super::{FILE_DB_MAX_CONNECTIONS, SQLITE_BUSY_TIMEOUT};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wal.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(busy_timeout, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
+
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+
+        // Hold all configured connections concurrently to verify max_connections > 2.
+        let mut conns = Vec::with_capacity(FILE_DB_MAX_CONNECTIONS as usize);
+        for _ in 0..FILE_DB_MAX_CONNECTIONS {
+            let conn = tokio::time::timeout(std::time::Duration::from_secs(5), pool.acquire())
+                .await
+                .expect("should acquire up to FILE_DB_MAX_CONNECTIONS without blocking")
+                .unwrap();
+            conns.push(conn);
+        }
+        assert_eq!(conns.len(), 8);
+        drop(conns);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn in_memory_pool_keeps_single_shared_database_state() {
+        for spec in [":memory:", "sqlite::memory:"] {
+            let pool = ConnectionManager::new_pool(spec).await.unwrap();
+            sqlx::query(
+                "INSERT INTO livestreamers (url, remark) VALUES ('https://a.example/1', 'mem')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let pool = pool.clone();
+                tasks.push(tokio::spawn(async move {
+                    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM livestreamers")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    count
+                }));
+            }
+            for task in tasks {
+                assert_eq!(task.await.unwrap(), 1, "{spec}");
+            }
+            pool.close().await;
         }
     }
 }
