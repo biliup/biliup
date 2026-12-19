@@ -524,9 +524,14 @@ impl YoutubeLive {
         if !self.youtube_danmaku || !selection.is_live {
             return None;
         }
+        let url = if selection.webpage_url.trim().is_empty() {
+            self.url.clone()
+        } else {
+            selection.webpage_url.clone()
+        };
         Some(DanmakuSource {
             platform: "youtube".to_string(),
-            url: self.url.clone(),
+            url,
             room_id: None,
             cookie: None,
             raw: false,
@@ -949,6 +954,42 @@ mod tests {
 
         let entry = json!({"id": "abc", "live_status": "is_live"});
         assert!(live.entry_allowed(entry.as_object().unwrap(), &HashSet::new()));
+    }
+
+    #[test]
+    fn danmaku_source_uses_resolved_webpage_url_with_fallback() {
+        let mut live = youtube_live(true, true, true);
+        live.url = "https://www.youtube.com/@test/live".to_string();
+        live.youtube_danmaku = true;
+
+        let resolved_selection = YoutubeSelection {
+            webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            download_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
+            title: "Live".to_string(),
+            thumbnail: String::new(),
+            stream_url: Some("https://manifest.googlevideo.com/live.m3u8".to_string()),
+            is_live: true,
+        };
+        let source = live
+            .danmaku_source(&resolved_selection)
+            .expect("live stream with youtube_danmaku enabled should produce DanmakuSource");
+        assert_eq!(source.platform, "youtube");
+        assert_eq!(source.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let empty_selection = YoutubeSelection {
+            webpage_url: "   ".to_string(),
+            ..resolved_selection.clone()
+        };
+        let fallback = live
+            .danmaku_source(&empty_selection)
+            .expect("empty webpage_url should fall back to configured url");
+        assert_eq!(fallback.url, "https://www.youtube.com/@test/live");
+
+        let vod_selection = YoutubeSelection {
+            is_live: false,
+            ..resolved_selection
+        };
+        assert!(live.danmaku_source(&vod_selection).is_none());
     }
 
     #[test]
