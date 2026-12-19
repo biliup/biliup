@@ -3,7 +3,11 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
     process::{Child, Command},
@@ -62,30 +66,90 @@ pub fn executable() -> Result<PathBuf, String> {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LaunchEnv<'a> {
+    is_linux: bool,
+    in_container: bool,
+    is_root: bool,
+    no_sandbox_env: Option<&'a str>,
+}
+
+fn in_linux_container_at(dockerenv: &Path, containerenv: &Path) -> bool {
+    dockerenv.exists() || containerenv.exists()
+}
+
+fn running_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `geteuid` is an async-signal-safe POSIX query with no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn env_truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn should_disable_sandbox(env: LaunchEnv<'_>) -> bool {
+    env_truthy(env.no_sandbox_env) || (env.is_linux && (env.in_container || env.is_root))
+}
+
+fn launch_args(user_data_dir: &Path, env: LaunchEnv<'_>) -> Vec<String> {
+    let mut args = vec![
+        "--headless=new".to_string(),
+        "--enable-gpu".to_string(),
+        "--remote-debugging-port=0".to_string(),
+        "--remote-debugging-address=127.0.0.1".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-component-update".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-extensions".to_string(),
+        "--no-proxy-server".to_string(),
+    ];
+    if env.is_linux {
+        args.push("--disable-dev-shm-usage".to_string());
+    }
+    if should_disable_sandbox(env) {
+        args.push("--no-sandbox".to_string());
+    }
+    args.push(format!("--user-data-dir={}", user_data_dir.display()));
+    args.push("about:blank".to_string());
+    args
+}
+
 impl Browser {
     pub async fn launch(cancel: &CancellationToken) -> Result<Self, String> {
         let profile = tempfile::Builder::new()
             .prefix("biliup-editor-render-")
             .tempdir()
             .map_err(|e| e.to_string())?;
+        let no_sandbox_env = std::env::var_os("BILIUP_EDITOR_BROWSER_NO_SANDBOX");
+        let no_sandbox_env = no_sandbox_env.as_deref().map(|v| v.to_string_lossy());
+        let is_linux = cfg!(target_os = "linux");
+        let env = LaunchEnv {
+            is_linux,
+            in_container: is_linux
+                && in_linux_container_at(
+                    Path::new("/.dockerenv"),
+                    Path::new("/run/.containerenv"),
+                ),
+            is_root: running_as_root(),
+            no_sandbox_env: no_sandbox_env.as_deref(),
+        };
         let mut command = Command::new(executable()?);
         command
-            .args([
-                "--headless=new",
-                "--enable-gpu",
-                "--remote-debugging-port=0",
-                "--remote-debugging-address=127.0.0.1",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-extensions",
-                "--disable-dev-shm-usage",
-                "--no-proxy-server",
-            ])
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg("about:blank")
+            .args(launch_args(profile.path(), env))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -359,5 +423,139 @@ impl Browser {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         let _ = self.profile.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_linux_host_keeps_sandbox_by_default() {
+        let profile = tempfile::tempdir().unwrap();
+        let args = launch_args(
+            profile.path(),
+            LaunchEnv {
+                is_linux: false,
+                in_container: false,
+                is_root: false,
+                no_sandbox_env: None,
+            },
+        );
+        assert!(!args.iter().any(|a| a == "--no-sandbox"));
+        assert!(!args.iter().any(|a| a == "--disable-dev-shm-usage"));
+        assert!(
+            args.contains(&format!("--user-data-dir={}", profile.path().display())),
+            "missing user-data-dir in {args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[test]
+    fn linux_bare_metal_nonroot_passes_dev_shm_but_keeps_sandbox() {
+        let profile = tempfile::tempdir().unwrap();
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("FALSE"), Some("off")] {
+            let args = launch_args(
+                profile.path(),
+                LaunchEnv {
+                    is_linux: true,
+                    in_container: false,
+                    is_root: false,
+                    no_sandbox_env: falsy,
+                },
+            );
+            assert!(
+                args.iter().any(|a| a == "--disable-dev-shm-usage"),
+                "expected --disable-dev-shm-usage on Linux for env={falsy:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--no-sandbox"),
+                "unexpected --no-sandbox on bare-metal nonroot Linux for env={falsy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_container_or_root_enables_no_sandbox_before_target_url() {
+        let profile = tempfile::tempdir().unwrap();
+        for (in_container, is_root) in [(true, false), (false, true), (true, true)] {
+            let args = launch_args(
+                profile.path(),
+                LaunchEnv {
+                    is_linux: true,
+                    in_container,
+                    is_root,
+                    no_sandbox_env: None,
+                },
+            );
+            let shm_idx = args
+                .iter()
+                .position(|a| a == "--disable-dev-shm-usage")
+                .expect("missing --disable-dev-shm-usage");
+            let sandbox_idx = args
+                .iter()
+                .position(|a| a == "--no-sandbox")
+                .expect("missing --no-sandbox");
+            let blank_idx = args
+                .iter()
+                .position(|a| a == "about:blank")
+                .expect("missing about:blank");
+            assert!(shm_idx < blank_idx);
+            assert!(sandbox_idx < blank_idx);
+            assert_eq!(
+                args.iter().filter(|a| a.as_str() == "--no-sandbox").count(),
+                1
+            );
+        }
+
+        // Container/root flags alone do not disable sandbox on non-Linux platforms.
+        let non_linux = launch_args(
+            profile.path(),
+            LaunchEnv {
+                is_linux: false,
+                in_container: true,
+                is_root: true,
+                no_sandbox_env: None,
+            },
+        );
+        assert!(!non_linux.iter().any(|a| a == "--no-sandbox"));
+    }
+
+    #[test]
+    fn no_sandbox_env_override_applies_across_hosts() {
+        let profile = tempfile::tempdir().unwrap();
+        for is_linux in [false, true] {
+            for truthy in ["1", "true", "TRUE", " true ", "yes", "on"] {
+                let args = launch_args(
+                    profile.path(),
+                    LaunchEnv {
+                        is_linux,
+                        in_container: is_linux,
+                        is_root: is_linux,
+                        no_sandbox_env: Some(truthy),
+                    },
+                );
+                assert_eq!(
+                    args.iter().filter(|a| a.as_str() == "--no-sandbox").count(),
+                    1,
+                    "expected single --no-sandbox for is_linux={is_linux}, env={truthy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_marker_detection_handles_docker_and_oci_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dockerenv = dir.path().join(".dockerenv");
+        let containerenv = dir.path().join(".containerenv");
+        assert!(!in_linux_container_at(&dockerenv, &containerenv));
+
+        std::fs::write(&dockerenv, b"").unwrap();
+        assert!(in_linux_container_at(&dockerenv, &containerenv));
+
+        std::fs::remove_file(&dockerenv).unwrap();
+        std::fs::write(&containerenv, b"").unwrap();
+        assert!(in_linux_container_at(&dockerenv, &containerenv));
     }
 }

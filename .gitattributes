@@ -3,6 +3,9 @@
 # 编出来的二进制就内嵌另一套摘要。一律检出成 LF，各平台的构建才记同一套校验和。
 *.sql text eol=lf
 
+# 容器入口脚本必须保持 LF 行尾，避免在启用 core.autocrlf 的 Windows 上检出为 CRLF 导致容器启动失败。
+/docker-entrypoint.sh text eol=lf
+
 # Golden and fixed reference assets retain their source bytes on Windows.
 /crates/danmaku-factory/tests/golden/** -text
 /crates/danmaku-factory/tests/fixtures/*.ass -text
