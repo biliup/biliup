@@ -616,24 +616,20 @@ impl ClipExports {
             return Ok(source);
         }
         let target = source.with_extension("mp4");
-        let gate = self
-            .remuxing
-            .lock()
-            .await
-            .entry(clip.id)
-            .or_default()
-            .clone();
-        let _guard = gate.lock().await;
+        let mut entry_guard = RemuxEntryGuard::acquire(&self.remuxing, clip.id).await;
         if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+            entry_guard.finish().await;
             return Ok(target);
         }
         if let Some(error) = ffmpeg_unavailable().await {
+            entry_guard.finish().await;
             return Err(DownloadError::Ffmpeg(format!(
                 "转成 MP4 要用 FFmpeg，但{error}；可以先下载源格式"
             )));
         }
         let part = source.with_extension("mp4.part");
-        let output = crate::tools::ffmpeg_command()
+        let mut part_guard = PartFileGuard::new(part.clone());
+        let output = match crate::tools::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
             .arg(&source)
             .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
@@ -645,10 +641,19 @@ impl ClipExports {
             .kill_on_drop(true)
             .output()
             .await
-            .map_err(|e| DownloadError::Ffmpeg(format!("启动 FFmpeg 失败：{e}")))?;
+        {
+            Ok(output) => output,
+            Err(e) => {
+                part_guard.cleanup().await;
+                entry_guard.finish().await;
+                return Err(DownloadError::Ffmpeg(format!("启动 FFmpeg 失败：{e}")));
+            }
+        };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&part).await;
-            if legacy_hevc_flv(&source).await {
+            part_guard.cleanup().await;
+            let legacy = legacy_hevc_flv(&source).await;
+            entry_guard.finish().await;
+            if legacy {
                 return Err(DownloadError::Ffmpeg(format!(
                     "转成 MP4 失败：{LEGACY_HEVC_HINT}"
                 )));
@@ -658,10 +663,208 @@ impl ClipExports {
                 ffmpeg_message(&stderr, Some(output.status)).replace("转码", "转封装"),
             ));
         }
-        tokio::fs::rename(&part, &target)
-            .await
-            .map_err(|e| DownloadError::Io(io_message(&e)))?;
-        self.remuxing.lock().await.remove(&clip.id);
+        if let Err(e) = tokio::fs::rename(&part, &target).await {
+            part_guard.cleanup().await;
+            entry_guard.finish().await;
+            return Err(DownloadError::Io(io_message(&e)));
+        }
+        part_guard.disarm();
+        entry_guard.finish().await;
         Ok(target)
+    }
+}
+
+struct RemuxEntryGuard<'a> {
+    remuxing: &'a tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    clip_id: i64,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl<'a> RemuxEntryGuard<'a> {
+    async fn acquire(
+        remuxing: &'a tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+        clip_id: i64,
+    ) -> Self {
+        let gate = {
+            let mut map = remuxing.lock().await;
+            map.retain(|_, existing| Arc::strong_count(existing) > 1);
+            map.entry(clip_id).or_default().clone()
+        };
+        let guard = gate.clone().lock_owned().await;
+        Self {
+            remuxing,
+            clip_id,
+            gate,
+            guard: Some(guard),
+        }
+    }
+
+    fn remove_if_idle(&mut self, map: &mut HashMap<i64, Arc<tokio::sync::Mutex<()>>>) {
+        self.guard.take();
+        // Only the map entry + `self.gate` hold references when no other waiter is queued.
+        if map
+            .get(&self.clip_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.gate))
+            && Arc::strong_count(&self.gate) <= 2
+        {
+            map.remove(&self.clip_id);
+        }
+    }
+
+    async fn finish(&mut self) {
+        if self.guard.is_some() {
+            let mut map = self.remuxing.lock().await;
+            self.remove_if_idle(&mut map);
+        }
+    }
+}
+
+impl Drop for RemuxEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            if let Ok(mut map) = self.remuxing.try_lock() {
+                self.remove_if_idle(&mut map);
+            } else {
+                self.guard.take();
+            }
+        }
+    }
+}
+
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    async fn cleanup(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            match tokio::fs::remove_file(&path).await {
+                                Ok(()) => break,
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                                Err(_) => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mp4_cleanup_tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+
+    fn ready_clip(id: i64, output_path: &Path) -> Clip {
+        Clip {
+            id,
+            session_id: 1,
+            marker_id: None,
+            title: "t".into(),
+            in_ms: 0,
+            out_ms: 1000,
+            cut_in_ms: Some(0),
+            cut_out_ms: Some(1000),
+            mode: Some(Mode::Quick),
+            state: super::super::State::Ready,
+            output_path: Some(output_path.to_string_lossy().into_owned()),
+            output_bytes: Some(16),
+            duration_ms: Some(1000),
+            error: None,
+            template_id: None,
+            studio_override: None,
+            archive_bvid: None,
+            submit_state: None,
+            submit_job: None,
+            submit_started_at: None,
+            created_by: None,
+            created_at: 1,
+            updated_at: 1,
+            published_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mp4_remux_cleans_up_lock_entry_and_part_file_on_early_return_error_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let exports = ClipExports::new(pool, dir.path().join("clips"));
+
+        // 1. Pre-existing `.mp4` early-return must NOT leak `remuxing` map entry.
+        let flv_cached = dir.path().join("10.flv");
+        let mp4_cached = dir.path().join("10.mp4");
+        std::fs::write(&flv_cached, b"flv").unwrap();
+        std::fs::write(&mp4_cached, b"mp4").unwrap();
+        let out = exports.mp4(&ready_clip(10, &flv_cached)).await.unwrap();
+        assert_eq!(out, mp4_cached);
+        assert!(exports.remuxing.lock().await.is_empty());
+
+        // 2. Corrupt source `.flv` failing FFmpeg (or missing FFmpeg) cleans up `.mp4.part` and `remuxing`.
+        let bad_flv = dir.path().join("11.flv");
+        let bad_part = dir.path().join("11.mp4.part");
+        std::fs::write(&bad_flv, b"not-a-valid-flv-stream").unwrap();
+        std::fs::write(&bad_part, b"stale-half-written-part").unwrap();
+        assert!(exports.mp4(&ready_clip(11, &bad_flv)).await.is_err());
+        assert!(exports.remuxing.lock().await.is_empty());
+        assert!(!bad_part.exists() || ffmpeg_unavailable().await.is_some());
+
+        // 3. Cancellation / future drop mid-flight cleans up both `remuxing` entry and `.mp4.part`.
+        let cancel_part = dir.path().join("12.mp4.part");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let mut inflight = Box::pin(async {
+            let _entry = RemuxEntryGuard::acquire(&exports.remuxing, 12).await;
+            let _part = PartFileGuard::new(cancel_part.clone());
+            tokio::fs::write(&cancel_part, b"partial-mp4-bytes")
+                .await
+                .unwrap();
+            let _ = entered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        tokio::select! {
+            _ = &mut inflight => unreachable!(),
+            _ = entered_rx => {
+                assert!(exports.remuxing.lock().await.contains_key(&12));
+                assert!(cancel_part.exists());
+            }
+        }
+        drop(inflight);
+        assert!(
+            exports.remuxing.lock().await.is_empty(),
+            "dropping cancelled future must remove remuxing entry"
+        );
+        assert!(
+            !cancel_part.exists(),
+            "dropping cancelled future must remove .mp4.part"
+        );
     }
 }

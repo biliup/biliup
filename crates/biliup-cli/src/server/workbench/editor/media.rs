@@ -246,6 +246,7 @@ pub async fn picture(
     let output = directory.join(format!("{key}.jpg"));
     let layout = json!({"version":1,"count":count,"interval":interval,"seconds":seconds,"cols":count,"rows":1,"tileWidth":160,"tileHeight":90});
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
+        super::touch_cache_file(&output);
         return Ok((output, layout));
     }
     // Different projects or windows can request the same registered file together.
@@ -253,12 +254,14 @@ pub async fn picture(
     let picture = picture_lock(&key);
     let _picture = picture.lock().await;
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
+        super::touch_cache_file(&output);
         return Ok((output, layout));
     }
     let cancel = CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();
     let _permit = transcode::acquire(&cancel).await?;
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
+        super::touch_cache_file(&output);
         return Ok((output, layout));
     }
     let temp = tempfile::Builder::new()

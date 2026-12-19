@@ -655,6 +655,8 @@ where
     .await?;
     // 同一轮里只有删了文件才会多出空间，其间按目录缓存查询结果
     let mut free: HashMap<PathBuf, u64> = HashMap::new();
+    evict_editor_storage_for_low_disk(pool, &candidates, min_free, now, &mut free, &mut available)
+        .await?;
     let mut deleted = 0;
     for candidate in &candidates {
         let video = Path::new(&candidate.path);
@@ -758,9 +760,10 @@ pub fn available_space(_dir: &Path) -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-/// 跑一轮：先删到期的 `pending_delete`，再按 `min_free_space` 做水位兜底。
+/// 跑一轮：先清理编辑器孤儿缓存/无主导入资产与到期的 `pending_delete`，再按 `min_free_space` 做水位兜底。
 pub async fn sweep_once(pool: &ConnectionPool, min_free_space: Option<u64>) -> sqlx::Result<()> {
     let now = now_ms();
+    sweep_editor_storage(pool, now).await?;
     sweep_pending(pool, now).await?;
     if let Some(min_free) = min_free_space.filter(|v| *v > 0) {
         enforce_free_space(pool, min_free, now, available_space).await?;
@@ -796,6 +799,636 @@ impl Drop for SweeperGuard {
 
 fn path_string(path: &Path) -> String {
     segment_path(path).to_string_lossy().into_owned()
+}
+
+pub const EDITOR_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const EDITOR_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub const ORPHAN_CACHE_GRACE_MS: i64 = 10 * 60 * 1000;
+pub const ORPHAN_ASSET_GRACE_MS: i64 = 30 * 60 * 1000;
+const INFLIGHT_CACHE_GRACE_MS: i64 = 60 * 1000;
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+
+async fn discover_render_roots(
+    pool: &ConnectionPool,
+    extra_dirs: &[PathBuf],
+) -> sqlx::Result<Vec<PathBuf>> {
+    let mut roots: Vec<PathBuf> =
+        vec![PathBuf::from(crate::server::common::processing::OUTPUT_DIR)];
+    for dir in extra_dirs {
+        roots.push(dir.join(crate::server::common::processing::OUTPUT_DIR));
+    }
+    let asset_paths: Vec<String> = sqlx::query_scalar("SELECT path FROM editor_assets")
+        .fetch_all(pool)
+        .await?;
+    for raw in asset_paths {
+        if let Some(assets_dir) = Path::new(&raw).parent()
+            && assets_dir.file_name().is_some_and(|n| n == "editor-assets")
+            && let Some(render_root) = assets_dir.parent()
+        {
+            roots.push(render_root.to_path_buf());
+        }
+    }
+    let mut deduped = Vec::new();
+    for root in roots {
+        let key = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !deduped.iter().any(|(_, existing_key)| *existing_key == key) {
+            deduped.push((root, key));
+        }
+    }
+    Ok(deduped.into_iter().map(|(root, _)| root).collect())
+}
+
+async fn asset_is_referenced(
+    conn: &mut sqlx::SqliteConnection,
+    asset_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT (
+            EXISTS (SELECT 1 FROM editor_sound_files sf WHERE sf.asset_id = ?1)
+            OR EXISTS (
+                SELECT 1 FROM editor_recent_media rm
+                WHERE rm.id = 'file-' || ?1
+                   OR (json_valid(rm.source_json) AND json_extract(rm.source_json, '$.assetId') = ?1)
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_projects p, json_each(p.document_json, '$.sources') s
+                WHERE json_valid(p.document_json) AND json_extract(s.value, '$.assetId') = ?1
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_revisions r, json_each(r.document_json, '$.sources') s
+                WHERE json_valid(r.document_json) AND json_extract(s.value, '$.assetId') = ?1
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_exports e, json_each(e.document_json, '$.sources') s
+                WHERE e.phase <> 'cancelled'
+                  AND json_valid(e.document_json)
+                  AND json_extract(s.value, '$.assetId') = ?1
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_generation_jobs gj
+                WHERE gj.phase IN ('running', 'importing', 'done')
+                  AND gj.result_json IS NOT NULL
+                  AND json_valid(gj.result_json)
+                  AND json_extract(gj.result_json, '$.source.assetId') = ?1
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_downloads d
+                WHERE d.phase IN ('queued', 'running', 'ready', 'done')
+                  AND d.result_json IS NOT NULL
+                  AND json_valid(d.result_json)
+                  AND json_extract(d.result_json, '$.source.assetId') = ?1
+            )
+            OR EXISTS (
+                SELECT 1 FROM editor_analysis_restores ar
+                WHERE json_valid(ar.previous_source_json)
+                  AND json_extract(ar.previous_source_json, '$.assetId') = ?1
+            )
+        )",
+    )
+    .bind(asset_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// Caller must already hold `MEDIA_LIFECYCLE.write()`.
+async fn evict_unreferenced_editor_assets_locked(
+    pool: &ConnectionPool,
+    render_roots: &[PathBuf],
+    now: i64,
+    grace_ms: i64,
+) -> sqlx::Result<usize> {
+    let cutoff = now.saturating_sub(grace_ms.max(0));
+    let candidates: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, path FROM editor_assets WHERE created_at <= ?1 ORDER BY created_at, id",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    let mut removed = 0usize;
+    for (asset_id, asset_path) in candidates {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if asset_is_referenced(&mut tx, &asset_id).await? {
+            continue;
+        }
+        match tokio::fs::remove_file(&asset_path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                debug!(asset = %asset_id, path = %asset_path, error = %e, "删除无主导入资产失败，下一轮再试");
+                continue;
+            }
+        }
+        sqlx::query("DELETE FROM editor_assets WHERE id = ?1")
+            .bind(&asset_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        removed += 1;
+    }
+
+    // Also clean untracked orphan files in `<render_root>/editor-assets/` older than `cutoff`.
+    let tracked: Vec<(String, String)> = sqlx::query_as("SELECT id, path FROM editor_assets")
+        .fetch_all(pool)
+        .await?;
+    let tracked_ids: std::collections::HashSet<&str> =
+        tracked.iter().map(|(id, _)| id.as_str()).collect();
+    let tracked_paths: std::collections::HashSet<PathBuf> = tracked
+        .iter()
+        .map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
+        .collect();
+
+    for root in render_roots {
+        let assets_dir = root.join("editor-assets");
+        let Ok(mut entries) = tokio::fs::read_dir(&assets_dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(mtime) = file_mtime_ms(&meta) else {
+                continue;
+            };
+            if mtime > cutoff {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if tracked_ids.contains(stem) || tracked_paths.contains(&canon) {
+                continue;
+            }
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Caller must already hold `MEDIA_LIFECYCLE.write()`.
+async fn evict_editor_cache_locked<F>(
+    pool: &ConnectionPool,
+    render_root: &Path,
+    now: i64,
+    max_cache_bytes: u64,
+    orphan_grace_ms: i64,
+    min_free: Option<(u64, &mut F)>,
+) -> sqlx::Result<usize>
+where
+    F: FnMut(&Path) -> io::Result<u64>,
+{
+    let cache_dir = render_root.join("editor-cache");
+    let Ok(mut entries) = tokio::fs::read_dir(&cache_dir).await else {
+        return Ok(0);
+    };
+
+    let active_keys: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT cache_key FROM editor_analysis_profiles")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+
+    let inflight_cutoff = now.saturating_sub(INFLIGHT_CACHE_GRACE_MS);
+    let ttl_cutoff = now.saturating_sub(EDITOR_CACHE_TTL_MS);
+    let orphan_cutoff = now.saturating_sub(orphan_grace_ms.max(0));
+
+    let mut survivors: Vec<(i64, u64, PathBuf)> = Vec::new();
+    let mut removed = 0usize;
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = file_mtime_ms(&meta).unwrap_or(0);
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_committed_cache = name_str.ends_with(".json") || name_str.ends_with(".jpg");
+        // Never touch in-flight tempfile writes that have not aged past INFLIGHT_CACHE_GRACE_MS.
+        if !is_committed_cache && mtime > inflight_cutoff {
+            continue;
+        }
+        let orphan_analysis = name_str
+            .strip_prefix("analysis-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|key| !active_keys.contains(key));
+
+        if mtime <= ttl_cutoff
+            || (!is_committed_cache && mtime <= orphan_cutoff)
+            || (orphan_analysis && mtime <= orphan_cutoff)
+        {
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed += 1;
+                continue;
+            }
+        }
+        survivors.push((mtime, meta.len(), path));
+    }
+
+    survivors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let mut total_bytes: u64 = survivors.iter().map(|(_, len, _)| *len).sum();
+    let mut min_free = min_free;
+
+    for (_, len, path) in survivors {
+        let over_cap = total_bytes > max_cache_bytes;
+        let under_watermark = match min_free.as_mut() {
+            Some((target, probe)) => probe(&cache_dir).is_ok_and(|space| space < *target),
+            None => false,
+        };
+        if !over_cap && !under_watermark {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+pub async fn sweep_editor_storage(pool: &ConnectionPool, now: i64) -> sqlx::Result<(usize, usize)> {
+    let _lifecycle = MEDIA_LIFECYCLE.write().await;
+    let roots = discover_render_roots(pool, &[]).await?;
+    let mut cache_removed = 0usize;
+    for root in &roots {
+        let mut noop = |_: &Path| Ok(u64::MAX);
+        cache_removed += evict_editor_cache_locked(
+            pool,
+            root,
+            now,
+            EDITOR_CACHE_MAX_BYTES,
+            ORPHAN_CACHE_GRACE_MS,
+            Option::<(u64, &mut _)>::None.or(if false { Some((0, &mut noop)) } else { None }),
+        )
+        .await?;
+    }
+    let assets_removed =
+        evict_unreferenced_editor_assets_locked(pool, &roots, now, ORPHAN_ASSET_GRACE_MS).await?;
+    Ok((cache_removed, assets_removed))
+}
+
+pub async fn sweep_editor_storage_in(
+    pool: &ConnectionPool,
+    render_root: &Path,
+    now: i64,
+    max_cache_bytes: u64,
+    grace_ms: i64,
+) -> sqlx::Result<(usize, usize)> {
+    let _lifecycle = MEDIA_LIFECYCLE.write().await;
+    let mut noop = |_: &Path| Ok(u64::MAX);
+    let cache_removed = evict_editor_cache_locked(
+        pool,
+        render_root,
+        now,
+        max_cache_bytes,
+        grace_ms,
+        if false { Some((0, &mut noop)) } else { None },
+    )
+    .await?;
+    let roots = vec![render_root.to_path_buf()];
+    let assets_removed =
+        evict_unreferenced_editor_assets_locked(pool, &roots, now, grace_ms).await?;
+    Ok((cache_removed, assets_removed))
+}
+
+async fn evict_editor_storage_for_low_disk<F>(
+    pool: &ConnectionPool,
+    candidates: &[Candidate],
+    min_free: u64,
+    now: i64,
+    free: &mut HashMap<PathBuf, u64>,
+    available: &mut F,
+) -> sqlx::Result<()>
+where
+    F: FnMut(&Path) -> io::Result<u64>,
+{
+    let mut seg_dirs: Vec<PathBuf> = Vec::new();
+    for c in candidates {
+        let dir = match Path::new(&c.path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if !seg_dirs.contains(&dir) {
+            seg_dirs.push(dir);
+        }
+    }
+    let roots = discover_render_roots(pool, &seg_dirs).await?;
+    let has_assets_in_db: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_assets WHERE created_at <= ?1)")
+            .bind(now.saturating_sub(ORPHAN_ASSET_GRACE_MS))
+            .fetch_one(pool)
+            .await?;
+    let has_editor_dirs = roots
+        .iter()
+        .any(|r| r.join("editor-cache").is_dir() || r.join("editor-assets").is_dir());
+    if !has_assets_in_db && !has_editor_dirs {
+        return Ok(());
+    }
+
+    let cached_space =
+        |dir: &Path, free: &mut HashMap<PathBuf, u64>, available: &mut F| -> io::Result<u64> {
+            if let Some(&space) = free.get(dir) {
+                return Ok(space);
+            }
+            let space = available(dir)?;
+            free.insert(dir.to_path_buf(), space);
+            Ok(space)
+        };
+
+    let any_low = seg_dirs
+        .iter()
+        .chain(roots.iter())
+        .filter(|dir| dir.exists())
+        .any(|dir| cached_space(dir, free, available).is_ok_and(|space| space < min_free));
+    if !any_low {
+        return Ok(());
+    }
+
+    let assets_removed =
+        evict_unreferenced_editor_assets_locked(pool, &roots, now, ORPHAN_ASSET_GRACE_MS).await?;
+    if assets_removed > 0 {
+        free.clear();
+    }
+    for root in &roots {
+        if !root.join("editor-cache").is_dir() {
+            continue;
+        }
+        // Inside `evict_editor_cache_locked`, each iteration that continues past `under_watermark`
+        // deletes a file, so clearing `free` before re-probing keeps the cache invariant exact.
+        let mut probe_and_invalidate = |dir: &Path| -> io::Result<u64> {
+            let space = available(dir)?;
+            free.clear();
+            free.insert(dir.to_path_buf(), space);
+            Ok(space)
+        };
+        let removed = evict_editor_cache_locked(
+            pool,
+            root,
+            now,
+            EDITOR_CACHE_MAX_BYTES,
+            ORPHAN_CACHE_GRACE_MS,
+            Some((min_free, &mut probe_and_invalidate)),
+        )
+        .await?;
+        if removed > 0 {
+            free.clear();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod editor_gc_tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use serde_json::json;
+
+    fn set_mtime_ms(path: &Path, ms: u64) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sweeper_evicts_orphan_editor_cache_and_unreferenced_assets_while_preserving_active_ones()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let render_root = dir.path().join("renders");
+        let cache_dir = render_root.join("editor-cache");
+        let assets_dir = render_root.join("editor-assets");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        // Create an active project referencing `kept_asset` and registering `active_key` in analysis profiles.
+        let kept_file = assets_dir.join("kept_asset.mp4");
+        let orphan_file = assets_dir.join("orphan_asset.mp4");
+        let fresh_file = assets_dir.join("fresh_asset.mp4");
+        let untracked_file = assets_dir.join("upload-stale.tmp");
+        std::fs::write(&kept_file, vec![b'k'; 2048]).unwrap();
+        std::fs::write(&orphan_file, vec![b'o'; 4096]).unwrap();
+        std::fs::write(&fresh_file, vec![b'f'; 1024]).unwrap();
+        std::fs::write(&untracked_file, vec![b'u'; 512]).unwrap();
+        set_mtime_ms(&untracked_file, 1_000);
+
+        let now = 100_000_000i64;
+        for (id, path, created_at) in [
+            ("kept_asset", &kept_file, 1_000i64),
+            ("orphan_asset", &orphan_file, 1_000i64),
+            ("fresh_asset", &fresh_file, now - 5_000),
+        ] {
+            sqlx::query(
+                "INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at)
+                 VALUES(?,?,?,'video',1000,'{}',?)",
+            )
+            .bind(id)
+            .bind(path.to_string_lossy().as_ref())
+            .bind(format!("{id}.mp4"))
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let doc_json = json!({
+            "format": "biliup.editor/1",
+            "origin": {"sessionId": null, "inMs": 0, "outMs": 0},
+            "sourceMarkers": [],
+            "warnings": [],
+            "project": {"name": "active"},
+            "sources": {
+                "file-kept_asset": {
+                    "kind": "file",
+                    "assetId": "kept_asset",
+                    "durationMs": 1000,
+                    "fileName": "kept.mp4"
+                }
+            }
+        })
+        .to_string();
+        let proj_id: i64 = sqlx::query_scalar(
+            "INSERT INTO editor_projects(session_id,name,revision,document_json,created_at,updated_at)
+             VALUES(NULL,'active',1,?,1000,1000) RETURNING id",
+        )
+        .bind(&doc_json)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO editor_analysis_profiles(project_id,media_id,version,analyzer,model,language,cache_key,updated_at)
+             VALUES(?,'m1','v1','loudness','','auto','active_key',1000)",
+        )
+        .bind(proj_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Populate `editor-cache/`:
+        // - `analysis-orphan_key.json`: orphaned analysis cache past grace -> evicted!
+        // - `analysis-active_key.json`: active analysis profile with newest mtime -> kept!
+        // - `old_wave.json` & `new_strip.jpg`: cap set to 1500 bytes -> `old_wave.json` evicted by LRU cap, `new_strip.jpg` + `analysis-active_key.json` kept!
+        let orphan_analysis = cache_dir.join("analysis-orphan_key.json");
+        let active_analysis = cache_dir.join("analysis-active_key.json");
+        let old_wave = cache_dir.join("old_wave.json");
+        let new_strip = cache_dir.join("new_strip.jpg");
+        std::fs::write(&orphan_analysis, vec![b'a'; 800]).unwrap();
+        std::fs::write(&old_wave, vec![b'w'; 1000]).unwrap();
+        std::fs::write(&new_strip, vec![b's'; 700]).unwrap();
+        std::fs::write(&active_analysis, vec![b'p'; 600]).unwrap();
+        set_mtime_ms(
+            &orphan_analysis,
+            (now - ORPHAN_CACHE_GRACE_MS - 5_000) as u64,
+        );
+        set_mtime_ms(&old_wave, (now - 120_000) as u64);
+        set_mtime_ms(&new_strip, (now - 30_000) as u64);
+        set_mtime_ms(&active_analysis, (now - 10_000) as u64);
+
+        let (cache_evicted, assets_evicted) =
+            sweep_editor_storage_in(&pool, &render_root, now, 1_500, ORPHAN_ASSET_GRACE_MS)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            cache_evicted, 2,
+            "orphan analysis + LRU-oldest waveform evicted"
+        );
+        assert!(!orphan_analysis.exists());
+        assert!(!old_wave.exists());
+        assert!(new_strip.exists());
+        assert!(active_analysis.exists());
+
+        assert_eq!(
+            assets_evicted, 2,
+            "orphan_asset + untracked tmp file evicted"
+        );
+        assert!(kept_file.exists());
+        assert!(!orphan_file.exists());
+        assert!(fresh_file.exists(), "within grace period must be preserved");
+        assert!(!untracked_file.exists());
+        let remaining_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM editor_assets ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_ids, vec!["fresh_asset", "kept_asset"]);
+    }
+
+    #[tokio::test]
+    async fn enforce_free_space_reclaims_editor_cache_and_orphan_assets_before_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+
+        // Recording segment in `dir`:
+        let session_id: i64 = sqlx::query_scalar(
+            "INSERT INTO stream_sessions(name,url,title,date,live_cover_path,started_at,ended_at)
+             VALUES('s','https://x','t','2026-10-24','',1000,5000) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let seg_file = dir.path().join("seg1.flv");
+        std::fs::write(&seg_file, vec![b'v'; 4_000]).unwrap();
+        sqlx::query(
+            "INSERT INTO segments(session_id,path,container,state,start_ms,end_ms)
+             VALUES(?,?,'flv','finished',0,4000)",
+        )
+        .bind(session_id)
+        .bind(seg_file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Regenerable `editor-cache/` + orphan `editor-assets/` under `dir/renders`:
+        let render_root = dir.path().join("renders");
+        let cache_dir = render_root.join("editor-cache");
+        let assets_dir = render_root.join("editor-assets");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let cache_blob = cache_dir.join("wave1.json");
+        std::fs::write(&cache_blob, vec![b'c'; 5_000]).unwrap();
+        set_mtime_ms(&cache_blob, 10_000);
+
+        let orphan_asset = assets_dir.join("orphan1.mp4");
+        std::fs::write(&orphan_asset, vec![b'a'; 5_000]).unwrap();
+        sqlx::query(
+            "INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at)
+             VALUES('orphan1',?,'orphan1.mp4','video',1000,'{}',1000)",
+        )
+        .bind(orphan_asset.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Dynamic disk capacity = 16_000 bytes; currently used = 4_000 (seg) + 5_000 (cache) + 5_000 (asset) = 14_000 -> 2_000 free.
+        // Requiring `min_free = 10_000` can be satisfied by evicting orphan1 (5_000) + cache_blob (5_000) => 12_000 free,
+        // without deleting `seg1.flv`!
+        let root_for_space = dir.path().to_path_buf();
+        let disk_capacity = 16_000u64;
+        let used_bytes = |base: &Path| -> u64 {
+            let mut sum = 0u64;
+            let mut stack = vec![base.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.file_name().is_some_and(|n| {
+                            let s = n.to_string_lossy();
+                            s.starts_with("db.sqlite")
+                        }) {
+                            continue;
+                        }
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            if m.is_dir() {
+                                stack.push(p);
+                            } else if m.is_file() {
+                                sum += m.len();
+                            }
+                        }
+                    }
+                }
+            }
+            sum
+        };
+
+        let deleted_segments = enforce_free_space(&pool, 10_000, 100_000_000, |_| {
+            Ok(disk_capacity.saturating_sub(used_bytes(&root_for_space)))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            deleted_segments, 0,
+            "recording segment must survive when cache/orphan eviction frees enough disk space"
+        );
+        assert!(seg_file.exists());
+        assert!(!orphan_asset.exists());
+        assert!(!cache_blob.exists());
+    }
 }
 
 #[cfg(test)]

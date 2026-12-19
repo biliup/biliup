@@ -115,7 +115,8 @@ async fn read_for(root: &Path, key: &str, analyzer: &str) -> Option<Value> {
     if tokio::fs::metadata(&path).await.ok()?.len() > 64 * 1024 * 1024 {
         return None;
     }
-    let result: Value = serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()?;
+    let result: Value = serde_json::from_slice(&tokio::fs::read(&path).await.ok()?).ok()?;
+    super::touch_cache_file(&path);
     if analyzer == "transcript" {
         return transcript::valid(&result).then_some(result);
     }

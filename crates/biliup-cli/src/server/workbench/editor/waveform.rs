@@ -103,6 +103,7 @@ pub async fn generate(
     if let Ok(bytes) = tokio::fs::read(&cache).await
         && let Ok(value) = serde_json::from_slice(&bytes)
     {
+        super::touch_cache_file(&cache);
         return Ok(Some(value));
     }
     let shared = {
@@ -121,6 +122,7 @@ pub async fn generate(
     if let Ok(bytes) = tokio::fs::read(&cache).await
         && let Ok(value) = serde_json::from_slice(&bytes)
     {
+        super::touch_cache_file(&cache);
         return Ok(Some(value));
     }
     let _slot = DECODES.acquire().await.map_err(|e| e.to_string())?;

@@ -235,10 +235,16 @@ impl Cut for FlvCut {
                 continue;
             }
             let raw = tag.timestamp as i64;
-            let origin = *self.raw_origin.get_or_insert(raw);
+            if self.raw_origin.is_none() {
+                if tag.tag_type != TAG_VIDEO {
+                    continue;
+                }
+                self.raw_origin = Some(raw);
+            }
+            let origin = self.raw_origin.unwrap();
             let ts = raw - origin + self.origin_ms;
             if tag.tag_type == TAG_AUDIO {
-                if ts < 0 || self.last_audio.is_some_and(|last| ts < last) {
+                if ts < self.origin_ms || self.last_audio.is_some_and(|last| ts < last) {
                     continue;
                 }
                 self.last_audio = Some(ts);
@@ -274,5 +280,150 @@ impl Cut for FlvCut {
     fn finish(&mut self, total_len: u64, duration_ms: i64) -> Option<(u64, Vec<u8>)> {
         self.keyframes?;
         Some((self.meta_offset, self.metadata(total_len, duration_ms)))
+    }
+}
+
+#[cfg(test)]
+mod splice_audio_tests {
+    use super::super::ts::TsCut;
+    use super::*;
+    use crate::server::workbench::dvr::ts::{payload_start, pid_of, pusi, read_ts};
+    use crate::server::workbench::index::tests::{avcc_nalu, build_ts, flv_tag};
+    use std::path::PathBuf;
+
+    fn dummy_piece(from: u64, to: u64, keyframes: Vec<(u64, u32)>) -> Piece {
+        Piece {
+            segment_id: 1,
+            path: PathBuf::new(),
+            header_len: 0,
+            from,
+            to,
+            start_ms: 0,
+            end_ms: 1000,
+            duration_ms: 1000,
+            keyframes,
+        }
+    }
+
+    #[test]
+    fn flv_splice_drops_pre_keyframe_audio_in_subsequent_segments() {
+        let mut header = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        flv_tag(&mut header, TAG_VIDEO, 0, &[0x17, 0x00, 0, 0, 0, 1, 2, 3]);
+        flv_tag(&mut header, TAG_AUDIO, 0, &[0xAF, 0x00, 0x12, 0x10]);
+
+        let mut key_body = vec![0x17, 0x01, 0, 0, 0];
+        avcc_nalu(&mut key_body, 0x65, 32);
+
+        // Piece 1: origin_ms = 0, keyframe at 1000ms, audio at 960ms (pre-keyframe) and 1020ms.
+        let mut seg1 = Vec::new();
+        let kf1 = flv_tag(&mut seg1, TAG_VIDEO, 1000, &key_body);
+        flv_tag(&mut seg1, TAG_AUDIO, 960, &[0xAF, 0x01, 0x11]);
+        flv_tag(&mut seg1, TAG_AUDIO, 1020, &[0xAF, 0x01, 0x22]);
+
+        // Piece 2 after a 2-second stream gap: origin_ms = 3200, keyframe at raw 5000ms,
+        // interleaved pre-keyframe audio at raw 4920ms (-80ms => 3120ms, > last_audio=20ms!)
+        // followed by valid post-keyframe audio at raw 5000ms (3200ms) and 5040ms (3240ms).
+        let mut seg2 = Vec::new();
+        let kf2 = flv_tag(&mut seg2, TAG_VIDEO, 5000, &key_body);
+        flv_tag(&mut seg2, TAG_AUDIO, 4920, &[0xAF, 0x01, 0xEE]);
+        flv_tag(&mut seg2, TAG_AUDIO, 5000, &[0xAF, 0x01, 0x33]);
+        flv_tag(&mut seg2, TAG_AUDIO, 5040, &[0xAF, 0x01, 0x44]);
+
+        let mut cut = FlvCut::new(None);
+        let mut out = Vec::new();
+        cut.header(&header, &mut out).unwrap();
+
+        let p1 = dummy_piece(0, seg1.len() as u64, vec![(kf1, 0)]);
+        cut.begin(0, &p1);
+        cut.process(&seg1, &mut out).unwrap();
+
+        let p2 = dummy_piece(0, seg2.len() as u64, vec![(kf2, 0)]);
+        cut.begin(3200, &p2);
+        cut.process(&seg2, &mut out).unwrap();
+
+        // Parse emitted audio tag timestamps (skipping sequence header at ts=0 / AAC packet type 0).
+        let mut pos = 13;
+        let mut audio_ts = Vec::new();
+        while let Some(tag) = next_tag(&out[pos..]).unwrap() {
+            pos += tag.raw.len();
+            if tag.tag_type == TAG_AUDIO && tag.body().get(1) == Some(&0x01) {
+                audio_ts.push(tag.timestamp);
+            }
+        }
+        // Pre-keyframe audio 960 (-40ms) in piece 1 AND 4920 (3120ms < origin_ms=3200ms) in piece 2
+        // must both be dropped; only [20, 3200, 3240] survive!
+        assert_eq!(audio_ts, vec![20, 3200, 3240]);
+    }
+
+    fn make_pes_ts_packet(pid: u16, stream_id: u8, pts_90k: u64, payload: &[u8]) -> [u8; 188] {
+        let mut pes = vec![0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5];
+        pes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
+        pes.push((pts_90k >> 22) as u8);
+        pes.push((((pts_90k >> 15) as u8) << 1) | 1);
+        pes.push((pts_90k >> 7) as u8);
+        pes.push(((pts_90k as u8) << 1) | 1);
+        pes.extend_from_slice(payload);
+
+        let stuffing = 184 - pes.len() - 1;
+        let mut pkt = [0u8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = pid as u8;
+        pkt[3] = 0x30;
+        pkt[4] = stuffing as u8;
+        if stuffing > 0 {
+            pkt[5] = 0x00;
+            pkt[6..5 + stuffing].fill(0xFF);
+        }
+        pkt[5 + stuffing..].copy_from_slice(&pes);
+        pkt
+    }
+
+    #[test]
+    fn ts_splice_drops_pre_keyframe_audio_in_subsequent_segments() {
+        let base_ts = build_ts(90_000, 2, false, false);
+        let header = &base_ts.bytes[..base_ts.header_len as usize];
+
+        let mut cut = TsCut::default();
+        let mut out = Vec::new();
+        cut.header(header, &mut out).unwrap();
+
+        // Piece 1: origin_ms = 0, video keyframe at 90_000 (1000ms), audio at 91_800 (+20ms).
+        let mut seg1 = Vec::new();
+        seg1.extend_from_slice(&make_pes_ts_packet(
+            0x100,
+            0xE0,
+            90_000,
+            &[0, 0, 0, 1, 0x65, 0x88],
+        ));
+        seg1.extend_from_slice(&make_pes_ts_packet(0x101, 0xC0, 91_800, &[0xFF, 0xF1]));
+        let p1 = dummy_piece(0, seg1.len() as u64, vec![]);
+        cut.begin(0, &p1);
+        cut.process(&seg1, &mut out).unwrap();
+
+        // Piece 2 after a gap: origin_ms = 5_000 (450_000 ticks).
+        // Video keyframe at raw 900_000 (10_000ms); interleaved stale audio at raw 892_800 (-80ms =>
+        // out_pts = 442_800 ticks = 4_920ms > Piece 1's last_pts=1_800, but < origin_ms*90=450_000!),
+        // followed by valid audio at raw 900_000 (450_000 ticks) and 903_600 (453_600 ticks).
+        let mut seg2 = Vec::new();
+        seg2.extend_from_slice(&make_pes_ts_packet(
+            0x100,
+            0xE0,
+            900_000,
+            &[0, 0, 0, 1, 0x65, 0x88],
+        ));
+        seg2.extend_from_slice(&make_pes_ts_packet(0x101, 0xC0, 892_800, &[0xEE, 0xEE]));
+        seg2.extend_from_slice(&make_pes_ts_packet(0x101, 0xC0, 900_000, &[0xAA, 0xBB]));
+        seg2.extend_from_slice(&make_pes_ts_packet(0x101, 0xC0, 903_600, &[0xCC, 0xDD]));
+        let p2 = dummy_piece(0, seg2.len() as u64, vec![]);
+        cut.begin(5_000, &p2);
+        cut.process(&seg2, &mut out).unwrap();
+
+        let audio_pts: Vec<i64> = out
+            .chunks_exact(188)
+            .filter(|p| pid_of(p) == 0x101 && pusi(p))
+            .filter_map(|p| payload_start(p).map(|s| read_ts(&p[s + 9..s + 14])))
+            .collect();
+        assert_eq!(audio_pts, vec![1_800, 450_000, 453_600]);
     }
 }

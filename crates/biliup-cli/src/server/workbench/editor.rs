@@ -411,6 +411,136 @@ pub async fn revision(pool: &ConnectionPool, id: i64, rev: i64) -> Result<Docume
     Ok(serde_json::from_str(&text)?)
 }
 
+pub const MAX_RETAINED_REVISIONS: usize = 200;
+
+pub(crate) fn touch_cache_file(path: &std::path::Path) {
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file
+                .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+        }
+    });
+}
+
+async fn prune_revisions_with_limit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: i64,
+    keep_limit: usize,
+    history: &mut history::cursor::Info,
+) -> Result<()> {
+    let keep_limit = keep_limit.max(1);
+    let stack_limit = keep_limit.saturating_sub(1);
+    if let Some(row) =
+        sqlx::query("SELECT past_json, future_json FROM editor_history_cursor WHERE project_id=?")
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        let mut past: Vec<i64> = serde_json::from_str(row.try_get("past_json")?)?;
+        let mut future: Vec<i64> = serde_json::from_str(row.try_get("future_json")?)?;
+        let mut changed = false;
+        if past.len() > stack_limit {
+            past.drain(..past.len() - stack_limit);
+            changed = true;
+        }
+        if future.len() > stack_limit {
+            future.drain(..future.len() - stack_limit);
+            changed = true;
+        }
+        if changed {
+            sqlx::query(
+                "UPDATE editor_history_cursor SET past_json=?, future_json=? WHERE project_id=?",
+            )
+            .bind(serde_json::to_string(&past)?)
+            .bind(serde_json::to_string(&future)?)
+            .bind(project_id)
+            .execute(&mut **tx)
+            .await?;
+            history.can_undo = !past.is_empty();
+            history.undo_revision = past.last().copied();
+            history.can_redo = !future.is_empty();
+            history.redo_revision = future.last().copied();
+        }
+    }
+
+    sqlx::query(
+        "WITH RECURSIVE
+         recent_revs(revision) AS (
+             SELECT revision FROM editor_revisions
+             WHERE project_id = ?1
+             ORDER BY revision DESC
+             LIMIT ?2
+         ),
+         seed_revs(revision) AS (
+             SELECT revision FROM recent_revs
+             UNION
+             SELECT head_revision FROM editor_history_cursor WHERE project_id = ?1
+             UNION
+             SELECT CAST(j.value AS INTEGER)
+             FROM editor_history_cursor c, json_each(c.past_json) j
+             WHERE c.project_id = ?1 AND json_valid(c.past_json)
+             UNION
+             SELECT CAST(j.value AS INTEGER)
+             FROM editor_history_cursor c, json_each(c.future_json) j
+             WHERE c.project_id = ?1 AND json_valid(c.future_json)
+             UNION
+             SELECT a.base_revision FROM editor_agent_turns a
+             WHERE a.project_id = ?1
+               AND (a.status = 'running'
+                    OR (a.undone_at IS NULL AND a.undo_blocked = 0
+                        AND a.base_revision >= COALESCE((SELECT MIN(revision) FROM recent_revs), 1)))
+             UNION
+             SELECT e.revision FROM editor_agent_edits e
+             JOIN editor_agent_turns a ON a.id = e.turn_id
+             WHERE a.project_id = ?1 AND a.status = 'running'
+             UNION
+             SELECT e.revision - 1 FROM editor_agent_edits e
+             JOIN editor_agent_turns a ON a.id = e.turn_id
+             WHERE a.project_id = ?1 AND a.status = 'running' AND e.revision > 1
+             UNION
+             SELECT x.revision FROM editor_exports x
+             WHERE x.project_id = ?1 AND x.phase IN ('queued', 'preparing', 'rendering')
+         ),
+         protected_revs(revision) AS (
+             SELECT revision FROM seed_revs WHERE revision IS NOT NULL
+             UNION
+             SELECT l.parent_revision
+             FROM editor_history_links l
+             JOIN protected_revs p ON l.project_id = ?1 AND l.revision = p.revision
+             WHERE l.is_alias = 1 AND l.parent_revision IS NOT NULL AND l.parent_revision < l.revision
+         )
+         DELETE FROM editor_revisions
+         WHERE project_id = ?1
+           AND revision NOT IN (SELECT revision FROM protected_revs)",
+    )
+    .bind(project_id)
+    .bind(keep_limit as i64)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "DELETE FROM editor_sources
+         WHERE project_id = ?1
+           AND segment_id NOT IN (
+               SELECT CAST(json_extract(s.value, '$.segmentId') AS INTEGER)
+               FROM editor_projects p, json_each(p.document_json, '$.sources') s
+               WHERE p.id = ?1 AND json_valid(p.document_json)
+                 AND json_extract(s.value, '$.kind') = 'recording'
+               UNION
+               SELECT CAST(json_extract(s.value, '$.segmentId') AS INTEGER)
+               FROM editor_revisions r, json_each(r.document_json, '$.sources') s
+               WHERE r.project_id = ?1 AND json_valid(r.document_json)
+                 AND json_extract(s.value, '$.kind') = 'recording'
+           )",
+    )
+    .bind(project_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
 #[derive(serde::Serialize, sqlx::FromRow)]
 pub struct RevisionInfo {
     revision: i64,
@@ -610,7 +740,7 @@ async fn save_inner(
         suggestions::accept(&mut tx, id, rev, &document, suggestion, now).await?;
     }
     recent_media::index_document(&mut tx, id, &document, now).await?;
-    let history = history::cursor::advance(
+    let mut history = history::cursor::advance(
         &mut tx,
         id,
         previous.map(|(_, revision)| revision),
@@ -647,6 +777,7 @@ async fn save_inner(
         )
         .await?;
     }
+    prune_revisions_with_limit(&mut tx, id, MAX_RETAINED_REVISIONS, &mut history).await?;
     tx.commit().await?;
     Ok(Saved {
         summary: Summary {
@@ -696,6 +827,95 @@ pub async fn delete(pool: &ConnectionPool, id: i64, revision: i64) -> Result<()>
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod revision_prune_tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn save_bounds_editor_revisions_while_preserving_active_exports_and_alias_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let doc: Document = serde_json::from_value(json!({
+            "format": "biliup.editor/1",
+            "origin": {"sessionId": null, "inMs": 0, "outMs": 0},
+            "sourceMarkers": [],
+            "warnings": [],
+            "project": {
+                "format": "biliup.timeline/1",
+                "name": "rev-bound",
+                "canvas": {"width": 1920, "height": 1080, "fps": 30},
+                "media": [],
+                "tracks": [{"id": "main", "name": "主视频", "kind": "video", "role": "main", "items": []}]
+            },
+            "sources": {}
+        }))
+        .unwrap();
+
+        let mut saved = save(&pool, None, doc).await.unwrap();
+        let project_id = saved.summary.id;
+
+        // Pin revision 2 via an active queued export so it must survive pruning even past 200 saves!
+        let mut d2 = saved.document.clone();
+        d2.project["name"] = json!("rev-2-exported");
+        saved = save(&pool, Some((project_id, saved.summary.revision)), d2)
+            .await
+            .unwrap();
+        assert_eq!(saved.summary.revision, 2);
+        sqlx::query(
+            "INSERT INTO editor_exports(project_id,revision,phase,job_json,document_json,options_json,created_at)
+             VALUES(?,2,'queued','{}','{}','{}',1)",
+        )
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Save up to revision 225 (> MAX_RETAINED_REVISIONS = 200).
+        for step in 3..=225 {
+            let mut next_doc = saved.document.clone();
+            next_doc.project["name"] = json!(format!("rev-{step}"));
+            saved = save(&pool, Some((project_id, saved.summary.revision)), next_doc)
+                .await
+                .unwrap();
+        }
+        assert_eq!(saved.summary.revision, 225);
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM editor_revisions WHERE project_id=?")
+                .bind(project_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        // 200 recent revisions (26..=225) + 1 oldest cursor entry if distinct + pinned export rev 2:
+        // strictly bounded well below 225, and rev 1 was pruned!
+        assert!(total <= (MAX_RETAINED_REVISIONS + 2) as i64, "got {total}");
+        assert!(matches!(
+            revision(&pool, project_id, 1).await,
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            revision(&pool, project_id, 2).await.unwrap().project["name"],
+            "rev-2-exported"
+        );
+        assert_eq!(
+            revision(&pool, project_id, 225).await.unwrap().project["name"],
+            "rev-225"
+        );
+
+        // Undo still works cleanly against retained cursor history.
+        let undone =
+            history::cursor::step(&pool, project_id, 225, history::cursor::Action::Undo, None)
+                .await
+                .unwrap();
+        assert_eq!(undone.summary.revision, 226);
+        assert_eq!(undone.document.project["name"], "rev-224");
+    }
 }
 
 #[cfg(test)]

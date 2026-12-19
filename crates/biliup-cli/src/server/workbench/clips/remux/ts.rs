@@ -115,7 +115,9 @@ impl TsCut {
         let out_dts = self.out_units(dts);
         if is_video {
             self.video.observe(out_dts.max(0) / UNITS_PER_MS);
-        } else if out_pts < 0 || self.last_pts.get(&pid).is_some_and(|last| out_pts < *last) {
+        } else if out_pts < self.origin_ms * UNITS_PER_MS
+            || self.last_pts.get(&pid).is_some_and(|last| out_pts < *last)
+        {
             return false;
         } else {
             self.last_pts.insert(pid, out_pts);
