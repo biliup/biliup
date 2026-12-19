@@ -48,7 +48,14 @@ const CURVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 /// 在线节点的 `last_seen_at` / `last_summary` 至多这么久落一次盘
 const PERSIST_EVERY_MS: i64 = 60 * 1000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_PENDING_HANDSHAKES: usize = 64;
 const FRAME_LOG_TARGET: &str = "biliup_cli::server::fleet::frames";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreAuth {
+    KnownNode,
+    JoinCandidate,
+}
 
 /// 控制面给出的 relay 地址来源
 #[derive(Debug, Clone)]
@@ -196,6 +203,7 @@ pub struct Controller {
     relay: tokio::sync::Mutex<Option<EmbeddedRelay>>,
     live: Mutex<HashMap<i64, LiveNode>>,
     next_seq: AtomicU64,
+    handshake_permits: Arc<tokio::sync::Semaphore>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
     /// 期望状态版本号：毫秒时钟与「上一个 + 1」取大，重启后也不会倒退
     version: AtomicU64,
@@ -222,6 +230,16 @@ impl Controller {
         relays: RelaySetup,
         relay: Option<EmbeddedRelay>,
     ) -> AppResult<Arc<Self>> {
+        Self::start_with_handshake_limit(pool, secret, relays, relay, MAX_PENDING_HANDSHAKES).await
+    }
+
+    async fn start_with_handshake_limit(
+        pool: ConnectionPool,
+        secret: SecretKey,
+        relays: RelaySetup,
+        relay: Option<EmbeddedRelay>,
+        max_pending_handshakes: usize,
+    ) -> AppResult<Arc<Self>> {
         let map = RelayMap::from_iter(
             relays
                 .local
@@ -243,6 +261,7 @@ impl Controller {
             relay: tokio::sync::Mutex::new(relay),
             live: Mutex::default(),
             next_seq: AtomicU64::new(1),
+            handshake_permits: Arc::new(tokio::sync::Semaphore::new(max_pending_handshakes.max(1))),
             accept_task: Mutex::default(),
             version: AtomicU64::new(0),
             dispatch: tokio::sync::Mutex::new(()),
@@ -662,7 +681,42 @@ impl Controller {
         }
     }
 
-    async fn handle(self: Arc<Self>, incoming: Incoming) {
+    async fn has_open_join_token(&self, now: i64) -> AppResult<bool> {
+        let open: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM fleet_join_tokens WHERE used_at IS NULL AND expires_at > ? LIMIT 1",
+        )
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .change_context(AppError::Custom(
+            "fleet database: check open join tokens".into(),
+        ))?;
+        Ok(open.is_some())
+    }
+
+    async fn precheck_peer(&self, remote: EndpointId) -> AppResult<Result<PreAuth, CloseCode>> {
+        match store::node_by_endpoint(&self.pool, &remote.to_string()).await? {
+            Some(node) if node.revoked_at.is_none() => Ok(Ok(PreAuth::KnownNode)),
+            Some(_) => {
+                info!(remote = %remote.fmt_short(), "fleet connection from a revoked node");
+                Ok(Err(CloseCode::Revoked))
+            }
+            None => {
+                if self.has_open_join_token(now_ms()).await? {
+                    Ok(Ok(PreAuth::JoinCandidate))
+                } else {
+                    warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
+                    Ok(Err(CloseCode::Unauthorized))
+                }
+            }
+        }
+    }
+
+    async fn handle(
+        self: Arc<Self>,
+        incoming: Incoming,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
         let connection = match timeout(HANDSHAKE_TIMEOUT, incoming).await {
             Ok(Ok(connection)) => connection,
             Ok(Err(e)) => {
@@ -675,9 +729,24 @@ impl Controller {
             }
         };
         let remote = connection.remote_id();
+        let preauth = match self.precheck_peer(remote).await {
+            Ok(Ok(preauth)) => preauth,
+            Ok(Err(code)) => {
+                close_with(&connection, code);
+                return;
+            }
+            Err(e) => {
+                warn!(remote = %remote.fmt_short(), error = ?e, "fleet pre-auth check failed");
+                close_with(&connection, CloseCode::Normal);
+                return;
+            }
+        };
         let streams = timeout(HANDSHAKE_TIMEOUT, async {
             let (send, mut recv) = connection.accept_bi().await.ok()?;
-            let body = protocol::read_frame_bytes(&mut recv).await.ok()??;
+            let body =
+                protocol::read_frame_bytes_bounded(&mut recv, protocol::MAX_HANDSHAKE_FRAME_BYTES)
+                    .await
+                    .ok()??;
             Some((send, recv, body))
         })
         .await;
@@ -696,9 +765,14 @@ impl Controller {
             }
         };
         let result = if hello.join.is_some() {
+            let _permit = permit;
             self.join(connection.clone(), send, remote, hello).await
+        } else if preauth == PreAuth::JoinCandidate {
+            warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
+            close_with(&connection, CloseCode::Unauthorized);
+            return;
         } else {
-            self.session(connection.clone(), send, recv, remote, hello)
+            self.session(connection.clone(), send, recv, remote, hello, permit)
                 .await
         };
         if let Err(e) = result {
@@ -770,6 +844,7 @@ impl Controller {
         mut recv: RecvStream,
         remote: EndpointId,
         hello: Hello,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> AppResult<()> {
         let row = store::node_by_endpoint(&self.pool, &remote.to_string()).await?;
         let node = match row {
@@ -828,6 +903,8 @@ impl Controller {
         if let Some(previous) = previous {
             close_with(&previous.connection, CloseCode::Superseded);
         }
+        // 已完成节点身份校验与在线登记，释放握手并发槽位，避免长连接会话占用握手配额
+        drop(permit);
         info!(node = id, name = %node.name, version = %hello.version, "fleet node online");
         // 已经进了在线表：记不下「最近在线」只是少一笔展示用的记录（与心跳落盘一样），不能在这里返回，
         // 否则这一条连同没人收的发帧通道留在在线表里，配对也接不上这条连接
@@ -1247,14 +1324,267 @@ async fn accept_loop(controller: std::sync::Weak<Controller>, endpoint: Endpoint
         let Some(controller) = controller.upgrade() else {
             break;
         };
-        tokio::spawn(controller.handle(incoming));
+        match controller.handshake_permits.clone().try_acquire_owned() {
+            Ok(permit) => {
+                tokio::spawn(controller.handle(incoming, permit));
+            }
+            Err(_) => {
+                debug!("fleet pending handshakes saturated, refusing incoming connection");
+                incoming.refuse();
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::fleet::FLEET_MIGRATOR;
     use crate::server::fleet::ha::sync::{PairEdit, PairMessage, PairSecret, Side, Stamp};
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use iroh::EndpointAddr;
+    use iroh::endpoint::ConnectionError;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::io::AsyncWriteExt;
+
+    async fn test_controller(
+        dir: &std::path::Path,
+        max_pending_handshakes: usize,
+    ) -> (Arc<Controller>, ConnectionPool, EndpointAddr) {
+        let pool = ConnectionManager::new_pool_with(
+            dir.join("fleet.sqlite3").to_str().unwrap(),
+            &FLEET_MIGRATOR,
+        )
+        .await
+        .unwrap();
+        let secret = store::identity(&pool, now_ms()).await.unwrap();
+        let setup = RelaySetup {
+            local: Vec::new(),
+            advertised: Vec::new(),
+            embedded_port: None,
+        };
+        let controller = Controller::start_with_handshake_limit(
+            pool.clone(),
+            secret,
+            setup,
+            None,
+            max_pending_handshakes,
+        )
+        .await
+        .unwrap();
+        let port = controller
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find_map(|addr| addr.is_ipv4().then_some(addr.port()))
+            .expect("bound IPv4 UDP socket");
+        let addr = EndpointAddr::new(controller.endpoint_id())
+            .with_ip_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        (controller, pool, addr)
+    }
+
+    fn app_close_code(err: &ConnectionError) -> Option<CloseCode> {
+        match err {
+            ConnectionError::ApplicationClosed(close) => {
+                CloseCode::from_code(close.error_code.into_inner())
+            }
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn preauth_rejects_unknown_revoked_and_oversized_hello_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, pool, addr) = test_controller(dir.path(), MAX_PENDING_HANDSHAKES).await;
+
+        // 1. 无有效加入票据时，未知公钥在开流前立即以 Unauthorized 关闭
+        let unknown_ep = bind_endpoint(SecretKey::generate(), RelayMap::empty(), false)
+            .await
+            .unwrap();
+        let conn = unknown_ep
+            .connect(addr.clone(), protocol::ALPN)
+            .await
+            .unwrap();
+        let closed = timeout(Duration::from_secs(2), conn.closed())
+            .await
+            .expect("unknown peer must be closed immediately");
+        assert_eq!(app_close_code(&closed), Some(CloseCode::Unauthorized));
+        unknown_ep.close().await;
+
+        // 2. 已吊销公钥即使在存在未过期加入票据期间重连，也立即以 Revoked 关闭且不消耗票据
+        let revoked_secret = SecretKey::generate();
+        let now = now_ms();
+        let (token1, join_secret1) = store::create_token(&pool, None, now, now + 60_000)
+            .await
+            .unwrap();
+        let Redeem::Joined(joined) = store::redeem_token(
+            &pool,
+            &token1.id,
+            &join_secret1,
+            &revoked_secret.public().to_string(),
+            "revoked-node",
+            false,
+            now,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected join");
+        };
+        store::revoke_node(&pool, joined.id, now + 1).await.unwrap();
+
+        let (open_token, _) = store::create_token(&pool, None, now, now + 60_000)
+            .await
+            .unwrap();
+        let revoked_ep = bind_endpoint(revoked_secret, RelayMap::empty(), false)
+            .await
+            .unwrap();
+        let conn = revoked_ep
+            .connect(addr.clone(), protocol::ALPN)
+            .await
+            .unwrap();
+        let closed = timeout(Duration::from_secs(2), conn.closed())
+            .await
+            .expect("revoked peer must be closed immediately");
+        assert_eq!(app_close_code(&closed), Some(CloseCode::Revoked));
+        assert!(
+            store::token_is_open(&pool, &open_token.id, now + 2)
+                .await
+                .unwrap()
+        );
+        revoked_ep.close().await;
+
+        // 3. 加入窗口期间，未认证对端仅发 4 字节超限长度头（如 4 MiB）且保持流打开，
+        // 控制面按 MAX_HANDSHAKE_FRAME_BYTES (64 KiB) 立即以 Protocol 关闭，绝不挂起等待 15s 或预分配 4 MiB
+        for claimed_len in [
+            protocol::MAX_HANDSHAKE_FRAME_BYTES + 1,
+            protocol::MAX_FRAME,
+        ] {
+            let attacker_ep = bind_endpoint(SecretKey::generate(), RelayMap::empty(), false)
+                .await
+                .unwrap();
+            let conn = attacker_ep
+                .connect(addr.clone(), protocol::ALPN)
+                .await
+                .unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&(claimed_len as u32).to_be_bytes())
+                .await
+                .unwrap();
+            send.flush().await.unwrap();
+            let closed = timeout(Duration::from_secs(2), conn.closed())
+                .await
+                .expect("oversized pre-auth frame header must fail immediately without 15s wait");
+            assert_eq!(app_close_code(&closed), Some(CloseCode::Protocol));
+            attacker_ep.close().await;
+        }
+
+        controller.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handshake_semaphore_bounds_stalled_peers_and_releases_on_authenticated_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = 3;
+        let (controller, pool, addr) = test_controller(dir.path(), limit).await;
+        let now = now_ms();
+        // 开启一张未过期票据，让未知密钥可进入等待首帧阶段以测试并发上限
+        let (_open_token, _) = store::create_token(&pool, None, now, now + 60_000)
+            .await
+            .unwrap();
+
+        let mut stalled = Vec::new();
+        for _ in 0..limit {
+            let ep = bind_endpoint(SecretKey::generate(), RelayMap::empty(), false)
+                .await
+                .unwrap();
+            let conn = ep.connect(addr.clone(), protocol::ALPN).await.unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            // 发送合法小长度头但不发正文，挂住在握手读取阶段
+            send.write_all(&16u32.to_be_bytes()).await.unwrap();
+            send.flush().await.unwrap();
+            stalled.push((ep, conn, send, recv));
+        }
+
+        let wait_saturated = async {
+            while controller.handshake_permits.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(2), wait_saturated)
+            .await
+            .expect("all handshake permits should be occupied by stalled peers");
+
+        // 第 limit + 1 条连接应立即被 refuse，不排队也不新起任务
+        let extra_ep = bind_endpoint(SecretKey::generate(), RelayMap::empty(), false)
+            .await
+            .unwrap();
+        let extra_res = timeout(
+            Duration::from_secs(2),
+            extra_ep.connect(addr.clone(), protocol::ALPN),
+        )
+        .await
+        .expect("refused connection must fail promptly without hanging");
+        assert!(extra_res.is_err(), "expected connection over limit to be refused");
+        extra_ep.close().await;
+
+        // 关掉所有挂住的未认证连接后，信号量槽位全部归还
+        for (ep, conn, _send, _recv) in stalled {
+            close_with(&conn, CloseCode::Normal);
+            ep.close().await;
+        }
+        timeout(Duration::from_secs(2), async {
+            while controller.handshake_permits.available_permits() < limit {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("permits released when stalled connections close");
+
+        // 已注册的合法节点完成握手进入长期在线会话后，立即释放握手信号量，不会占满配额
+        let mut live_clients = Vec::new();
+        for idx in 0..(limit + 1) {
+            let node_secret = SecretKey::generate();
+            store::insert_node(
+                &pool,
+                &node_secret.public().to_string(),
+                &format!("node-{idx}"),
+                false,
+                now,
+            )
+            .await
+            .unwrap();
+            let ep = bind_endpoint(node_secret, RelayMap::empty(), false)
+                .await
+                .unwrap();
+            let conn = ep.connect(addr.clone(), protocol::ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let hello = NodeMessage::Hello(Hello {
+                proto: protocol::PROTOCOL_MINOR,
+                version: "1.0.0".into(),
+                name: format!("node-{idx}"),
+                allow_hooks: false,
+                ..Default::default()
+            });
+            protocol::write_frame(&mut send, &hello).await.unwrap();
+            let welcome: ControllerMessage = protocol::read_frame(&mut recv)
+                .await
+                .unwrap()
+                .expect("expected welcome");
+            assert!(matches!(welcome, ControllerMessage::Welcome { .. }));
+            live_clients.push((ep, conn, send, recv));
+        }
+        assert_eq!(
+            controller.handshake_permits.available_permits(),
+            limit,
+            "established sessions must not hold handshake permits"
+        );
+
+        for (ep, conn, _send, _recv) in live_clients {
+            close_with(&conn, CloseCode::Normal);
+            ep.close().await;
+        }
+        controller.shutdown().await;
+    }
 
     /// 配对同步帧里的配置值与凭据原文在帧日志里抹掉，键名、版本与别的帧照旧
     #[test]

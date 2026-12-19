@@ -43,6 +43,10 @@ pub const EVENT_RECORDING_ERROR: &str = "recording_error";
 /// [`Event::kind`]：一场投稿流程失败（登录、上传、提交或之后的后处理）
 pub const EVENT_UPLOAD_FAILED: &str = "upload_failed";
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+/// 认证完成前首帧（`Hello` / `join`）的单帧字节上限，阻断未认证大帧内存放大攻击
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+const INITIAL_FRAME_CAPACITY: usize = 64 * 1024;
+const FRAME_READ_CHUNK: usize = 16 * 1024;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// 控制面超过这么久没收到节点的任何帧就判离线并关掉连接
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(30);
@@ -363,13 +367,18 @@ impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FrameError::Io(e) => write!(f, "{e}"),
-            FrameError::TooLarge(len) => write!(f, "frame of {len} bytes exceeds {MAX_FRAME}"),
+            FrameError::TooLarge(len) => write!(f, "frame of {len} bytes exceeds size limit"),
             FrameError::Json(e) => write!(f, "malformed frame: {e}"),
         }
     }
 }
 
 impl std::error::Error for FrameError {}
+
+#[inline]
+fn initial_frame_capacity(len: usize) -> usize {
+    len.min(INITIAL_FRAME_CAPACITY)
+}
 
 pub async fn write_frame<W, T>(writer: &mut W, message: &T) -> Result<(), FrameError>
 where
@@ -388,8 +397,12 @@ where
     writer.flush().await.map_err(FrameError::Io)
 }
 
-/// 读一帧的原始 JSON 字节。对端正常关流时返回 `None`。
-pub async fn read_frame_bytes<R>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError>
+/// 按给定单帧上限读取一帧原始 JSON 字节；对端正常关流时返回 `None`。
+/// 初始预分配上限为 [`INITIAL_FRAME_CAPACITY`]，随后按块渐进读取，避免仅凭 4 字节长度头直接预分配数 MiB 连续内存。
+pub async fn read_frame_bytes_bounded<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, FrameError>
 where
     R: AsyncRead + Unpin,
 {
@@ -400,16 +413,52 @@ where
         Err(e) => return Err(FrameError::Io(e)),
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max_bytes {
         return Err(FrameError::TooLarge(len));
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await.map_err(FrameError::Io)?;
+    let mut body = Vec::with_capacity(initial_frame_capacity(len));
+    let mut chunk = [0u8; FRAME_READ_CHUNK];
+    while body.len() < len {
+        let want = (len - body.len()).min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..want])
+            .await
+            .map_err(FrameError::Io)?;
+        if n == 0 {
+            return Err(FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading frame body",
+            )));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
     Ok(Some(body))
+}
+
+/// 读一帧的原始 JSON 字节（已认证连接单帧上限 [`MAX_FRAME`]）。对端正常关流时返回 `None`。
+pub async fn read_frame_bytes<R>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError>
+where
+    R: AsyncRead + Unpin,
+{
+    read_frame_bytes_bounded(reader, MAX_FRAME).await
 }
 
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     serde_json::from_slice(body).map_err(FrameError::Json)
+}
+
+pub async fn read_frame_bounded<R, T>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    match read_frame_bytes_bounded(reader, max_bytes).await? {
+        Some(body) => decode(&body).map(Some),
+        None => Ok(None),
+    }
 }
 
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, FrameError>
@@ -417,10 +466,7 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    match read_frame_bytes(reader).await? {
-        Some(body) => decode(&body).map(Some),
-        None => Ok(None),
-    }
+    read_frame_bounded(reader, MAX_FRAME).await
 }
 
 #[cfg(test)]
@@ -465,6 +511,65 @@ mod tests {
             read_frame_bytes(&mut reader).await,
             Err(FrameError::TooLarge(_))
         ));
+
+        // 握手阶段首帧上限更紧：4 字节长度头超过 64 KiB 时立即拒绝，即使写端保持打开也不等待正文
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(&((MAX_HANDSHAKE_FRAME_BYTES + 1) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_frame_bytes_bounded(&mut rx, MAX_HANDSHAKE_FRAME_BYTES),
+        )
+        .await
+        .expect("must fail immediately without waiting for body")
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FrameError::TooLarge(n) if n == MAX_HANDSHAKE_FRAME_BYTES + 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn chunked_frame_reader_caps_initial_capacity_and_reassembles_large_frames() {
+        assert_eq!(initial_frame_capacity(128), 128);
+        assert_eq!(
+            initial_frame_capacity(MAX_FRAME),
+            MAX_HANDSHAKE_FRAME_BYTES,
+            "4 MiB 长度头初始预分配不超过 64 KiB"
+        );
+
+        // 声明 4 MiB 但立即半帧断开时干净报 UnexpectedEof，不挂起
+        let header_only = (MAX_FRAME as u32).to_be_bytes();
+        let mut short_reader = &header_only[..];
+        let err = read_frame_bytes(&mut short_reader).await.unwrap_err();
+        assert!(matches!(err, FrameError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+
+        // 已认证会话发送超过 64 KiB 的合法大帧分块到达时完整重组且不吃掉下一帧边界
+        let (mut tx, mut rx) = tokio::io::duplex(8 * 1024);
+        let large_payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        let trailing = b"{\"type\":\"leave\"}".to_vec();
+        let expected = large_payload.clone();
+        let expected_tail = trailing.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&(large_payload.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            for part in large_payload.chunks(5_000) {
+                tx.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tx.write_all(&(trailing.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            tx.write_all(&trailing).await.unwrap();
+        });
+        let first = read_frame_bytes(&mut rx).await.unwrap().unwrap();
+        assert_eq!(first, expected);
+        let second = read_frame_bytes(&mut rx).await.unwrap().unwrap();
+        assert_eq!(second, expected_tail);
+        assert!(read_frame_bytes(&mut rx).await.unwrap().is_none());
+        writer.await.unwrap();
     }
 
     #[test]
