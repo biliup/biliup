@@ -42,6 +42,10 @@ use tracing::{info, warn};
 const KEEP_FINISHED: usize = 200;
 /// 等导出时多久看一次。
 const EXPORT_POLL: Duration = Duration::from_millis(500);
+/// 发现数据库处于 `exporting` 但内存中没有活跃导出任务时的短暂复核窗口。
+const ORPHAN_RECHECK_DELAY: Duration = Duration::from_millis(50);
+/// 单个切片等待导出的最长时限，防止异常卡住整个串行发布队列。
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 pub const RATE_LIMITED: &str = "B 站提示上传太频繁，已暂停，稍后点继续";
 pub const UNKNOWN_HINT: &str = "请先到 B 站稿件管理确认是否已投稿";
 pub const SUBMITTED: &str = "投稿已提交，无法撤回；投完后这里会显示稿件号";
@@ -345,14 +349,17 @@ pub enum ActionError {
 pub struct ClipPublisher {
     pool: ConnectionPool,
     exports: Arc<ClipExports>,
+    renders: Option<Arc<crate::server::workbench::renders::RenderJobs>>,
     backend: Arc<dyn Bilibili>,
     observations: Option<Arc<UploadObservations>>,
+    export_timeout: Duration,
     /// Serializes session deletion with publication validation and in-memory admission.
     session_admission: tokio::sync::Mutex<()>,
     #[cfg(test)]
     session_admission_attempts: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     queue: Mutex<Queue>,
     wake: Notify,
+    cancel_wake: Notify,
     next_id: AtomicU64,
 }
 
@@ -383,15 +390,32 @@ impl ClipPublisher {
         Self {
             pool,
             exports,
+            renders: None,
             backend,
             observations: None,
+            export_timeout: EXPORT_TIMEOUT,
             session_admission: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             session_admission_attempts: Mutex::new(None),
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
+            cancel_wake: Notify::new(),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_renders(
+        mut self,
+        renders: Arc<crate::server::workbench::renders::RenderJobs>,
+    ) -> Self {
+        self.renders = Some(renders);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_export_timeout(mut self, timeout: Duration) -> Self {
+        self.export_timeout = timeout;
+        self
     }
 
     pub fn with_observations(mut self, observations: Arc<UploadObservations>) -> Self {
@@ -596,6 +620,8 @@ impl ClipPublisher {
             job.view.cancelling = true;
             job.view.detail = "正在取消".into();
             job.view.updated_at = now_ms();
+            drop(queue);
+            self.cancel_wake.notify_waiters();
             return Ok(true);
         }
         if let Some(observation) = queue.jobs[index].observation.take() {
@@ -1000,7 +1026,7 @@ impl ClipPublisher {
         }
     }
 
-    /// 切片导出好了就返回；没导出、失败或产物不见了按 `mode` 导出；正在导出的等它。
+    /// 切片导出好了就返回；没导出、失败或产物不见了按 `mode`（或场次遮挡合成配方）导出；正在导出的等它。
     async fn ensure_exported(
         &self,
         id: u64,
@@ -1008,15 +1034,32 @@ impl ClipPublisher {
         mode: Mode,
         label: &str,
     ) -> Result<Clip, String> {
+        let deadline = tokio::time::Instant::now() + self.export_timeout;
         let mut started = false;
+        let mut started_render: Option<i64> = None;
+        let mut waited_live = false;
+        let mut orphan_checks: u8 = 0;
         loop {
             if self.cancelled(id) {
+                if let Some(render_id) = started_render.take()
+                    && let Some(renders) = &self.renders
+                {
+                    let _ = renders.cancel(render_id).await;
+                } else if started {
+                    self.exports.cancel(clip_id).await;
+                }
                 return Err("已取消".into());
             }
             let clip = clips::get(&self.pool, clip_id)
                 .await
                 .map_err(|e| format!("读切片出错：{e}"))?
                 .ok_or_else(|| format!("切片 #{clip_id} 已经被删掉了"))?;
+            let mask_recipe = clips::session_mask_recipe(
+                &self.pool,
+                clip.session_id,
+                Some((clip.in_ms, clip.out_ms)),
+            )
+            .await?;
             match clip.state {
                 ClipState::Ready | ClipState::Published => {
                     let exists = match clip.output_path.as_deref() {
@@ -1024,22 +1067,110 @@ impl ClipPublisher {
                         None => false,
                     };
                     if exists {
-                        return Ok(clip);
-                    }
-                    if clip.state == ClipState::Published || started {
+                        if let Some(recipe) = &mask_recipe {
+                            if clips::has_matching_masked_output(&self.pool, &clip, &recipe.regions)
+                                .await?
+                            {
+                                return Ok(clip);
+                            }
+                            if clip.state == ClipState::Published || started || waited_live {
+                                return Err(format!(
+                                    "切片 #{clip_id} 的产物未包含当前画面遮挡，请重新合成导出后再发布"
+                                ));
+                            }
+                        } else {
+                            return Ok(clip);
+                        }
+                    } else if clip.state == ClipState::Published || started || waited_live {
                         return Err(format!("切片 #{clip_id} 的文件不见了"));
                     }
                 }
                 ClipState::Exporting => {
-                    let progress = self.exports.progress(clip_id);
-                    let (phase, ratio) = progress
-                        .map(|p| (p.phase, p.ratio))
-                        .unwrap_or(("准备中", None));
-                    self.progress(id, Step::Export, format!("{label}导出 · {phase}"), ratio);
-                    tokio::time::sleep(EXPORT_POLL).await;
+                    if tokio::time::Instant::now() >= deadline {
+                        if let Some(render_id) = started_render.take().or(clip.active_render_id)
+                            && let Some(renders) = &self.renders
+                        {
+                            let _ = renders.cancel(render_id).await;
+                        } else {
+                            self.exports.cancel(clip_id).await;
+                        }
+                        self.exports
+                            .reconcile_exporting(Some(clip.session_id), clip_id, "导出超时，请重试")
+                            .await;
+                        return Err(format!("{label}导出超时，请重试"));
+                    }
+                    if let Some(render_id) = clip.active_render_id {
+                        let render_job =
+                            crate::server::workbench::renders::store::get(&self.pool, render_id)
+                                .await
+                                .map_err(|e| format!("读合成任务出错：{e}"))?;
+                        if let Some(record) = render_job
+                            && matches!(record.view.state.as_str(), "queued" | "running")
+                        {
+                            waited_live = true;
+                            orphan_checks = 0;
+                            self.progress(
+                                id,
+                                Step::Export,
+                                format!("{label}合成导出 · {}", record.view.phase),
+                                record.view.ratio,
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(EXPORT_POLL) => {}
+                                _ = tokio::time::sleep_until(deadline) => {}
+                                _ = self.cancel_wake.notified() => {}
+                            }
+                            continue;
+                        }
+                        if orphan_checks == 0 {
+                            orphan_checks = 1;
+                            tokio::time::sleep(ORPHAN_RECHECK_DELAY).await;
+                            continue;
+                        }
+                        let _ = clips::fail_render_export(
+                            &self.pool,
+                            clip_id,
+                            render_id,
+                            clips::ORPHANED_EXPORT,
+                            now_ms(),
+                        )
+                        .await;
+                        orphan_checks = 0;
+                        continue;
+                    }
+                    if mask_recipe.is_some() {
+                        self.exports.cancel(clip_id).await;
+                        orphan_checks = 0;
+                        continue;
+                    }
+                    if let Some(progress) = self.exports.progress(clip_id) {
+                        waited_live = true;
+                        orphan_checks = 0;
+                        self.progress(
+                            id,
+                            Step::Export,
+                            format!("{label}导出 · {}", progress.phase),
+                            progress.ratio,
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(EXPORT_POLL) => {}
+                            _ = tokio::time::sleep_until(deadline) => {}
+                            _ = self.cancel_wake.notified() => {}
+                        }
+                        continue;
+                    }
+                    if orphan_checks == 0 {
+                        orphan_checks = 1;
+                        tokio::time::sleep(ORPHAN_RECHECK_DELAY).await;
+                        continue;
+                    }
+                    self.exports
+                        .reconcile_exporting(Some(clip.session_id), clip_id, clips::ORPHANED_EXPORT)
+                        .await;
+                    orphan_checks = 0;
                     continue;
                 }
-                ClipState::Failed if started => {
+                ClipState::Failed if started || waited_live => {
                     return Err(format!(
                         "{label}导出失败：{}",
                         clip.error.as_deref().unwrap_or("原因未知")
@@ -1049,6 +1180,23 @@ impl ClipPublisher {
                     return Err(format!("切片 #{clip_id} 已经放弃了"));
                 }
                 ClipState::Draft | ClipState::Failed => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("{label}导出超时，请重试"));
+            }
+            orphan_checks = 0;
+            if let Some(recipe) = mask_recipe {
+                let Some(renders) = &self.renders else {
+                    return Err("该场次配置了画面遮挡，请先执行合成导出后再发布".into());
+                };
+                self.progress(id, Step::Export, format!("{label}开始遮挡合成导出"), None);
+                let view = renders
+                    .enqueue_clip(&clip, recipe)
+                    .await
+                    .map_err(|e| format!("{label}开始遮挡合成导出失败：{e}"))?;
+                started = true;
+                started_render = Some(view.id);
+                continue;
             }
             let mode = if clip.state == ClipState::Draft {
                 mode

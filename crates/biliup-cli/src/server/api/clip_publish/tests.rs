@@ -174,18 +174,18 @@ async fn fixture() -> Fixture {
     .build();
     let clips = Arc::new(ClipExports::new(pool.clone(), dir.path().join("clips")));
     let fixture_clips = clips.clone();
-    let fake = Arc::new(Fake::default());
-    let publisher = Arc::new(ClipPublisher::new(
+    let renders = Arc::new(crate::server::workbench::renders::RenderJobs::new(
         pool.clone(),
-        clips.clone(),
-        Arc::new(fake.clone()),
+        dir.path().join("renders"),
     ));
+    let fake = Arc::new(Fake::default());
+    let publisher = Arc::new(
+        ClipPublisher::new(pool.clone(), clips.clone(), Arc::new(fake.clone()))
+            .with_renders(renders.clone()),
+    );
     publisher.spawn();
     let state = AppState {
-        renders: Arc::new(crate::server::workbench::renders::RenderJobs::new(
-            pool.clone(),
-            dir.path().join("renders"),
-        )),
+        renders,
         pool: pool.clone(),
         clips,
         publisher: publisher.clone(),
@@ -1397,4 +1397,109 @@ async fn frames_are_grabbed_from_real_recordings() {
     let saved =
         std::fs::read(f.dir.path().join(format!("clips/{session}/{id}-cover.jpg"))).unwrap();
     assert!(saved.starts_with(&[0xff, 0xd8, 0xff]));
+}
+
+#[tokio::test]
+async fn cancelled_export_and_session_privacy_masks_are_enforced_through_publish_api() {
+    use crate::server::workbench::renders::{self, EffectType, MaskRegion, RenderRecipe};
+
+    let f = fixture().await;
+    let op = login(&f.app, "op", "operator-password").await;
+
+    // 1. 取消活跃导出后，切片接口不再停留在 exporting，且不会卡死后续发布队列
+    let live_session: i64 = sqlx::query_scalar(
+        "INSERT INTO stream_sessions (name, url, title, date, live_cover_path, started_at, streamer_id)
+         SELECT '主播', 'https://live.bilibili.com/9', '直播中', '2026-09-24 00:00:00', '', 1790000000000, streamer_id
+         FROM stream_sessions WHERE id = ? RETURNING id",
+    )
+    .bind(f.session)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let flv = build_flv(0, 100, 25, None);
+    let cut = flv.keyframes[2].1 as usize + 20;
+    let live_path = f.dir.path().join("api_live.flv.part");
+    std::fs::write(&live_path, &flv.bytes[..cut]).unwrap();
+    sqlx::query(
+        "INSERT INTO segments (session_id, path, container, state, start_ms)
+         VALUES (?, ?, 'flv', 'recording', 0)",
+    )
+    .bind(live_session)
+    .bind(live_path.to_string_lossy().into_owned())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let waiting = json_of(
+        send(
+            &f.app,
+            Some(&op),
+            "POST",
+            &format!("/v1/sessions/{live_session}/clips"),
+            Some(json!({ "in_ms": 500, "out_ms": 1500, "title": "等关键帧", "export": "quick" })),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let waiting_id = waiting["id"].as_i64().unwrap();
+    assert_eq!(waiting["state"], "exporting");
+
+    assert!(f.clips.cancel(waiting_id).await);
+    let after_cancel = json_of(
+        send(
+            &f.app,
+            Some(&op),
+            "GET",
+            &format!("/v1/clips/{waiting_id}"),
+            None,
+        )
+        .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(after_cancel["state"], "failed");
+    assert_eq!(after_cancel["error"], clips::CANCELLED);
+
+    // 2. 配置了 render_recipes 隐私遮挡的场次：直接发布未导出的草稿切片绝不触发裸流拷贝或上传裸原片
+    let masked = RenderRecipe {
+        regions: vec![MaskRegion {
+            id: "chat-box".into(),
+            effect_type: EffectType::Blur,
+            x: 0.05,
+            y: 0.5,
+            width: 0.25,
+            height: 0.4,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    renders::store::save_recipe(&f.pool, f.session, &masked, now_ms())
+        .await
+        .unwrap();
+
+    let unexported_id = f.clip(&op, 1000, 2000, "未压制隐私切片").await;
+    let pub_res = json_of(
+        send(
+            &f.app,
+            Some(&op),
+            "POST",
+            &format!("/v1/clips/{unexported_id}/publish"),
+            Some(json!({})),
+        )
+        .await,
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let jid = pub_res["jobs"][0]["id"].as_u64().unwrap();
+    let failed_job = f.wait_job(&op, jid, "failed").await;
+    assert!(failed_job["error"].is_string(), "{failed_job}");
+    assert!(
+        f.fake.submitted.lock().unwrap().is_empty(),
+        "严禁将未打码切片提交投稿"
+    );
+    assert!(
+        !f.clips.dir(f.session).exists(),
+        "严禁在隐私遮挡场次下调用裸 ClipExports 生成未遮挡文件"
+    );
 }

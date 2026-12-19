@@ -792,3 +792,317 @@ async fn clip_task_is_registered_when_enqueued_with_real_queue_order() {
     assert!(retried.task.order > task.task.order);
     assert_eq!(retried.task.state, "queued");
 }
+
+#[tokio::test]
+async fn cancelled_or_orphaned_exports_never_wedge_the_publish_queue() {
+    use crate::server::workbench::clips::tests::add_segment;
+    use crate::server::workbench::index::tests::build_flv;
+
+    let env = env().await;
+    // 新建一个正在录的分段，使其出点关键帧尚未落盘，令 ClipExports 保持活跃等待状态
+    let live_session: i64 = sqlx::query_scalar(
+        "INSERT INTO stream_sessions (name, url, title, date, live_cover_path, started_at, streamer_id)
+         SELECT 'live', 'https://a', 'live', '2026-09-24 00:00:00', '', 1, streamer_id
+         FROM stream_sessions WHERE id = ? RETURNING id",
+    )
+    .bind(env.session)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let flv = build_flv(0, 100, 25, None);
+    let cut = flv.keyframes[2].1 as usize + 20;
+    let live_path = env._dir.path().join("live_wait.flv.part");
+    std::fs::write(&live_path, &flv.bytes[..cut]).unwrap();
+    add_segment(&env.pool, live_session, &live_path, "recording", 0, None).await;
+
+    let waiting_clip = insert(
+        &env.pool,
+        live_session,
+        &NewClip {
+            marker_id: None,
+            in_ms: 500,
+            out_ms: 1500,
+            title: "waiting".into(),
+            created_by: None,
+            created_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let exporting = clips::begin_export(&env.pool, waiting_clip.id, Mode::Quick, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    env.exports.start(exporting);
+
+    let normal_clip = env.clip(1000, 2000, "normal").await;
+    let first = env
+        .publisher
+        .enqueue(
+            live_session,
+            std::slice::from_ref(&waiting_clip),
+            Settings::default(),
+            Mode::Quick,
+            None,
+            false,
+        )
+        .unwrap();
+    let second = env.enqueue(std::slice::from_ref(&normal_clip));
+
+    for _ in 0..200 {
+        if env
+            .publisher
+            .job(first.id)
+            .is_some_and(|j| j.step == Some(Step::Export))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 取消正在进行的导出：数据库状态回退为 failed，当前发布任务失败退出，后续任务正常完成
+    assert!(env.exports.cancel(waiting_clip.id).await);
+    let (failed_first, _) = env.wait(first.id, JobState::Failed).await;
+    assert!(
+        failed_first
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains(clips::CANCELLED)),
+        "{failed_first:?}"
+    );
+    let saved_waiting = clips::get(&env.pool, waiting_clip.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_waiting.state, ClipState::Failed);
+
+    let (done_second, _) = env.wait(second.id, JobState::Done).await;
+    assert_eq!(done_second.bvid.as_deref(), Some("BV1fake1"));
+
+    // 模拟数据库中遗留无内存任务的孤儿 exporting 行：ensure_exported 自动收敛并重导出完成
+    let orphan_clip = env.clip(1000, 2000, "orphan").await;
+    clips::begin_export(&env.pool, orphan_clip.id, Mode::Quick, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(env.exports.progress(orphan_clip.id).is_none());
+    let orphan_job = env.enqueue(std::slice::from_ref(&orphan_clip));
+    let (done_orphan, _) = env.wait(orphan_job.id, JobState::Done).await;
+    assert_eq!(done_orphan.bvid.as_deref(), Some("BV1fake2"));
+
+    // 验证导出等待超时上限：即使底层导出一直未完成，超过 export_timeout 后也不会无限阻塞队列
+    let fast_timeout_pub = Arc::new(
+        ClipPublisher::new(
+            env.pool.clone(),
+            env.exports.clone(),
+            Arc::new(env.fake.clone()),
+        )
+        .with_export_timeout(Duration::from_millis(250)),
+    );
+    fast_timeout_pub.spawn();
+    let stall_clip = insert(
+        &env.pool,
+        live_session,
+        &NewClip {
+            marker_id: None,
+            in_ms: 500,
+            out_ms: 1500,
+            title: "stall".into(),
+            created_by: None,
+            created_at: 20,
+        },
+    )
+    .await
+    .unwrap();
+    let after_stall = env.clip(1000, 2000, "after-stall").await;
+    let stalled_job = fast_timeout_pub
+        .enqueue(
+            live_session,
+            std::slice::from_ref(&stall_clip),
+            Settings::default(),
+            Mode::Quick,
+            None,
+            false,
+        )
+        .unwrap();
+    let after_job = fast_timeout_pub
+        .enqueue(
+            env.session,
+            std::slice::from_ref(&after_stall),
+            Settings::default(),
+            Mode::Quick,
+            None,
+            false,
+        )
+        .unwrap();
+    let (stalled_out, _) = wait_on(&fast_timeout_pub, stalled_job.id, JobState::Failed).await;
+    assert!(
+        stalled_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("导出超时")),
+        "{stalled_out:?}"
+    );
+    assert_ne!(
+        clips::get(&env.pool, stall_clip.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ClipState::Exporting
+    );
+    let (after_out, _) = wait_on(&fast_timeout_pub, after_job.id, JobState::Done).await;
+    assert_eq!(after_out.bvid.as_deref(), Some("BV1fake3"));
+}
+
+#[tokio::test]
+async fn privacy_masked_sessions_never_bypass_render_recipes_in_publish_queue() {
+    use crate::server::workbench::renders::{
+        self, EffectType, MaskRegion, RenderJobs, RenderRecipe,
+    };
+
+    let env = env().await;
+    let recipe = RenderRecipe {
+        regions: vec![MaskRegion {
+            id: "uid-mask".into(),
+            effect_type: EffectType::Mosaic,
+            x: 0.1,
+            y: 0.1,
+            width: 0.3,
+            height: 0.2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    renders::store::save_recipe(&env.pool, env.session, &recipe, now_ms())
+        .await
+        .unwrap();
+
+    // 1. 未挂载 RenderJobs 时：直接拒绝裸片自动补导出，绝不触发 ClipExports 或上传原片
+    let draft = env.clip(1000, 2000, "unexported-masked").await;
+    let job = env.enqueue(std::slice::from_ref(&draft));
+    let (failed, _) = env.wait(job.id, JobState::Failed).await;
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("画面遮挡")),
+        "{failed:?}"
+    );
+    assert!(lock(&env.fake.uploads).is_empty());
+    assert!(lock(&env.fake.submitted).is_empty());
+    assert!(!env.exports.dir(env.session).exists());
+
+    // 2. 挂载 RenderJobs 时：即使切片已有早期裸导出产物，或处于草稿态，也必须走遮挡合成而非裸传
+    let renders = Arc::new(RenderJobs::new(
+        env.pool.clone(),
+        env._dir.path().join("renders"),
+    ));
+    let masked_pub = Arc::new(
+        ClipPublisher::new(
+            env.pool.clone(),
+            env.exports.clone(),
+            Arc::new(env.fake.clone()),
+        )
+        .with_renders(renders.clone()),
+    );
+    masked_pub.spawn();
+
+    let stale_raw = env.clip(1000, 2000, "stale-raw").await;
+    let raw_dir = env.exports.dir(env.session);
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    let raw_file = raw_dir.join(format!("{}.flv", stale_raw.id));
+    std::fs::write(&raw_file, b"UNMASKED_RAW_VIDEO").unwrap();
+    clips::begin_export(&env.pool, stale_raw.id, Mode::Quick, 2)
+        .await
+        .unwrap();
+    clips::finish_export(
+        &env.pool,
+        stale_raw.id,
+        &clips::Exported {
+            cut_in_ms: 1000,
+            cut_out_ms: 2000,
+            output_path: raw_file.to_string_lossy().into_owned(),
+            output_bytes: 18,
+            duration_ms: 1000,
+        },
+        3,
+    )
+    .await
+    .unwrap();
+
+    let raw_job = masked_pub
+        .enqueue(
+            env.session,
+            std::slice::from_ref(&stale_raw),
+            Settings::default(),
+            Mode::Quick,
+            None,
+            false,
+        )
+        .unwrap();
+    let (raw_failed, _) = wait_on(&masked_pub, raw_job.id, JobState::Failed).await;
+    assert!(
+        raw_failed.error.is_some(),
+        "缺少可用 FFmpeg 合成遮挡时必须失败关闭，不能回退上传裸原片"
+    );
+    assert!(
+        lock(&env.fake.uploads).is_empty(),
+        "严禁把遮挡前的裸原片上传到 B 站"
+    );
+    let render_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM render_jobs WHERE clip_id = ?")
+            .bind(stale_raw.id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(render_count, 1, "必须委托 RenderJobs 创建遮挡合成任务");
+
+    // 3. 已由 RenderJobs 按当前遮挡区域压制完成的成片允许正常上传发布
+    let masked_clip = env.clip(1000, 2000, "masked-ready").await;
+    let spec = renders
+        .make_spec(env.session, Some(masked_clip.id), None, recipe.clone())
+        .await
+        .unwrap();
+    let record = renders::store::insert(&env.pool, &spec, now_ms())
+        .await
+        .unwrap();
+    clips::begin_render_export(&env.pool, masked_clip.id, record.view.id, now_ms())
+        .await
+        .unwrap()
+        .unwrap();
+    renders::store::running(&env.pool, record.view.id, now_ms())
+        .await
+        .unwrap();
+    let masked_output = env._dir.path().join("renders/masked-ready.mp4");
+    std::fs::create_dir_all(masked_output.parent().unwrap()).unwrap();
+    std::fs::write(&masked_output, b"MASKED_COMPOSED_MP4").unwrap();
+    renders::store::finish(
+        &env.pool,
+        record.view.id,
+        masked_output.to_str().unwrap(),
+        19,
+        1000,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+
+    let ready_clip = clips::get(&env.pool, masked_clip.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ok_job = masked_pub
+        .enqueue(
+            env.session,
+            std::slice::from_ref(&ready_clip),
+            Settings::default(),
+            Mode::Quick,
+            None,
+            false,
+        )
+        .unwrap();
+    let (done, _) = wait_on(&masked_pub, ok_job.id, JobState::Done).await;
+    assert_eq!(done.bvid.as_deref(), Some("BV1fake1"));
+    assert_eq!(lock(&env.fake.uploads).as_slice(), &[masked_output]);
+}

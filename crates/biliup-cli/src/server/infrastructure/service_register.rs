@@ -98,6 +98,7 @@ impl ServiceRegister {
                 clips.clone(),
                 Arc::new(BiliBackend::new(config.clone(), client.clone())),
             )
+            .with_renders(renders.clone())
             .with_observations(upload_observations.clone()),
         );
         publisher.spawn();

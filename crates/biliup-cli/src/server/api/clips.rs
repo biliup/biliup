@@ -245,6 +245,7 @@ pub async fn create_clip(
     caller: Caller,
     State(pool): State<ConnectionPool>,
     State(exports): State<Arc<ClipExports>>,
+    State(renders): State<Arc<crate::server::workbench::renders::RenderJobs>>,
     Path(id): Path<i64>,
     Json(body): Json<CreateClip>,
 ) -> Response {
@@ -326,6 +327,23 @@ pub async fn create_clip(
         Ok(_) => {}
         Err(e) => return internal(e),
     }
+    let mask_recipe = if let Some(mode) = body.export {
+        match clips::session_mask_recipe(&pool, id, Some((in_ms, out_ms))).await {
+            Ok(Some(mut recipe)) => {
+                if mode != Mode::Precise {
+                    return bad_request("弹幕和遮挡需要合成导出，不能使用快速剪");
+                }
+                if let Some(quality) = body.quality {
+                    recipe.encoding.quality = quality;
+                }
+                Some(recipe)
+            }
+            Ok(None) => None,
+            Err(message) => return conflict(message),
+        }
+    } else {
+        None
+    };
     let new = NewClip {
         marker_id: body.marker_id,
         in_ms,
@@ -338,7 +356,16 @@ pub async fn create_clip(
         Ok(clip) => clip,
         Err(e) => return internal(e),
     };
-    if let Some(mode) = body.export {
+    if let Some(recipe) = mask_recipe {
+        if let Err(error) = renders.enqueue_clip(&clip, recipe).await {
+            return conflict(error);
+        }
+        match clips::get(&pool, clip.id).await {
+            Ok(Some(updated)) => clip = updated,
+            Ok(None) => return clip_not_found(),
+            Err(e) => return internal(e),
+        }
+    } else if let Some(mode) = body.export {
         match clips::begin_export(&pool, clip.id, mode, now).await {
             Ok(Some(exporting)) => {
                 exports.start_with_quality(exporting.clone(), body.quality.unwrap_or_default());
@@ -518,7 +545,7 @@ pub async fn delete_clip(
     }
     match clips::delete(&pool, owner, cid).await {
         Ok(Some(_)) => {
-            exports.cancel(cid);
+            exports.cancel(cid).await;
             exports.remove_outputs(owner, cid).await;
             let _ = tokio::fs::remove_file(cover_file(&exports.dir(owner), cid)).await;
             StatusCode::NO_CONTENT.into_response()
@@ -552,15 +579,35 @@ pub async fn export_clip(
     ) {
         return conflict("这个切片在发布队列里，等它发完或先移出队列再导出");
     }
-    if let Some(recipe) = body.recipe {
+    let clip = match clips::get(&pool, cid).await {
+        Ok(Some(clip)) => clip,
+        Ok(None) => return clip_not_found(),
+        Err(error) => return internal(error),
+    };
+    let mask_recipe =
+        match clips::session_mask_recipe(&pool, clip.session_id, Some((clip.in_ms, clip.out_ms)))
+            .await
+        {
+            Ok(recipe) => recipe,
+            Err(message) => return conflict(message),
+        };
+    let effective_recipe = match (body.recipe, mask_recipe) {
+        (Some(recipe), Some(_)) if recipe.regions.is_empty() => {
+            return bad_request("该场次配置了画面遮挡，导出时不能省略遮挡区域");
+        }
+        (Some(recipe), _) => Some(recipe),
+        (None, Some(mut recipe)) => {
+            if let Some(quality) = body.quality {
+                recipe.encoding.quality = quality;
+            }
+            Some(recipe)
+        }
+        (None, None) => None,
+    };
+    if let Some(recipe) = effective_recipe {
         if body.mode != Mode::Precise {
             return bad_request("弹幕和遮挡需要合成导出，不能使用快速剪");
         }
-        let clip = match clips::get(&pool, cid).await {
-            Ok(Some(clip)) => clip,
-            Ok(None) => return clip_not_found(),
-            Err(error) => return internal(error),
-        };
         if let Err(error) = renders.enqueue_clip(&clip, recipe).await {
             return conflict(error);
         }
@@ -641,6 +688,20 @@ pub async fn download_clip(
         Ok(None) => return clip_not_found(),
         Err(e) => return internal(e),
     };
+    match clips::session_mask_recipe(&pool, clip.session_id, Some((clip.in_ms, clip.out_ms))).await
+    {
+        Ok(Some(recipe)) => {
+            match clips::has_matching_masked_output(&pool, &clip, &recipe.regions).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return conflict("该场次配置了画面遮挡，请先重新合成导出切片后再下载");
+                }
+                Err(message) => return conflict(message),
+            }
+        }
+        Ok(None) => {}
+        Err(message) => return conflict(message),
+    }
     let path = match query.format {
         DownloadFormat::Source => match clip.output_path.as_deref() {
             Some(path)
