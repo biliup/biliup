@@ -863,54 +863,87 @@ impl Credential {
     }
 
     pub async fn login_by_qrcode(&self, value: Value) -> Result<LoginInfo> {
-        let mut form = json!({
-            "appkey": AppKeyStore::BiliTV.app_key(),
-            "auth_code": value["data"]["auth_code"],
-            "local_id": "0",
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
-        });
-        let urlencoded = serde_urlencoded::to_string(&form)?;
-        let sign = Self::sign(&urlencoded, AppKeyStore::BiliTV.appsec());
-        form["sign"] = Value::from(sign);
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let raw = self
-                .0
-                .client
-                .post("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
-                .form(&form)
-                .send()
-                .await?
-                .error_for_status()?;
-            let full = raw.bytes().await?;
+        const QRCODE_POLL_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+        self.login_by_qrcode_with_endpoint(
+            value,
+            "https://passport.bilibili.com/x/passport-tv-login/qrcode/poll",
+            QRCODE_POLL_TOTAL_TIMEOUT,
+        )
+        .await
+    }
 
-            let res: ResponseData<ResponseValue> = serde_json::from_slice(&full).map_err(|_| {
-                Kind::Custom(format!(
-                    "error decoding credential API response body ({} bytes)",
-                    full.len()
-                ))
-            })?;
-            match res {
-                ResponseData {
-                    code: 0,
-                    data: Some(ResponseValue::Login(info)),
-                    ..
-                } => {
-                    self.set_cookie(&info.cookie_info)?;
-                    break Ok(LoginInfo {
-                        platform: Some("BiliTV".to_string()),
-                        ..info
-                    });
-                }
-                ResponseData { code: 86039, .. } => {
-                    // 二维码尚未确认;
-                    // form["ts"] = Value::from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
-                }
-                _ => {
-                    break Err(Kind::Custom(format!("{res:#?}")));
+    async fn login_by_qrcode_with_endpoint(
+        &self,
+        value: Value,
+        poll_url: &str,
+        total_timeout: Duration,
+    ) -> Result<LoginInfo> {
+        let auth_code = value["data"]["auth_code"].clone();
+        tokio::time::timeout(total_timeout, async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut form = json!({
+                    "appkey": AppKeyStore::BiliTV.app_key(),
+                    "auth_code": auth_code,
+                    "local_id": "0",
+                    "ts": ts,
+                });
+                let urlencoded = serde_urlencoded::to_string(&form)?;
+                let sign = Self::sign(&urlencoded, AppKeyStore::BiliTV.appsec());
+                form["sign"] = Value::from(sign);
+
+                let raw = self
+                    .0
+                    .client
+                    .post(poll_url)
+                    .form(&form)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let full = raw.bytes().await?;
+
+                let res: ResponseData<ResponseValue> =
+                    serde_json::from_slice(&full).map_err(|_| {
+                        Kind::Custom(format!(
+                            "error decoding credential API response body ({} bytes)",
+                            full.len()
+                        ))
+                    })?;
+                match res {
+                    ResponseData {
+                        code: 0,
+                        data: Some(ResponseValue::Login(info)),
+                        ..
+                    } => {
+                        self.set_cookie(&info.cookie_info)?;
+                        break Ok(LoginInfo {
+                            platform: Some("BiliTV".to_string()),
+                            ..info
+                        });
+                    }
+                    ResponseData {
+                        code: 86039 | 86090,
+                        ..
+                    } => {
+                        // 二维码尚未扫码确认，继续轮询直至总超时上限
+                    }
+                    _ => {
+                        break Err(Kind::Custom(format!("{res:#?}")));
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|_| {
+            Kind::Custom(format!(
+                "QR code login timed out after {}s waiting for confirmation",
+                total_timeout.as_secs()
+            ))
+        })?
     }
 
     /// 获取 Web 端 buvid3 和 buvid4
@@ -1116,5 +1149,105 @@ impl Credential {
 impl Default for Credential {
     fn default() -> Self {
         Self::new(None)
+    }
+}
+
+#[cfg(test)]
+mod qrcode_poll_tests {
+    use super::Credential;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn qrcode_login_polling_times_out_when_unconfirmed_forever() {
+        let app = axum::Router::new().route(
+            "/poll",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "code": 86039,
+                    "message": "二维码尚未确认",
+                    "data": null
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let cred = Credential::new(None);
+        let err = cred
+            .login_by_qrcode_with_endpoint(
+                json!({ "data": { "auth_code": "test-auth-code" } }),
+                &format!("http://{addr}/poll"),
+                Duration::from_millis(1200),
+            )
+            .await
+            .expect_err("unconfirmed QR code polling must time out");
+        assert!(
+            err.to_string().contains("QR code login timed out"),
+            "unexpected error: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qrcode_login_polling_succeeds_after_pending_states() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_route = calls.clone();
+        let app = axum::Router::new().route(
+            "/poll",
+            axum::routing::post(move || {
+                let calls = calls_route.clone();
+                async move {
+                    let mut n = calls.lock().unwrap();
+                    *n += 1;
+                    if *n == 1 {
+                        axum::Json(json!({ "code": 86039, "message": "未扫码", "data": null }))
+                    } else if *n == 2 {
+                        axum::Json(
+                            json!({ "code": 86090, "message": "已扫码未确认", "data": null }),
+                        )
+                    } else {
+                        axum::Json(json!({
+                            "code": 0,
+                            "message": "0",
+                            "data": {
+                                "cookie_info": {
+                                    "cookies": [
+                                        { "name": "SESSDATA", "value": "sess_ok" },
+                                        { "name": "bili_jct", "value": "csrf_ok" }
+                                    ]
+                                },
+                                "sso": [],
+                                "token_info": {
+                                    "access_token": "tok_ok",
+                                    "expires_in": 2592000,
+                                    "mid": 12345,
+                                    "refresh_token": "ref_ok"
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let cred = Credential::new(None);
+        let info = cred
+            .login_by_qrcode_with_endpoint(
+                json!({ "data": { "auth_code": "test-auth-code" } }),
+                &format!("http://{addr}/poll"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("QR code login should succeed on 3rd poll");
+        assert_eq!(info.token_info.access_token, "tok_ok");
+        assert_eq!(cred.get_cookie("SESSDATA").unwrap(), "sess_ok");
+        assert_eq!(*calls.lock().unwrap(), 3);
+        server.abort();
     }
 }
