@@ -17,6 +17,8 @@ pub struct Jobs {
     pub(super) pool: ConnectionPool,
     pub(super) root: PathBuf,
     live: Mutex<HashMap<i64, (CancellationToken, Value)>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    stop: CancellationToken,
 }
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -62,7 +64,51 @@ impl Jobs {
             pool,
             root,
             live: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(Vec::new()),
+            stop: CancellationToken::new(),
         }
+    }
+    pub fn stop(&self) {
+        self.stop.cancel();
+        for (token, _) in lock(&self.live).values() {
+            token.cancel();
+        }
+    }
+    pub async fn shutdown(&self) {
+        self.stop();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let handles: Vec<_> = std::mem::take(&mut *lock(&self.tasks));
+                if handles.is_empty() {
+                    break;
+                }
+                for handle in handles {
+                    let _ = handle.await;
+                }
+            }
+        })
+        .await;
+    }
+    fn track_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = lock(&self.tasks);
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+    #[cfg(test)]
+    pub(crate) fn spawn_test_export<F, Fut>(&self, id: i64, initial_job: Value, work: F)
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let token = self.stop.child_token();
+        lock(&self.live).insert(id, (token.clone(), initial_job));
+        self.track_task(tokio::spawn(async move {
+            work(token).await;
+        }));
+    }
+    #[cfg(test)]
+    pub(crate) fn remove_live_for_test(&self, id: i64) {
+        lock(&self.live).remove(&id);
     }
     pub async fn initialize(&self) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE editor_exports SET phase='failed',job_json=json_set(job_json,'$.phase','failed','$.error','服务重启中断了导出，请重试') WHERE phase IN ('queued','preparing','rendering')").execute(&self.pool).await?;
@@ -101,6 +147,9 @@ impl Jobs {
     /// Retry the stored export snapshot; later project edits must not change its content or options.
     /// One child per attempt makes retries safe when a response is lost or two pages click together.
     pub async fn retry(self: &Arc<Self>, project: i64, previous: i64) -> Result<String, String> {
+        if self.stop.is_cancelled() {
+            return Err("服务正在停止，无法提交导出".into());
+        }
         super::available()?;
         let _lifecycle = MEDIA_LIFECYCLE.read().await;
         let mut tx = self
@@ -173,12 +222,12 @@ impl Jobs {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        let token = CancellationToken::new();
+        let token = self.stop.child_token();
         lock(&self.live).insert(id, (token.clone(), job));
         let jobs = self.clone();
-        tokio::spawn(async move {
+        self.track_task(tokio::spawn(async move {
             jobs.run(id, project, document, brand, options, token).await;
-        });
+        }));
         Ok(format!("editor-export-{id}"))
     }
     pub(crate) async fn enqueue_agent(
@@ -201,6 +250,9 @@ impl Jobs {
         owner: Option<(&str, &str)>,
         parent: Option<&CancellationToken>,
     ) -> Result<String, String> {
+        if self.stop.is_cancelled() {
+            return Err("服务正在停止，无法提交导出".into());
+        }
         if let Some((turn,key))=owner
             && let Some(id)=sqlx::query_scalar::<_,i64>("SELECT id FROM editor_exports WHERE project_id=? AND agent_turn_id=? AND request_key=?").bind(project).bind(turn).bind(key).fetch_optional(&self.pool).await.map_err(|e|e.to_string())?{return Ok(format!("editor-export-{id}"))}
         super::available()?;
@@ -221,10 +273,14 @@ impl Jobs {
         let options = json!({"quality":input["quality"],"video":input["video"],"range":input["range"],
             "burnCaptions":input["burnCaptions"].as_bool().unwrap_or(true),"motionBlur":input["motionBlur"].as_bool().unwrap_or(false),"targetLufs":target,"subtitles":input["subtitles"]});
         let parsed: Options = serde_json::from_value(options.clone()).map_err(|e| e.to_string())?;
-        let token = parent
-            .map(CancellationToken::child_token)
-            .unwrap_or_default();
+        let token = match parent {
+            Some(parent) => parent.child_token(),
+            None => self.stop.child_token(),
+        };
         let _cancel = token.clone().drop_guard();
+        if self.stop.is_cancelled() {
+            token.cancel();
+        }
         let mut browser = super::browser::Browser::launch(&token).await?;
         let preview = browser
             .eval(&format!(
@@ -303,7 +359,7 @@ impl Jobs {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        let token = CancellationToken::new();
+        let token = self.stop.child_token();
         lock(&self.live).insert(id, (token.clone(), job));
         if parent.is_some_and(CancellationToken::is_cancelled) {
             token.cancel();
@@ -321,10 +377,10 @@ impl Jobs {
             }
         }
         let jobs = self.clone();
-        tokio::spawn(async move {
+        self.track_task(tokio::spawn(async move {
             jobs.run(id, project, saved.document, brand, options, token)
                 .await;
-        });
+        }));
         Ok(format!("editor-export-{id}"))
     }
     async fn run(
@@ -347,23 +403,66 @@ impl Jobs {
             ).await?;
             // Preserve the original timeline clock through preparation and rendering.
             // The range limits sampled frames; it never creates a retimed project.
-            let effects = tempfile::Builder::new()
+            let effects = match tempfile::Builder::new()
                 .prefix("editor-effects-")
                 .tempdir()
+            {
+                Ok(dir) => dir,
+                Err(e) => {
+                    browser.close().await;
+                    return Err(e.to_string());
+                }
+            };
+            let pre_render = async {
+                super::recording_effects::prepare(
+                    &self.pool,
+                    &mut browser,
+                    super::recording_effects::Preparation {
+                        document: &mut document,
+                        range: &options["range"],
+                        paths: &mut paths,
+                        directory: effects.path(),
+                    },
+                    &cancel,
+                    |done, total| {
+                        if let Some((_, job)) = lock(&self.live).get_mut(&id) {
+                            job["phase"] = json!("preparing");
+                            job["step"] = json!({"kind":"graphics","done":done,"total":total})
+                        }
+                    },
+                )
+                .await?;
+                let picture: std::collections::BTreeSet<String> = serde_json::from_value(
+                    browser
+                        .eval(&format!(
+                            "BiliupExport.pictureItemIds({},{})",
+                            document.project, options["range"],
+                        ))
+                        .await?,
+                )
+                .map_err(|error| format!("画面素材计划无效：{error}"))?;
+                let graphics = editor::graphics::load_for_render(
+                    &self.pool,
+                    project,
+                    &document.project,
+                    Some(&picture),
+                )
+                .await
                 .map_err(|e| e.to_string())?;
-            super::recording_effects::prepare(&self.pool, &mut browser, super::recording_effects::Preparation { document: &mut document, range: &options["range"], paths: &mut paths, directory: effects.path() }, &cancel, |done, total| {
-                    if let Some((_, job)) = lock(&self.live).get_mut(&id) {
-                        job["phase"] = json!("preparing");
-                        job["step"] = json!({"kind":"graphics","done":done,"total":total})
-                    }
-                })
-            .await?;
-            let picture: std::collections::BTreeSet<String> = serde_json::from_value(browser.eval(&format!(
-                "BiliupExport.pictureItemIds({},{})",document.project,options["range"],
-            )).await?).map_err(|error|format!("画面素材计划无效：{error}"))?;
-            let graphics=editor::graphics::load_for_render(&self.pool,project,&document.project,Some(&picture)).await.map_err(|e|e.to_string())?;
-            let assets=editor::fonts::materialize(&self.root,&brand).await;
-            super::render_graphics(super::RenderProject { project: document.project, paths, graphics, assets }, serde_json::from_value(options).map_err(|e| e.to_string())?, &self.root, &self.path(id), &cancel, Some(browser), |progress| {
+                let parsed_options: Options =
+                    serde_json::from_value(options).map_err(|e| e.to_string())?;
+                let assets = editor::fonts::materialize(&self.root, &brand).await;
+                Ok::<_, String>((graphics, parsed_options, assets))
+            }
+            .await;
+            let (graphics, parsed_options, assets) = match pre_render {
+                Ok(ready) => ready,
+                Err(error) => {
+                    browser.close().await;
+                    return Err(error);
+                }
+            };
+            super::render_graphics(super::RenderProject { project: document.project, paths, graphics, assets }, parsed_options, &self.root, &self.path(id), &cancel, Some(browser), |progress| {
                     if let Some((_, job)) = lock(&self.live).get_mut(&id) {
                         match progress {
                             Progress::Sound { done, total } => {

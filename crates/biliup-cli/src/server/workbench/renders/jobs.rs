@@ -672,6 +672,7 @@ impl RenderJobs {
         self.stop();
         self.editor_agent.shutdown().await;
         self.editor_generate.shutdown().await;
+        self.editor_exports.shutdown().await;
         self.editor_proxies.shutdown().await;
         for _ in 0..600 {
             if lock(&self.tokens).is_empty() {
@@ -683,6 +684,7 @@ impl RenderJobs {
     pub fn stop(&self) {
         self.editor_agent.stop();
         self.editor_generate.stop();
+        self.editor_exports.stop();
         self.editor_analysis.stop();
         self.editor_proxies.stop();
         for token in lock(&self.tokens).values() {
@@ -755,5 +757,68 @@ mod progress_tests {
         assert_eq!(snapshot.speed, Some(4.));
         assert_eq!(snapshot.encoder.as_deref(), Some("h264_nvenc"));
         assert!(rx.changed().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn render_jobs_shutdown_cancels_and_awaits_editor_exports() {
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(temp.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let jobs = Arc::new(RenderJobs::new(pool.clone(), temp.path().join("renders")));
+        let project_id: i64 = sqlx::query_scalar(
+            "INSERT INTO editor_projects(name,revision,document_json,created_at,updated_at) VALUES('p',1,'{}',1,1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let export_id: i64 = sqlx::query_scalar(
+            "INSERT INTO editor_exports(project_id,revision,phase,job_json,document_json,options_json,brand_json,created_at) VALUES(?,1,'preparing','{\"phase\":\"preparing\"}','{}','{}','{}',1) RETURNING id",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cleaned_flag = cleaned.clone();
+        let exports = jobs.editor_exports.clone();
+        let db = pool.clone();
+        jobs.editor_exports.spawn_test_export(export_id, json!({"phase": "preparing"}), move |cancel| async move {
+            cancel.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            sqlx::query("UPDATE editor_exports SET phase='cancelled',job_json='{\"phase\":\"cancelled\"}' WHERE id=?")
+                .bind(export_id)
+                .execute(&db)
+                .await
+                .unwrap();
+            cleaned_flag.store(true, Ordering::SeqCst);
+            exports.remove_live_for_test(export_id);
+        });
+
+        jobs.shutdown().await;
+        assert!(
+            cleaned.load(Ordering::SeqCst),
+            "RenderJobs::shutdown must await active editor_exports cleanup"
+        );
+        assert!(jobs.editor_exports.live_snapshot(export_id).is_none());
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM editor_exports WHERE id=?")
+                .bind(export_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "cancelled");
+        assert!(
+            jobs.editor_exports
+                .enqueue(project_id, 1, json!({"quality": "draft"}))
+                .await
+                .is_err(),
+            "stopped editor_exports must reject new submissions"
+        );
     }
 }
