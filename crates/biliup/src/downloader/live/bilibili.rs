@@ -483,12 +483,22 @@ impl BilibiliLive {
         mid
     }
 
+    fn cdn_probe_headers(&self, referer: &str) -> LiveResult<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(BILIBILI_USER_AGENT));
+        if let Ok(referer) = HeaderValue::from_str(referer) {
+            headers.insert(REFERER, referer);
+        }
+        Ok(headers)
+    }
+
     async fn check_url_healthy(&self, url: &str) -> Option<String> {
+        let probe_headers = self.cdn_probe_headers(&self.url).ok()?;
         if url.contains(".m3u8") {
             let response = self
                 .client
                 .get(url)
-                .headers(self.headers(&self.url).ok()?)
+                .headers(probe_headers.clone())
                 .send()
                 .await
                 .ok()?;
@@ -501,7 +511,7 @@ impl BilibiliLive {
                 let response = self
                     .client
                     .get(&nested)
-                    .headers(self.headers(&self.url).ok()?)
+                    .headers(probe_headers)
                     .send()
                     .await
                     .ok()?;
@@ -513,7 +523,7 @@ impl BilibiliLive {
         let response = self
             .client
             .get(url)
-            .headers(self.headers(&self.url).ok()?)
+            .headers(probe_headers.clone())
             .send()
             .await
             .ok()?;
@@ -530,7 +540,7 @@ impl BilibiliLive {
             let response = self
                 .client
                 .get(&resolved)
-                .headers(self.headers(&self.url).ok()?)
+                .headers(probe_headers)
                 .send()
                 .await
                 .ok()?;
@@ -579,14 +589,10 @@ impl BilibiliLive {
     }
 
     fn stream_headers(&self) -> HashMap<String, String> {
-        let mut headers = HashMap::from([
+        HashMap::from([
             ("referer".to_string(), BILIBILI_REFERER.to_string()),
             ("user-agent".to_string(), BILIBILI_USER_AGENT.to_string()),
-        ]);
-        if let Some(cookie) = self.cookie() {
-            headers.insert("cookie".to_string(), cookie);
-        }
-        headers
+        ])
     }
 
     fn danmaku_source(&self) -> Option<DanmakuSource> {
@@ -762,11 +768,8 @@ fn first_variant_uri(text: &str) -> Option<String> {
 }
 
 fn resolve_url(base: &str, value: &str) -> Option<String> {
-    Url::parse(base)
-        .ok()?
-        .join(value)
-        .ok()
-        .map(|url| url.to_string())
+    let resolved = Url::parse(base).ok()?.join(value).ok()?;
+    matches!(resolved.scheme(), "http" | "https").then(|| resolved.to_string())
 }
 
 fn now_unix() -> u64 {
@@ -785,11 +788,14 @@ fn extract_cdn(extra: &str) -> String {
 }
 
 fn normalize_api(value: Option<&str>) -> String {
-    let value = value.unwrap_or(BILIBILI_API_BASE);
+    let value = value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BILIBILI_API_BASE);
     let value = if value.starts_with("http://") || value.starts_with("https://") {
         value.to_string()
     } else {
-        format!("http://{value}")
+        format!("https://{value}")
     };
     value.trim_end_matches('/').to_string()
 }
@@ -961,5 +967,140 @@ mod tests {
             "data": { "room_info": { "room_id": 1, "live_status": 0 } }
         });
         assert!(parse_room_profile(&offline).unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_api_defaults_bare_hosts_to_https() {
+        assert_eq!(normalize_api(None), "https://api.live.bilibili.com");
+        assert_eq!(normalize_api(Some("  ")), "https://api.live.bilibili.com");
+        assert_eq!(
+            normalize_api(Some("custom-api.example.com/")),
+            "https://custom-api.example.com"
+        );
+        assert_eq!(
+            normalize_api(Some("https://custom-api.example.com/v1/")),
+            "https://custom-api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_api(Some("http://127.0.0.1:8080/")),
+            "http://127.0.0.1:8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_and_cdn_redirect_probes_never_attach_account_cookies() {
+        use axum::{
+            Router,
+            http::{HeaderMap as AxumHeaderMap, StatusCode, header},
+            response::IntoResponse,
+            routing::get,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let seen_cookies: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let redirect_seen = seen_cookies.clone();
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_app = Router::new().route(
+            "/stream.flv",
+            get(move |headers: AxumHeaderMap| {
+                let redirect_seen = redirect_seen.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    redirect_seen.lock().unwrap().push(cookie);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let target_srv =
+            tokio::spawn(async move { axum::serve(target_listener, target_app).await });
+
+        let origin_seen = seen_cookies.clone();
+        let redirect_url = format!("http://{target_addr}/stream.flv");
+        let redirect_url_for_handler = redirect_url.clone();
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_app = Router::new().route(
+            "/edge.flv",
+            get(move |headers: AxumHeaderMap| {
+                let origin_seen = origin_seen.clone();
+                let loc = redirect_url_for_handler.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    origin_seen.lock().unwrap().push(cookie);
+                    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+                }
+            }),
+        );
+        let origin_srv =
+            tokio::spawn(async move { axum::serve(origin_listener, origin_app).await });
+
+        let no_redirect_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let live = BilibiliLive {
+            client: no_redirect_client,
+            url: "https://live.bilibili.com/100".to_string(),
+            name: "cookie-leak-check".to_string(),
+            qn: 10000,
+            protocol: "stream".to_string(),
+            cdn: Vec::new(),
+            cdn_fallback: true,
+            hls_transcode_timeout: 60,
+            anonymous_origin: false,
+            api_list: Vec::new(),
+            cookie: Some("SESSDATA=top-secret-sessdata; bili_jct=csrf-token".to_string()),
+            cookie_file: None,
+            danmaku: true,
+            danmaku_raw: false,
+            danmaku_detail: false,
+            room_id: Some(100),
+            wbi_signer: WbiSigner::new(),
+        };
+
+        // Main-site API headers and danmaku_source still retain the configured cookie:
+        assert!(
+            live.headers(&live.url)
+                .unwrap()
+                .get(COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("top-secret-sessdata")
+        );
+        assert!(
+            live.danmaku_source()
+                .unwrap()
+                .cookie
+                .unwrap()
+                .contains("top-secret-sessdata")
+        );
+
+        // Stream headers and 302 CDN redirect probes must NEVER carry Cookie:
+        let stream_headers = live.stream_headers();
+        assert!(!stream_headers.contains_key("cookie"));
+        assert!(
+            !stream_headers
+                .values()
+                .any(|v| v.contains("top-secret-sessdata"))
+        );
+
+        let healthy = live
+            .check_url_healthy(&format!("http://{origin_addr}/edge.flv"))
+            .await;
+        assert_eq!(healthy.as_deref(), Some(redirect_url.as_str()));
+        let recorded = seen_cookies.lock().unwrap().clone();
+        assert_eq!(recorded, vec![None, None]);
+
+        origin_srv.abort();
+        target_srv.abort();
     }
 }

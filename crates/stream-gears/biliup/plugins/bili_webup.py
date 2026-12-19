@@ -16,8 +16,12 @@ from urllib import parse
 from urllib.parse import quote
 
 import aiohttp
+import requests
 import requests.utils
-import rsa
+try:
+    import rsa
+except ImportError:  # pragma: no cover - optional runtime dependency
+    rsa = None
 import xml.etree.ElementTree as ET
 from requests.adapters import HTTPAdapter, Retry
 
@@ -217,7 +221,7 @@ class BiliBili:
         }
         params["sign"] = hashlib.md5(
             f"{urllib.parse.urlencode(params)}59b43e04ad6965f34319062b478f83dd".encode()).hexdigest()
-        response = self.__session.post("http://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code", data=params,
+        response = self.__session.post("https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code", data=params,
                                        timeout=5)
         r = response.json()
         if r and r["code"] == 0:
@@ -234,12 +238,12 @@ class BiliBili:
             f"{urllib.parse.urlencode(params)}59b43e04ad6965f34319062b478f83dd".encode()).hexdigest()
         for i in range(0, 120):
             await asyncio.sleep(1)
-            response = self.__session.post("http://passport.bilibili.com/x/passport-tv-login/qrcode/poll", data=params,
+            response = self.__session.post("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll", data=params,
                                            timeout=5)
             r = response.json()
             if r and r["code"] == 0:
                 return r
-        raise "Qrcode timeout"
+        raise TimeoutError("Qrcode timeout")
 
     def tid_archive(self, cookies):
         requests.utils.add_dict_to_cookiejar(self.__session.cookies, cookies)
@@ -248,7 +252,7 @@ class BiliBili:
 
     def myinfo(self, cookies):
         requests.utils.add_dict_to_cookiejar(self.__session.cookies, cookies)
-        response = self.__session.get('http://api.bilibili.com/x/space/myinfo')
+        response = self.__session.get('https://api.bilibili.com/x/space/myinfo')
         return response.json()
 
     def login(self, persistence_path, user_cookie):
@@ -276,11 +280,45 @@ class BiliBili:
             logger.exception('加载cookie出错')
 
     def store(self):
-        with open(self.persistence_path, "w") as f:
-            json.dump({**self.cookies,
-                       'access_token': self.access_token,
-                       'refresh_token': self.refresh_token
-                       }, f)
+        base = dict(self.cookies) if isinstance(self.cookies, dict) else {}
+        if 'cookie_info' in base and isinstance(base['cookie_info'], dict) and isinstance(base['cookie_info'].get('cookies'), list):
+            cookie_info = {
+                **base['cookie_info'],
+                'cookies': list(base['cookie_info']['cookies']),
+            }
+        else:
+            flat_source = {
+                k: v for k, v in base.items()
+                if k not in {'cookie_info', 'token_info', 'sso', 'platform', 'access_token', 'refresh_token'}
+                and isinstance(v, str)
+            }
+            if not flat_source:
+                flat_source = self.__session.cookies.get_dict()
+            cookie_info = {
+                'cookies': [{'name': k, 'value': v} for k, v in flat_source.items()]
+            }
+
+        existing_token_info = base.get('token_info') if isinstance(base.get('token_info'), dict) else {}
+        token_info = {
+            **existing_token_info,
+            'access_token': self.access_token,
+            'refresh_token': self.refresh_token,
+        }
+        payload = {
+            key: value
+            for key, value in base.items()
+            if key in {'sso', 'platform'}
+        }
+        payload['cookie_info'] = cookie_info
+        payload['token_info'] = token_info
+        self.cookies = payload
+
+        parent = os.path.dirname(self.persistence_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(self.persistence_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
 
     def send_sms(self, phone_number, country_code):
         params = {
@@ -302,9 +340,16 @@ class BiliBili:
         return response.json()
 
     def login_by_sms(self, code, params):
+        params = dict(params)
+        params.pop("sign", None)
         params["code"] = code
+        appsec = (
+            "2653583c8873dea268ab9386918b1d65"
+            if params.get("appkey") == "783bbb7264451d82"
+            else "59b43e04ad6965f34319062b478f83dd"
+        )
         params["sign"] = hashlib.md5(
-            f"{urllib.parse.urlencode(params)}59b43e04ad6965f34319062b478f83dd".encode()).hexdigest()
+            f"{urllib.parse.urlencode(params)}{appsec}".encode()).hexdigest()
         response = self.__session.post("https://passport.bilibili.com/x/passport-login/login/sms", data=params,
                                        timeout=5)
         r = response.json()
@@ -312,6 +357,8 @@ class BiliBili:
             return r
 
     def login_by_password(self, username, password):
+        if rsa is None:
+            raise ImportError("rsa package is required for login_by_password")
         print('使用账号上传')
         key_hash, pub_key = self.get_key()
         encrypt_password = base64.b64encode(rsa.encrypt(f'{key_hash}{password}'.encode(), pub_key))
@@ -339,13 +386,27 @@ class BiliBili:
         if r['code'] != 0 or r.get('data') is None or r['data'].get('cookie_info') is None:
             raise RuntimeError(f"password login failed: {_safe_response_status(r)}")
         try:
-            for cookie in r['data']['cookie_info']['cookies']:
+            cookies_list = list(r['data']['cookie_info']['cookies'])
+            for cookie in cookies_list:
                 self.__session.cookies.set(cookie['name'], cookie['value'])
                 if 'bili_jct' == cookie['name']:
                     self.__bili_jct = cookie['value']
-            self.cookies = self.__session.cookies.get_dict()
             self.access_token = r['data']['token_info']['access_token']
             self.refresh_token = r['data']['token_info']['refresh_token']
+            self.cookies = {
+                key: value
+                for key, value in r['data'].items()
+                if key in {'sso', 'platform'}
+            }
+            self.cookies['cookie_info'] = {
+                **r['data']['cookie_info'],
+                'cookies': cookies_list,
+            }
+            self.cookies['token_info'] = {
+                **r['data']['token_info'],
+                'access_token': self.access_token,
+                'refresh_token': self.refresh_token,
+            }
         except Exception as error:
             raise RuntimeError(
                 f"password login response was incomplete: {_safe_response_status(r)}"
@@ -367,12 +428,14 @@ class BiliBili:
         return hashlib.md5(f"{param}{self.appsec}".encode()).hexdigest()
 
     def get_key(self):
+        if rsa is None:
+            raise ImportError("rsa package is required for get_key")
         url = "https://passport.bilibili.com/x/passport-login/web/key"
         payload = {
             'appkey': f'{self.app_key}',
             'sign': self.sign(f"appkey={self.app_key}"),
         }
-        response = self.__session.get(url, data=payload, timeout=5)
+        response = self.__session.get(url, params=payload, timeout=5)
         r = response.json()
         if r and r["code"] == 0:
             return r['data']['hash'], rsa.PublicKey.load_pkcs1_openssl_pem(r['data']['key'].encode())
@@ -389,14 +452,20 @@ class BiliBili:
             data = bytes(int(1024 * 0.1 * 1024))
         for line in ret['lines']:
             start = time.perf_counter()
-            test = self.__session.request(method, f"https:{line['probe_url']}", data=data, timeout=30)
+            try:
+                test = self.__session.request(method, f"https:{line['probe_url']}", data=data, timeout=30)
+            except requests.RequestException as exc:
+                logger.warning("线路测速异常 %s: %s", line.get('query'), exc)
+                continue
             cost = time.perf_counter() - start
             print(line['query'], cost)
             if test.status_code != 200:
-                return
+                continue
             if not min_cost or min_cost > cost:
                 auto_os = line
                 min_cost = cost
+        if auto_os is None:
+            raise RuntimeError("No available upload line passed probe")
         auto_os['cost'] = min_cost
         return auto_os
 
@@ -476,7 +545,7 @@ class BiliBili:
             if preferred_upos_cdn:
                 original_endpoint: str = ret['endpoint']
                 if re.match(r'//upos-(sz|cs)-upcdnbda2\.bilivideo\.com', original_endpoint):
-                    if re.match(r'bda2', preferred_upos_cdn):
+                    if preferred_upos_cdn in {'bda2', 'bldsa', 'tx', 'txa', 'alia'}:
                         logger.debug(f"Preferred UpOS CDN: {preferred_upos_cdn}")
                         new_endpoint = re.sub(r'upcdnbda2', f'upcdn{preferred_upos_cdn}', original_endpoint)
                         logger.debug(f"{original_endpoint} => {new_endpoint}")
@@ -546,8 +615,10 @@ class BiliBili:
                 raise IOError(f"merge request failed with HTTP {res.status_code}")
             except IOError:
                 ii += 1
+                if ii > 3:
+                    raise
                 logger.info("请求合并分片出现问题，尝试重连，次数：" + str(ii))
-                time.sleep(15)
+                await asyncio.sleep(15)
         ii = 0
         while ii <= 3:
             try:
@@ -558,8 +629,10 @@ class BiliBili:
                 raise IOError(f"fetch failed: {_safe_response_status(res)}")
             except IOError:
                 ii += 1
+                if ii > 3:
+                    raise
                 logger.info("上传出现问题，尝试重连，次数：" + str(ii))
-                time.sleep(15)
+                await asyncio.sleep(15)
 
     async def kodo(self, file, total_size, ret, chunk_size=4194304, tasks=3):
         filename = file.name
@@ -632,6 +705,7 @@ class BiliBili:
             'total': total_size
         }, file, chunk_size, upload_chunk, tasks=tasks)
         cost = time.perf_counter() - start
+        parts.sort(key=lambda x: x['partNumber'])
         p = {
             'name': filename,
             'uploadId': upload_id,
@@ -649,8 +723,10 @@ class BiliBili:
                 raise IOError(f"UPOS merge failed: {_safe_response_status(r)}")
             except IOError:
                 attempt += 1
+                if attempt > 5:
+                    raise
                 logger.info(f"请求合并分片时出现问题，尝试重连，次数：" + str(attempt))
-                time.sleep(15)
+                await asyncio.sleep(15)
 
     @staticmethod
     async def _upload(params, file, chunk_size, afunc, tasks=3):
@@ -692,7 +768,7 @@ class BiliBili:
         self.__session.get('https://member.bilibili.com/x/geetest/pre/add', timeout=5)
 
         if submit_api is None:
-            total_info = self.__session.get('http://api.bilibili.com/x/space/myinfo', timeout=15).json()
+            total_info = self.__session.get('https://api.bilibili.com/x/space/myinfo', timeout=15).json()
             if total_info.get('data') is None:
                 logger.error("用户信息接口未返回 data: %s", _safe_response_status(total_info))
             total_info = total_info.get('data')
@@ -731,7 +807,7 @@ class BiliBili:
             post_data = asdict(self.video)
             if post_data.get('tid_v2') is None:
                 post_data.pop('tid_v2', None)
-            ret = self.__session.post(f'http://member.bilibili.com/x/vu/client/add?access_key={self.access_token}',
+            ret = self.__session.post(f'https://member.bilibili.com/x/vu/client/add?access_key={self.access_token}',
                                       timeout=5, json=post_data).json()
             if ret['code'] == -101 and attempt == 0:
                 logger.info("客户端登录状态失效，正在刷新凭据: %s", _safe_response_status(ret))

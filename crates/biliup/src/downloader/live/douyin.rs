@@ -450,7 +450,6 @@ impl<'a> DouyinLive<'a> {
         HashMap::from([
             ("referer".to_string(), DOUYIN_LIVE_URL.to_string()),
             ("user-agent".to_string(), DOUYIN_USER_AGENT.to_string()),
-            ("cookie".to_string(), self.cookie.clone()),
         ])
     }
 
@@ -1037,10 +1036,15 @@ mod tests {
     #[test]
     fn stream_headers_always_include_required_referer() {
         let cache = Mutex::new(None);
-        let live = live("origin", "flv", &cache);
+        let mut live = live("origin", "flv", &cache);
+        live.cookie = "sessionid=secret-douyin-session; ttwid=abc;".to_string();
         let headers = live.stream_headers();
         assert_eq!(headers.get("referer"), Some(&DOUYIN_LIVE_URL.to_string()));
         assert!(headers.contains_key("user-agent"));
+        assert!(
+            !headers.contains_key("cookie"),
+            "CDN media stream headers must never carry account cookies"
+        );
     }
 
     #[test]

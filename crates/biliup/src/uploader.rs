@@ -32,10 +32,19 @@ pub struct User {
     pub account: Account,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,5 +169,24 @@ impl VideoFile {
 
     pub fn get_stream(&self, capacity: usize) -> io::Result<VideoStream> {
         Ok(VideoStream::with_capacity(self.file.try_clone()?, capacity))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Account, User};
+
+    #[test]
+    fn account_debug_redacts_password() {
+        let user = User {
+            account: Account {
+                username: "alice".to_string(),
+                password: "super-secret-password".to_string(),
+            },
+        };
+        let rendered = format!("{user:?}");
+        assert!(rendered.contains("alice"));
+        assert!(rendered.contains("[redacted]"));
+        assert!(!rendered.contains("super-secret-password"));
     }
 }
