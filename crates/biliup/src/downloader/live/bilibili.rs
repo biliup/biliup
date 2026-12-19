@@ -35,7 +35,7 @@ impl Default for Bilibili {
 impl Bilibili {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:b23\.tv|live\.bilibili\.com)").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:b23\.tv|live\.bilibili\.com)(?:[/?#]|$)").unwrap(),
             wbi_signer: WbiSigner::new(),
         }
     }
@@ -55,6 +55,53 @@ impl LivePlugin for Bilibili {
         BilibiliLive::new(request, self.wbi_signer.clone())
             .check_stream()
             .await
+    }
+}
+
+#[cfg(test)]
+mod url_and_api_list_tests {
+    use super::*;
+    use crate::downloader::live::{LiveCredentials, LiveOptions};
+
+    #[test]
+    fn bilibili_matches_rejects_embedded_urls_and_dedups_default_api_list() {
+        let plugin = Bilibili::new();
+        assert!(plugin.matches("https://live.bilibili.com/12345"));
+        assert!(plugin.matches("b23.tv/abc123"));
+        assert!(!plugin.matches("https://example.com/?u=https://live.bilibili.com/12345"));
+        assert!(!plugin.matches("https://live.bilibili.com.evil.example/12345"));
+
+        let default_live = BilibiliLive::new(
+            LiveRequest {
+                client: Client::new(),
+                url: "https://live.bilibili.com/1".to_string(),
+                name: "test".to_string(),
+                options: LiveOptions::default(),
+                credentials: LiveCredentials::default(),
+            },
+            WbiSigner::new(),
+        );
+        assert_eq!(default_live.api_list, vec![BILIBILI_API_BASE.to_string()]);
+
+        let mut opts = LiveOptions::default();
+        opts.bilibili.live_api = Some("https://mirror.example.com/".to_string());
+        let custom_live = BilibiliLive::new(
+            LiveRequest {
+                client: Client::new(),
+                url: "https://live.bilibili.com/1".to_string(),
+                name: "test".to_string(),
+                options: opts,
+                credentials: LiveCredentials::default(),
+            },
+            WbiSigner::new(),
+        );
+        assert_eq!(
+            custom_live.api_list,
+            vec![
+                "https://mirror.example.com".to_string(),
+                BILIBILI_API_BASE.to_string()
+            ]
+        );
     }
 }
 
@@ -95,10 +142,15 @@ impl BilibiliLive {
             cdn_fallback: options.cdn_fallback,
             hls_transcode_timeout: options.hls_transcode_timeout,
             anonymous_origin: options.anonymous_origin,
-            api_list: vec![
-                normalize_api(options.live_api.as_deref()),
-                normalize_api(options.fallback_api.as_deref()),
-            ],
+            api_list: {
+                let primary = normalize_api(options.live_api.as_deref());
+                let fallback = normalize_api(options.fallback_api.as_deref());
+                if primary == fallback {
+                    vec![primary]
+                } else {
+                    vec![primary, fallback]
+                }
+            },
             cookie: credentials.bilibili_cookie,
             cookie_file: credentials.bilibili_cookie_file,
             danmaku: options.danmaku,

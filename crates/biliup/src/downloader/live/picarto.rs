@@ -12,6 +12,7 @@ const PICARTO_API_CHANNEL: &str = "https://ptvintern.picarto.tv/api/channel/deta
 const PICARTO_HLS_URL: &str = "https://{origin}.picarto.tv/stream/hls/{stream_name}/index.m3u8";
 /// 批量检测的 explore 接口：按观看人数倒序、每页 100 条、含成人内容。
 const PICARTO_API_EXPLORE: &str = "https://ptvintern.picarto.tv/api/explore?first=100&page={page}&filter_params%5Badult%5D=true&order_by%5Bfield%5D=viewers&order_by%5Border%5D=DESC&type=stream";
+const PICARTO_MAX_EXPLORE_PAGES: u32 = 10;
 
 pub struct Picarto {
     re: Regex,
@@ -26,7 +27,7 @@ impl Default for Picarto {
 impl Picarto {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"(?:https?://)?(?:www\.)?picarto\.tv/(?P<id>[^/?&]+)").unwrap(),
+            re: Regex::new(r"^(?:https?://)?(?:www\.)?picarto\.tv/(?P<id>[^/?&#]+)").unwrap(),
         }
     }
 }
@@ -52,6 +53,17 @@ impl LivePlugin for Picarto {
     /// 批量检测：分页拉取 explore 列表（当前正在直播的频道），
     /// 返回其中用户名命中待检测 URL 的那些 URL（对齐 picarto.py:61-78）。
     async fn batch_check(&self, request: BatchCheckRequest) -> LiveResult<Vec<String>> {
+        self.batch_check_with_template(request, PICARTO_API_EXPLORE)
+            .await
+    }
+}
+
+impl Picarto {
+    async fn batch_check_with_template(
+        &self,
+        request: BatchCheckRequest,
+        explore_template: &str,
+    ) -> LiveResult<Vec<String>> {
         // 用户名（小写）-> 原始待检测 URL，便于用 explore 结果反查
         let mut wanted: HashMap<String, String> = HashMap::new();
         for url in &request.urls {
@@ -68,7 +80,7 @@ impl LivePlugin for Picarto {
         loop {
             let explore: PicartoExplore = request
                 .client
-                .get(PICARTO_API_EXPLORE.replace("{page}", &page.to_string()))
+                .get(explore_template.replace("{page}", &page.to_string()))
                 .send()
                 .await
                 .map_err(|err| LiveError::custom(format!("获取 Picarto explore 失败: {err}")))?
@@ -76,13 +88,21 @@ impl LivePlugin for Picarto {
                 .await
                 .map_err(|err| LiveError::custom(format!("解析 Picarto explore 失败: {err}")))?;
 
+            if explore.data.is_empty() {
+                break;
+            }
+
             for entry in &explore.data {
                 if let Some(url) = wanted.remove(&entry.name.to_lowercase()) {
                     live_urls.push(url);
                 }
             }
 
-            if wanted.is_empty() || explore.next_page_url.is_none() {
+            let has_next_page = explore
+                .next_page_url
+                .as_deref()
+                .is_some_and(|next| !next.trim().is_empty());
+            if wanted.is_empty() || !has_next_page || page >= PICARTO_MAX_EXPLORE_PAGES {
                 break;
             }
             page += 1;
@@ -90,9 +110,7 @@ impl LivePlugin for Picarto {
 
         Ok(live_urls)
     }
-}
 
-impl Picarto {
     fn username_of(&self, url: &str) -> Option<String> {
         self.re
             .captures(url)
@@ -165,7 +183,7 @@ impl PicartoLive {
     }
 
     fn username(&self) -> LiveResult<String> {
-        Regex::new(r"(?:https?://)?(?:www\.)?picarto\.tv/([^/?&]+)")
+        Regex::new(r"^(?:https?://)?(?:www\.)?picarto\.tv/([^/?&#]+)")
             .unwrap()
             .captures(&self.url)
             .map(|captures| captures[1].to_string())
@@ -232,4 +250,106 @@ struct PicartoExplore {
 struct PicartoExploreEntry {
     #[serde(default)]
     name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloader::live::{LiveCredentials, LiveOptions};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn matches_picarto_urls_with_start_anchor() {
+        let plugin = Picarto::new();
+        assert!(plugin.matches("https://picarto.tv/ArtistOne"));
+        assert!(plugin.matches("https://www.picarto.tv/ArtistOne?tab=about#live"));
+        assert!(plugin.matches("picarto.tv/ArtistOne"));
+        assert!(!plugin.matches("https://example.com/?u=https://picarto.tv/ArtistOne"));
+        assert_eq!(
+            plugin.username_of("https://picarto.tv/ArtistOne#chat"),
+            Some("ArtistOne".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_check_stops_on_empty_string_next_page_and_caps_offline_pages() {
+        let empty_next_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = empty_next_hits.clone();
+        let app = axum::Router::new().route(
+            "/explore",
+            axum::routing::get(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "data": [{"name": "someone_else"}],
+                        "next_page_url": "   "
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let plugin = Picarto::new();
+        let res = plugin
+            .batch_check_with_template(
+                BatchCheckRequest {
+                    client: reqwest::Client::new(),
+                    urls: vec!["https://picarto.tv/offline_artist".to_string()],
+                    options: LiveOptions::default(),
+                    credentials: LiveCredentials::default(),
+                },
+                &format!("{origin}/explore?page={{page}}"),
+            )
+            .await
+            .unwrap();
+        assert!(res.is_empty());
+        assert_eq!(empty_next_hits.load(Ordering::SeqCst), 1);
+        server.abort();
+
+        let endless_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = endless_hits.clone();
+        let endless_app = axum::Router::new().route(
+            "/explore",
+            axum::routing::get(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    let page = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(serde_json::json!({
+                        "data": [{"name": format!("other_{page}")}],
+                        "next_page_url": format!("https://ptvintern.picarto.tv/api/explore?page={}", page + 1)
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, endless_app).await.unwrap();
+        });
+
+        let res = plugin
+            .batch_check_with_template(
+                BatchCheckRequest {
+                    client: reqwest::Client::new(),
+                    urls: vec!["https://picarto.tv/never_online".to_string()],
+                    options: LiveOptions::default(),
+                    credentials: LiveCredentials::default(),
+                },
+                &format!("{origin}/explore?page={{page}}"),
+            )
+            .await
+            .unwrap();
+        assert!(res.is_empty());
+        assert_eq!(
+            endless_hits.load(Ordering::SeqCst),
+            PICARTO_MAX_EXPLORE_PAGES as usize
+        );
+        server.abort();
+    }
 }

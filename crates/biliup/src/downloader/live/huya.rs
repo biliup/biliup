@@ -35,7 +35,7 @@ impl Default for Huya {
 impl Huya {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://(?:(?:www|m)\.)?huya\.com").unwrap(),
+            re: Regex::new(r"^https?://(?:(?:www|m)\.)?huya\.com(?:[/?#]|$)").unwrap(),
             real_rid_cache: RwLock::new(HashMap::new()),
         }
     }
@@ -158,7 +158,7 @@ impl<'a> HuyaLive<'a> {
                 raw_stream_url,
                 platform: "huya".to_string(),
                 stream_headers: HashMap::new(),
-                danmaku: self.danmaku_source(),
+                danmaku: self.danmaku_source(&room_id),
                 downloader_hint: DownloaderHint::StreamGears,
                 runtime_options: None,
             }),
@@ -368,9 +368,46 @@ impl<'a> HuyaLive<'a> {
     }
 
     async fn build_stream_urls(&self, streams_info: &[Value]) -> LiveResult<Vec<(String, String)>> {
+        let mut wup_tokens: HashMap<String, Option<String>> = HashMap::new();
+        if !(self.huya_mobile_api && self.huya_imgplus) {
+            for stream in streams_info {
+                let priority = stream
+                    .get("iWebPriorityRate")
+                    .and_then(|priority| priority.as_i64())
+                    .unwrap_or_default();
+                if priority < 0 {
+                    continue;
+                }
+                let cdn = json_str(stream, "sCdnType")?;
+                if is_p2p_cdn(cdn) {
+                    continue;
+                }
+                let stream_name = self.get_stream_name(json_str(stream, "sStreamName")?);
+                if !wup_tokens.contains_key(&stream_name) {
+                    let token = match self.get_cdn_token_info_ex(&stream_name).await {
+                        Ok(token) => Some(token),
+                        Err(err) => {
+                            warn!(
+                                name = %self.name,
+                                err = %err,
+                                "虎牙 getCdnTokenInfoEx 失败，回退页面防盗链参数"
+                            );
+                            None
+                        }
+                    };
+                    wup_tokens.insert(stream_name, token);
+                }
+            }
+        }
+        self.build_stream_urls_from_tokens(streams_info, &wup_tokens)
+    }
+
+    fn build_stream_urls_from_tokens(
+        &self,
+        streams_info: &[Value],
+        wup_tokens: &HashMap<String, Option<String>>,
+    ) -> LiveResult<Vec<(String, String)>> {
         let mut streams = Vec::new();
-        // 同一房间所有 CDN 的 stream_name 相同，防盗链参数只需计算一次
-        let mut cached_anticode: Option<String> = None;
 
         for stream in streams_info {
             let priority = stream
@@ -381,8 +418,12 @@ impl<'a> HuyaLive<'a> {
                 continue;
             }
 
-            let stream_name = self.get_stream_name(json_str(stream, "sStreamName")?);
             let cdn = json_str(stream, "sCdnType")?.to_string();
+            if is_p2p_cdn(&cdn) {
+                continue;
+            }
+
+            let stream_name = self.get_stream_name(json_str(stream, "sStreamName")?);
             let suffix = json_str(stream, self.huya_protocol.suffix_key())?;
             let base_url =
                 json_str(stream, self.huya_protocol.url_key())?.replace("http://", "https://");
@@ -394,40 +435,29 @@ impl<'a> HuyaLive<'a> {
                 })
                 .unwrap_or_default();
 
-            if cached_anticode.is_none() {
-                // 小程序 API 且保留 imgplus 时直接使用接口返回的防盗链参数；
-                // 其余情况用 WUP getCdnTokenInfoEx 取新 token 重建（imgplus=false 改写了
-                // stream_name，页面自带的防盗链参数对改写后的流名无效）
-                let anticode = if self.huya_mobile_api && self.huya_imgplus {
-                    json_str(stream, self.huya_protocol.anticode_key())?.to_string()
-                } else {
-                    match self.get_cdn_token_info_ex(&stream_name).await {
-                        Ok(token) => build_anticode(&stream_name, &token, presenter_uid)?,
-                        Err(err) => {
-                            warn!(
-                                name = %self.name,
-                                err = %err,
-                                "虎牙 getCdnTokenInfoEx 失败，回退页面防盗链参数"
-                            );
-                            build_anticode(
-                                &stream_name,
-                                json_str(stream, self.huya_protocol.anticode_key())?,
-                                presenter_uid,
-                            )?
-                        }
-                    }
-                };
-                cached_anticode = Some(format!("{anticode}&codec={}", self.huya_codec));
-            }
-            let anti_code = cached_anticode.as_deref().unwrap_or_default();
-            let url = format!("{base_url}/{stream_name}.{suffix}?{anti_code}");
+            // 小程序 API 且保留 imgplus 时直接使用该 CDN 自身的防盗链参数；
+            // 其余情况优先用 WUP token 为当前 CDN 生成防盗链参数，失败时回退该 CDN 自身参数
+            let anticode = if self.huya_mobile_api && self.huya_imgplus {
+                json_str(stream, self.huya_protocol.anticode_key())?.to_string()
+            } else if let Some(Some(token)) = wup_tokens.get(&stream_name) {
+                build_anticode(&stream_name, token, presenter_uid)?
+            } else {
+                build_anticode(
+                    &stream_name,
+                    json_str(stream, self.huya_protocol.anticode_key())?,
+                    presenter_uid,
+                )?
+            };
+            let url = format!(
+                "{base_url}/{stream_name}.{suffix}?{anticode}&codec={}",
+                self.huya_codec
+            );
             streams.push((cdn, priority, url));
         }
 
         streams.sort_by_key(|(_, priority, _)| std::cmp::Reverse(*priority));
         Ok(streams
             .into_iter()
-            .filter(|(cdn, _, _)| !matches!(cdn.as_str(), "HY" | "HUYA" | "HYZJ"))
             .map(|(cdn, _, url)| (cdn, url))
             .collect())
     }
@@ -543,14 +573,14 @@ impl<'a> HuyaLive<'a> {
         }
     }
 
-    fn danmaku_source(&self) -> Option<DanmakuSource> {
+    fn danmaku_source(&self, room_id: &str) -> Option<DanmakuSource> {
         if !self.huya_danmaku {
             return None;
         }
         Some(DanmakuSource {
             platform: "huya".to_string(),
             url: self.url.clone(),
-            room_id: None,
+            room_id: Some(room_id.to_string()),
             cookie: None,
             raw: false,
             detail: false,
@@ -559,6 +589,10 @@ impl<'a> HuyaLive<'a> {
             password: None,
         })
     }
+}
+
+fn is_p2p_cdn(cdn: &str) -> bool {
+    matches!(cdn, "HY" | "HUYA" | "HYZJ")
 }
 
 struct HuyaRoomProfile {
@@ -913,5 +947,73 @@ mod tests {
             "https://huyaimg.msstatic.com/avatar/1099/f6/face_180_135.jpg?1"
         );
         assert_eq!(huya_image_url(info.get("screenshot")), "");
+    }
+
+    #[test]
+    fn build_stream_urls_skips_p2p_first_entry_and_preserves_per_cdn_anticode() {
+        let cache = RwLock::new(HashMap::new());
+        let mut opts = crate::downloader::live::LiveOptions::default();
+        opts.huya.danmaku = true;
+        opts.huya.mobile_api = false;
+        let live = HuyaLive::new(
+            LiveRequest {
+                client: Client::new(),
+                url: "https://www.huya.com/aliasroom".to_string(),
+                name: "huya-test".to_string(),
+                options: opts,
+                credentials: crate::downloader::live::LiveCredentials::default(),
+            },
+            &cache,
+        );
+
+        let streams_info = vec![
+            serde_json::json!({
+                "sCdnType": "HY",
+                "iWebPriorityRate": 100,
+                "sStreamName": "stream_test-imgplus",
+                "sFlvUrl": "http://p2p.example.com/live",
+                "sFlvUrlSuffix": "flv",
+                "sFlvAntiCode": "wsSecret=p2p&wsTime=66f&fm=dGVzdF9zdHJlYW0%3D&ctype=huya_live&t=100&fs=p2pfs",
+                "lPresenterUid": 123456u64
+            }),
+            serde_json::json!({
+                "sCdnType": "AL",
+                "iWebPriorityRate": 80,
+                "sStreamName": "stream_test-imgplus",
+                "sFlvUrl": "http://al.example.com/live",
+                "sFlvUrlSuffix": "flv",
+                "sFlvAntiCode": "wsSecret=al&wsTime=66f&fm=dGVzdF9zdHJlYW0%3D&ctype=huya_live&t=100&fs=alct",
+                "lPresenterUid": 123456u64
+            }),
+            serde_json::json!({
+                "sCdnType": "TX",
+                "iWebPriorityRate": 90,
+                "sStreamName": "stream_test-imgplus",
+                "sFlvUrl": "http://tx.example.com/live",
+                "sFlvUrlSuffix": "flv",
+                "sFlvAntiCode": "wsSecret=tx&wsTime=66f&fm=dGVzdF9zdHJlYW0%3D&ctype=huya_live&t=100&fs=txct",
+                "lPresenterUid": 123456u64
+            }),
+        ];
+
+        let mut wup_tokens = HashMap::new();
+        wup_tokens.insert("stream_test-imgplus".to_string(), None);
+        let built = live
+            .build_stream_urls_from_tokens(&streams_info, &wup_tokens)
+            .unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0].0, "TX");
+        assert!(built[0].1.contains("fs=txct"));
+        assert!(!built[0].1.contains("fs=p2pfs"));
+        assert_eq!(built[1].0, "AL");
+        assert!(built[1].1.contains("fs=alct"));
+        assert!(!built[1].1.contains("fs=p2pfs"));
+
+        let danmaku = live.danmaku_source("998877").unwrap();
+        assert_eq!(danmaku.room_id.as_deref(), Some("998877"));
+
+        let plugin = Huya::new();
+        assert!(plugin.matches("https://www.huya.com/998877"));
+        assert!(!plugin.matches("https://example.com/?u=https://www.huya.com/998877"));
     }
 }

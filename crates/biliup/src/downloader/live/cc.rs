@@ -23,7 +23,7 @@ impl Default for CC {
 impl CC {
     pub fn new() -> Self {
         Self {
-            re: Regex::new(r"https?://cc\.163\.com").unwrap(),
+            re: Regex::new(r"^https?://cc\.163\.com(?:[/?#]|$)").unwrap(),
         }
     }
 }
@@ -185,5 +185,6 @@ mod tests {
 
         assert!(plugin.matches("https://cc.163.com/12345"));
         assert!(!plugin.matches("https://example.com/12345"));
+        assert!(!plugin.matches("https://example.com/?u=https://cc.163.com/12345"));
     }
 }
