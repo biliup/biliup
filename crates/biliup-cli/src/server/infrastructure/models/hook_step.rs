@@ -43,6 +43,208 @@ pub enum HookStep {
     Remove(String),
 }
 
+const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+const HOOK_TIMEOUT_ENV: &str = "BILIUP_HOOK_TIMEOUT_SECS";
+const DEFAULT_HOOK_LOG: &str = "download.log";
+
+fn configured_hook_timeout() -> Duration {
+    std::env::var(HOOK_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| parse_hook_timeout_secs(&raw))
+        .unwrap_or(DEFAULT_HOOK_TIMEOUT)
+}
+
+fn parse_hook_timeout_secs(raw: &str) -> Option<Duration> {
+    let secs = raw.trim().parse::<u64>().ok().filter(|&secs| secs > 0)?;
+    Some(Duration::from_secs(secs))
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.0.take().expect("task handle present").await
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[cfg(windows)]
+struct ProcessTreeGuard {
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: Windows Job Object HANDLEs are process-wide kernel handles safe to send/share across threads.
+#[cfg(windows)]
+unsafe impl Send for ProcessTreeGuard {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessTreeGuard {}
+
+#[cfg(windows)]
+impl ProcessTreeGuard {
+    fn configure_command(_command: &mut tokio::process::Command) {}
+
+    fn new() -> Self {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+
+        // SAFETY: null security attributes and unnamed job object are valid Win32 inputs.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "创建 Hook Job Object 失败，退回单进程清理"
+            );
+            return Self {
+                job: std::ptr::null_mut(),
+            };
+        }
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` matches `JobObjectExtendedLimitInformation` layout and size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "配置 Hook Job Object KILL_ON_JOB_CLOSE 失败，退回单进程清理"
+            );
+            // SAFETY: `job` is a valid newly-created handle.
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return Self {
+                job: std::ptr::null_mut(),
+            };
+        }
+
+        Self { job }
+    }
+
+    fn attach(&mut self, child: &tokio::process::Child) {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        if self.job.is_null() {
+            return;
+        }
+        if let Some(raw) = child.raw_handle() {
+            // SAFETY: both `self.job` and `raw` (live `Child` process handle) are valid handles.
+            let ok = unsafe { AssignProcessToJobObject(self.job, raw.cast()) };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                tracing::debug!(error = %err, "附加子进程至 Hook Job Object 未生效");
+            }
+        }
+    }
+
+    fn terminate(&mut self) {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle, System::JobObjects::TerminateJobObject,
+        };
+        if !self.job.is_null() {
+            let job = std::mem::replace(&mut self.job, std::ptr::null_mut());
+            // SAFETY: `job` is owned exclusively by `self`.
+            unsafe {
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.job.is_null() {
+            let job = std::mem::replace(&mut self.job, std::ptr::null_mut());
+            // SAFETY: `job` is owned exclusively by `self`; closing the last handle with
+            // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates all remaining processes in the job.
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ProcessTreeGuard {
+    pgid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl ProcessTreeGuard {
+    fn configure_command(command: &mut tokio::process::Command) {
+        command.process_group(0);
+    }
+
+    fn new() -> Self {
+        Self { pgid: None }
+    }
+
+    fn attach(&mut self, child: &tokio::process::Child) {
+        self.pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pgid| pgid > 0);
+    }
+
+    fn terminate(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: `-pgid` signals the dedicated process group created via `process_group(0)`.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct ProcessTreeGuard;
+
+#[cfg(not(any(unix, windows)))]
+impl ProcessTreeGuard {
+    fn configure_command(_command: &mut tokio::process::Command) {}
+    fn new() -> Self {
+        Self
+    }
+    fn attach(&mut self, _child: &tokio::process::Child) {}
+    fn terminate(&mut self) {}
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -373,6 +575,24 @@ impl HookStep {
         src: &[u8],
         capture: bool,
     ) -> AppResult<Option<String>> {
+        self.execute_command_result_inner(
+            cmd,
+            src,
+            capture,
+            configured_hook_timeout(),
+            Path::new(DEFAULT_HOOK_LOG),
+        )
+        .await
+    }
+
+    async fn execute_command_result_inner(
+        &self,
+        cmd: &str,
+        src: &[u8],
+        capture: bool,
+        timeout: Duration,
+        log_file: &Path,
+    ) -> AppResult<Option<String>> {
         // 1. 跨平台 Shell 处理 (对应 shell=True)
         // Windows 使用 "cmd /C"，Unix/Mac 使用 "sh -c"
         #[cfg(windows)]
@@ -391,18 +611,23 @@ impl HookStep {
             command.arg("-c").arg(cmd);
             command
         };
+
+        ProcessTreeGuard::configure_command(&mut command);
+        let mut tree_guard = ProcessTreeGuard::new();
         let mut process = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .change_context(AppError::Unknown)?;
+        tree_guard.attach(&process);
 
         // Drain stdout/stderr while supplying a potentially large session list.
         // A notification-only command is allowed to close stdin without reading.
         let stdin = process.stdin.take();
         let src = src.to_vec();
-        let stdin_task = tokio::spawn(async move {
+        let stdin_task = AbortOnDrop::new(tokio::spawn(async move {
             if let Some(mut stdin) = stdin {
                 match stdin.write_all(&src).await {
                     Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -411,7 +636,7 @@ impl HookStep {
             } else {
                 Ok(())
             }
-        });
+        }));
 
         let stdout = process
             .stdout
@@ -424,25 +649,47 @@ impl HookStep {
 
         // 子命令输出可能是 GBK、UTF-8 或任意字节流。这里不能按文本解码，
         // 而是原样转发到控制台并追加到 Web 可查看的日志文件。
-        let stdout_task = tokio::spawn(Self::tee_command_result(
-            stdout,
-            tokio::io::stdout(),
-            "download.log",
-            capture,
-        ));
-        let stderr_task = tokio::spawn(Self::tee_command_output(
-            stderr,
-            tokio::io::stderr(),
-            "download.log",
-        ));
+        let stdout_log = log_file.to_path_buf();
+        let stdout_task = AbortOnDrop::new(tokio::spawn(async move {
+            Self::tee_command_result(stdout, tokio::io::stdout(), &stdout_log, capture).await
+        }));
+        let stderr_log = log_file.to_path_buf();
+        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+            Self::tee_command_output(stderr, tokio::io::stderr(), &stderr_log).await
+        }));
 
-        let status = process.wait().await.change_context(AppError::Unknown)?;
-        stdin_task
-            .await
-            .change_context(AppError::Unknown)?
-            .change_context(AppError::Unknown)?;
-        let result = stdout_task.await.change_context(AppError::Unknown)??;
-        stderr_task.await.change_context(AppError::Unknown)??;
+        let timed = tokio::time::timeout(timeout, async {
+            let status = process.wait().await.change_context(AppError::Unknown)?;
+            stdin_task
+                .join()
+                .await
+                .change_context(AppError::Unknown)?
+                .change_context(AppError::Unknown)?;
+            let result = stdout_task.join().await.change_context(AppError::Unknown)??;
+            stderr_task.join().await.change_context(AppError::Unknown)??;
+            Ok::<_, error_stack::Report<AppError>>((status, result))
+        })
+        .await;
+
+        let (status, result) = match timed {
+            Ok(outcome) => outcome?,
+            Err(_) => {
+                error!(
+                    timeout_secs = timeout.as_secs(),
+                    cmd = cmd,
+                    "自定义后处理命令超时，正在终止进程树"
+                );
+                tree_guard.terminate();
+                let _ = process.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), process.wait()).await;
+                bail!(AppError::Custom(format!(
+                    "Hook command timed out after {:?}",
+                    timeout
+                )));
+            }
+        };
+
+        tree_guard.terminate();
 
         if !status.success() {
             bail!(AppError::Custom(format!(
@@ -457,7 +704,7 @@ impl HookStep {
     async fn tee_command_output<R, W>(
         reader: R,
         terminal: W,
-        log_file: &'static str,
+        log_file: &Path,
     ) -> AppResult<()>
     where
         R: AsyncRead + Unpin,
@@ -471,7 +718,7 @@ impl HookStep {
     async fn tee_command_result<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         mut reader: R,
         mut terminal: W,
-        log_file: &'static str,
+        log_file: &Path,
         capture: bool,
     ) -> AppResult<Option<String>> {
         let mut result = HookOutputCapture::default();
@@ -808,5 +1055,217 @@ mod tests {
         );
         // 失败时不要把破损的 mp4 留在磁盘上（idempotent retry 前提）
         assert!(!bogus.with_extension("mp4").exists());
+    }
+
+    #[test]
+    fn hook_timeout_env_parser_accepts_positive_seconds_and_rejects_invalid_values() {
+        assert_eq!(DEFAULT_HOOK_TIMEOUT, Duration::from_secs(4 * 60 * 60));
+        assert_eq!(
+            parse_hook_timeout_secs("1800"),
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(
+            parse_hook_timeout_secs(" 45 "),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_hook_timeout_secs("0"), None);
+        assert_eq!(parse_hook_timeout_secs(""), None);
+        assert_eq!(parse_hook_timeout_secs("-5"), None);
+        assert_eq!(parse_hook_timeout_secs("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn execute_command_drains_large_pipes_without_deadlock_and_captures_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("hook.log");
+
+        #[cfg(windows)]
+        let cmd = {
+            let script = dir.path().join("flood.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\n\
+                 for /L %%i in (1,1,3000) do (\r\n\
+                   echo stdout-line-0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+                   echo stderr-line-0123456789abcdef0123456789abcdef0123456789abcdef 1>&2\r\n\
+                 )\r\n\
+                 echo BILIUP_OUTPUT={\"files\":[\"out.mp4\"]}\r\n",
+            )
+            .unwrap();
+            format!("\"{}\"", script.display())
+        };
+        #[cfg(not(windows))]
+        let cmd = "i=0; while [ $i -lt 3000 ]; do \
+                   printf 'stdout-line-0123456789abcdef0123456789abcdef0123456789abcdef\\n'; \
+                   printf 'stderr-line-0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2; \
+                   i=$((i+1)); done; \
+                   printf 'BILIUP_OUTPUT={\"files\":[\"out.mp4\"]}\\n'"
+            .to_string();
+
+        let step = HookStep::Run {
+            run: cmd.clone(),
+            json: false,
+        };
+        let input = vec![b'a'; 128 * 1024];
+        let captured = step
+            .execute_command_result_inner(
+                &cmd,
+                &input,
+                true,
+                Duration::from_secs(30),
+                &log_path,
+            )
+            .await
+            .expect("并发排空大流量管道不应死锁");
+
+        assert_eq!(captured.as_deref(), Some("{\"files\":[\"out.mp4\"]}"));
+        let logged = std::fs::metadata(&log_path).unwrap().len();
+        assert!(logged > 256 * 1024, "日志应完整落盘: {logged} bytes");
+    }
+
+    #[cfg(windows)]
+    fn build_hanging_grandchild_command(dir: &Path) -> (String, PathBuf) {
+        let lock_file = dir.join("grandchild.lock");
+        let child_script = dir.join("hang_tree.cmd");
+        std::fs::write(
+            &child_script,
+            format!(
+                "@echo off\r\nping -n 60 127.0.0.1 > \"{}\"\r\n",
+                lock_file.display()
+            ),
+        )
+        .unwrap();
+        (format!("call \"{}\"", child_script.display()), lock_file)
+    }
+
+    #[cfg(unix)]
+    fn build_hanging_grandchild_command(dir: &Path) -> (String, PathBuf) {
+        let pid_file = dir.join("grandchild.pid");
+        let cmd = format!(
+            "sleep 60 & pid=$!; printf '%s\\n' \"$pid\" > '{}'; wait \"$pid\"",
+            pid_file.display()
+        );
+        (cmd, pid_file)
+    }
+
+    async fn wait_for_grandchild_marker(marker: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            #[cfg(windows)]
+            if marker.exists() && std::fs::remove_file(marker).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            if let Ok(raw) = std::fs::read_to_string(marker)
+                && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                && pid > 0
+                && unsafe { libc::kill(pid, 0) } == 0
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待孙进程启动标记超时: {}",
+                marker.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn assert_grandchild_cleaned_up(marker: &Path) {
+        assert!(
+            marker.exists(),
+            "测试前置条件：孙进程标记文件应当已创建: {}",
+            marker.display()
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            #[cfg(windows)]
+            if std::fs::remove_file(marker).is_ok() {
+                return;
+            }
+            #[cfg(unix)]
+            if let Ok(raw) = std::fs::read_to_string(marker)
+                && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                && unsafe { libc::kill(pid, 0) } != 0
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "孙进程未在预期时间内终止或仍持有文件句柄: {}",
+                marker.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[tokio::test]
+    async fn execute_command_timeout_kills_shell_and_grandchild_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("hook.log");
+        let (cmd, marker) = build_hanging_grandchild_command(dir.path());
+        let step = HookStep::Run {
+            run: cmd.clone(),
+            json: false,
+        };
+
+        let handle = tokio::spawn({
+            let log_path = log_path.clone();
+            async move {
+                step.execute_command_result_inner(
+                    &cmd,
+                    b"segment.mp4\n",
+                    false,
+                    Duration::from_millis(1500),
+                    &log_path,
+                )
+                .await
+            }
+        });
+
+        wait_for_grandchild_marker(&marker).await;
+
+        let result = handle.await.expect("任务不应 panic");
+        let err = result.expect_err("挂起脚本必须在超时后返回错误");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("timed out"), "错误信息应指明超时: {msg}");
+        assert_grandchild_cleaned_up(&marker).await;
+    }
+
+    #[cfg(any(windows, unix))]
+    #[tokio::test]
+    async fn dropping_hook_execution_future_kills_shell_and_grandchild_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("hook.log");
+        let (cmd, marker) = build_hanging_grandchild_command(dir.path());
+        let step = HookStep::Run {
+            run: cmd.clone(),
+            json: false,
+        };
+
+        let handle = tokio::spawn({
+            let log_path = log_path.clone();
+            async move {
+                step.execute_command_result_inner(
+                    &cmd,
+                    b"segment.mp4\n",
+                    false,
+                    Duration::from_secs(60),
+                    &log_path,
+                )
+                .await
+            }
+        });
+
+        wait_for_grandchild_marker(&marker).await;
+
+        // 模拟录制取消 / 停机直接 abort（Drop 在途 Hook Future）
+        handle.abort();
+        let join_err = handle.await.expect_err("任务应被取消");
+        assert!(join_err.is_cancelled());
+
+        assert_grandchild_cleaned_up(&marker).await;
     }
 }
