@@ -2,6 +2,7 @@
 import {
   Button,
   Notification,
+  Toast,
   Typography,
   Transfer,
   Empty,
@@ -26,6 +27,7 @@ import { pairLabel, pairPeer, useMe } from '../../lib/use-me'
 import dc from '@/app/ui/data-card.module.scss'
 import tc from '@/app/ui/template-card.module.scss'
 import TemplateCard from '@/app/ui/TemplateCard'
+import { deleteTemplateSafely, nextTemplateDialogSelection } from '@/app/ui/TemplateFields'
 import { FormDialog } from '@/app/ui/shell'
 import { SubmissionLock } from '@/app/lib/submission-lock'
 import { errorMessage } from '@/app/lib/use-fleet'
@@ -79,7 +81,14 @@ export default function UploadManager() {
 
   const change = () => setVisible(!visible)
   const onConfirm = async (id: number) => {
-    await deleteUpload(id)
+    await deleteTemplateSafely(deleteUpload, id, {
+      onSuccess: () => {
+        Toast.success('已删除模板')
+      },
+      onError: (message) => {
+        Toast.error({ content: message, duration: 6 })
+      },
+    })
   }
 
   const [visibleModal, setVisibleModal] = useState(false)
@@ -87,8 +96,18 @@ export default function UploadManager() {
   const submissionLock = useRef(new SubmissionLock()).current
   const [selectFiles, setSelectFiles] = useState<(string | number)[]>([])
   const [selectEntity, setSelectEntity] = useState<StudioEntity>()
+  const [transferData, setTransferData] = useState<(string | number)[]>([])
+
+  const clearSelectedFiles = () => {
+    setSelectFiles([])
+    setTransferData([])
+  }
+
   const showDialog = (entity: StudioEntity) => {
     if (submissionLock.isLocked) return
+    const nextSelection = nextTemplateDialogSelection(selectEntity?.id, entity.id, selectFiles)
+    setSelectFiles(nextSelection)
+    setTransferData(nextSelection)
     setSelectEntity(entity)
     setVisibleModal(true)
   }
@@ -103,16 +122,18 @@ export default function UploadManager() {
         },
       })
     } catch (e: any) {
-      Notification.error({ title: '投稿失败', content: e?.message ?? String(e) })
+      Notification.error({ title: '投稿失败', content: errorMessage(e) || '请稍后重试' })
       throw e
     } finally {
       submissionLock.release()
       setSubmitting(false)
     }
+    clearSelectedFiles()
     setVisibleModal(false)
   }
   const handleCancel = () => {
     if (submissionLock.isLocked) return
+    clearSelectedFiles()
     setVisibleModal(false)
   }
 
@@ -123,7 +144,6 @@ export default function UploadManager() {
     disabled: false,
     key: v.key,
   }))
-  const [transferData, setTransferData] = useState<(string | number)[]>([])
 
   const handleTransferChange = (values: (string | number)[], items: any[]) => {
     setSelectFiles(values)
