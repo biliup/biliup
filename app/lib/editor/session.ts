@@ -640,7 +640,7 @@ export class EditorSession {
       const existing = new Set(current.media.map(item=>item.id))
       ops.push(...next.media.filter(item=>!existing.has(item.id)).map(item=>({op:'add_media' as const,media:item})))
       if(placement&&toPlace.length){
-        const taken=new Set([...next.media.map(m=>m.id),...next.tracks.flatMap(t=>[t.id,...t.items.map(i=>i.id)])])
+        const taken=takenIds(next)
         const plan=planPlaceMedia(next,toPlace,placement,taken)
         if('problem' in plan)failed.push({path:'时间轴',message:plan.problem})
         else ops.push(...plan.ops)

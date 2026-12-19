@@ -123,9 +123,12 @@ function applyOp(project: Draft, op: Op) {
       const {item} = onlyLock ? locate(project, op.item) : editable(project, op.item);
       const before = {...item};
       merge(item, op.set);
-      if (!Object.hasOwn(op.set, 'effects') && (item.duration !== before.duration || item.speed !== before.speed)) {
-        const sourceEnd = Math.max(1, Math.round(item.duration * (item.media === before.media ? (item.speed ?? 1) / (before.speed ?? 1) : 1)));
-        const effects = sliceMaskEffects(before, 0, sourceEnd, item.duration, project.canvas.fps);
+      const sameMedia = item.media === before.media;
+      const inChanged = sameMedia && (hasSourceTime(project, item) || hasSourceTime(project, before)) && (item.in ?? 0) !== (before.in ?? 0);
+      if (!Object.hasOwn(op.set, 'effects') && (inChanged || item.duration !== before.duration || item.speed !== before.speed)) {
+        const sourceStart = inChanged ? Math.round(((item.in ?? 0) - (before.in ?? 0)) / (before.speed ?? 1)) : 0;
+        const sourceEnd = sourceStart + Math.max(1, Math.round(item.duration * (sameMedia ? (item.speed ?? 1) / (before.speed ?? 1) : 1)));
+        const effects = sliceMaskEffects(before, sourceStart, sourceEnd, item.duration, project.canvas.fps);
         if (effects) item.effects = structuredClone(effects) as DraftItem['effects'];
         else delete item.effects;
       }
