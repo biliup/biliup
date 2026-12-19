@@ -482,6 +482,74 @@ pub async fn cancel(pool: &ConnectionPool, session_id: i64, now: i64) -> sqlx::R
     Ok(canceled)
 }
 
+/// 自动切片未配置或关闭时收尾所有遗留的排队/运行中任务，并释放全部 `autoclip-job:*` 素材引用。
+/// 提交前复核 `still_disabled`，避免运行期刚重新开启并入队的任务被并发清理误取消。
+pub async fn cancel_active_if(
+    pool: &ConnectionPool,
+    now: i64,
+    still_disabled: impl FnOnce() -> bool,
+) -> sqlx::Result<u64> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
+    let mut tx = pool.begin().await?;
+    let has_work: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auto_clip_jobs WHERE state IN ('queued', 'running'))
+             OR EXISTS (SELECT 1 FROM segment_pins WHERE owner LIKE 'autoclip-job:%')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_work {
+        return Ok(0);
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "UPDATE auto_clip_jobs SET state = 'canceled', finished_at = ?
+         WHERE state IN ('queued', 'running') RETURNING id",
+    )
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &ids {
+        retention::unpin(&mut tx, &pin_owner(*id)).await?;
+    }
+    let stale_owners: Vec<String> =
+        sqlx::query_scalar("SELECT owner FROM segment_pins WHERE owner LIKE 'autoclip-job:%'")
+            .fetch_all(&mut *tx)
+            .await?;
+    for owner in &stale_owners {
+        retention::unpin(&mut tx, owner).await?;
+    }
+    if !still_disabled() {
+        tx.rollback().await?;
+        return Ok(0);
+    }
+    tx.commit().await?;
+    Ok(ids.len() as u64)
+}
+
+/// 清理没有对应排队/运行中任务的孤儿 `autoclip-job:*` 素材引用。
+pub async fn unpin_inactive(pool: &ConnectionPool) -> sqlx::Result<u64> {
+    let _lifecycle = retention::MEDIA_LIFECYCLE.read().await;
+    let mut tx = pool.begin().await?;
+    let owners: Vec<String> = sqlx::query_scalar(
+        "SELECT p.owner FROM segment_pins p
+         WHERE p.owner LIKE 'autoclip-job:%'
+           AND NOT EXISTS (
+               SELECT 1 FROM auto_clip_jobs j
+               WHERE p.owner = 'autoclip-job:' || j.id
+                 AND j.state IN ('queued', 'running')
+           )",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if owners.is_empty() {
+        return Ok(0);
+    }
+    for owner in &owners {
+        retention::unpin(&mut tx, owner).await?;
+    }
+    tx.commit().await?;
+    Ok(owners.len() as u64)
+}
+
 pub async fn delete(pool: &ConnectionPool, id: i64) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM auto_clip_jobs WHERE id = ?")

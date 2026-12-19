@@ -80,22 +80,24 @@ pub struct Runner {
     config: Arc<RwLock<Config>>,
     options: RunnerOptions,
     wake: Notify,
+    cancel_wake: Notify,
     started: AtomicBool,
+    needs_recover: AtomicBool,
 }
 
 static RUNNER: OnceLock<Arc<Runner>> = OnceLock::new();
 
-/// 服务启动时调用：登记调度器。配置了 `auto_clip` 才把上次没跑完的任务放回排队，打开了才起调度任务。
+/// 服务启动时调用：登记调度器。无论当前是否开启，先处理上次遗留的任务与素材引用；打开了才起调度任务。
 pub async fn install(pool: ConnectionPool, config: Arc<RwLock<Config>>) {
     let runner = RUNNER.get_or_init(|| Runner::new(pool, config, RunnerOptions::default()));
     runner.recover().await;
-    runner.poke();
+    runner.kick();
 }
 
-/// 有新任务或配置变了：打开了就确保调度任务在跑，并叫醒它。没登记调度器（测试）时什么都不做。
+/// 有新任务或配置变了：打开了就确保调度任务在跑（必要时补做恢复）并叫醒它；未打开时清理遗留活跃任务并释放引用。
 pub fn kick() {
     if let Some(runner) = RUNNER.get() {
-        runner.poke();
+        runner.kick();
     }
 }
 
@@ -370,7 +372,9 @@ impl Runner {
             config,
             options,
             wake: Notify::new(),
+            cancel_wake: Notify::new(),
             started: AtomicBool::new(false),
+            needs_recover: AtomicBool::new(true),
         })
     }
 
@@ -383,21 +387,56 @@ impl Runner {
         self.started.load(Ordering::Relaxed)
     }
 
-    /// 配置了 `auto_clip` 才把上次没跑完的任务放回排队。
-    async fn recover(&self) {
-        if self.config.read().unwrap().auto_clip.is_none() {
+    /// 按当前配置恢复或清理遗留任务：
+    /// - 已开启时，把上次崩溃残留的 `running` 任务放回排队并补齐素材引用，同时清掉孤儿引用；
+    /// - 未配置或已关闭时，取消所有遗留的 `running` / `queued` 任务并释放其 `autoclip-job:*` 引用。
+    pub async fn recover(&self) {
+        if self.enabled() {
+            match jobs::recover(&self.pool).await {
+                Ok(0) => {
+                    self.needs_recover.store(false, Ordering::Release);
+                }
+                Ok(n) => {
+                    self.needs_recover.store(false, Ordering::Release);
+                    info!(jobs = n, "自动切片：上次没跑完的任务放回排队，续跑");
+                }
+                Err(error) => warn!(%error, "自动切片：收尾上次的任务失败"),
+            }
+            if let Err(error) = jobs::unpin_inactive(&self.pool).await {
+                warn!(%error, "自动切片：清理孤儿素材引用失败");
+            }
+        } else {
+            self.needs_recover.store(true, Ordering::Release);
+            self.drain_disabled().await;
+        }
+    }
+
+    async fn drain_disabled(&self) {
+        if self.enabled() {
             return;
         }
-        match jobs::recover(&self.pool).await {
+        match jobs::cancel_active_if(&self.pool, now_ms(), || !self.enabled()).await {
             Ok(0) => {}
-            Ok(n) => info!(jobs = n, "自动切片：上次没跑完的任务放回排队，续跑"),
-            Err(error) => warn!(%error, "自动切片：收尾上次的任务失败"),
+            Ok(n) => info!(jobs = n, "自动切片：未开启，已取消遗留任务并释放素材引用"),
+            Err(error) => warn!(%error, "自动切片：清理未开启状态下的遗留任务失败"),
         }
+    }
+
+    pub fn kick(self: &Arc<Self>) {
+        self.poke();
     }
 
     fn poke(self: &Arc<Self>) {
         if self.enabled() {
             self.start();
+        } else {
+            self.cancel_wake.notify_one();
+            if !self.is_started() {
+                let runner = self.clone();
+                tokio::spawn(async move {
+                    runner.drain_disabled().await;
+                });
+            }
         }
         self.wake.notify_one();
     }
@@ -412,6 +451,9 @@ impl Runner {
     async fn run_loop(self: Arc<Self>) {
         loop {
             let wait = if self.enabled() {
+                if self.needs_recover.load(Ordering::Acquire) {
+                    self.recover().await;
+                }
                 match self.run_next().await {
                     Ok(Some(_)) => continue,
                     Ok(None) => Some(self.until_next().await),
@@ -421,6 +463,11 @@ impl Runner {
                     }
                 }
             } else {
+                self.needs_recover.store(true, Ordering::Release);
+                self.drain_disabled().await;
+                if self.enabled() {
+                    continue;
+                }
                 None
             };
             match wait {
@@ -497,14 +544,20 @@ impl Runner {
         outcome
     }
 
-    /// 任务在库里不再是运行中（被取消、被删）时返回。
+    /// 任务在库里不再是运行中（被取消、被删，或自动切片被关闭）时返回。
     async fn canceled(&self, id: i64) {
         loop {
-            tokio::time::sleep(self.options.cancel_poll).await;
+            if !self.enabled() {
+                self.drain_disabled().await;
+            }
             match jobs::state(&self.pool, id).await {
                 Ok(Some(JobState::Running)) => {}
                 Ok(_) => return,
                 Err(error) => warn!(%error, job = id, "自动切片：查任务状态失败"),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(self.options.cancel_poll) => {}
+                () = self.cancel_wake.notified() => {}
             }
         }
     }
