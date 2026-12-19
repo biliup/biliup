@@ -149,9 +149,28 @@ fn with_log_subscriber_in<R>(
     tracing::subscriber::with_default(collector, f)
 }
 
-fn with_log_subscriber<R>(file_name: &str, f: impl FnOnce() -> R) -> R {
-    let fallback_dir = std::env::temp_dir();
-    with_log_subscriber_in(None, &fallback_dir, file_name, f)
+fn with_log_subscriber<R>(default_file_name: &str, f: impl FnOnce() -> R) -> R {
+    let log_path = resolve_log_path_from_env(
+        std::env::var_os(LOG_FILE_ENV).as_deref(),
+        std::env::var_os(LOG_DIR_ENV).as_deref(),
+        default_file_name,
+    );
+    match log_path {
+        Some(path) => {
+            if std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .is_ok()
+            {
+                with_configured_subscriber(Some(path.as_path()), f)
+            } else {
+                let fallback_dir = std::env::temp_dir();
+                with_log_subscriber_in(path.parent(), &fallback_dir, default_file_name, f)
+            }
+        }
+        None => with_configured_subscriber(None, f),
+    }
 }
 
 /// 从 mapping 里按键、从其它对象上按属性取字段；字段不存在时返回 `None`。
@@ -185,6 +204,186 @@ fn construct_headers(values: &HashMap<String, String>) -> Result<HeaderMap, Stri
     Ok(headers)
 }
 
+const LOG_FILE_ENV: &str = "STREAM_GEARS_LOG_FILE";
+const LOG_DIR_ENV: &str = "STREAM_GEARS_LOG_DIR";
+
+fn resolve_log_path_from_env(
+    log_file: Option<&std::ffi::OsStr>,
+    log_dir: Option<&std::ffi::OsStr>,
+    default_file_name: &str,
+) -> Option<PathBuf> {
+    if let Some(raw) = log_file {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ) {
+                return None;
+            }
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                return Some(PathBuf::from(default_file_name));
+            }
+            let path = PathBuf::from(raw);
+            if path.is_dir() {
+                return Some(path.join(default_file_name));
+            }
+            return Some(path);
+        }
+    }
+    if let Some(raw_dir) = log_dir {
+        let text = raw_dir.to_string_lossy();
+        if !text.trim().is_empty() {
+            return Some(PathBuf::from(raw_dir).join(default_file_name));
+        }
+    }
+    None
+}
+
+fn with_configured_subscriber<R>(log_path: Option<&std::path::Path>, f: impl FnOnce() -> R) -> R {
+    let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ));
+    let formatting_layer = tracing_subscriber::FmtSubscriber::builder()
+        .with_writer(std::io::stderr)
+        .with_timer(local_time.clone())
+        .finish();
+    let (file_layer, _guard) = match log_path.and_then(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    }) {
+        Some(file) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(file);
+            (
+                Some(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_timer(local_time)
+                        .with_writer(non_blocking),
+                ),
+                Some(guard),
+            )
+        }
+        None => (None, None),
+    };
+    let collector = formatting_layer.with(file_layer);
+    tracing::subscriber::with_default(collector, f)
+}
+
+fn is_hls_url(url: &str) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        return parsed.path().to_ascii_lowercase().ends_with(".m3u8");
+    }
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+fn is_hls_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "vnd.apple.mpegurl"
+    ) || essence.ends_with("/mpegurl")
+        || essence.ends_with(".mpegurl")
+}
+
+fn looks_like_hls_playlist(bytes: &[u8]) -> bool {
+    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    without_bom.trim_ascii_start().starts_with(b"#EXTM3U")
+}
+
+async fn download_stream(
+    url: &str,
+    headers: HeaderMap,
+    file_name: &str,
+    segment: Segmentable,
+    file_name_hook: CallbackFn<'_>,
+    proxy: Option<&str>,
+) -> Result<(), String> {
+    let client = StatelessClient::new(headers, proxy);
+    if is_hls_url(url) {
+        let file = LifecycleFile::with_hook(file_name, "ts", file_name_hook);
+        return hls::download(url, &client, file, segment, None)
+            .await
+            .map_err(|e| format!("HLS download from {url} failed: {e}"));
+    }
+
+    let response = client
+        .retryable(url)
+        .await
+        .map_err(|e| format!("failed to connect to {url}: {e}"))?;
+    if is_hls_content_type(response.headers()) {
+        drop(response);
+        let file = LifecycleFile::with_hook(file_name, "ts", file_name_hook);
+        return hls::download(url, &client, file, segment, None)
+            .await
+            .map_err(|e| format!("HLS download from {url} failed: {e}"));
+    }
+
+    let mut connection = Connection::new(response);
+    let bytes = connection
+        .read_frame(9)
+        .await
+        .map_err(|e| format!("failed to read from {url}: {e}"))?;
+    if looks_like_hls_playlist(&bytes) {
+        debug!("Detected #EXTM3U playlist prefix from {url}; switching to HLS downloader");
+        drop(connection);
+        let file = LifecycleFile::with_hook(file_name, "ts", file_name_hook);
+        return hls::download(url, &client, file, segment, None)
+            .await
+            .map_err(|e| format!("HLS download from {url} failed: {e}"));
+    }
+
+    match header(&bytes) {
+        Ok((_i, header)) => {
+            debug!("header: {header:#?}");
+            info!("Downloading {}...", url);
+            let file = LifecycleFile::with_hook(file_name, "flv", file_name_hook);
+            httpflv::parse_flv(connection, file, segment, None)
+                .await
+                .map_err(|e| format!("FLV download from {url} failed: {e}"))?;
+            info!("Done... {}", file_name);
+        }
+        Err(nom::Err::Incomplete(needed)) => {
+            return Err(format!(
+                "incomplete FLV header from {url}: got {} bytes, needed {needed:?} more",
+                bytes.len()
+            ));
+        }
+        Err(e) => {
+            debug!("non-FLV header from {url} ({e}); falling back to HLS downloader");
+            drop(connection);
+            let file = LifecycleFile::with_hook(file_name, "ts", file_name_hook);
+            hls::download(url, &client, file, segment, None)
+                .await
+                .map_err(|e| format!("HLS download from {url} failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn download_with_hook(
     url: &str,
     headers: HeaderMap,
@@ -194,45 +393,9 @@ pub async fn download_with_hook(
     proxy: Option<&str>,
 ) -> PyResult<()> {
     let proxy = validate_proxy(proxy).map_err(PyValueError::new_err)?;
-    let client = StatelessClient::new(headers, proxy);
-    let response = client
-        .retryable(url)
+    download_stream(url, headers, file_name, segment, file_name_hook, proxy)
         .await
-        .map_err(|e| StreamGearsError::new_err(format!("failed to connect to {url}: {e}")))?;
-    let mut connection = Connection::new(response);
-    let bytes = connection
-        .read_frame(9)
-        .await
-        .map_err(|e| StreamGearsError::new_err(format!("failed to read from {url}: {e}")))?;
-    match header(&bytes) {
-        Ok((_i, header)) => {
-            debug!("header: {header:#?}");
-            info!("Downloading {}...", url);
-            let file = LifecycleFile::with_hook(file_name, "flv", file_name_hook);
-            httpflv::parse_flv(connection, file, segment, None)
-                .await
-                .map_err(|e| {
-                    StreamGearsError::new_err(format!("FLV download from {url} failed: {e}"))
-                })?;
-            info!("Done... {}", file_name);
-        }
-        Err(nom::Err::Incomplete(needed)) => {
-            return Err(StreamGearsError::new_err(format!(
-                "incomplete FLV header from {url}: got {} bytes, needed {needed:?} more",
-                bytes.len()
-            )));
-        }
-        Err(e) => {
-            error!("{e}");
-            let file = LifecycleFile::with_hook(file_name, "ts", file_name_hook);
-            hls::download(url, &client, file, segment, None)
-                .await
-                .map_err(|e| {
-                    StreamGearsError::new_err(format!("HLS download from {url} failed: {e}"))
-                })?;
-        }
-    }
-    Ok(())
+        .map_err(StreamGearsError::new_err)
 }
 
 #[derive(Debug, Clone)]
@@ -640,12 +803,22 @@ fn parse_extra_fields(s: Option<&str>) -> serde_json::Result<HashMap<String, ser
 #[cfg(test)]
 mod tests {
     use super::{
-        catch_panic_with_reason, open_log_file_with_fallback, parse_extra_fields, validate_proxy,
+        catch_panic_with_reason, download_stream, is_hls_content_type, is_hls_url,
+        looks_like_hls_playlist, open_log_file_with_fallback, parse_extra_fields,
+        resolve_log_path_from_env, validate_proxy, with_configured_subscriber,
         with_log_subscriber_in,
     };
+    use biliup::downloader::util::Segmentable;
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
     use serde_json::json;
+    use std::ffi::OsStr;
     use std::path::PathBuf;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing_subscriber::layer::SubscriberExt;
 
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -743,5 +916,182 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&primary);
         let _ = std::fs::remove_dir_all(&fallback);
+    }
+
+    #[test]
+    fn log_file_is_disabled_by_default_and_enabled_only_on_explicit_opt_in() {
+        assert_eq!(resolve_log_path_from_env(None, None, "download.log"), None);
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("")), None, "download.log"),
+            None
+        );
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("0")), None, "download.log"),
+            None
+        );
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("false")), None, "upload.log"),
+            None
+        );
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("1")), None, "download.log"),
+            Some(PathBuf::from("download.log"))
+        );
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("true")), None, "upload.log"),
+            Some(PathBuf::from("upload.log"))
+        );
+        assert_eq!(
+            resolve_log_path_from_env(Some(OsStr::new("custom/my.log")), None, "download.log"),
+            Some(PathBuf::from("custom/my.log"))
+        );
+        assert_eq!(
+            resolve_log_path_from_env(None, Some(OsStr::new("logs")), "upload.log"),
+            Some(PathBuf::from("logs").join("upload.log"))
+        );
+
+        let temp = std::env::temp_dir().join(format!(
+            "stream_gears_log_opt_in_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        with_configured_subscriber(None, || {
+            tracing::info!("default console-only subscriber must not create files");
+        });
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+
+        let explicit_log = temp.join("explicit.log");
+        with_configured_subscriber(Some(&explicit_log), || {
+            tracing::info!("explicit opt-in log entry");
+        });
+        assert!(explicit_log.is_file());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn hls_url_content_type_and_prefix_detection_cover_all_variants() {
+        assert!(is_hls_url(
+            "https://cdn.example.com/live/index.m3u8?token=abc"
+        ));
+        assert!(is_hls_url("http://127.0.0.1:8080/STREAM.M3U8#live"));
+        assert!(!is_hls_url(
+            "https://cdn.example.com/live/stream.flv?ext=.m3u8"
+        ));
+
+        for ct in [
+            "application/vnd.apple.mpegurl",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(is_hls_content_type(&headers), "{ct}");
+        }
+        let mut flv_headers = HeaderMap::new();
+        flv_headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/x-flv"));
+        assert!(!is_hls_content_type(&flv_headers));
+
+        assert!(looks_like_hls_playlist(b"#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert!(looks_like_hls_playlist(b"\xEF\xBB\xBF  #EXTM3U\r\n"));
+        assert!(!looks_like_hls_playlist(b"FLV\x01\x05\x00\x00\x00\x09"));
+    }
+
+    struct ErrorCounter(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m3u8_download_skips_flv_probe_requests_playlist_once_and_emits_no_error_log() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let playlist_hits = Arc::new(AtomicUsize::new(0));
+        let playlist_hits_srv = playlist_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = playlist_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /live/index.m3u8") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /live/seg0.ts") {
+                        let body = [0x47u8; 188];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!(
+            "stream_gears_m3u8_once_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let out_prefix = temp.join("recorded");
+
+        let error_events = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(ErrorCounter(error_events.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let url = format!("http://127.0.0.1:{port}/live/index.m3u8?token=one-time");
+        download_stream(
+            &url,
+            HeaderMap::new(),
+            out_prefix.to_str().unwrap(),
+            Segmentable::default(),
+            Box::new(|_| {}),
+            None,
+        )
+        .await
+        .expect("HLS .m3u8 download should succeed");
+
+        assert_eq!(
+            playlist_hits.load(Ordering::SeqCst),
+            1,
+            ".m3u8 playlist must be requested only once without a preliminary 9-byte FLV probe"
+        );
+        assert_eq!(
+            error_events.load(Ordering::SeqCst),
+            0,
+            "HLS download must not emit false ERROR logs"
+        );
+        assert!(temp.join("recorded.ts").is_file());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
