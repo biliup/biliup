@@ -23,17 +23,51 @@ function detectLibc() {
   try {
     const ldd = fs.readFileSync('/usr/bin/ldd', 'latin1')
     if (ldd.includes('musl')) return 'musl'
-    if (ldd.includes('GNU C Library') || ldd.includes('glibc')) return 'glibc'
+    if (ldd.includes('GNU C Library') || ldd.includes('glibc') || ldd.includes('GNU libc')) {
+      return 'glibc'
+    }
   } catch {
-    // 没有 ldd（如精简容器）时退回 Node 自己的判断
+    // 没有 ldd（如精简容器）时退回 Node 报告或动态链接器路径判断
   }
   try {
-    if (process.report) process.report.excludeNetwork = true
-    const header = process.report && process.report.getReport().header
-    return header && header.glibcVersionRuntime ? 'glibc' : 'musl'
+    if (process.report && typeof process.report.getReport === 'function') {
+      try {
+        process.report.excludeNetwork = true
+      } catch {
+        // 忽略只读 process.report
+      }
+      const report = process.report.getReport()
+      const header = report && typeof report === 'object' ? report.header : null
+      if (header && typeof header === 'object' && !Array.isArray(header)) {
+        if (header.glibcVersionRuntime) return 'glibc'
+        if (Object.keys(header).length > 0) return 'musl'
+      }
+    }
   } catch {
-    return 'glibc'
+    // process.report 不可用或受限时继续检查动态链接器路径
   }
+  const muslPaths = [
+    '/etc/alpine-release',
+    '/lib/ld-musl-x86_64.so.1',
+    '/lib/ld-musl-aarch64.so.1',
+    '/lib/ld-musl-armhf.so.1',
+    '/lib/ld-musl-arm.so.1',
+  ]
+  for (const file of muslPaths) {
+    try {
+      if (fs.existsSync(file)) return 'musl'
+    } catch {
+      // 忽略受限目录探测异常
+    }
+  }
+  for (const dir of ['/lib', '/usr/lib']) {
+    try {
+      if (fs.readdirSync(dir).some((entry) => entry.startsWith('ld-musl-'))) return 'musl'
+    } catch {
+      // 忽略不存在或不可列举的目录
+    }
+  }
+  return 'glibc'
 }
 
 function platformKey() {
