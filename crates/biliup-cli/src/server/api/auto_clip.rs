@@ -199,8 +199,8 @@ fn reject(status: StatusCode, message: impl Into<String>) -> Rejection {
 }
 
 fn internal(error: sqlx::Error) -> Rejection {
-    tracing::error!(%error, "读写自动切片任务失败");
-    reject(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    tracing::error!(error = %error, "读写自动切片任务失败");
+    reject(StatusCode::INTERNAL_SERVER_ERROR, "读写自动切片任务失败")
 }
 
 async fn require_session(pool: &ConnectionPool, id: i64) -> Result<store::SessionRow, Rejection> {
@@ -389,3 +389,19 @@ pub async fn cancel_session_auto_clip(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod error_scrub_tests {
+    use super::*;
+
+    #[test]
+    fn internal_error_scrubs_raw_sqlx_details() {
+        let (status, Json(err)) = internal(sqlx::Error::Protocol(
+            "sqlite3: no such table: auto_clip_jobs".into(),
+        ));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_string(&err).unwrap();
+        assert!(!body.contains("sqlite3"));
+        assert!(!body.contains("auto_clip_jobs"));
+    }
+}

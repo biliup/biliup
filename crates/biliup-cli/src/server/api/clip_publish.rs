@@ -43,8 +43,8 @@ use tracing::warn;
 pub const MAX_BATCH: usize = 50;
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    warn!(%error, "切片发布接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    tracing::error!(error = %error, "切片发布接口出错");
+    (StatusCode::INTERNAL_SERVER_ERROR, "切片发布接口出错").into_response()
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
@@ -59,8 +59,8 @@ fn conflict(message: impl Into<String>) -> Response {
 type Rejection = (StatusCode, String);
 
 fn failed(error: impl std::fmt::Display) -> Rejection {
-    warn!(%error, "切片发布接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    tracing::error!(error = %error, "切片发布接口出错");
+    (StatusCode::INTERNAL_SERVER_ERROR, "切片发布接口出错".into())
 }
 
 fn clip_not_found() -> Response {

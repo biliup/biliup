@@ -1216,8 +1216,8 @@ pub async fn get_status(
     let mut sw = Vec::new();
     for worker in &workers {
         let mut room = serde_json::json!({
-            "downloader_status": format!("{:?}", worker.downloader_status.read()),
-            "uploader_status": format!("{:?}", worker.uploader_status.read().unwrap()),
+            "downloader_status": format!("{:?}", *worker.downloader_status.read().unwrap()),
+            "uploader_status": format!("{:?}", *worker.uploader_status.read().unwrap()),
             "live_streamer": worker.live_streamer,
             "upload_streamer": worker.upload_streamer,
         });
@@ -1759,5 +1759,62 @@ mod configuration_tests {
         );
         let saved = config.read().unwrap();
         assert!(saved.pool1_size > 0 && saved.pool2_size > 0);
+    }
+
+    #[tokio::test]
+    async fn get_status_formats_downloader_status_without_lock_wrapper_or_task_debug() {
+        use biliup::client::StatelessClient;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+        let config = Arc::new(RwLock::new(Config::default()));
+        let (_layer, log_handle) = reload::Layer::new(EnvFilter::new("info"));
+        let download_manager = DownloadManager::new(1, 1, pool.clone());
+        let service_register =
+            ServiceRegister::new(pool, config.clone(), download_manager, log_handle).await;
+        let managers = service_register.managers.clone();
+
+        let streamer = LiveStreamer {
+            id: 42,
+            url: "https://live.bilibili.com/1".to_string(),
+            remark: "status-test".to_string(),
+            filename_prefix: None,
+            time_range: None,
+            upload_streamers_id: None,
+            format: None,
+            override_cfg: None,
+            preprocessor: None,
+            segment_processor: None,
+            downloaded_processor: None,
+            postprocessor: None,
+            opt_args: None,
+            excluded_keywords: None,
+        };
+        let worker = Worker::new(streamer, None, config.clone(), StatelessClient::default());
+        *worker.downloader_status.write().unwrap() = WorkerStatus::Pause;
+        managers.add_room(worker).await.unwrap();
+
+        let Json(payload) = get_status(
+            Caller::unrestricted(),
+            State(service_register.clone()),
+            State(managers),
+            State(config),
+        )
+        .await
+        .unwrap();
+        service_register.cleanup().await;
+
+        let room = &payload["rooms"][0];
+        assert_eq!(room["downloader_status"], "Pause");
+        assert_eq!(room["uploader_status"], "Idle");
+        assert!(
+            !room["downloader_status"]
+                .as_str()
+                .unwrap()
+                .starts_with("Ok(")
+        );
     }
 }
