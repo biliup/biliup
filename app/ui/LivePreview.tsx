@@ -334,6 +334,7 @@ export function LivePreviewPlayer({
           codecs={codecs}
           isLive
           transport={source?.kind ?? 'relay'}
+          credentialed={source?.kind !== 'direct'}
           buffer={policy}
           muted={muted}
           autoplay
