@@ -31,6 +31,16 @@ cd "$tmp/app"
 npm init -y >/dev/null
 npm install --no-audit --no-fund "$root_tgz" "$platform_tgz"
 
+platform_name=$(node -p 'require(process.argv[1]).name' "$dist/$platform/package.json")
+for font in NotoSansSC-Regular.otf NotoEmoji.ttf; do
+  font_path="node_modules/$platform_name/bin/render-tools/fonts/$font"
+  [ -f "$font_path" ] || { echo "::error::missing bundled font in $platform_name: $font_path"; exit 1; }
+done
+if [ -f "$dist/$platform/THIRD-PARTY-NOTICES.txt" ]; then
+  notices_path="node_modules/$platform_name/THIRD-PARTY-NOTICES.txt"
+  [ -f "$notices_path" ] || { echo "::error::missing THIRD-PARTY-NOTICES.txt in $platform_name: $notices_path"; exit 1; }
+fi
+
 for cmd in "$name" biliup; do
   out=$(npx --no-install "$cmd" --version)
   echo "npx $cmd --version: $out"

@@ -17,7 +17,7 @@ const NPM_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_ROOT = path.dirname(NPM_DIR)
 
 // release.yml 的 matrix.build → npm/platforms/<目录>，以及二进制应有的格式与架构
-const TARGETS = [
+export const TARGETS = [
   { dir: 'linux-x64-gnu', build: 'x86_64-linux', format: 'elf', arch: 'x86_64' },
   { dir: 'linux-x64-musl', build: 'x86_64-linux-musl', format: 'elf', arch: 'x86_64' },
   { dir: 'linux-arm64-gnu', build: 'aarch64-linux', format: 'elf', arch: 'aarch64' },
@@ -26,39 +26,25 @@ const TARGETS = [
   { dir: 'win32-x64', build: 'x86_64-windows', format: 'pe', arch: 'x86_64' },
 ]
 
-const { values: args } = parseArgs({
-  options: {
-    tag: { type: 'string' },
-    repo: { type: 'string', default: process.env.GITHUB_REPOSITORY || 'biliup/biliup' },
-    wait: { type: 'string', default: '0' },
-    out: { type: 'string', default: path.join(NPM_DIR, 'dist') },
-  },
-})
+export const RENDER_FONTS = ['NotoSansSC-Regular.otf', 'NotoEmoji.ttf']
 
 function die(msg) {
   console.error(`::error::${msg}`)
   process.exit(1)
 }
 
-const tag = args.tag
-if (!tag || !/^v\d+\.\d+\.\d+$/.test(tag)) die(`--tag 必须是 vX.Y.Z 形式，收到 ${tag}`)
-const waitMs = Number(args.wait) * 60_000
-const outDir = path.resolve(args.out)
-const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
-const apiHeaders = {
-  accept: 'application/vnd.github+json',
-  'x-github-api-version': '2022-11-28',
-  ...(token ? { authorization: `Bearer ${token}` } : {}),
-}
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function cargoVersion() {
+export function assetName(t, tag) {
+  return `biliupR-${tag}-${t.build}.${t.format === 'pe' ? 'zip' : 'tar.xz'}`
+}
+
+async function cargoVersion(tag, repo) {
   let toml
   try {
     toml = execFileSync('git', ['show', `${tag}:Cargo.toml`], { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
   } catch {
-    const res = await fetch(`https://raw.githubusercontent.com/${args.repo}/${tag}/Cargo.toml`)
+    const res = await fetch(`https://raw.githubusercontent.com/${repo}/${tag}/Cargo.toml`)
     if (!res.ok) die(`读取 ${tag} 的 Cargo.toml 失败：本地没有该 tag，远端 HTTP ${res.status}`)
     toml = await res.text()
   }
@@ -68,10 +54,11 @@ async function cargoVersion() {
   return version
 }
 
-async function waitForAssets(names) {
+async function waitForAssets(names, { tag, repo, waitMinutes, apiHeaders }) {
+  const waitMs = Number(waitMinutes) * 60_000
   const deadline = Date.now() + waitMs
   for (;;) {
-    const res = await fetch(`https://api.github.com/repos/${args.repo}/releases/tags/${tag}`, { headers: apiHeaders })
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${tag}`, { headers: apiHeaders })
     let missing = names
     let assets = []
     if (res.ok) {
@@ -83,7 +70,7 @@ async function waitForAssets(names) {
       die(`查询 Release ${tag} 失败：HTTP ${res.status} ${await res.text()}`)
     }
     const why = res.ok ? `还缺 ${missing.length} 个资产：${missing.join(', ')}` : 'Release 还不存在'
-    if (Date.now() >= deadline) die(`${tag}：${why}（已等待 ${args.wait} 分钟）`)
+    if (Date.now() >= deadline) die(`${tag}：${why}（已等待 ${waitMinutes} 分钟）`)
     console.log(`${new Date().toISOString()} ${why}，60 秒后重试`)
     await sleep(60_000)
   }
@@ -105,7 +92,7 @@ async function download(asset, dest) {
 }
 
 // 读可执行文件头，返回 { format, arch }
-function inspectBinary(file) {
+export function inspectBinary(file) {
   const fd = fs.openSync(file, 'r')
   const h = Buffer.alloc(4096)
   fs.readSync(fd, h, 0, h.length, 0)
@@ -141,86 +128,151 @@ function copyPackage(src, dest) {
   fs.copyFileSync(path.join(REPO_ROOT, 'LICENSE'), path.join(dest, 'LICENSE'))
 }
 
-// 源码里的包清单必须与 TARGETS、根包 optionalDependencies 三方一致
-const rootSrc = path.join(NPM_DIR, 'biliup')
-const rootPkg = readJson(path.join(rootSrc, 'package.json'))
-const platformDirs = fs.readdirSync(path.join(NPM_DIR, 'platforms')).sort()
-const targetDirs = TARGETS.map((t) => t.dir).sort()
-if (platformDirs.join() !== targetDirs.join()) {
-  die(`npm/platforms/ 下的目录 [${platformDirs}] 与脚本 TARGETS [${targetDirs}] 不一致`)
-}
-const platformNames = platformDirs.map((d) => readJson(path.join(NPM_DIR, 'platforms', d, 'package.json')).name).sort()
-const optional = Object.keys(rootPkg.optionalDependencies).sort()
-if (optional.join() !== platformNames.join()) {
-  die(`根包 optionalDependencies [${optional}] 与平台子包 [${platformNames}] 不一致`)
-}
-
-const version = await cargoVersion()
-if (`v${version}` !== tag) die(`tag ${tag} 与 Cargo.toml 版本 ${version} 不一致`)
-console.log(`${tag}：Cargo.toml 版本 ${version}`)
-
-const assetName = (t) => `biliupR-${tag}-${t.build}.${t.format === 'pe' ? 'zip' : 'tar.xz'}`
-const assets = await waitForAssets(TARGETS.map(assetName))
-
-fs.mkdirSync(outDir, { recursive: true })
-const work = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-npm-'))
-const summary = []
-try {
-  for (const t of TARGETS) {
-    const name = assetName(t)
-    const archive = path.join(work, name)
-    const sha = await download(assets.get(name), archive)
-    const unpack = path.join(work, t.build)
-    fs.mkdirSync(unpack)
-    if (name.endsWith('.zip')) execFileSync('unzip', ['-q', archive, '-d', unpack])
-    else execFileSync('tar', ['-xJf', archive, '-C', unpack])
-
-    const exe = t.format === 'pe' ? 'biliup.exe' : 'biliup'
-    const bin = path.join(unpack, `biliupR-${tag}-${t.build}`, exe)
-    if (!fs.existsSync(bin)) die(`${name} 里没有 biliupR-${tag}-${t.build}/${exe}`)
-    const got = inspectBinary(bin)
-    if (got.format !== t.format || got.arch !== t.arch) {
-      die(`${name} 的二进制是 ${got.format}/${got.arch}，应为 ${t.format}/${t.arch}`)
-    }
-
-    const pkgDir = path.join(outDir, t.dir)
-    copyPackage(path.join(NPM_DIR, 'platforms', t.dir), pkgDir)
-    fs.mkdirSync(path.join(pkgDir, 'bin'))
-    fs.copyFileSync(bin, path.join(pkgDir, 'bin', exe))
-    fs.chmodSync(path.join(pkgDir, 'bin', exe), 0o755)
-    // Rust 弹幕排版派生自 DanmakuFactory，随二进制分发来源及许可证。
-    const notices = path.join(unpack, `biliupR-${tag}-${t.build}`, 'THIRD-PARTY-NOTICES.txt')
-    if (fs.existsSync(notices)) fs.copyFileSync(notices, path.join(pkgDir, 'THIRD-PARTY-NOTICES.txt'))
-    const pj = readJson(path.join(pkgDir, 'package.json'))
-    pj.version = version
-    writeJson(path.join(pkgDir, 'package.json'), pj)
-    summary.push({ package: pj.name, asset: name, sha256: sha, bytes: fs.statSync(bin).size })
+// 将解压后的单个平台 Release 目录装入 npm/<platform> 输出目录，保证 render-tools 紧邻可执行文件。
+export function stagePlatformPackage({
+  unpack,
+  tag,
+  target: t,
+  outDir,
+  version,
+  name = assetName(t, tag),
+  fail = die,
+}) {
+  const archiveDir = path.join(unpack, `biliupR-${tag}-${t.build}`)
+  const exe = t.format === 'pe' ? 'biliup.exe' : 'biliup'
+  const bin = path.join(archiveDir, exe)
+  if (!fs.existsSync(bin)) fail(`${name} 里没有 biliupR-${tag}-${t.build}/${exe}`)
+  const got = inspectBinary(bin)
+  if (got.format !== t.format || got.arch !== t.arch) {
+    fail(`${name} 的二进制是 ${got.format}/${got.arch}，应为 ${t.format}/${t.arch}`)
   }
 
-  const rootOut = path.join(outDir, 'biliup')
-  copyPackage(rootSrc, rootOut)
-  rootPkg.version = version
-  for (const dep of Object.keys(rootPkg.optionalDependencies)) rootPkg.optionalDependencies[dep] = version
-  writeJson(path.join(rootOut, 'package.json'), rootPkg)
-} finally {
-  fs.rmSync(work, { recursive: true, force: true })
+  const renderTools = path.join(archiveDir, 'render-tools')
+  if (!fs.existsSync(renderTools)) {
+    fail(`${name} 里没有 biliupR-${tag}-${t.build}/render-tools`)
+  }
+  for (const font of RENDER_FONTS) {
+    const fontFile = path.join(renderTools, 'fonts', font)
+    if (!fs.existsSync(fontFile)) {
+      fail(`${name} 里缺少随包字体 biliupR-${tag}-${t.build}/render-tools/fonts/${font}`)
+    }
+  }
+
+  const pkgDir = path.join(outDir, t.dir)
+  copyPackage(path.join(NPM_DIR, 'platforms', t.dir), pkgDir)
+  const binDir = path.join(pkgDir, 'bin')
+  fs.mkdirSync(binDir, { recursive: true })
+  fs.copyFileSync(bin, path.join(binDir, exe))
+  fs.chmodSync(path.join(binDir, exe), 0o755)
+  // biliup 运行时按 current_exe().parent().join("render-tools") 查找弹幕与压制字体。
+  fs.cpSync(renderTools, path.join(binDir, 'render-tools'), { recursive: true })
+  // Rust 弹幕排版派生自 DanmakuFactory，随二进制分发来源及许可证。
+  const notices = path.join(archiveDir, 'THIRD-PARTY-NOTICES.txt')
+  if (fs.existsSync(notices)) fs.copyFileSync(notices, path.join(pkgDir, 'THIRD-PARTY-NOTICES.txt'))
+  const pj = readJson(path.join(pkgDir, 'package.json'))
+  pj.version = version
+  writeJson(path.join(pkgDir, 'package.json'), pj)
+  return { package: pj.name, bytes: fs.statSync(bin).size }
 }
 
-// 根包按 optionalDependencies 里钉死的版本装子包，任何一个对不上，用户就装不到二进制或装到别的版本
-const rootOutPkg = readJson(path.join(outDir, 'biliup', 'package.json'))
-const mismatched = [
-  ...(rootOutPkg.version === version ? [] : [`${rootOutPkg.name}@${rootOutPkg.version}`]),
-  ...Object.entries(rootOutPkg.optionalDependencies)
-    .filter(([, v]) => v !== version)
-    .map(([name, v]) => `${rootOutPkg.name} optionalDependencies ${name}@${v}`),
-  ...TARGETS.map((t) => readJson(path.join(outDir, t.dir, 'package.json')))
-    .filter((pj) => pj.version !== version)
-    .map((pj) => `${pj.name}@${pj.version}`),
-]
-if (mismatched.length > 0) die(`以下版本与 ${version} 不一致：${mismatched.join(', ')}`)
+async function main() {
+  const { values: args } = parseArgs({
+    options: {
+      tag: { type: 'string' },
+      repo: { type: 'string', default: process.env.GITHUB_REPOSITORY || 'biliup/biliup' },
+      wait: { type: 'string', default: '0' },
+      out: { type: 'string', default: path.join(NPM_DIR, 'dist') },
+    },
+  })
 
-// 发布顺序：先平台子包，最后根包 @biliup/cli
-const order = [...TARGETS.map((t) => t.dir), 'biliup']
-fs.writeFileSync(path.join(outDir, 'publish-order.txt'), `${order.join('\n')}\n`)
-console.table(summary)
-console.log(`已生成 ${order.length} 个包：${outDir}`)
+  const tag = args.tag
+  if (!tag || !/^v\d+\.\d+\.\d+$/.test(tag)) die(`--tag 必须是 vX.Y.Z 形式，收到 ${tag}`)
+  const outDir = path.resolve(args.out)
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+  const apiHeaders = {
+    accept: 'application/vnd.github+json',
+    'x-github-api-version': '2022-11-28',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  }
+
+  // 源码里的包清单必须与 TARGETS、根包 optionalDependencies 三方一致
+  const rootSrc = path.join(NPM_DIR, 'biliup')
+  const rootPkg = readJson(path.join(rootSrc, 'package.json'))
+  const platformDirs = fs.readdirSync(path.join(NPM_DIR, 'platforms')).sort()
+  const targetDirs = TARGETS.map((t) => t.dir).sort()
+  if (platformDirs.join() !== targetDirs.join()) {
+    die(`npm/platforms/ 下的目录 [${platformDirs}] 与脚本 TARGETS [${targetDirs}] 不一致`)
+  }
+  const platformNames = platformDirs.map((d) => readJson(path.join(NPM_DIR, 'platforms', d, 'package.json')).name).sort()
+  const optional = Object.keys(rootPkg.optionalDependencies).sort()
+  if (optional.join() !== platformNames.join()) {
+    die(`根包 optionalDependencies [${optional}] 与平台子包 [${platformNames}] 不一致`)
+  }
+
+  const version = await cargoVersion(tag, args.repo)
+  if (`v${version}` !== tag) die(`tag ${tag} 与 Cargo.toml 版本 ${version} 不一致`)
+  console.log(`${tag}：Cargo.toml 版本 ${version}`)
+
+  const assets = await waitForAssets(
+    TARGETS.map((t) => assetName(t, tag)),
+    { tag, repo: args.repo, waitMinutes: args.wait, apiHeaders },
+  )
+
+  fs.mkdirSync(outDir, { recursive: true })
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'biliup-npm-'))
+  const summary = []
+  try {
+    for (const t of TARGETS) {
+      const name = assetName(t, tag)
+      const archive = path.join(work, name)
+      const sha = await download(assets.get(name), archive)
+      const unpack = path.join(work, t.build)
+      fs.mkdirSync(unpack)
+      if (name.endsWith('.zip')) execFileSync('unzip', ['-q', archive, '-d', unpack])
+      else execFileSync('tar', ['-xJf', archive, '-C', unpack])
+
+      const staged = stagePlatformPackage({ unpack, tag, target: t, outDir, version, name })
+      summary.push({ package: staged.package, asset: name, sha256: sha, bytes: staged.bytes })
+    }
+
+    const rootOut = path.join(outDir, 'biliup')
+    copyPackage(rootSrc, rootOut)
+    rootPkg.version = version
+    for (const dep of Object.keys(rootPkg.optionalDependencies)) rootPkg.optionalDependencies[dep] = version
+    writeJson(path.join(rootOut, 'package.json'), rootPkg)
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true })
+  }
+
+  // 根包按 optionalDependencies 里钉死的版本装子包，任何一个对不上，用户就装不到二进制或装到别的版本
+  const rootOutPkg = readJson(path.join(outDir, 'biliup', 'package.json'))
+  const mismatched = [
+    ...(rootOutPkg.version === version ? [] : [`${rootOutPkg.name}@${rootOutPkg.version}`]),
+    ...Object.entries(rootOutPkg.optionalDependencies)
+      .filter(([, v]) => v !== version)
+      .map(([name, v]) => `${rootOutPkg.name} optionalDependencies ${name}@${v}`),
+    ...TARGETS.map((t) => readJson(path.join(outDir, t.dir, 'package.json')))
+      .filter((pj) => pj.version !== version)
+      .map((pj) => `${pj.name}@${pj.version}`),
+  ]
+  if (mismatched.length > 0) die(`以下版本与 ${version} 不一致：${mismatched.join(', ')}`)
+
+  // 发布顺序：先平台子包，最后根包 @biliup/cli
+  const order = [...TARGETS.map((t) => t.dir), 'biliup']
+  fs.writeFileSync(path.join(outDir, 'publish-order.txt'), `${order.join('\n')}\n`)
+  console.table(summary)
+  console.log(`已生成 ${order.length} 个包：${outDir}`)
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  }
+}
+
+if (isExecutedDirectly()) {
+  await main()
+}

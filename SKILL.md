@@ -55,7 +55,20 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fL "$url" -o "$tmp/$asset"
 tar -xJf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$(find "$tmp" -type f -name biliup | head -n 1)" "$INSTALL_DIR/biliup"
+bin_path="$(find "$tmp" -type f -name biliup | head -n 1)"
+if [ -z "$bin_path" ]; then
+  echo "biliup binary not found in release archive" >&2
+  exit 1
+fi
+pkg_dir="$(dirname "$bin_path")"
+install -m 755 "$bin_path" "$INSTALL_DIR/biliup"
+if [ -d "$pkg_dir/render-tools" ]; then
+  rm -rf "$INSTALL_DIR/render-tools"
+  cp -R "$pkg_dir/render-tools" "$INSTALL_DIR/render-tools"
+fi
+if [ -f "$pkg_dir/THIRD-PARTY-NOTICES.txt" ]; then
+  install -m 644 "$pkg_dir/THIRD-PARTY-NOTICES.txt" "$INSTALL_DIR/THIRD-PARTY-NOTICES.txt"
+fi
 
 "$INSTALL_DIR/biliup" --help
 ```
@@ -81,7 +94,20 @@ try {
   New-Item -ItemType Directory -Force $InstallDir | Out-Null
   $Exe = Get-ChildItem $Tmp.FullName -Recurse -Filter biliup.exe | Select-Object -First 1
   if (-not $Exe) { throw "biliup.exe not found in release archive" }
-  Copy-Item $Exe.FullName (Join-Path $InstallDir "biliup.exe") -Force
+  $PkgDir = $Exe.DirectoryName
+  Copy-Item -LiteralPath $Exe.FullName -Destination (Join-Path $InstallDir "biliup.exe") -Force
+  $RenderTools = Join-Path $PkgDir "render-tools"
+  if (Test-Path -LiteralPath $RenderTools -PathType Container) {
+    $DestRenderTools = Join-Path $InstallDir "render-tools"
+    if (Test-Path -LiteralPath $DestRenderTools) {
+      Remove-Item -LiteralPath $DestRenderTools -Recurse -Force
+    }
+    Copy-Item -LiteralPath $RenderTools -Destination $DestRenderTools -Recurse -Force
+  }
+  $Notices = Join-Path $PkgDir "THIRD-PARTY-NOTICES.txt"
+  if (Test-Path -LiteralPath $Notices -PathType Leaf) {
+    Copy-Item -LiteralPath $Notices -Destination (Join-Path $InstallDir "THIRD-PARTY-NOTICES.txt") -Force
+  }
   & (Join-Path $InstallDir "biliup.exe") --help
 } finally {
   Remove-Item $Tmp.FullName -Recurse -Force

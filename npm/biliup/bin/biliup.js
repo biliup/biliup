@@ -93,7 +93,16 @@ function resolveBinary() {
 
 const child = spawn(resolveBinary(), process.argv.slice(2), { stdio: 'inherit' })
 const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
-const handlers = new Map(signals.map((signal) => [signal, () => child.kill(signal)]))
+// Windows 控制台中 Ctrl+C（CTRL_C_EVENT）会由系统直接发给共享控制台的原生子进程；
+// 在 win32 下调用 child.kill('SIGINT') 会触发 TerminateProcess 强杀子进程而截断收尾。
+const handlers = new Map(
+  signals.map((signal) => [
+    signal,
+    signal === 'SIGINT' && process.platform === 'win32'
+      ? () => {}
+      : () => child.kill(signal),
+  ]),
+)
 for (const [signal, handler] of handlers) process.on(signal, handler)
 
 child.on('error', (error) => fail([`biliup: 启动二进制失败：${error.message}`]))
