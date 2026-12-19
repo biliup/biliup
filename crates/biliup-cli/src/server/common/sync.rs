@@ -1,3 +1,4 @@
+use crate::server::common::downloaded::HookFile;
 use crate::server::common::upload::{
     UploadContext, aid_from_submit, build_studio, complete_byte_stream, edit_to_bilibili,
     execute_postprocessor, initialize_upload_context, submit_to_bilibili, upload_byte_stream_parts,
@@ -8,18 +9,20 @@ use crate::server::common::util::Recorder;
 use crate::server::core::downloader::sync_downloader::{
     PumpResult, SyncDownloader, align_file_size,
 };
-use crate::server::core::downloader::{DownloadConfig, DownloadStatus};
+use crate::server::core::downloader::{DanmakuClient, DownloadConfig, DownloadStatus};
+use crate::server::core::slots::{Slot, Slots};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::context::{Context, Stage, WorkerStatus};
 use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
 use crate::server::workbench::recorder::{ClosedSegment, RecorderHandle};
+use async_trait::async_trait;
 use biliup::bilibili::{BiliBili, Studio, Video};
-use biliup::uploader::line::UploadedStream;
+use biliup::uploader::line::{StreamParcel, UploadedStream};
 use bytes::Bytes;
 use error_stack::ResultExt;
 use futures::StreamExt;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -31,15 +34,147 @@ const MAX_EMPTY_RETRIES: u32 = 5;
 const STREAM_QUEUE_CAPACITY: usize = 6;
 const MAX_UNCOMMITTED_SEGMENTS: usize = 2;
 
+/// 解析非空的 `sync_save_dir` 配置路径。
+pub(crate) fn resolve_sync_save_dir(sync_save_dir: Option<&str>) -> Option<PathBuf> {
+    sync_save_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// 判定当前下载任务是否应当落盘录制 `.xml` 弹幕。
+///
+/// 零落盘边录边传（`sync_save_dir` 为空）不保存本地视频副本以供烧录或后处理，
+/// 若启动弹幕写盘会在当前工作目录残留未滚动的孤儿 `.xml` 文件，因此仅在显式配置
+/// `sync_save_dir` 且目录可用时启用弹幕落盘。
+pub(crate) fn should_record_danmaku(
+    is_sync: bool,
+    sync_save_dir: Option<&Path>,
+    output_dir: &Path,
+) -> bool {
+    if is_sync {
+        sync_save_dir.is_some_and(Path::is_dir)
+    } else {
+        output_dir.is_dir()
+    }
+}
+
+async fn acquire_sync_upload_slot(
+    slots: Option<&Arc<Slots>>,
+    token: &CancellationToken,
+) -> Result<Option<Slot>, ()> {
+    if token.is_cancelled() {
+        return Err(());
+    }
+    let Some(slots) = slots else {
+        return Ok(None);
+    };
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(()),
+        slot = slots.acquire() => Ok(Some(slot)),
+    }
+}
+
+struct UploadedStreamInfo<U> {
+    pub inner: U,
+    pub uploaded_size: u64,
+    pub declared_size: u64,
+}
+
+#[async_trait]
+trait SyncUploadBackend: Clone + Send + Sync + 'static {
+    type Parcel: Send + 'static;
+    type Uploaded: Send + 'static;
+
+    async fn pre_upload_stream(
+        &self,
+        file_name: &str,
+        total_size: u64,
+    ) -> AppResult<(Self::Parcel, usize)>;
+
+    async fn upload_stream_parts(
+        &self,
+        parcel: Self::Parcel,
+        rx: async_channel::Receiver<Bytes>,
+        observation: Option<FileObservation>,
+    ) -> AppResult<UploadedStreamInfo<Self::Uploaded>>;
+
+    async fn complete_stream(
+        &self,
+        uploaded: Self::Uploaded,
+        observation: Option<&FileObservation>,
+    ) -> AppResult<Video>;
+
+    async fn upload_local_file(&self, path: &Path) -> AppResult<Video>;
+}
+
+#[async_trait]
+impl SyncUploadBackend for UploadContext {
+    type Parcel = StreamParcel;
+    type Uploaded = UploadedStream;
+
+    async fn pre_upload_stream(
+        &self,
+        file_name: &str,
+        total_size: u64,
+    ) -> AppResult<(Self::Parcel, usize)> {
+        let parcel = self
+            .line
+            .pre_upload_stream(&self.bilibili, file_name, total_size)
+            .await
+            .change_context(AppError::Unknown)?;
+        let chunk_size = parcel.chunk_size();
+        Ok((parcel, chunk_size))
+    }
+
+    async fn upload_stream_parts(
+        &self,
+        parcel: Self::Parcel,
+        rx: async_channel::Receiver<Bytes>,
+        observation: Option<FileObservation>,
+    ) -> AppResult<UploadedStreamInfo<Self::Uploaded>> {
+        let Ok(first) = rx.recv().await else {
+            return Err(AppError::Custom("流式上传未产生分块".into()).into());
+        };
+        let first_len = first.len();
+        let stream = futures::stream::once(async move { Ok((first, first_len)) }).chain(rx.map(
+            |chunk: Bytes| {
+                let len = chunk.len();
+                Ok((chunk, len))
+            },
+        ));
+        let uploaded = upload_byte_stream_parts(self, parcel, stream, observation).await?;
+        Ok(UploadedStreamInfo {
+            uploaded_size: uploaded.uploaded_size(),
+            declared_size: uploaded.declared_size(),
+            inner: uploaded,
+        })
+    }
+
+    async fn complete_stream(
+        &self,
+        uploaded: Self::Uploaded,
+        observation: Option<&FileObservation>,
+    ) -> AppResult<Video> {
+        complete_byte_stream(uploaded, observation).await
+    }
+
+    async fn upload_local_file(&self, path: &Path) -> AppResult<Video> {
+        upload_single_file(path, self).await
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SyncSession {
     studio: Option<Studio>,
     videos: Vec<Video>,
     files: Vec<Option<PathBuf>>,
+    danmaku_files: Vec<Option<PathBuf>>,
     confirmed_parts: usize,
     cleaned_parts: usize,
     first_submit_uncertain: bool,
-    postprocess_paths: Vec<PathBuf>,
+    postprocess_files: Vec<HookFile>,
     recorder: Option<RecorderHandle>,
 }
 
@@ -73,17 +208,19 @@ impl Drop for SyncSession {
     }
 }
 
-struct PendingSegment {
+struct PendingSegment<U = UploadedStream> {
     seq: u64,
     file: Option<PathBuf>,
+    danmaku: Option<PathBuf>,
     pump: PumpResult,
-    upload: JoinHandle<AppResult<UploadedStream>>,
+    upload: JoinHandle<AppResult<UploadedStreamInfo<U>>>,
     observation: Option<FileObservation>,
 }
 
 struct ReadySegment {
     seq: u64,
     file: Option<PathBuf>,
+    danmaku: Option<PathBuf>,
     video: Video,
 }
 
@@ -92,6 +229,7 @@ pub(crate) async fn run_sync_pipeline(
     token: CancellationToken,
     ctx: &Context,
     download_config: DownloadConfig,
+    danmaku_client: Option<Arc<dyn DanmakuClient + Send + Sync>>,
     session: Arc<Mutex<SyncSession>>,
 ) -> AppResult<DownloadStatus> {
     let Some(upload_config) = ctx.upload_config().clone() else {
@@ -103,10 +241,23 @@ pub(crate) async fn run_sync_pipeline(
 
     let guard = crate::server::common::upload::observe_context(ctx, "sync", "sync", false);
     if let Some(guard) = &guard {
-        guard.observation().phase("initializing");
+        guard.observation().phase("waiting_slot");
     }
     ctx.change_status(Stage::Upload, WorkerStatus::Pending)
         .await;
+    let _upload_slot = match acquire_sync_upload_slot(ctx.upload_slots(), &token).await {
+        Ok(slot) => slot,
+        Err(()) => {
+            ctx.change_status(Stage::Upload, WorkerStatus::Idle).await;
+            if let Some(guard) = guard {
+                guard.finish("cancelled", None, None);
+            }
+            return Ok(DownloadStatus::StreamEnded);
+        }
+    };
+    if let Some(guard) = &guard {
+        guard.observation().phase("initializing");
+    }
     let result = if let Some(guard) = &guard {
         guard
             .scope(run_inner(
@@ -115,6 +266,7 @@ pub(crate) async fn run_sync_pipeline(
                 ctx,
                 download_config,
                 &upload_config,
+                danmaku_client,
                 session,
             ))
             .await
@@ -125,6 +277,7 @@ pub(crate) async fn run_sync_pipeline(
             ctx,
             download_config,
             &upload_config,
+            danmaku_client,
             session,
         )
         .await
@@ -146,6 +299,7 @@ async fn run_inner(
     ctx: &Context,
     download_config: DownloadConfig,
     upload_config: &UploadStreamer,
+    danmaku_client: Option<Arc<dyn DanmakuClient + Send + Sync>>,
     session: Arc<Mutex<SyncSession>>,
 ) -> AppResult<DownloadStatus> {
     let result = super::webhook::on_failure(
@@ -156,6 +310,7 @@ async fn run_inner(
             ctx,
             download_config,
             upload_config,
+            danmaku_client,
             session.clone(),
         )
         .await,
@@ -182,10 +337,11 @@ async fn run_inner(
     }
     let result = result?;
     // Keep the paths available for a subsequent attempt if the callback fails.
-    let paths = session.lock().await.postprocess_paths.clone();
+    let files = session.lock().await.postprocess_files.clone();
     if !super::downloaded::configured(ctx) {
+        let paths = files.iter().flat_map(HookFile::paths).collect();
         postprocess_saved_copies(paths, ctx).await?;
-        session.lock().await.postprocess_paths.clear();
+        session.lock().await.postprocess_files.clear();
     }
     Ok(result)
 }
@@ -199,24 +355,10 @@ pub(crate) async fn finish_downloaded_session(
     if !super::downloaded::configured(ctx) {
         return Ok(());
     }
-    let paths = session.lock().await.postprocess_paths.clone();
-    let files = paths
-        .into_iter()
-        .map(|video| super::downloaded::HookFile {
-            video,
-            danmaku: None,
-        })
-        .collect();
+    let files = session.lock().await.postprocess_files.clone();
     let files = super::downloaded::run(files, ctx).await?;
-    postprocess_saved_copies(
-        files
-            .iter()
-            .flat_map(super::downloaded::HookFile::paths)
-            .collect(),
-        ctx,
-    )
-    .await?;
-    session.lock().await.postprocess_paths.clear();
+    postprocess_saved_copies(files.iter().flat_map(HookFile::paths).collect(), ctx).await?;
+    session.lock().await.postprocess_files.clear();
     Ok(())
 }
 
@@ -236,22 +378,18 @@ async fn run_upload_session(
     ctx: &Context,
     download_config: DownloadConfig,
     upload_config: &UploadStreamer,
+    danmaku_client: Option<Arc<dyn DanmakuClient + Send + Sync>>,
     session: Arc<Mutex<SyncSession>>,
 ) -> AppResult<DownloadStatus> {
-    let mut upload_ctx =
+    let upload_ctx =
         initialize_upload_context(&ctx.config(), ctx.stateless_client(), upload_config).await?;
-    upload_ctx.threads = 3;
     let total_size = align_file_size(download_config.file_size);
     info!(max_file_size_mb = total_size / 1024 / 1024, "启动边录边传");
 
     let mut recorder = ctx.recorder(ctx.streamer_info().clone());
     recorder.filename_prefix = upload_config.title.clone();
     let prefix = download_config.recorder.generate_filename("mkv");
-    let save_dir = ctx
-        .config()
-        .sync_save_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let save_dir = resolve_sync_save_dir(ctx.config().sync_save_dir.as_deref());
     let mut pending = VecDeque::new();
     let mut ready = BTreeMap::new();
 
@@ -272,6 +410,7 @@ async fn run_upload_session(
         &download_config,
         upload_config,
         &upload_ctx,
+        danmaku_client.as_deref(),
         &recorder,
         &prefix,
         save_dir.as_ref(),
@@ -297,6 +436,7 @@ async fn run_loop(
     download_config: &DownloadConfig,
     upload_config: &UploadStreamer,
     upload_ctx: &UploadContext,
+    danmaku_client: Option<&(dyn DanmakuClient + Send + Sync)>,
     recorder: &Recorder,
     prefix: &str,
     save_dir: Option<&PathBuf>,
@@ -314,6 +454,7 @@ async fn run_loop(
         download_config,
         upload_config,
         upload_ctx,
+        danmaku_client,
         recorder,
         prefix,
         save_dir,
@@ -350,6 +491,7 @@ async fn record_segments(
     download_config: &DownloadConfig,
     upload_config: &UploadStreamer,
     upload_ctx: &UploadContext,
+    danmaku_client: Option<&(dyn DanmakuClient + Send + Sync)>,
     recorder: &Recorder,
     prefix: &str,
     save_dir: Option<&PathBuf>,
@@ -365,6 +507,12 @@ async fn record_segments(
     loop {
         // 取消只表示停止拉流：已录分段由 drain_pending 上传并投稿，而不是丢弃
         if token.is_cancelled() {
+            return Ok(());
+        }
+        if recorded_segments > 0
+            && !crate::server::common::timerange::is_within(download_config.time_range.as_deref())
+        {
+            info!("边录边传已到达录制时间范围结束边界，停止继续切段");
             return Ok(());
         }
 
@@ -429,53 +577,48 @@ async fn record_segments(
         };
         empty_retries = 0;
 
-        let parcel = upload_ctx
-            .line
-            .pre_upload_stream(&upload_ctx.bilibili, &file_name, total_size)
-            .await
-            .change_context(AppError::Unknown)?;
-        let chunk_size = parcel.chunk_size();
-        if chunk_size == 0 {
-            return Err(AppError::Custom("preupload 未返回 chunk_size".into()).into());
-        }
-
-        let (tx, rx) = async_channel::bounded::<Bytes>(STREAM_QUEUE_CAPACITY);
-        let segment_ctx = upload_ctx.clone();
-        let observation = TaskObservation::current();
-        let file_observation = observation.as_ref().map(|task| task.file(&file_name, None));
-        let upload_file_observation = file_observation.clone();
-        let upload = tokio::spawn(async move {
-            let stream = rx.map(|chunk: Bytes| {
-                let len = chunk.len();
-                Ok((chunk, len))
-            });
-            let upload =
-                upload_byte_stream_parts(&segment_ctx, parcel, stream, upload_file_observation);
-            match observation {
-                Some(observation) => observation.scope(upload).await,
-                None => upload.await,
-            }
-        });
         let workbench = session.lock().await.recorder.clone();
         if let (Some(workbench), Some(path)) = (&workbench, &path) {
             workbench.opened(path);
         }
-        let pump = segment
-            .pump(chunk_size, total_size, path.as_ref(), tx, token)
-            .await;
-        let _ = downloader.stop().await;
-        let pump = match pump {
-            Ok(pump) => pump,
-            Err(error) => {
-                upload.abort();
-                let _ = upload.await;
-                if let Some(observation) = &file_observation {
-                    observation.finish(Some(&format!("{error:#}")));
+        let observation = TaskObservation::current();
+        let file_observation = observation.as_ref().map(|task| task.file(&file_name, None));
+
+        let save_path_ref = path.as_ref();
+        let streamed = stream_one_segment(
+            upload_ctx,
+            &file_name,
+            total_size,
+            save_path_ref,
+            file_observation.clone(),
+            |chunk_size, tx| async move {
+                let res = segment
+                    .pump(chunk_size, total_size, save_path_ref, tx, token)
+                    .await;
+                let _ = downloader.stop().await;
+                res
+            },
+        )
+        .await?;
+
+        let (pump, upload) = match streamed {
+            SegmentStreamOutcome::Media { pump, upload } => (pump, upload),
+            SegmentStreamOutcome::TooShort { actual_size } => {
+                info!(seq = next_seq, actual_size, "本段录制过短，跳过上传");
+                if let (Some(workbench), Some(path)) = (&workbench, &path) {
+                    workbench.closed(
+                        path,
+                        ClosedSegment {
+                            bytes: Some(actual_size),
+                            discard: true,
+                            ..Default::default()
+                        },
+                    );
                 }
-                warn_unsent(path.as_ref());
-                return Err(error);
+                return Ok(());
             }
         };
+
         info!(
             seq = next_seq,
             actual_size = pump.actual_size,
@@ -483,34 +626,148 @@ async fn record_segments(
             stream_complete = pump.stream_complete,
             "本段录制结束"
         );
+        let danmaku = roll_segment_danmaku(danmaku_client, path.as_ref());
         if let (Some(workbench), Some(path)) = (&workbench, &path) {
             workbench.closed(
                 path,
                 ClosedSegment {
                     bytes: Some(pump.actual_size),
+                    danmaku_path: danmaku.clone(),
                     ..Default::default()
                 },
             );
         }
 
-        if pump.actual_size < MIN_MEDIA_BYTES {
-            upload.abort();
-            let _ = upload.await;
-            if let Some(observation) = &file_observation {
-                observation.cancel();
-            }
-            return Ok(());
-        }
-
         pending.push_back(PendingSegment {
             seq: next_seq,
             file: path,
+            danmaku,
             pump,
             upload,
             observation: file_observation,
         });
         next_seq += 1;
         recorded_segments += 1;
+    }
+}
+
+enum SegmentStreamOutcome<U> {
+    Media {
+        pump: PumpResult,
+        upload: JoinHandle<AppResult<UploadedStreamInfo<U>>>,
+    },
+    TooShort {
+        actual_size: u64,
+    },
+}
+
+async fn stream_one_segment<B, P, F>(
+    backend: &B,
+    file_name: &str,
+    total_size: u64,
+    path: Option<&PathBuf>,
+    file_observation: Option<FileObservation>,
+    pump_fn: P,
+) -> AppResult<SegmentStreamOutcome<B::Uploaded>>
+where
+    B: SyncUploadBackend,
+    P: FnOnce(usize, async_channel::Sender<Bytes>) -> F,
+    F: std::future::Future<Output = AppResult<PumpResult>>,
+{
+    let (parcel, chunk_size) = backend.pre_upload_stream(file_name, total_size).await?;
+    if chunk_size == 0 {
+        return Err(AppError::Custom("preupload 未返回 chunk_size".into()).into());
+    }
+
+    let (tx, rx) = async_channel::bounded::<Bytes>(STREAM_QUEUE_CAPACITY);
+    let mut upload = spawn_backend_upload(backend, parcel, rx, file_observation.clone());
+
+    let mut pump = match pump_fn(chunk_size, tx).await {
+        Ok(pump) => pump,
+        Err(error) => {
+            upload.abort();
+            let _ = upload.await;
+            if let Some(observation) = &file_observation {
+                observation.finish(Some(&format!("{error:#}")));
+            }
+            warn_unsent(path);
+            return Err(error);
+        }
+    };
+
+    if pump.actual_size < MIN_MEDIA_BYTES {
+        upload.abort();
+        let _ = upload.await;
+        if let Some(observation) = &file_observation {
+            observation.cancel();
+        }
+        return Ok(SegmentStreamOutcome::TooShort {
+            actual_size: pump.actual_size,
+        });
+    }
+
+    if let Some(single_chunk) = pump.single_chunk.take() {
+        // 整段不足单个 chunk_size：丢弃未实际发送分片的 2.5 GiB 会话，按精确长度重开 preupload
+        upload.abort();
+        let _ = upload.await;
+
+        let exact_size = single_chunk.len() as u64;
+        let (exact_parcel, exact_chunk_size) =
+            backend.pre_upload_stream(file_name, exact_size).await?;
+        if exact_chunk_size == 0 {
+            return Err(AppError::Custom("精确长度 preupload 未返回 chunk_size".into()).into());
+        }
+        let slices: Vec<Bytes> = (0..single_chunk.len())
+            .step_by(exact_chunk_size)
+            .map(|start| {
+                let end = (start + exact_chunk_size).min(single_chunk.len());
+                single_chunk.slice(start..end)
+            })
+            .collect();
+        let (exact_tx, exact_rx) = async_channel::bounded::<Bytes>(slices.len().max(1));
+        for slice in slices {
+            let _ = exact_tx.try_send(slice);
+        }
+        drop(exact_tx);
+        pump.streamed_size = exact_size;
+        upload = spawn_backend_upload(backend, exact_parcel, exact_rx, file_observation);
+    }
+
+    Ok(SegmentStreamOutcome::Media { pump, upload })
+}
+
+fn spawn_backend_upload<B: SyncUploadBackend>(
+    backend: &B,
+    parcel: B::Parcel,
+    rx: async_channel::Receiver<Bytes>,
+    file_observation: Option<FileObservation>,
+) -> JoinHandle<AppResult<UploadedStreamInfo<B::Uploaded>>> {
+    let backend = backend.clone();
+    let observation = TaskObservation::current();
+    tokio::spawn(async move {
+        let upload = backend.upload_stream_parts(parcel, rx, file_observation);
+        match observation {
+            Some(observation) => observation.scope(upload).await,
+            None => upload.await,
+        }
+    })
+}
+
+fn roll_segment_danmaku(
+    danmaku_client: Option<&(dyn DanmakuClient + Send + Sync)>,
+    video_path: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    let (Some(client), Some(video)) = (danmaku_client, video_path) else {
+        return None;
+    };
+    let danmaku_path = video.with_extension("xml");
+    match client.rolling(&danmaku_path.display().to_string()) {
+        Ok(true) => Some(danmaku_path),
+        Ok(false) => None,
+        Err(error) => {
+            warn!(path = ?danmaku_path, %error, "边录边传分段弹幕滚动失败");
+            None
+        }
     }
 }
 
@@ -562,9 +819,9 @@ async fn collect_finished(
 ///
 /// 这里刻意不响应取消：取消只停止拉流，已录内容必须传完并投稿，否则停止/暂停
 /// 一次就会丢掉整段视频。
-async fn finish_pending(
-    work: PendingSegment,
-    upload_ctx: &UploadContext,
+async fn finish_pending<B: SyncUploadBackend>(
+    work: PendingSegment<B::Uploaded>,
+    backend: &B,
 ) -> AppResult<ReadySegment> {
     let uploaded = work
         .upload
@@ -574,10 +831,12 @@ async fn finish_pending(
     let result = match uploaded {
         Ok(uploaded)
             if work.pump.stream_complete
-                && uploaded.uploaded_size() == work.pump.streamed_size
-                && (work.file.is_none() || uploaded.declared_size() == work.pump.actual_size) =>
+                && uploaded.uploaded_size == work.pump.streamed_size
+                && (work.file.is_none() || uploaded.declared_size == work.pump.actual_size) =>
         {
-            complete_byte_stream(uploaded, work.observation.as_ref()).await
+            backend
+                .complete_stream(uploaded.inner, work.observation.as_ref())
+                .await
         }
         Ok(_) => Err(AppError::Custom("预传未完成或长度不一致".into()).into()),
         Err(error) => Err(error),
@@ -592,12 +851,13 @@ async fn finish_pending(
                 return Err(error.attach("零落盘分段上传失败，无本地副本"));
             };
             warn!(?path, ?error, "按实际文件长度重新上传");
-            upload_single_file(path, upload_ctx).await?
+            backend.upload_local_file(path).await?
         }
     };
     Ok(ReadySegment {
         seq: work.seq,
         file: work.file,
+        danmaku: work.danmaku,
         video,
     })
 }
@@ -627,6 +887,7 @@ async fn commit_ready(
             let mut state = session.lock().await;
             state.videos.push(segment.video);
             state.files.push(segment.file);
+            state.danmaku_files.push(segment.danmaku);
         }
         commit_unconfirmed(session, bilibili, upload_config, submit_api, recorder).await?;
     }
@@ -685,8 +946,10 @@ async fn commit_unconfirmed(
         }
 
         while state.cleaned_parts < state.confirmed_parts {
-            if let Some(path) = state.files[state.cleaned_parts].clone() {
-                state.postprocess_paths.push(path);
+            let idx = state.cleaned_parts;
+            if let Some(video) = state.files.get(idx).cloned().flatten() {
+                let danmaku = state.danmaku_files.get(idx).cloned().flatten();
+                state.postprocess_files.push(HookFile { video, danmaku });
             }
             state.cleaned_parts += 1;
         }
@@ -697,8 +960,8 @@ async fn commit_unconfirmed(
 }
 
 /// 中止未完成上传；显式保存的录像留下供补传。
-async fn abandon_pending(
-    pending: &mut VecDeque<PendingSegment>,
+async fn abandon_pending<U>(
+    pending: &mut VecDeque<PendingSegment<U>>,
     ready: &mut BTreeMap<u64, ReadySegment>,
 ) {
     while let Some(work) = pending.pop_front() {
@@ -722,11 +985,14 @@ fn warn_unsent(path: Option<&PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::core::downloader::sync_downloader::pump_live;
+    use std::sync::Mutex as StdMutex;
 
     fn segment(seq: u64) -> ReadySegment {
         ReadySegment {
             seq,
             file: Some(PathBuf::from(format!("seg-{seq}.mkv"))),
+            danmaku: None,
             video: Video::new(&format!("seg-{seq}")),
         }
     }
@@ -756,6 +1022,94 @@ mod tests {
             "tags": []
         }))
         .expect("构造测试 UploadStreamer")
+    }
+
+    #[derive(Clone)]
+    struct FakeBackend {
+        chunk_size: usize,
+        preuploads: Arc<StdMutex<Vec<(String, u64)>>>,
+        sessions: Arc<StdMutex<Vec<(u64, Vec<Vec<u8>>)>>>,
+    }
+
+    impl FakeBackend {
+        fn new(chunk_size: usize) -> Self {
+            Self {
+                chunk_size,
+                preuploads: Arc::new(StdMutex::new(Vec::new())),
+                sessions: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncUploadBackend for FakeBackend {
+        type Parcel = (String, u64);
+        type Uploaded = (String, u64, u64);
+
+        async fn pre_upload_stream(
+            &self,
+            file_name: &str,
+            total_size: u64,
+        ) -> AppResult<(Self::Parcel, usize)> {
+            self.preuploads
+                .lock()
+                .unwrap()
+                .push((file_name.to_string(), total_size));
+            Ok(((file_name.to_string(), total_size), self.chunk_size))
+        }
+
+        async fn upload_stream_parts(
+            &self,
+            (file_name, declared_size): Self::Parcel,
+            rx: async_channel::Receiver<Bytes>,
+            _observation: Option<FileObservation>,
+        ) -> AppResult<UploadedStreamInfo<Self::Uploaded>> {
+            let mut chunks = Vec::new();
+            let mut uploaded_size = 0u64;
+            while let Ok(chunk) = rx.recv().await {
+                uploaded_size += chunk.len() as u64;
+                chunks.push(chunk.to_vec());
+            }
+            if chunks.is_empty() {
+                return Err(AppError::Custom("empty stream".into()).into());
+            }
+            self.sessions.lock().unwrap().push((declared_size, chunks));
+            Ok(UploadedStreamInfo {
+                inner: (file_name, declared_size, uploaded_size),
+                uploaded_size,
+                declared_size,
+            })
+        }
+
+        async fn complete_stream(
+            &self,
+            (file_name, _, _): Self::Uploaded,
+            _observation: Option<&FileObservation>,
+        ) -> AppResult<Video> {
+            Ok(Video::new(&file_name))
+        }
+
+        async fn upload_local_file(&self, path: &Path) -> AppResult<Video> {
+            Ok(Video::new(&path.display().to_string()))
+        }
+    }
+
+    struct RecordingDanmaku {
+        rolled: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DanmakuClient for RecordingDanmaku {
+        async fn download(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn rolling(&self, file_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+            self.rolled.lock().unwrap().push(file_name.to_string());
+            Ok(true)
+        }
     }
 
     #[test]
@@ -788,15 +1142,232 @@ mod tests {
                 ReadySegment {
                     seq,
                     file: Some(path),
+                    danmaku: None,
                     video: Video::new("seg"),
                 },
             );
         }
-        abandon_pending(&mut VecDeque::new(), &mut ready).await;
+        abandon_pending::<UploadedStream>(&mut VecDeque::new(), &mut ready).await;
 
         assert!(ready.is_empty());
         assert!(recorded.exists(), "上传/投稿失败不能把录好的分段一起删掉");
         assert!(empty.exists(), "显式保留的副本不自动清理");
+    }
+
+    #[tokio::test]
+    async fn single_short_chunk_discards_oversized_preupload_and_reopens_exact_length() {
+        let backend = FakeBackend::new(4096);
+        let declared_oversized = 2_621_440_000u64;
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let token = CancellationToken::new();
+
+        let outcome = stream_one_segment(&backend, "room_1.mkv", declared_oversized, None, None, {
+            let payload = payload.clone();
+            let token = token.clone();
+            move |chunk_size, tx| async move {
+                pump_live(
+                    &payload[32..],
+                    payload[..32].to_vec(),
+                    chunk_size,
+                    declared_oversized,
+                    tx,
+                    &token,
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap();
+
+        let SegmentStreamOutcome::Media { pump, upload } = outcome else {
+            panic!("expected media segment");
+        };
+        assert_eq!(pump.actual_size, 512);
+        assert_eq!(pump.streamed_size, 512);
+
+        let ready = finish_pending(
+            PendingSegment {
+                seq: 1,
+                file: None,
+                danmaku: None,
+                pump,
+                upload,
+                observation: None,
+            },
+            &backend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.video.filename, "room_1.mkv");
+
+        let preuploads = backend.preuploads.lock().unwrap().clone();
+        assert_eq!(
+            preuploads,
+            vec![
+                ("room_1.mkv".to_string(), declared_oversized),
+                ("room_1.mkv".to_string(), 512),
+            ],
+            "oversized preupload must be discarded and reopened with exact byte length"
+        );
+        let sessions = backend.sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 1, "zero PUTs sent to oversized session");
+        assert_eq!(sessions[0].0, 512);
+        assert_eq!(sessions[0].1, vec![payload], "zero padding bytes written");
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_early_eof_pads_tail_with_ebml_void_on_initial_session() {
+        let backend = FakeBackend::new(256);
+        let declared_oversized = 65_536u64;
+        // 2 full chunks (512B) + 88B remainder (<= 256 - 9)
+        let payload: Vec<u8> = (0..600).map(|i| ((i * 7) % 253) as u8).collect();
+        let token = CancellationToken::new();
+
+        let outcome = stream_one_segment(&backend, "room_2.mkv", declared_oversized, None, None, {
+            let payload = payload.clone();
+            let token = token.clone();
+            move |chunk_size, tx| async move {
+                pump_live(
+                    &payload[16..],
+                    payload[..16].to_vec(),
+                    chunk_size,
+                    declared_oversized,
+                    tx,
+                    &token,
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap();
+
+        let SegmentStreamOutcome::Media { pump, upload } = outcome else {
+            panic!("expected media segment");
+        };
+        assert_eq!(pump.actual_size, 600);
+        assert_eq!(pump.streamed_size, 768);
+
+        let ready = finish_pending(
+            PendingSegment {
+                seq: 2,
+                file: None,
+                danmaku: None,
+                pump,
+                upload,
+                observation: None,
+            },
+            &backend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.seq, 2);
+
+        let preuploads = backend.preuploads.lock().unwrap().clone();
+        assert_eq!(
+            preuploads,
+            vec![("room_2.mkv".to_string(), declared_oversized)]
+        );
+        let sessions = backend.sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 1);
+        let chunks = &sessions[0].1;
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.len() == 256));
+        let tail = &chunks[2];
+        assert_eq!(&tail[..88], &payload[512..600]);
+        // pad_len = 256 - 88 = 168, void_payload_len = 168 - 9 = 159
+        assert_eq!(tail[88], 0xEC);
+        assert_eq!(&tail[89..97], &[0x01, 0, 0, 0, 0, 0, 0, 159]);
+        assert!(tail[97..].iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn sync_upload_slot_honors_pool2_size_and_cancels_while_waiting() {
+        let slots = Arc::new(Slots::new(1));
+        let first_permit = slots.try_acquire().expect("initial slot free");
+        assert_eq!(slots.occupied(), 1);
+
+        // Waiting task respects pool2_size == 1 until first_permit is dropped
+        let slots_for_waiter = slots.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_clone = entered.clone();
+        let waiter = tokio::spawn(async move {
+            let token = CancellationToken::new();
+            let slot = acquire_sync_upload_slot(Some(&slots_for_waiter), &token)
+                .await
+                .expect("should acquire once released");
+            entered_clone.notify_one();
+            slot
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "must block while pool2_size is saturated"
+        );
+
+        // Cancellation while waiting must abort immediately without leaking occupancy
+        let cancel_token = CancellationToken::new();
+        let slots_for_cancelled = slots.clone();
+        let cancel_clone = cancel_token.clone();
+        let cancelled = tokio::spawn(async move {
+            acquire_sync_upload_slot(Some(&slots_for_cancelled), &cancel_clone).await
+        });
+        tokio::task::yield_now().await;
+        cancel_token.cancel();
+        assert!(cancelled.await.unwrap().is_err());
+        assert_eq!(slots.occupied(), 1);
+
+        // Releasing first_permit wakes waiter and transfers occupancy
+        drop(first_permit);
+        entered.notified().await;
+        let second_permit = waiter.await.unwrap();
+        assert!(second_permit.is_some());
+        assert_eq!(slots.occupied(), 1);
+        drop(second_permit);
+        assert_eq!(slots.occupied(), 0);
+    }
+
+    #[test]
+    fn zero_disk_mode_skips_danmaku_while_save_dir_rolls_per_segment() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        assert_eq!(resolve_sync_save_dir(None), None);
+        assert_eq!(resolve_sync_save_dir(Some("   ")), None);
+        assert!(
+            !should_record_danmaku(true, None, cwd),
+            "pure 0-disk sync mode must not spawn orphan CWD danmaku files"
+        );
+
+        let save_dir = temp.path().join("saved");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        assert_eq!(
+            resolve_sync_save_dir(Some(save_dir.to_str().unwrap())),
+            Some(save_dir.clone())
+        );
+        assert!(should_record_danmaku(true, Some(&save_dir), &save_dir));
+
+        let client = RecordingDanmaku {
+            rolled: StdMutex::new(Vec::new()),
+        };
+        assert_eq!(roll_segment_danmaku(Some(&client), None), None);
+
+        let seg1 = save_dir.join("live_1.mkv");
+        let seg2 = save_dir.join("live_2.mkv");
+        assert_eq!(
+            roll_segment_danmaku(Some(&client), Some(&seg1)),
+            Some(save_dir.join("live_1.xml"))
+        );
+        assert_eq!(
+            roll_segment_danmaku(Some(&client), Some(&seg2)),
+            Some(save_dir.join("live_2.xml"))
+        );
+        assert_eq!(
+            *client.rolled.lock().unwrap(),
+            vec![
+                save_dir.join("live_1.xml").display().to_string(),
+                save_dir.join("live_2.xml").display().to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

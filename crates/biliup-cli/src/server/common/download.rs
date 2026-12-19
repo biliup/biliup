@@ -470,20 +470,29 @@ impl DownloadTask {
             live_index,
         );
         let config = ctx.config();
-        let output_dir = if matches!(self.downloader, DownloaderRuntime::Sync(_)) {
-            config
-                .sync_save_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new)
-                .unwrap_or(Path::new("."))
+        let is_sync = matches!(self.downloader, DownloaderRuntime::Sync(_));
+        let sync_save_dir =
+            crate::server::common::sync::resolve_sync_save_dir(config.sync_save_dir.as_deref());
+        let output_dir_buf = if is_sync {
+            if let Some(dir) = &sync_save_dir
+                && let Err(e) = tokio::fs::create_dir_all(dir).await
+            {
+                warn!(dir = ?dir, error = %e, "创建边录边传本地保存目录失败");
+            }
+            sync_save_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
         } else {
-            config.recording_root()
+            config.recording_root().to_path_buf()
         };
-        let missing_output_dir =
-            !matches!(self.downloader, DownloaderRuntime::Sync(_)) && !output_dir.is_dir();
+        let output_dir = output_dir_buf.as_path();
+        let record_danmaku = crate::server::common::sync::should_record_danmaku(
+            is_sync,
+            sync_save_dir.as_deref(),
+            output_dir,
+        );
         let danmaku_client = danmaku_client(
-            stream.danmaku.as_ref().filter(|_| !missing_output_dir),
+            stream.danmaku.as_ref().filter(|_| record_danmaku),
             filename_prefix.as_deref(),
             output_dir,
             &stream.name,
@@ -905,6 +914,7 @@ impl DownloadTask {
                 self.token.clone(),
                 &ctx,
                 download_config,
+                danmaku_client,
                 self.sync_session
                     .clone()
                     .expect("sync downloader must have a sync session"),
