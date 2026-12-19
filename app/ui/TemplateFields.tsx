@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react'
+import React, { useState, useRef } from 'react'
 import { FormFCChild } from '@douyinfe/semi-ui/lib/es/form'
 import {
   IconChevronDown,
@@ -21,13 +21,75 @@ import {
   // TextArea,
   useFormState,
 } from '@douyinfe/semi-ui'
-import useSWR from 'swr'
-import { BiliType, fetcher, StudioEntity } from '../lib/api-streamer'
+import { BiliType, StudioEntity } from '../lib/api-streamer'
 import { useBiliUsers, useTypeTree } from '../lib/use-streamers'
+import { errorMessage } from '../lib/use-fleet'
+
+/** 切换手动投稿模板时清空上次勾选的文件列表，避免跨模板误投重复录像 */
+export function nextTemplateDialogSelection(
+  previousTemplateId: number | undefined,
+  nextTemplateId: number,
+  previousSelection: (string | number)[],
+): (string | number)[] {
+  if (previousTemplateId !== nextTemplateId) {
+    return []
+  }
+  return previousSelection
+}
+
+/** 删除投稿模板并捕获 409 等服务端错误弹出提示，避免未捕获 Promise 拒绝 */
+export async function deleteTemplateSafely(
+  deleteFn: (id: number) => Promise<unknown>,
+  id: number,
+  handlers?: {
+    onSuccess?: () => void
+    onError?: (message: string) => void
+  },
+): Promise<boolean> {
+  try {
+    await deleteFn(id)
+    handlers?.onSuccess?.()
+    return true
+  } catch (e: unknown) {
+    const message = errorMessage(e) || '删除模板失败，请稍后重试'
+    handlers?.onError?.(message)
+    return false
+  }
+}
+
+/** 校验并解析编辑页的 `?id=` 查询参数；缺失或非正整数时返回 null */
+export function parseTemplateEditId(rawId: string | null): number | null {
+  if (rawId === null || !rawId.trim()) return null
+  const parsed = Number(rawId)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+/** 分区树不可用（无可用 B 站账号 / 接口报错）或旧 tid 已不在分区树中时，降级为直接填写数字 tid */
+export function resolveTemplateTidField(
+  tid: number | null | undefined,
+  typeTree: { value: number; children?: BiliType[] }[] | undefined,
+): { plainTid: boolean; tidValue: number | [number, number] | undefined; missingParent: boolean } {
+  if (!typeTree || typeTree.length === 0) {
+    return { plainTid: true, tidValue: tid ?? undefined, missingParent: false }
+  }
+  if (tid === null || tid === undefined) {
+    return { plainTid: false, tidValue: undefined, missingParent: false }
+  }
+  const parent = typeTree.find((tt) => tt.children?.some((ct) => ct.id === tid))?.value
+  if (parent === undefined) {
+    return { plainTid: true, tidValue: tid, missingParent: true }
+  }
+  return { plainTid: false, tidValue: [parent, tid], missingParent: false }
+}
+
+/** 从 Cascader `[parent, child]` 或 plainTid 数字输入中统一提取二级分区 tid */
+export function extractTidFromFormValue(tidFieldValue: unknown): number {
+  return Array.isArray(tidFieldValue) ? Number(tidFieldValue[1]) : Number(tidFieldValue)
+}
 
 /** 把已保存的定时发布延迟 dtime(秒)换算成滚轮的「小时 / 分钟」;没有或不在可选范围内时用默认的 4 小时 0 分 */
-function delayFromDtime(dtime: any): { hours: number; minutes: number } {
-  if (dtime) {
+export function delayFromDtime(dtime: unknown): { hours: number; minutes: number } {
+  if (typeof dtime === 'number' && Number.isFinite(dtime) && dtime > 0) {
     const hours = Math.floor(dtime / 3600)
     const minutes = Math.floor((dtime % 3600) / 60)
     if (hours >= 4 && hours < 24 * 15) {
@@ -35,6 +97,20 @@ function delayFromDtime(dtime: any): { hours: number; minutes: number } {
     }
   }
   return { hours: 4, minutes: 0 }
+}
+
+export function dtimeFromDelay(hours: number, minutes: number): number {
+  return hours * 3600 + minutes * 60
+}
+
+/** 滚轮改动小时或分钟时立即换算新的 dtime 秒数，无需额外点击内部小「确认」按钮才写入表单 */
+export function applyDtimeWheelChange(
+  current: { hours: number; minutes: number },
+  patch: { hours?: number; minutes?: number },
+): { hours: number; minutes: number; dtime: number } {
+  const hours = patch.hours ?? current.hours
+  const minutes = patch.minutes ?? current.minutes
+  return { hours, minutes, dtime: dtimeFromDelay(hours, minutes) }
 }
 
 type TemplateFieldsProps = FormFCChild<StudioEntity & { isDtime: boolean }> & {
@@ -199,8 +275,24 @@ const TemplateFields: React.FC<TemplateFieldsProps> = ({
   })
   // 滚轮的初始选中值取自表单里已有的 dtime(编辑模板时)。Semi Form 在构造时就把 initValues 放进
   // store,首次渲染即可读到,直接作为 useState 初始值,不必挂载后在 effect 里再 setState 一轮
-  const [selectedHours, setSelectedHours] = useState(() => delayFromDtime(formApi.getValue('dtime')).hours)
-  const [selectedMinutes, setSelectedMinutes] = useState(() => delayFromDtime(formApi.getValue('dtime')).minutes)
+  const initialDelay = delayFromDtime(formApi.getValue('dtime'))
+  const [selectedHours, setSelectedHours] = useState(() => initialDelay.hours)
+  const [selectedMinutes, setSelectedMinutes] = useState(() => initialDelay.minutes)
+  const hoursRef = useRef(selectedHours)
+  const minutesRef = useRef(selectedMinutes)
+
+  const commitWheelDelay = (patch: { hours?: number; minutes?: number }) => {
+    const next = applyDtimeWheelChange(
+      { hours: hoursRef.current, minutes: minutesRef.current },
+      patch,
+    )
+    hoursRef.current = next.hours
+    minutesRef.current = next.minutes
+    setSelectedHours(next.hours)
+    setSelectedMinutes(next.minutes)
+    formApi.setValue('dtime', next.dtime)
+    return next
+  }
 
   return (
     <>
@@ -362,7 +454,7 @@ const TemplateFields: React.FC<TemplateFieldsProps> = ({
               // 打开时滚轮已显示一个延迟（默认 4 小时），没点「确认」也按它保存；
               // 否则 dtime 为空，保存后定时发布被悄悄丢掉，再打开开关也是关的
               if (checked && !formApi.getValue('dtime')) {
-                formApi.setValue('dtime', selectedHours * 3600 + selectedMinutes * 60)
+                formApi.setValue('dtime', dtimeFromDelay(hoursRef.current, minutesRef.current))
               }
             }}
           />
@@ -380,11 +472,10 @@ const TemplateFields: React.FC<TemplateFieldsProps> = ({
                 size="small"
                 type="primary"
                 onClick={() => {
-                  const delaySeconds = selectedHours * 3600 + selectedMinutes * 60
-                  formApi.setValue('dtime', delaySeconds)
+                  const committed = commitWheelDelay({})
                   Notification.success({
                     title: '保存成功',
-                    content: `延迟时间：${selectedHours}小时${selectedMinutes}分钟`,
+                    content: `延迟时间：${committed.hours}小时${committed.minutes}分钟`,
                     duration: 3,
                     position: 'top',
                   })
@@ -400,7 +491,9 @@ const TemplateFields: React.FC<TemplateFieldsProps> = ({
               list={allowedHoursList}
               type={1}
               selectedIndex={allowedHoursList.findIndex(item => item.value === selectedHours)}
-              onSelect={item => setSelectedHours(item.value)}
+              onSelect={item => {
+                commitWheelDelay({ hours: item.value })
+              }}
             />
             <ScrollItem
               mode="wheel"
@@ -408,7 +501,9 @@ const TemplateFields: React.FC<TemplateFieldsProps> = ({
               list={allowedMinutesList}
               type={2}
               selectedIndex={allowedMinutesList.findIndex(item => item.value === selectedMinutes)}
-              onSelect={item => setSelectedMinutes(item.value)}
+              onSelect={item => {
+                commitWheelDelay({ minutes: item.value })
+              }}
             />
           </ScrollList>
         ) : null}
