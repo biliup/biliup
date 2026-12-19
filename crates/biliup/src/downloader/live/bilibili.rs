@@ -1354,6 +1354,8 @@ mod tests {
             danmaku_detail: false,
             room_id: Some(100),
             wbi_signer: WbiSigner::new(),
+            force_source: false,
+            replace_cn01: Vec::new(),
         };
 
         // Main-site API headers and danmaku_source still retain the configured cookie:
