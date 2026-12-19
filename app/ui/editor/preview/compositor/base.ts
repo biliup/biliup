@@ -271,16 +271,26 @@ export abstract class CompositorBase {
     const r = this.fxCanvas.get(id)!;
     this.fxCanvas.delete(id);
     r.canvas.remove();
+    r.onLost = undefined;
     r.onRestored = undefined;
     r.canvas.style.filter = "";
-    if (this.fxPool.length < FX_POOL && this.fxCanvas.size + this.fxPool.length < FX_CONTEXTS && !r.lost) this.fxPool.push(r);
+    if (this.fxPool.length < FX_POOL && this.fxCanvas.size + this.fxPool.length < FX_CONTEXTS && !r.disposed) this.fxPool.push(r);
     else r.dispose();
+  }
+
+  /** Whether any live WebGL2 context is transiently lost (skip synchronous new context creation mid-reset). */
+  protected hasLostWebGl(): boolean {
+    if (this.gpu?.lost || this.fxShared?.lost) return true;
+    if (this.fxPool.some((r) => r.lost)) return true;
+    for (const r of this.fxCanvas.values()) if (r.lost) return true;
+    return false;
   }
 
   /** Issue #55: a renderer of the preview's own (one WebGL context); a lost one counts for the tests and draws again when it's back. */
   protected newFxRenderer(): FxRenderer {
     const r = new FxRenderer();
     r.canvas.addEventListener("webglcontextlost", () => !r.disposed && previewStats.fxLost++);
+    r.canvas.addEventListener("webglcontextrestored", () => !r.disposed && this.render());
     return r;
   }
 
@@ -290,7 +300,7 @@ export abstract class CompositorBase {
    * a cut took several), pooled for the clip to take; past FX_CONTEXTS the shared one compiles them.
    */
   protected warmFx(item: Item) {
-    if (this.fxBroken || this.fxWarmed.has(item.id) || this.warmBudget <= 0) return;
+    if (this.fxBroken || this.fxWarmed.has(item.id) || this.warmBudget <= 0 || this.hasLostWebGl()) return;
     const media = this.project?.media.find((m) => m.id === item.media);
     const fx = fxSkips(media) ? undefined : this.effectsOf(item);
     if (!fx || !needsPicturePass(fx)) return;
@@ -305,12 +315,13 @@ export abstract class CompositorBase {
       } else {
         if (!this.fxShared) {
           this.fxShared = this.newFxRenderer();
+          this.fxShared.onLost = () => this.render();
           this.fxShared.onRestored = () => this.render();
         }
         this.fxShared.warm(fx);
       }
     } catch {
-      this.fxBroken = true;
+      if (!this.hasLostWebGl()) this.fxBroken = true;
     }
   }
 
@@ -372,49 +383,57 @@ export abstract class CompositorBase {
     if (picture && fx) {
       let r = this.fxCanvas.get(item.id);
       let copy = this.fxCopies.get(item.id);
-      if (!r && !copy) {
+      if (!r && !copy && (this.fxPool.length > 0 || !this.hasLostWebGl())) {
         try {
           // Issue #55: a context of its own while there are few; past FX_CONTEXTS the shared one.
           if (this.fxPool.length || this.fxCanvas.size + this.fxPool.length < FX_CONTEXTS) {
             r = this.fxPool.pop() ?? this.newFxRenderer();
             r.canvas.className = "pv-fx-canvas";
             r.canvas.dataset.fx = item.id;
+            r.onLost = () => this.render();
             r.onRestored = () => this.render();
             r.drawn = false;
             this.fxCanvas.set(item.id, r);
             el.after(r.canvas);
           } else {
+            if (!this.fxShared) {
+              this.fxShared = this.newFxRenderer();
+              this.fxShared.onLost = () => this.render();
+              this.fxShared.onRestored = () => this.render();
+            }
             const canvas = document.createElement("canvas");
             canvas.className = "pv-fx-canvas";
             canvas.dataset.fx = item.id;
             canvas.dataset.fxShared = "";
             canvas.style.visibility = "hidden";
-            if (!this.fxShared) {
-              this.fxShared = this.newFxRenderer();
-              this.fxShared.onRestored = () => this.render();
-            }
             copy = { canvas, ctx: canvas.getContext("2d")!, sig: "", drawn: false };
             this.fxCopies.set(item.id, copy);
             el.after(canvas);
           }
         } catch {
-          this.fxBroken = true;
-          return this.drawFx(item, el, wrap, box, opacity, frame, fps, start);
+          if (!this.hasLostWebGl()) {
+            this.fxBroken = true;
+            return this.drawFx(item, el, wrap, box, opacity, frame, fps, start);
+          }
         }
       }
-      const c = r ? r.canvas : copy!.canvas;
-      placeContent(c, box, c.style.objectFit);
-      c.style.opacity = el.style.opacity;
-      const size = fxPictureSize(box, media?.probe);
-      const t = (Math.floor(frame) - start) / fps;
-      const key = shaded ? undefined : this.fxOf.get(item.id)?.key;
-      const ok = pictureReady(el) && (r ? r.render(shaded ?? el, fx, size.w, size.h, t, 1, key) : this.drawShared(copy!, shaded ?? el, fx, size.w, size.h, t, key));
-      // Until the canvas has a picture (loading, a lost context, a source it can't read) the plain picture shows.
-      const drawn = ok || (r ? r.drawn && !r.lost : copy!.drawn && !this.fxShared?.lost);
-      el.style.visibility = drawn || shaded ? "hidden" : "";
-      c.style.visibility = drawn ? "" : "hidden";
-      if (shaded) shaded.style.visibility = drawn ? "hidden" : "";
-      if (drawn) shown = c;
+      if (r || copy) {
+        const c = r ? r.canvas : copy!.canvas;
+        placeContent(c, box, c.style.objectFit);
+        c.style.opacity = el.style.opacity;
+        const size = fxPictureSize(box, media?.probe);
+        const t = (Math.floor(frame) - start) / fps;
+        const key = shaded ? undefined : this.fxOf.get(item.id)?.key;
+        const ok = pictureReady(el) && (r ? r.render(shaded ?? el, fx, size.w, size.h, t, 1, key) : this.drawShared(copy!, shaded ?? el, fx, size.w, size.h, t, key));
+        // Until the canvas has a picture (loading, a lost context, a source it can't read) the plain picture shows.
+        const drawn = ok || (r ? r.drawn && !r.lost : copy!.drawn && !this.fxShared?.lost);
+        el.style.visibility = drawn || shaded ? "hidden" : "";
+        c.style.visibility = drawn ? "" : "hidden";
+        if (shaded) shaded.style.visibility = drawn ? "hidden" : "";
+        if (drawn) shown = c;
+      } else {
+        el.style.visibility = shaded ? "hidden" : "";
+      }
     } else if (this.fxCanvas.has(item.id) || this.fxCopies.has(item.id)) {
       this.releaseFx(item.id);
       el.style.visibility = shaded ? "hidden" : "";
