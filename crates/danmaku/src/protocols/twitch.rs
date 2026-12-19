@@ -58,7 +58,7 @@ impl Twitch {
         use std::time::{SystemTime, UNIX_EPOCH};
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis();
         let random_part = (timestamp % 80000) + 1000;
         format!("justinfan{}", random_part)
@@ -100,6 +100,8 @@ impl Platform for Twitch {
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
         HeartbeatConfig::text(TWITCH_IRC_PING, TWITCH_HEARTBEAT_INTERVAL)
+            .with_read_timeout(Some(Duration::from_secs(120)))
+            .with_ws_ping(Duration::from_secs(30), Duration::from_secs(15))
     }
 
     fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
@@ -233,11 +235,14 @@ PING :tmi.twitch.tv\r\n\
     }
 
     #[test]
-    fn heartbeat_config_sends_irc_ping_every_40_seconds() {
+    fn heartbeat_config_enables_irc_ping_read_timeout_and_ws_ping() {
         use crate::protocols::HeartbeatData;
 
         let hb = Twitch::new().heartbeat_config();
         assert_eq!(hb.interval, Duration::from_secs(40));
+        assert_eq!(hb.read_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(hb.ws_ping_interval, Some(Duration::from_secs(30)));
+        assert_eq!(hb.ws_pong_timeout, Some(Duration::from_secs(15)));
         match hb.data {
             Some(HeartbeatData::Text(text)) => assert_eq!(text, "PING :tmi.twitch.tv\r\n"),
             other => panic!("expected text IRC PING heartbeat, got {other:?}"),

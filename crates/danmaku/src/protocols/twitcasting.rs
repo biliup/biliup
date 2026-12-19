@@ -133,8 +133,10 @@ impl Platform for Twitcasting {
     }
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
-        // Twitcasting doesn't require heartbeat
+        // Twitcasting doesn't send app-level heartbeats; rely on WS Ping/Pong + read timeout.
         HeartbeatConfig::none()
+            .with_read_timeout(Some(Duration::from_secs(90)))
+            .with_ws_ping(Duration::from_secs(30), Duration::from_secs(15))
     }
 
     fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
@@ -234,5 +236,14 @@ mod tests {
             "unexpected error: {err:?}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn heartbeat_config_enables_read_timeout_and_ws_ping_liveness() {
+        let hb = Twitcasting::new().heartbeat_config();
+        assert!(hb.data.is_none());
+        assert_eq!(hb.read_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(hb.ws_ping_interval, Some(Duration::from_secs(30)));
+        assert_eq!(hb.ws_pong_timeout, Some(Duration::from_secs(15)));
     }
 }

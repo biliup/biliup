@@ -174,7 +174,7 @@ impl Douyin {
         let range = 699999999999999999u64;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_nanos() as u64;
         let id = base + (ts % range);
         id.to_string()
@@ -653,6 +653,8 @@ impl Platform for Douyin {
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
         HeartbeatConfig::binary(HEARTBEAT.to_vec(), Duration::from_secs(10))
+            .with_read_timeout(Some(Duration::from_secs(45)))
+            .with_ws_ping(Duration::from_secs(20), Duration::from_secs(10))
     }
 
     fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
@@ -1063,5 +1065,14 @@ mod tests {
             "attacker target must never receive redirected request"
         );
         redirect_task.abort();
+    }
+
+    #[test]
+    fn heartbeat_config_enables_read_timeout_and_ws_ping_liveness() {
+        let hb = Douyin::new().heartbeat_config();
+        assert_eq!(hb.interval, Duration::from_secs(10));
+        assert_eq!(hb.read_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(hb.ws_ping_interval, Some(Duration::from_secs(20)));
+        assert_eq!(hb.ws_pong_timeout, Some(Duration::from_secs(10)));
     }
 }
