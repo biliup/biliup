@@ -88,21 +88,59 @@ impl Stamp {
     }
 }
 
+/// 对端版本戳允许领先本机墙钟的最大漂移（5 分钟）：防远期未来时钟或 `i64::MAX` 污染账本。
+pub const MAX_CLOCK_DRIFT_MS: i64 = 5 * 60 * 1_000;
+/// 逻辑时钟硬上限，预留充足单调递增空间，绝不进入 `i64::MAX` 饱和区间。
+const MAX_HLC_AT: i64 = i64::MAX - (1 << 30);
+
 /// 混合逻辑时钟：本机最后一次写入或见过的最大时刻
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Clock(i64);
 
 impl Clock {
-    /// 本机写入一条：取墙钟与上一次加 1 里大的那个
+    #[inline]
+    pub fn max_peer_at(now: i64) -> i64 {
+        now.max(0)
+            .saturating_add(MAX_CLOCK_DRIFT_MS)
+            .min(MAX_HLC_AT)
+    }
+
+    /// 对端时刻是否在允许的漂移范围内（允许历史离线版本，拒绝负数与超限未来时钟）
+    #[inline]
+    pub fn within_drift(at: i64, now: i64) -> bool {
+        (0..=Self::max_peer_at(now)).contains(&at)
+    }
+
+    /// 本机写入一条：取墙钟与上一次加 1 里大的那个；若历史账本曾被远期时间戳污染则自愈回落，避免 `i64::MAX` 饱和碰撞
     pub fn tick(&mut self, now: i64) -> i64 {
-        self.0 = now.max(self.0.saturating_add(1));
+        let now = now.clamp(0, MAX_HLC_AT);
+        let heal_ceiling = now
+            .saturating_add(MAX_CLOCK_DRIFT_MS.saturating_mul(2))
+            .min(MAX_HLC_AT);
+        let base = if self.0 < 0 {
+            0
+        } else if self.0 > heal_ceiling {
+            Self::max_peer_at(now)
+        } else {
+            self.0
+        };
+        self.0 = now.max(base.saturating_add(1)).min(MAX_HLC_AT);
         self.0
     }
 
-    /// 收到对端的版本
-    pub fn observe(&mut self, at: i64) {
+    /// 收到对端的版本（按当前本机墙钟校验漂移上界）
+    pub fn observe(&mut self, at: i64) -> bool {
+        self.observe_at(at, crate::server::fleet::now_ms())
+    }
+
+    /// 按显式墙钟 `now` 观测对端版本；超出允许未来漂移或为负数时拒绝推进本机时钟
+    pub fn observe_at(&mut self, at: i64, now: i64) -> bool {
+        if !Self::within_drift(at, now) {
+            return false;
+        }
         self.0 = self.0.max(at);
+        true
     }
 }
 
@@ -162,13 +200,22 @@ impl Book {
             at: self.clock.tick(now),
             side,
         };
-        self.put(key, stamp, digest);
+        self.insert_record(key, stamp, digest);
         stamp
     }
 
     /// 按给定版本记下一条（收下对端的，或按对端的版本落地之后），保留已记的 id
     pub fn put(&mut self, key: &str, stamp: Stamp, digest: Option<String>) {
-        self.clock.observe(stamp.at);
+        self.put_at(key, stamp, digest, crate::server::fleet::now_ms());
+    }
+
+    pub fn put_at(&mut self, key: &str, mut stamp: Stamp, digest: Option<String>, now: i64) {
+        stamp.at = stamp.at.clamp(0, Clock::max_peer_at(now));
+        self.clock.observe_at(stamp.at, now);
+        self.insert_record(key, stamp, digest);
+    }
+
+    fn insert_record(&mut self, key: &str, stamp: Stamp, digest: Option<String>) {
         match self.records.get_mut(key) {
             Some(record) => {
                 record.stamp = stamp;
@@ -188,9 +235,23 @@ impl Book {
         }
     }
 
-    /// 对端的一条该不该收。本机没有这条时收
+    /// 对端的一条该不该收。本机没有这条时收；版本戳超出允许未来漂移时直接拒绝，绝不污染本机时钟
     pub fn judge(&mut self, key: &str, stamp: &Stamp, primary: Side) -> Verdict {
-        self.clock.observe(stamp.at);
+        self.judge_at(key, stamp, primary, crate::server::fleet::now_ms())
+    }
+
+    pub fn judge_at(&mut self, key: &str, stamp: &Stamp, primary: Side, now: i64) -> Verdict {
+        if !Clock::within_drift(stamp.at, now) {
+            tracing::warn!(
+                key,
+                peer_at = stamp.at,
+                now,
+                max_drift_ms = MAX_CLOCK_DRIFT_MS,
+                "配对同步：忽略时钟漂移过大的对端版本戳"
+            );
+            return Verdict::Keep;
+        }
+        self.clock.observe_at(stamp.at, now);
         match self.records.get(key) {
             None => Verdict::Take,
             Some(record) if record.stamp == *stamp => Verdict::Same,
@@ -705,5 +766,77 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ack, json!({ "op": "ack", "upto": 4 }));
+    }
+
+    #[test]
+    fn excessive_future_skew_and_i64_max_are_rejected_without_poisoning_clock() {
+        let now = 1_700_000_000_000;
+        let mut book = Book::default();
+
+        // 允许边界内的小幅快钟（<= 5 分钟）正常接纳并推进逻辑时钟
+        let ok_future = stamp(now + MAX_CLOCK_DRIFT_MS, N);
+        assert_eq!(book.judge_at("config/a", &ok_future, C, now), Verdict::Take);
+        book.put_at("config/a", ok_future, Some("v1".into()), now);
+        assert_eq!(book.get("config/a").unwrap().stamp, ok_future);
+
+        // 超出上限的远期未来时间戳、i64::MAX 与负数被拒绝，且绝不拉高本机 Clock
+        let clock_before = book.clock;
+        for poisoned in [
+            stamp(now + MAX_CLOCK_DRIFT_MS + 1, N),
+            stamp(4_102_444_800_000, N), // 2100-01-01
+            stamp(i64::MAX, N),
+            stamp(-1, N),
+            stamp(i64::MIN, N),
+        ] {
+            assert_eq!(
+                book.judge_at("config/b", &poisoned, C, now),
+                Verdict::Keep,
+                "poisoned stamp {poisoned:?} must be rejected"
+            );
+            assert!(!book.clock.observe_at(poisoned.at, now));
+        }
+        assert_eq!(book.clock, clock_before, "被拒的异常版本戳不能污染本机时钟");
+
+        // 后续本机连续修改同一键，版本戳严格递增，不会被对端当成 Verdict::Same 重放丢弃
+        let s1 = book.write("config/a", C, now, Some("v2".into()));
+        let s2 = book.write("config/a", C, now, Some("v3".into()));
+        assert!(s2.at > s1.at && s2.at < i64::MAX);
+
+        let mut peer = Book::default();
+        assert_eq!(
+            peer.judge_at("config/a", &s1, C, now + 1_000),
+            Verdict::Take
+        );
+        peer.put_at("config/a", s1, Some("v2".into()), now + 1_000);
+        assert_eq!(
+            peer.judge_at("config/a", &s2, C, now + 1_000),
+            Verdict::Take
+        );
+    }
+
+    #[test]
+    fn poisoned_persisted_clock_self_heals_without_tick_saturation() {
+        let now = 1_700_000_000_000;
+        let mut book: Book = serde_json::from_value(json!({
+            "clock": i64::MAX,
+            "records": {}
+        }))
+        .unwrap();
+
+        let first = book.write("room/1", C, now, Some("d1".into()));
+        let second = book.write("room/1", C, now, Some("d2".into()));
+        assert_eq!(first.at, now + MAX_CLOCK_DRIFT_MS + 1);
+        assert_eq!(
+            second.at,
+            first.at + 1,
+            "自愈后同一毫秒连续写入仍严格单调递增"
+        );
+
+        // 直接调用 put_at 也会截断异常时间戳，防止污染 pair-outbox.json
+        book.put_at("room/2", stamp(i64::MAX, N), Some("d3".into()), now);
+        assert_eq!(
+            book.get("room/2").unwrap().stamp.at,
+            now + MAX_CLOCK_DRIFT_MS
+        );
     }
 }

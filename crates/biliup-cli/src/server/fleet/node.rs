@@ -809,6 +809,7 @@ async fn reconcile_worker(
     mut reconciler: Reconciler,
     ha: Arc<tokio::sync::RwLock<NodeHa>>,
     link: Link,
+    drain_tx: mpsc::Sender<tokio::sync::oneshot::Sender<bool>>,
     state_tx: watch::Sender<reconcile::FleetState>,
 ) -> Reconciler {
     loop {
@@ -851,6 +852,10 @@ async fn reconcile_worker(
             {
                 link.ha(report);
             }
+        }
+        // 同步队列与备机的上报先于落地房间进入发送队列，严格排在 Ack 之前
+        if !flush_node_link(&drain_tx).await {
+            break;
         }
         let ack = {
             let guard = ha.read().await;
@@ -938,8 +943,27 @@ async fn session(
     }
 
     // 这条连接上的场次消息、同步消息与后台对账 Ack；连接断了随它一起丢，重连后先发同步队列、再发 `StandbyReport`
-    let (link_frames, mut frames) = mpsc::unbounded_channel();
+    let (link_frames, frames) = mpsc::unbounded_channel();
     let link = Link::Node(link_frames);
+    let outbox = SharedNodeOutbox::new(SESSION_OUTBOX_CAPACITY);
+    let (drain_tx, drain_rx) = mpsc::channel(4);
+    let pump_outbox = outbox.clone();
+    let link_pump = pump_node_link(frames, drain_rx, pump_outbox);
+    let writer_outbox = outbox.clone();
+    let wire_writer = async {
+        loop {
+            match writer_outbox.pop().await {
+                Ok(Some(message)) => {
+                    if let Err(e) = protocol::write_frame(&mut send, &message).await {
+                        debug!(error = %e, "fleet write frame failed");
+                        return Err(NodeWriteExit::Io);
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(()) => return Err(NodeWriteExit::Overflow),
+            }
+        }
+    };
     let (state_tx, state_rx) = watch::channel(reconciler.state().clone());
     let slot = Arc::new(ReconcileSlot::new());
     let worker = tokio::spawn(reconcile_worker(
@@ -948,6 +972,7 @@ async fn session(
         reconciler,
         ha.clone(),
         link.clone(),
+        drain_tx,
         state_tx,
     ));
     let mut since = None;
@@ -955,80 +980,94 @@ async fn session(
     let mut ticker = tokio::time::interval(heartbeat_interval);
     // 读帧不能在 `select!` 里每轮重建：别的分支先就绪时，读了一半的长度或正文随它丢掉，之后的字节就对不上帧边界了
     let mut reading = Box::pin(next_frame(recv));
-    let outcome = loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Some(tickets) = &intake {
-                    let current_state = state_rx.borrow().clone();
-                    match super::intake::report(services, &current_state, tickets).await {
-                        Ok(messages) => {
-                            let mut failed = false;
-                            for msg in messages {
-                                if protocol::write_frame(&mut send, &NodeMessage::Intake(msg)).await.is_err() {
-                                    failed = true;
-                                    break;
+    let session_loop = async {
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Some(tickets) = &intake {
+                        let current_state = state_rx.borrow().clone();
+                        match super::intake::report(services, &current_state, tickets).await {
+                            Ok(messages) => {
+                                for msg in messages {
+                                    if outbox.enqueue(NodeMessage::Intake(msg)).is_err() {
+                                        close_with(&connection, CloseCode::Normal);
+                                        return Outcome::Dropped;
+                                    }
                                 }
                             }
-                            if failed {
-                                break Outcome::Failed;
-                            }
+                            Err(e) => warn!(error = ?e, "could not offer standalone rooms"),
                         }
-                        Err(e) => warn!(error = ?e, "could not offer standalone rooms"),
+                    }
+                    let mut heartbeat = heartbeat(services, &mut since).await;
+                    let current = accounts::public(&accounts::scan(&services.pool).await);
+                    if current != reported_accounts {
+                        heartbeat.accounts = Some(current.clone());
+                        reported_accounts = current;
+                    }
+                    if outbox.enqueue(NodeMessage::Heartbeat(heartbeat)).is_err() {
+                        close_with(&connection, CloseCode::Normal);
+                        return Outcome::Dropped;
                     }
                 }
-                let mut heartbeat = heartbeat(services, &mut since).await;
-                let current = accounts::public(&accounts::scan(&services.pool).await);
-                if current != reported_accounts {
-                    heartbeat.accounts = Some(current.clone());
-                    reported_accounts = current;
-                }
-                if let Err(e) = protocol::write_frame(&mut send, &NodeMessage::Heartbeat(heartbeat)).await {
-                    debug!(error = %e, "fleet heartbeat failed");
-                    let reason = connection.closed().await;
-                    break closed_outcome(close_code(&reason), true);
-                }
-            }
-            (rest, frame) = &mut reading => {
-                reading.set(next_frame(rest));
-                match frame {
-                    Ok(Some(ControllerMessage::Relays { relays })) => {
-                        update_relays(node_file, file, &connected, relays)
-                    }
-                    Ok(Some(ControllerMessage::DesiredState(mut desired))) => {
-                        intake = desired.intake.take();
-                        slot.push(desired);
-                    }
-                    Ok(Some(ControllerMessage::Welcome { .. })) => {}
-                    Ok(Some(ControllerMessage::Ha(message))) => ha.read().await.message(message),
-                    Ok(Some(ControllerMessage::Pair(message))) => {
-                        ha.read().await.pair_message(message, &link).await
-                    }
-                    Ok(None) | Err(_) => {
-                        let reason = connection.closed().await;
-                        break closed_outcome(close_code(&reason), true);
+                (rest, frame) = &mut reading => {
+                    reading.set(next_frame(rest));
+                    match frame {
+                        Ok(Some(ControllerMessage::Relays { relays })) => {
+                            update_relays(node_file, file, &connected, relays)
+                        }
+                        Ok(Some(ControllerMessage::DesiredState(mut desired))) => {
+                            intake = desired.intake.take();
+                            slot.push(desired);
+                        }
+                        Ok(Some(ControllerMessage::Welcome { .. })) => {}
+                        Ok(Some(ControllerMessage::Ha(message))) => ha.read().await.message(message),
+                        Ok(Some(ControllerMessage::Pair(message))) => {
+                            ha.read().await.pair_message(message, &link).await
+                        }
+                        Ok(None) | Err(_) => {
+                            let reason = connection.closed().await;
+                            return closed_outcome(close_code(&reason), true);
+                        }
                     }
                 }
-            }
-            Some(message) = frames.recv() => {
-                if let Err(e) = protocol::write_frame(&mut send, &message).await {
-                    debug!(error = %e, "fleet HA frame failed");
-                    let reason = connection.closed().await;
-                    break closed_outcome(close_code(&reason), true);
+                Some(event) = next_event(events) => {
+                    if outbox.enqueue(NodeMessage::Event(event)).is_err() {
+                        close_with(&connection, CloseCode::Normal);
+                        return Outcome::Dropped;
+                    }
                 }
-            }
-            Some(event) = next_event(events) => {
-                if let Err(e) = protocol::write_frame(&mut send, &NodeMessage::Event(event)).await {
-                    debug!(error = %e, "fleet event failed");
-                    let reason = connection.closed().await;
-                    break closed_outcome(close_code(&reason), true);
+                reason = connection.closed() => return closed_outcome(close_code(&reason), true),
+                _ = stopped.changed() => {
+                    close_with(&connection, CloseCode::Normal);
+                    return Outcome::Stopped;
                 }
-            }
-            reason = connection.closed() => break closed_outcome(close_code(&reason), true),
-            _ = stopped.changed() => {
-                close_with(&connection, CloseCode::Normal);
-                break Outcome::Stopped;
             }
         }
+    };
+    let outcome = tokio::select! {
+        outcome = session_loop => outcome,
+        res = link_pump => match res {
+            Err(()) => {
+                warn!("fleet node outbox overflowed, disconnecting to resync");
+                close_with(&connection, CloseCode::Normal);
+                Outcome::Dropped
+            }
+            Ok(()) => {
+                let reason = connection.closed().await;
+                closed_outcome(close_code(&reason), true)
+            }
+        },
+        res = wire_writer => match res {
+            Err(NodeWriteExit::Overflow) => {
+                warn!("fleet node outbox overflowed, disconnecting to resync");
+                close_with(&connection, CloseCode::Normal);
+                Outcome::Dropped
+            }
+            _ => {
+                let reason = connection.closed().await;
+                closed_outcome(close_code(&reason), true)
+            }
+        },
     };
     slot.close();
     ha.read().await.link_down();
@@ -1112,8 +1151,189 @@ fn status_name(status: &WorkerStatus) -> &'static str {
     }
 }
 
+const SESSION_OUTBOX_CAPACITY: usize = 256;
+const NTP_STEP_BACK_MS: i64 = 30 * 1000;
+
+enum NodeWriteExit {
+    Io,
+    Overflow,
+}
+
+struct NodeOutboxState {
+    entries: std::collections::VecDeque<NodeMessage>,
+    capacity: usize,
+    closed: bool,
+    overflowed: bool,
+}
+
+#[derive(Clone)]
+struct SharedNodeOutbox {
+    state: Arc<std::sync::Mutex<NodeOutboxState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl SharedNodeOutbox {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            state: Arc::new(std::sync::Mutex::new(NodeOutboxState {
+                entries: std::collections::VecDeque::with_capacity(cap.min(64)),
+                capacity: cap,
+                closed: false,
+                overflowed: false,
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn enqueue(&self, message: NodeMessage) -> Result<(), ()> {
+        let mut guard = self.state.lock().unwrap();
+        if guard.closed || guard.overflowed {
+            return Err(());
+        }
+        match message {
+            NodeMessage::Heartbeat(hb) => {
+                if let Some(slot) = guard.entries.iter_mut().find_map(|item| match item {
+                    NodeMessage::Heartbeat(existing) => Some(existing),
+                    _ => None,
+                }) {
+                    *slot = hb;
+                    return Ok(());
+                }
+                if guard.entries.len() >= guard.capacity {
+                    guard.overflowed = true;
+                    drop(guard);
+                    self.notify.notify_waiters();
+                    return Err(());
+                }
+                guard.entries.push_back(NodeMessage::Heartbeat(hb));
+            }
+            NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                key,
+                room,
+                bytes,
+                at,
+            }) => {
+                if let Some(slot) = guard.entries.iter_mut().find(|item| {
+                    matches!(
+                        item,
+                        NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                            key: existing_key,
+                            ..
+                        }) if *existing_key == key
+                    )
+                }) {
+                    *slot = NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
+                        key,
+                        room,
+                        bytes,
+                        at,
+                    });
+                    return Ok(());
+                }
+                if guard.entries.len() >= guard.capacity {
+                    guard.overflowed = true;
+                    drop(guard);
+                    self.notify.notify_waiters();
+                    return Err(());
+                }
+                guard.entries.push_back(NodeMessage::Ha(
+                    super::ha::wire::HaMessage::UploadProgress {
+                        key,
+                        room,
+                        bytes,
+                        at,
+                    },
+                ));
+            }
+            other => {
+                if guard.entries.len() >= guard.capacity {
+                    guard.overflowed = true;
+                    drop(guard);
+                    self.notify.notify_waiters();
+                    return Err(());
+                }
+                guard.entries.push_back(other);
+            }
+        }
+        drop(guard);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    async fn pop(&self) -> Result<Option<NodeMessage>, ()> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.state.lock().unwrap();
+                if guard.overflowed {
+                    return Err(());
+                }
+                if let Some(msg) = guard.entries.pop_front() {
+                    return Ok(Some(msg));
+                }
+                if guard.closed {
+                    return Ok(None);
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn pump_node_link(
+    mut frames: mpsc::UnboundedReceiver<NodeMessage>,
+    mut barriers: mpsc::Receiver<tokio::sync::oneshot::Sender<bool>>,
+    outbox: SharedNodeOutbox,
+) -> Result<(), ()> {
+    loop {
+        tokio::select! {
+            biased;
+            Some(done) = barriers.recv() => {
+                let mut ok = true;
+                while let Ok(frame) = frames.try_recv() {
+                    if outbox.enqueue(frame).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                let _ = done.send(ok);
+                if !ok {
+                    return Err(());
+                }
+            }
+            incoming = frames.recv() => {
+                match incoming {
+                    Some(frame) => {
+                        outbox.enqueue(frame)?;
+                        while let Ok(more) = frames.try_recv() {
+                            outbox.enqueue(more)?;
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+async fn flush_node_link(barriers: &mpsc::Sender<tokio::sync::oneshot::Sender<bool>>) -> bool {
+    let (done, wait) = tokio::sync::oneshot::channel();
+    if barriers.send(done).await.is_err() {
+        return false;
+    }
+    wait.await.unwrap_or(false)
+}
+
 async fn heartbeat(services: &ServiceRegister, since: &mut Option<i64>) -> Heartbeat {
-    let stats = services.system.snapshot(*since);
+    let mut stats = services.system.snapshot(*since);
+    if let Some(prev) = *since
+        && stats.ts > 0
+        && stats.ts < prev.saturating_sub(NTP_STEP_BACK_MS)
+    {
+        *since = None;
+        stats = services.system.snapshot(None);
+    }
     if let Some(last) = stats.samples.last() {
         *since = Some(last.ts);
     }
@@ -1657,5 +1877,83 @@ mod tests {
         agent.shutdown().await;
         ctrl_endpoint.close().await;
         relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn node_outbox_coalesces_heartbeats_and_progress_and_bounds_backlog() {
+        use crate::server::common::system_stats::SystemStats;
+        use crate::server::fleet::ha::wire::HaMessage;
+        use crate::server::fleet::protocol::{PoolUsage, Pools};
+
+        let make_hb = |ts: i64| {
+            NodeMessage::Heartbeat(Heartbeat {
+                stats: SystemStats {
+                    ts,
+                    interval_ms: 2_000,
+                    history_ms: 300_000,
+                    cpu: None,
+                    memory: None,
+                    disk: None,
+                    interfaces: Vec::new(),
+                    samples: Vec::new(),
+                },
+                pools: Pools {
+                    download: PoolUsage {
+                        capacity: 4,
+                        occupied: 0,
+                    },
+                    upload: PoolUsage {
+                        capacity: 2,
+                        occupied: 0,
+                    },
+                },
+                recording: 0,
+                rooms: Vec::new(),
+                accounts: None,
+                min_free_space: None,
+            })
+        };
+
+        let outbox = SharedNodeOutbox::new(3);
+        for step in 1..=20_u64 {
+            outbox.enqueue(make_hb((step * 1_000) as i64)).unwrap();
+            outbox
+                .enqueue(NodeMessage::Ha(HaMessage::UploadProgress {
+                    key: "u1".into(),
+                    room: 1,
+                    bytes: step * 100,
+                    at: step as i64,
+                }))
+                .unwrap();
+        }
+        assert_eq!(outbox.state.lock().unwrap().entries.len(), 2);
+
+        let Some(NodeMessage::Heartbeat(hb)) = outbox.pop().await.unwrap() else {
+            panic!("expected coalesced Heartbeat");
+        };
+        assert_eq!(hb.stats.ts, 20_000);
+        let Some(NodeMessage::Ha(HaMessage::UploadProgress { bytes, .. })) =
+            outbox.pop().await.unwrap()
+        else {
+            panic!("expected coalesced UploadProgress");
+        };
+        assert_eq!(bytes, 2_000);
+
+        // 超出有界容量的不同场次不可折叠消息触发背压溢出 Err(())
+        for idx in 0..4 {
+            let res = outbox.enqueue(NodeMessage::Ha(HaMessage::SessionEnded {
+                key: format!("s-{idx}"),
+                room: 1,
+                started_at: 0,
+                at: idx,
+                produced: true,
+            }));
+            if idx < 3 {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        assert!(outbox.pop().await.is_err());
     }
 }

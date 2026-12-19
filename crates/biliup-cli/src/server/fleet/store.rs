@@ -8,6 +8,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 use super::ticket::{SECRET_LEN, TOKEN_ID_LEN};
 
@@ -81,8 +82,152 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// 控制面的 iroh 私钥；首次以控制面角色启动时生成并落库。
+/// 收紧控制面 SQLite 主文件及 `-wal` / `-shm` / `-journal` 旁路文件的访问权限（Unix `0600`，Windows 仅当前用户受保护 DACL），
+/// 防止 `fleet_identity.secret_key` 在写前日志或数据库文件中被同机其他用户读取。
+pub fn tighten_sqlite_files(db_path: &Path) -> AppResult<()> {
+    let base = db_path.as_os_str();
+    let mut targets = Vec::with_capacity(4);
+    targets.push((db_path.to_path_buf(), true));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = base.to_os_string();
+        s.push(suffix);
+        targets.push((PathBuf::from(s), false));
+    }
+    for (file, required) in targets {
+        match tighten_single_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {}
+            Err(error) => return Err(error).change_context(db_error("tighten sqlite permissions")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_single_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(windows)]
+fn tighten_single_file(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION,
+        GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+        SetFileSecurityW, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // 确认文件存在（对不存在的可选 -wal/-shm 返回标准的 NotFound）
+    let _ = std::fs::metadata(path)?;
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _token = TokenGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut token_buf = vec![0u64; (needed as usize).div_ceil(8)];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            (token_buf.len() * 8) as u32,
+            &mut needed,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token_user = &*(token_buf.as_ptr().cast::<TOKEN_USER>());
+        let user_sid = token_user.User.Sid;
+        let sid_len = GetLengthSid(user_sid) as usize;
+
+        let raw_acl_len = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let acl_len = (raw_acl_len + 3) & !3;
+        let mut acl_buf = vec![0u32; acl_len / 4];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+
+        if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let sd_ptr = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        if InitializeSecurityDescriptor(sd_ptr, 1) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd_ptr,
+        ) == 0
+        {
+            let err = std::io::Error::last_os_error();
+            // FAT32 / exFAT 等不支持安全描述符的文件系统降级放行
+            if matches!(err.raw_os_error(), Some(1 | 50)) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tighten_single_file(path: &Path) -> std::io::Result<()> {
+    let _ = std::fs::metadata(path)?;
+    Ok(())
+}
+
+async fn tighten_pool_sqlite_files(pool: &ConnectionPool) -> AppResult<()> {
+    let dbs: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+        .fetch_all(pool)
+        .await
+        .change_context(db_error("inspect database_list"))?;
+    for (_, name, file) in dbs {
+        if name == "main" && !file.is_empty() && !file.starts_with("file:") {
+            tighten_sqlite_files(Path::new(&file))?;
+        }
+    }
+    Ok(())
+}
+
+/// 控制面的 iroh 私钥；首次以控制面角色启动时生成并落库，读写前后强制收紧数据库及 WAL 旁路权限。
 pub async fn identity(pool: &ConnectionPool, now: i64) -> AppResult<SecretKey> {
+    tighten_pool_sqlite_files(pool).await?;
     let existing: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT secret_key FROM fleet_identity WHERE id = 1")
             .fetch_optional(pool)
@@ -102,6 +247,7 @@ pub async fn identity(pool: &ConnectionPool, now: i64) -> AppResult<SecretKey> {
         .execute(pool)
         .await
         .change_context(db_error("write identity"))?;
+    tighten_pool_sqlite_files(pool).await?;
     Ok(key)
 }
 
@@ -541,5 +687,108 @@ mod tests {
         assert_eq!(parse_hex::<4>("0001abff"), Some(bytes));
         assert_eq!(parse_hex::<4>("0001abf"), None);
         assert_eq!(parse_hex::<4>("0001abfg"), None);
+    }
+
+    #[tokio::test]
+    async fn identity_tightens_sqlite_and_sidecar_permissions_to_owner_only() {
+        fn assert_owner_only(file: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{} must be 0600", file.display());
+            }
+            #[cfg(windows)]
+            unsafe {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Security::{
+                    ACL, DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+                    GetSecurityDescriptorDacl, SE_DACL_PROTECTED,
+                };
+                let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+                let mut needed: u32 = 0;
+                let _ = GetFileSecurityW(
+                    wide.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                );
+                assert!(needed > 0);
+                let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
+                let sd_ptr = sd_buf.as_mut_ptr().cast();
+                assert_ne!(
+                    GetFileSecurityW(
+                        wide.as_ptr(),
+                        DACL_SECURITY_INFORMATION,
+                        sd_ptr,
+                        (sd_buf.len() * 8) as u32,
+                        &mut needed,
+                    ),
+                    0
+                );
+                let mut control: u16 = 0;
+                let mut rev: u32 = 0;
+                assert_ne!(
+                    GetSecurityDescriptorControl(sd_ptr, &mut control, &mut rev),
+                    0
+                );
+                assert_ne!(
+                    control & SE_DACL_PROTECTED,
+                    0,
+                    "{} DACL must be protected against parent inheritance",
+                    file.display()
+                );
+                let mut present = 0;
+                let mut dacl: *mut ACL = std::ptr::null_mut();
+                let mut defaulted = 0;
+                assert_ne!(
+                    GetSecurityDescriptorDacl(sd_ptr, &mut present, &mut dacl, &mut defaulted),
+                    0
+                );
+                assert_ne!(present, 0);
+                assert!(!dacl.is_null());
+                assert_eq!(
+                    (*dacl).AceCount,
+                    1,
+                    "{} DACL must grant access only to current owner",
+                    file.display()
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fleet.sqlite3");
+        let wal_path = dir.path().join("fleet.sqlite3-wal");
+        let journal_path = dir.path().join("fleet.sqlite3-journal");
+        let pool = ConnectionManager::new_pool_with(db_path.to_str().unwrap(), &FLEET_MIGRATOR)
+            .await
+            .unwrap();
+        assert!(wal_path.exists(), "WAL file should exist after migrations");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&db_path, &wal_path] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+
+        let _key = identity(&pool, 100).await.unwrap();
+        for file in [&db_path, &wal_path] {
+            assert_owner_only(file);
+        }
+        pool.close().await;
+
+        // 关池后再验证遗留 -journal 旁路文件同样会被收紧权限（连接打开期间创建假 -journal 会触发 SQLite 热日志锁）
+        std::fs::write(&journal_path, b"journal-placeholder").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        tighten_sqlite_files(&db_path).unwrap();
+        assert_owner_only(&journal_path);
+        let _ = std::fs::remove_file(&journal_path);
     }
 }

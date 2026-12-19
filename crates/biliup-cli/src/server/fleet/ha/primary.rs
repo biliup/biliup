@@ -1127,6 +1127,8 @@ impl PrimaryCore {
     }
 }
 
+const MAX_WRITE_QUEUE_CAP: usize = 512;
+
 enum Write {
     Save(SessionRecord),
     Delete(String),
@@ -1134,6 +1136,171 @@ enum Write {
     Flush(tokio::sync::oneshot::Sender<()>),
     /// 收工：写入任务处理到它就退出，之后排进来的写入不会再落库
     Shutdown,
+}
+
+struct WriteQueueState {
+    entries: std::collections::VecDeque<Write>,
+    closed: bool,
+}
+
+/// 有界落盘写队列：同一场次在最新落盘屏障之后的连续 `Save`（如高频上传进度）原地折叠为最新一条，
+/// 防止慢盘下无界积压内存，同时完整保留 `Flush` 与 `Shutdown` 的屏障顺序。
+/// 发送端不实现 `Clone`，`Primary` 丢弃时通过 `Drop` 自动标记关闭并唤醒写入任务退出，从而释放主库句柄。
+struct WriteQueue {
+    state: Arc<Mutex<WriteQueueState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WriteQueue {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().closed = true;
+        self.notify.notify_waiters();
+    }
+}
+
+impl WriteQueue {
+    fn new(capacity: usize) -> (Self, WriteQueueRx) {
+        let state = Arc::new(Mutex::new(WriteQueueState {
+            entries: std::collections::VecDeque::with_capacity(capacity.min(64)),
+            closed: false,
+        }));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rx = WriteQueueRx {
+            state: state.clone(),
+            notify: notify.clone(),
+            capacity: capacity.max(1),
+        };
+        (Self { state, notify }, rx)
+    }
+
+    fn send(&self, item: Write, capacity: usize) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if guard.closed {
+            return false;
+        }
+        let batch_start = guard
+            .entries
+            .iter()
+            .rposition(|w| matches!(w, Write::Flush(_) | Write::Shutdown))
+            .map_or(0, |idx| idx + 1);
+        match item {
+            Write::Save(record) => {
+                if let Some(slot) = guard.entries.range_mut(batch_start..).find(|w| match w {
+                    Write::Save(r) => r.session_key == record.session_key,
+                    Write::Delete(k) => *k == record.session_key,
+                    _ => false,
+                }) {
+                    *slot = Write::Save(record);
+                } else {
+                    if guard.entries.len() >= capacity
+                        && let Some(drop_idx) = guard
+                            .entries
+                            .iter()
+                            .position(|w| matches!(w, Write::Save(_)))
+                    {
+                        guard.entries.remove(drop_idx);
+                        warn!("HA：ha_sessions 写队列已满，淘汰最早一条待写快照以限制内存");
+                    }
+                    if guard.entries.len() < capacity {
+                        guard.entries.push_back(Write::Save(record));
+                    }
+                }
+            }
+            Write::Delete(key) => {
+                if let Some(slot) = guard.entries.range_mut(batch_start..).find(|w| match w {
+                    Write::Save(r) => r.session_key == key,
+                    Write::Delete(k) => *k == key,
+                    _ => false,
+                }) {
+                    *slot = Write::Delete(key);
+                } else {
+                    if guard.entries.len() >= capacity
+                        && let Some(drop_idx) = guard
+                            .entries
+                            .iter()
+                            .position(|w| matches!(w, Write::Save(_)))
+                    {
+                        guard.entries.remove(drop_idx);
+                    }
+                    if guard.entries.len() < capacity {
+                        guard.entries.push_back(Write::Delete(key));
+                    }
+                }
+            }
+            Write::Flush(done) => guard.entries.push_back(Write::Flush(done)),
+            Write::Shutdown => {
+                guard.closed = true;
+                guard.entries.push_back(Write::Shutdown);
+            }
+        }
+        drop(guard);
+        self.notify.notify_one();
+        true
+    }
+}
+
+struct WriteQueueRx {
+    state: Arc<Mutex<WriteQueueState>>,
+    notify: Arc<tokio::sync::Notify>,
+    capacity: usize,
+}
+
+impl WriteQueueRx {
+    async fn recv(&mut self) -> Option<Write> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.state.lock().unwrap();
+                if let Some(item) = guard.entries.pop_front() {
+                    return Some(item);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_queue_tests {
+    use super::*;
+    use crate::server::fleet::ha::store::PrimaryState;
+
+    fn dummy_record(key: &str, bytes: i64) -> SessionRecord {
+        SessionRecord {
+            session_key: key.to_string(),
+            room_id: 1,
+            started_at: 100,
+            primary_state: PrimaryState::Uploading,
+            upload_bytes: bytes,
+            progress_at: Some(bytes),
+            updated_at: bytes,
+            ..SessionRecord::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn write_queue_coalesces_same_session_saves_and_caps_memory() {
+        let (writer, mut rx) = WriteQueue::new(4);
+        for i in 1..=50 {
+            assert!(writer.send(Write::Save(dummy_record("s1", i)), 4));
+        }
+        assert_eq!(writer.state.lock().unwrap().entries.len(), 1);
+        let Some(Write::Save(saved)) = rx.recv().await else {
+            panic!("expected coalesced Save");
+        };
+        assert_eq!(saved.upload_bytes, 50);
+
+        for idx in 0..10 {
+            assert!(writer.send(Write::Save(dummy_record(&format!("k{idx}"), idx)), 4));
+        }
+        assert!(writer.state.lock().unwrap().entries.len() <= 4);
+        drop(writer);
+        while rx.recv().await.is_some() {}
+        assert_eq!(rx.recv().await.is_none(), true);
+    }
 }
 
 /// 控制面进程里的主机：钩子、`ha_sessions` 与备机连接都经它
@@ -1144,7 +1311,7 @@ pub struct Primary {
     /// 录制段（地址, 开播时刻）→ 场次键
     keys: Mutex<HashMap<(String, i64), String>>,
     link: Mutex<Option<Link>>,
-    writer: mpsc::UnboundedSender<Write>,
+    writer: WriteQueue,
     /// 写入任务的句柄：收工时要等它真的结束，之后才关主库（见 `stop_and_close`）
     writer_task: Mutex<Option<JoinHandle<()>>>,
     gate: watch::Sender<bool>,
@@ -1176,7 +1343,8 @@ impl Primary {
         store::prune_sessions(&pool, now - PRUNE_MS).await?;
         let rows = store::updated_since(&pool, now - KEEP_MS).await?;
         let core = PrimaryCore::new(mode, params, window, rows, now);
-        let (writer, mut queue) = mpsc::unbounded_channel();
+        let (writer, mut queue) = WriteQueue::new(MAX_WRITE_QUEUE_CAP);
+        let _ = queue.capacity;
         let primary = Arc::new_cyclic(|me| Primary {
             core: Mutex::new(core),
             rooms: RwLock::default(),
@@ -1263,7 +1431,7 @@ impl Primary {
         }
         *self.link.lock().unwrap() = None;
         self.flush().await;
-        let _ = self.writer.send(Write::Shutdown);
+        let _ = self.writer.send(Write::Shutdown, MAX_WRITE_QUEUE_CAP);
         let writer = self.writer_task.lock().unwrap().take();
         if let Some(task) = writer {
             let _ = task.await;
@@ -1285,10 +1453,10 @@ impl Primary {
                     }
                 }
                 Out::Save(record) => {
-                    let _ = self.writer.send(Write::Save(record));
+                    let _ = self.writer.send(Write::Save(record), MAX_WRITE_QUEUE_CAP);
                 }
                 Out::Delete(key) => {
-                    let _ = self.writer.send(Write::Delete(key));
+                    let _ = self.writer.send(Write::Delete(key), MAX_WRITE_QUEUE_CAP);
                 }
                 Out::Stop(key) => {
                     self.stop.send_if_modified(|keys| keys.insert(key));
@@ -1326,7 +1494,7 @@ impl Primary {
     /// 等之前的 `ha_sessions` 写入都落盘
     pub(crate) async fn flush(&self) {
         let (done, wait) = tokio::sync::oneshot::channel();
-        if self.writer.send(Write::Flush(done)).is_ok() {
+        if self.writer.send(Write::Flush(done), MAX_WRITE_QUEUE_CAP) {
             let _ = wait.await;
         }
     }
