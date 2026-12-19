@@ -43,7 +43,7 @@ export class Compositor extends CompositorBase {
     }
     // Issue #12 (D265): device px per canvas px, read before this render writes any style (no forced
     // layout): the GPU compositor gives the canvas one backing pixel per device pixel.
-    const gpuScale = gpuCompositorOn() && !this.gpuBroken ? this.screenScale(project.canvas.width) : 1;
+    const gpuScale = gpuCompositorOn() && !this.gpuBroken && !this.gpu?.lost ? this.screenScale(project.canvas.width) : 1;
     const background = canvasBackground(project);
     if (this.frameEl.style.background !== background) this.frameEl.style.background = background;
     const { frame: playhead, playing: running, rate, selected, hover } = getPreviewPlayback();
@@ -105,24 +105,21 @@ export class Compositor extends CompositorBase {
     const z = new Map(drawn.map((v, i) => [v.item.id, i + 1]));
     // D221: the bottom run of layers the GPU compositor draws (behind its setting); the rest stays DOM.
     const gpuOn = gpuCompositorOn() && !this.gpuBroken;
-    // A context the browser took back (too many WebGL contexts on the page) is made again.
-    if (gpuOn && this.gpu?.lost) {
-      this.gpu.dispose();
-      this.gpu = undefined;
-    }
-    // The DOM path's spare effects renderers hold a WebGL context each: let them go while the GPU draws.
-    if (gpuOn) for (const r of this.fxPool.splice(0)) r.dispose();
     if (gpuOn && !this.gpu) {
       try {
         this.gpu = new GpuCompositor(this.mediaLayer);
+        this.gpu.onLost = () => this.render();
         this.gpu.onRestored = () => this.render();
       } catch {
         this.gpuBroken = true;
       }
     }
+    const gpuReady = !!(gpuOn && this.gpu && !this.gpu.lost);
+    // The DOM path's spare effects renderers hold a WebGL context each: let them go while the GPU draws.
+    if (gpuReady) for (const r of this.fxPool.splice(0)) r.dispose();
     const onGpu = new Set<string>();
     this.onGpu = onGpu;
-    if (gpuOn && this.gpu && !this.gpu.lost) {
+    if (gpuReady) {
       // D265: every layer it can draw, in runs between the layers it can't (each run its own canvas).
       for (const v of drawn) if (this.gpuCan(v, project)) onGpu.add(v.item.id);
     }
@@ -458,34 +455,38 @@ export class Compositor extends CompositorBase {
       }
     }
     this.scrub.sweep();
-    if (this.gpu && !this.gpu.lost) {
-      if (onGpu.size) {
-        const place = { w: project.canvas.width, h: project.canvas.height, k: gpuScale };
-        // Issue #82 (D241): a layer with nothing to draw yet (the next clip's <video> still seeking at
-        // a cut) keeps the last frame up a moment instead of a transparent hole over the black frame.
-        if (!this.gpu.holds(gpuPictures.values(), place)) {
-          this.gpu.begin(place);
-          let last: number | undefined;
-          for (const v of drawn) {
-            if (!onGpu.has(v.item.id)) {
-              if (last !== undefined) this.gpu.flush(last);
-              last = undefined;
-              continue;
+    if (this.gpu) {
+      if (!this.gpu.lost) {
+        if (onGpu.size) {
+          const place = { w: project.canvas.width, h: project.canvas.height, k: gpuScale };
+          // Issue #82 (D241): a layer with nothing to draw yet (the next clip's <video> still seeking at
+          // a cut) keeps the last frame up a moment instead of a transparent hole over the black frame.
+          if (!this.gpu.holds(gpuPictures.values(), place)) {
+            this.gpu.begin(place);
+            let last: number | undefined;
+            for (const v of drawn) {
+              if (!onGpu.has(v.item.id)) {
+                if (last !== undefined) this.gpu.flush(last);
+                last = undefined;
+                continue;
+              }
+              const p = gpuPictures.get(v.item.id);
+              if (p) this.gpu.drawPicture(p);
+              else if (v.item.type === "component") this.gpu.drawSolid({ id: v.item.id, colour: plainColour(solidBackground(v.item, project))!, opacity: v.opacity });
+              last = z.get(v.item.id)!;
             }
-            const p = gpuPictures.get(v.item.id);
-            if (p) this.gpu.drawPicture(p);
-            else if (v.item.type === "component") this.gpu.drawSolid({ id: v.item.id, colour: plainColour(solidBackground(v.item, project))!, opacity: v.opacity });
-            last = z.get(v.item.id)!;
-          }
-          if (last !== undefined) this.gpu.flush(last);
-          // Issue #12 (D265): the next clips' pictures, so a cut has one to hold while its <video> seeks.
-          for (const ahead of aheads) {
-            const el = this.els.get(ahead.id);
-            if (el instanceof HTMLVideoElement && !clips.some((c) => c.item.id === ahead.id)) this.gpu.prewarm(ahead.id, el);
-          }
-          this.gpu.end();
-        } else this.frameEl.dataset.gpuHeld = String(Number(this.frameEl.dataset.gpuHeld ?? 0) + 1);
-      } else this.gpu.clear();
+            if (last !== undefined) this.gpu.flush(last);
+            // Issue #12 (D265): the next clips' pictures, so a cut has one to hold while its <video> seeks.
+            for (const ahead of aheads) {
+              const el = this.els.get(ahead.id);
+              if (el instanceof HTMLVideoElement && !clips.some((c) => c.item.id === ahead.id)) this.gpu.prewarm(ahead.id, el);
+            }
+            this.gpu.end();
+          } else this.frameEl.dataset.gpuHeld = String(Number(this.frameEl.dataset.gpuHeld ?? 0) + 1);
+        } else this.gpu.clear();
+      } else {
+        this.gpu.clear();
+      }
       this.frameEl.dataset.gpuLayers = String(onGpu.size);
     }
     // A clip that isn't drawn this time (warming up as the next clip, fading out of the mix): no canvas over it.

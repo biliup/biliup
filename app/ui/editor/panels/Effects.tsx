@@ -73,17 +73,40 @@ function samplePicture(): HTMLCanvasElement {
 }
 
 /** One shared renderer draws every tile (WebGL contexts are few), each copied into its tile. */
-let shared: FxRenderer | undefined | null;
-const renderer = () => {
-  if (shared === undefined) {
+const FX_RETRY_MS = 1000;
+let shared: FxRenderer | undefined;
+let sharedRetryAt = 0;
+const fxListeners = new Set<() => void>();
+const notifyFx = () => {
+  for (const f of [...fxListeners]) f();
+};
+export function whenFxRenderer(f: () => void): () => void {
+  fxListeners.add(f);
+  return () => {
+    fxListeners.delete(f);
+  };
+}
+export function effectsThumbRenderer(now = Date.now()): FxRenderer | null {
+  if (shared?.disposed) shared = undefined;
+  if (!shared) {
+    if (now < sharedRetryAt) return null;
     try {
-      shared = new FxRenderer();
+      const r = new FxRenderer();
+      r.onLost = notifyFx;
+      r.onRestored = notifyFx;
+      shared = r;
     } catch {
-      shared = null;
+      sharedRetryAt = now + FX_RETRY_MS;
+      return null;
     }
   }
-  return shared;
-};
+  return shared.lost ? null : shared;
+}
+export function resetEffectsThumbRenderer() {
+  shared?.dispose();
+  shared = undefined;
+  sharedRetryAt = 0;
+}
 
 /** The selected clip's picture element in the preview, when it has a frame to read. */
 function clipPicture(id: string | undefined): HTMLVideoElement | HTMLImageElement | undefined {
@@ -100,10 +123,13 @@ type Source = { el: TexImageSource; w: number; h: number; key: string };
 function FxThumb({ fx, source, testId }: { fx: ClipFx | undefined; source: Source; testId: string }) {
   useEditorLanguage();
   const ref = useRef<HTMLCanvasElement>(null);
+  const [tick, setTick] = useState(0);
   const k = THUMB.height / 1080;
+  useEffect(() => whenFxRenderer(() => setTick((n) => n + 1)), []);
   useEffect(() => {
+    void tick;
     const canvas = ref.current;
-    const r = renderer();
+    const r = effectsThumbRenderer();
     if (!canvas) return;
     const g = canvas.getContext("2d")!;
     canvas.width = THUMB.width;
@@ -111,7 +137,7 @@ function FxThumb({ fx, source, testId }: { fx: ClipFx | undefined; source: Sourc
     if (r && fx && needsPicturePass(fx) && r.render(source.el, fx, THUMB.width, THUMB.height, 0.2, k)) g.drawImage(r.canvas, 0, 0);
     else g.drawImage(source.el as CanvasImageSource, 0, 0, THUMB.width, THUMB.height);
     canvas.dataset.drawn = source.key;
-  }, [fx, source, k]);
+  }, [fx, source, k, tick]);
   // Overlays at a 1080-line size, scaled into the tile like the canvas is.
   const overlay = fx && hasOverlay(fx) ? fxOverlayInner(fx, { x: 0, y: 0, w: 1920, h: 1080 }, 0) : "";
   const box = useRef<HTMLDivElement>(null);
@@ -140,13 +166,16 @@ let shaderQueue: Promise<unknown> = Promise.resolve();
 function ShaderThumb({ def, source }: { def: ShaderDef; source: Source }) {
   useEditorLanguage();
   const ref = useRef<HTMLCanvasElement>(null);
-  const [problem, setProblem] = useState<string | undefined>(undefined);
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const off = whenRunner(() => setTick((n) => n + 1));
     return () => void off();
   }, []);
+  void tick;
+  const currentRunner = previewRunner();
+  const problem = currentRunner && "problem" in currentRunner ? currentRunner.problem : undefined;
   useEffect(() => {
+    void tick;
     const canvas = ref.current;
     if (!canvas) return;
     canvas.width = THUMB.width;
@@ -154,9 +183,7 @@ function ShaderThumb({ def, source }: { def: ShaderDef; source: Source }) {
     const g = canvas.getContext("2d")!;
     g.drawImage(source.el as CanvasImageSource, 0, 0, THUMB.width, THUMB.height);
     const runner = previewRunner();
-    if (!runner) return;
-    if ("problem" in runner) return setProblem(runner.problem);
-    setProblem(undefined);
+    if (!runner || "problem" in runner) return;
     let live = true;
     const { width: w, height: h } = THUMB;
     shaderQueue = shaderQueue
