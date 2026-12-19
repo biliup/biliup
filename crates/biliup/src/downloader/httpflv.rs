@@ -22,15 +22,22 @@ pub async fn download(
     segment: Segmentable,
     preview: Option<PreviewSink>,
 ) {
-    let file_name = file.file_name.clone();
-    match parse_flv(connection, file, segment, preview).await {
-        Ok(_) => {
-            info!("Done... {}", file_name);
-        }
-        Err(e) => {
-            warn!("{e}")
-        }
+    if let Err(e) = download_with_result(connection, file, segment, preview).await {
+        warn!("{e}");
     }
+}
+
+/// 同 [`download`]，但在拉流或解析失败时把错误返回给调用方。
+pub async fn download_with_result(
+    connection: Connection,
+    file: LifecycleFile<'_>,
+    segment: Segmentable,
+    preview: Option<PreviewSink>,
+) -> crate::downloader::error::Result<()> {
+    let file_name = file.file_name.clone();
+    parse_flv(connection, file, segment, preview).await?;
+    info!("Done... {}", file_name);
+    Ok(())
 }
 
 /// 同 [`download`]，但把错误返回给调用方，而不是只打一条 `warn` 日志。

@@ -16,7 +16,7 @@ use tracing_subscriber::{EnvFilter, reload};
 
 use crate::LogHandle;
 use crate::cli::{Cli, Commands, expand_path};
-use crate::downloader::{download, generate_json};
+use crate::downloader::{download_with_options, generate_json};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::fleet::FleetOptions;
 use crate::uploader::{
@@ -218,7 +218,17 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             output,
             split_size,
             split_time,
-        } => download(&url, output, split_size, split_time).await?,
+        } => {
+            download_with_options(
+                &url,
+                output,
+                split_size,
+                split_time,
+                Some(user_cookie.as_path()),
+                proxy,
+            )
+            .await?
+        }
         Commands::Server {
             bind,
             port,
