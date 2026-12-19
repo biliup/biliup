@@ -1277,6 +1277,7 @@ pub async fn upload(
     {
         return Err(AppError::Custom("未遮挡录像禁止上传，请先完成画面遮挡".into()).into());
     }
+    let proxy = crate::uploader::normalize_proxy(proxy)?;
     let bilibili = login_by_cookies(&cookie_file, proxy).await;
     let bilibili = match bilibili {
         Err(Kind::IO(_)) => bilibili.change_context_lazy(|| {
@@ -1288,7 +1289,7 @@ pub async fn upload(
         _ => bilibili.change_context_lazy(|| AppError::Unknown)?,
     };
 
-    let client = StatelessClient::default();
+    let client = build_server_upload_client(proxy)?;
     let mut videos = Vec::new();
     let line = select_upload_line(&client.client, line).await;
     let context = UploadContext {
@@ -1302,6 +1303,10 @@ pub async fn upload(
     }
 
     Ok((bilibili, videos))
+}
+
+fn build_server_upload_client(proxy: Option<&str>) -> AppResult<StatelessClient> {
+    crate::uploader::build_stateless_client(reqwest::header::HeaderMap::new(), proxy)
 }
 
 #[cfg(test)]
@@ -2631,5 +2636,55 @@ mod credit_tests {
         let body = serde_json::to_value(&studio).unwrap();
         assert_eq!(body["desc"], "2026年06月15日直播回放-游戏日！来博弈了");
         assert!(body["desc_v2"].is_null());
+    }
+
+    #[tokio::test]
+    async fn server_upload_rejects_invalid_proxy_and_propagates_proxy_to_client_and_login() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cookie_path = dir.path().join("cookies.json");
+        std::fs::write(
+            &cookie_path,
+            serde_json::to_string(&fake_bilibili().login_info).unwrap(),
+        )
+        .unwrap();
+
+        let bad_err = upload(&cookie_path, Some("://bad-proxy"), None, &[], 1).await;
+        assert!(bad_err.is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let proxy_url = format!("http://{addr}");
+        let _ = upload(&cookie_path, Some(&proxy_url), None, &[], 1).await;
+        let login_hits = hits.load(Ordering::SeqCst);
+        assert!(
+            login_hits >= 1,
+            "server common::upload::upload must route login via configured proxy"
+        );
+
+        let upload_client = build_server_upload_client(Some(&proxy_url)).unwrap();
+        let _ = select_upload_line(&upload_client.client, None).await;
+        assert!(
+            hits.load(Ordering::SeqCst) > login_hits,
+            "server upload StatelessClient must route line probe & UPOS requests via configured proxy"
+        );
     }
 }

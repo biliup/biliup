@@ -189,7 +189,7 @@ pub async fn upload_by_command(
             .unwrap();
     }
     cover_up(&mut studio, &bili).await?;
-    studio.videos = upload(&video_path, &bili, line, limit, chunk_size).await?;
+    studio.videos = upload(&video_path, &bili, line, limit, chunk_size, proxy).await?;
 
     match submit {
         SubmitOption::BCutAndroid => bili
@@ -242,6 +242,7 @@ pub async fn upload_by_config(
                 .and_then(|l| UploadLine::from_str(l, true).ok()),
             config.limit,
             chunk_size_override.or(config.chunk_size),
+            proxy,
         )
         .await?;
         // 命令行参数优先，如果没有提供则使用配置文件中的设置
@@ -281,7 +282,8 @@ pub async fn append(
         .into());
     }
     let bilibili = login_by_cookies(user_cookie, proxy).await?;
-    let mut uploaded_videos = upload(&video_path, &bilibili, line, limit, chunk_size).await?;
+    let mut uploaded_videos =
+        upload(&video_path, &bilibili, line, limit, chunk_size, proxy).await?;
     let mut studio = bilibili
         .studio_data(&vid, proxy)
         .await
@@ -482,14 +484,33 @@ pub async fn cover_up(studio: &mut Studio, bili: &BiliBili) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) fn normalize_proxy(proxy: Option<&str>) -> AppResult<Option<&str>> {
+    let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    reqwest::Proxy::all(proxy)
+        .map_err(|e| AppError::Custom(format!("无效的代理地址 `{proxy}`: {e}")))?;
+    Ok(Some(proxy))
+}
+
+pub(crate) fn build_stateless_client(
+    headers: reqwest::header::HeaderMap,
+    proxy: Option<&str>,
+) -> AppResult<StatelessClient> {
+    let proxy = normalize_proxy(proxy)?;
+    Ok(StatelessClient::new(headers, proxy))
+}
+
 pub async fn upload(
     video_path: &[PathBuf],
     bili: &BiliBili,
     line: Option<UploadLine>,
     limit: usize,
     chunk_size: Option<usize>,
+    proxy: Option<&str>,
 ) -> AppResult<Vec<Video>> {
     info!("number of concurrent futures: {limit}");
+    let client = build_stateless_client(reqwest::header::HeaderMap::new(), proxy)?;
 
     let manifest = UploadManifest::new(bili.login_info.token_info.mid, video_path)
         .change_context_lazy(|| AppError::Custom("读取上传文件状态失败".into()))?;
@@ -520,7 +541,6 @@ pub async fn upload(
     }
 
     let mut videos = checkpoint.videos.clone();
-    let client = StatelessClient::default();
     let line = match line {
         Some(UploadLine::Bldsa) => line::bldsa(),
         Some(UploadLine::Cnbldsa) => line::cnbldsa(),
@@ -1024,5 +1044,62 @@ mod checkpoint_tests {
         assert_eq!(resumed.videos.len(), 2);
         assert_eq!(resumed.videos[1].filename, "second-key");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_counting_proxy() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), hits)
+    }
+
+    #[test]
+    fn build_stateless_client_rejects_invalid_proxy_and_ignores_blank() {
+        assert!(build_stateless_client(reqwest::header::HeaderMap::new(), None).is_ok());
+        assert!(build_stateless_client(reqwest::header::HeaderMap::new(), Some("   ")).is_ok());
+        assert!(
+            build_stateless_client(reqwest::header::HeaderMap::new(), Some("://bad-proxy"))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn stateless_client_routes_probe_and_https_requests_through_proxy() {
+        let (proxy_url, hits) = spawn_counting_proxy().await;
+        let client =
+            build_stateless_client(reqwest::header::HeaderMap::new(), Some(&proxy_url)).unwrap();
+
+        let _ = client
+            .client
+            .get("https://upos-sz-upcdnbda2.bilivideo.com/OK")
+            .send()
+            .await;
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "expected StatelessClient to connect via configured proxy"
+        );
     }
 }
