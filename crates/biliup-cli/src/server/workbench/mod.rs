@@ -339,7 +339,7 @@ async fn recover_segment(
     }
     let scan = {
         let path = path.clone();
-        tokio::task::spawn_blocking(move || index::refresh(&path, true))
+        tokio::task::spawn_blocking(move || index::refresh_or_salvage(&path))
             .await
             .map_err(io::Error::other)?
     };

@@ -774,6 +774,82 @@ fn ts_growing_file_is_scanned_incrementally() {
     assert_eq!(refresh(&path, false).unwrap().keyframes, ts_expected(&ts));
 }
 
+#[test]
+fn ts_scan_wraps_low_base_pts_and_tracks_continuous_stream_past_14_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    // 首帧在低半区（base < 2^32），每步推进 2 小时，连续跨越 14h（> 2^32）与 26.5h（2^33 回绕）直至 30h
+    let base: u64 = 1_000_000;
+    let step_ticks: u64 = 2 * 3600 * 90_000;
+    let mut bytes = pat();
+    bytes.extend(pmt(0x1B));
+    let mut expected_ms = Vec::new();
+    let mut split_after_14h = 0usize;
+    for step in 0..=15u64 {
+        let raw_pts = (base + step * step_ticks) % (1 << 33);
+        let mut first = pes_header(0xE0, raw_pts);
+        first.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x65]);
+        first.resize(184, 0xAB);
+        bytes.extend(ts_packet(VIDEO_PID, true, &first, false));
+        bytes.extend(ts_packet(VIDEO_PID, false, &[0xAB; 184], false));
+        expected_ms.push((step * 2 * 3600 * 1000) as u32);
+        if step == 7 {
+            // 14 小时边界处切开验证增量续扫同样保持滚动解卷状态
+            split_after_14h = bytes.len();
+        }
+    }
+
+    let path = write(dir.path(), "long_wrap.ts.part", &bytes[..split_after_14h]);
+    let partial = refresh(&path, false).unwrap();
+    assert_eq!(partial.base_ts, Some(base as i64));
+    assert_eq!(
+        partial.keyframes.iter().map(|k| k.t_ms).collect::<Vec<_>>(),
+        expected_ms[..=7]
+    );
+    assert_eq!(partial.duration_ms, 14 * 3600 * 1000);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&bytes[split_after_14h..]).unwrap();
+    drop(file);
+
+    let full = refresh(&path, true).unwrap();
+    assert_eq!(
+        full.keyframes.iter().map(|k| k.t_ms).collect::<Vec<_>>(),
+        expected_ms
+    );
+    assert_eq!(full.duration_ms, 30 * 3600 * 1000);
+}
+
+#[test]
+fn ts_scan_resyncs_across_corrupt_mid_stream_bytes_and_preserves_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = build_ts(900_000, 100, false, false);
+    // 在第 2 个关键帧之前插入非 188 对齐的 79 字节损坏碎片（含伪造 0x47 字节）与半截残包
+    let insert_at = ts.keyframes[1].1 as usize + 188 * 5;
+    let mut corrupted = ts.bytes[..insert_at].to_vec();
+    let mut glitch = vec![0xDEu8; 79];
+    glitch[13] = 0x47;
+    glitch[50] = 0x47;
+    corrupted.extend_from_slice(&glitch);
+    corrupted.extend_from_slice(&ts.bytes[insert_at..]);
+
+    let path = write(dir.path(), "corrupt_mid.ts", &corrupted);
+    let index = refresh_or_salvage(&path).unwrap();
+    assert!(index.complete);
+    assert!(index_path(&path).exists());
+    assert_eq!(
+        index.keyframes.iter().map(|k| k.t_ms).collect::<Vec<_>>(),
+        vec![0, 1000, 2000, 3000]
+    );
+    let shift = glitch.len() as u64;
+    assert_eq!(index.keyframes[0].offset, ts.keyframes[0].1);
+    assert_eq!(index.keyframes[1].offset, ts.keyframes[1].1);
+    assert_eq!(index.keyframes[2].offset, ts.keyframes[2].1 + shift);
+    assert_eq!(index.keyframes[3].offset, ts.keyframes[3].1 + shift);
+    for k in &index.keyframes {
+        assert_eq!(corrupted[k.offset as usize], 0x47);
+    }
+}
+
 // ---------- fMP4 ----------
 
 fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -974,4 +1050,70 @@ fn non_fragmented_mp4_is_unsupported() {
         io::ErrorKind::Unsupported
     );
     assert!(!index_path(&path).exists());
+}
+
+#[test]
+fn fmp4_rejects_trun_u32_max_instantly_and_handles_high_u64_tfdt() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. 仅 20 字节的畸形 trun（flags = 0, sample_count = u32::MAX）必须被 O(1) 立即拒绝，绝不空转 42.9 亿次
+    let mut bogus = init_segment(true);
+    let tfhd = 2u32.to_be_bytes();
+    let tfdt = 1000u64.to_be_bytes();
+    let trun = u32::MAX.to_be_bytes();
+    let traf = mp4_box(
+        b"traf",
+        &[
+            full_box(b"tfhd", 0, 0x02_0000, &tfhd),
+            full_box(b"tfdt", 1, 0, &tfdt),
+            full_box(b"trun", 0, 0, &trun),
+        ]
+        .concat(),
+    );
+    let moof = mp4_box(
+        b"moof",
+        &[full_box(b"mfhd", 0, 0, &1u32.to_be_bytes()), traf].concat(),
+    );
+    bogus.extend(moof);
+    bogus.extend(mp4_box(b"mdat", &[0u8; 16]));
+    let bogus_path = write(dir.path(), "trun_max.mp4", &bogus);
+
+    let started = std::time::Instant::now();
+    let err = rescan(&bogus_path, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "trun u32::MAX rejection took {:?}",
+        started.elapsed()
+    );
+
+    // 2. tfdt v1 超过 i64::MAX（高位为 1 的合法 u64）以及接近 u64::MAX 的时间戳加法不得溢出或反转
+    let high_base: u64 = (i64::MAX as u64) + 50_000;
+    let mut high = init_segment(true);
+    for (seq, dt, sync) in [(1u32, high_base, true), (2u32, high_base + 1000, true)] {
+        let first_flags: u32 = if sync { 0x0200_0000 } else { 0x0101_0000 };
+        let mut trun_body = 25u32.to_be_bytes().to_vec();
+        trun_body.extend_from_slice(&first_flags.to_be_bytes());
+        let v_traf = mp4_box(
+            b"traf",
+            &[
+                full_box(b"tfhd", 0, 0x02_0000, &2u32.to_be_bytes()),
+                full_box(b"tfdt", 1, 0, &dt.to_be_bytes()),
+                full_box(b"trun", 0, 0x04, &trun_body),
+            ]
+            .concat(),
+        );
+        high.extend(mp4_box(
+            b"moof",
+            &[full_box(b"mfhd", 0, 0, &seq.to_be_bytes()), v_traf].concat(),
+        ));
+        high.extend(mp4_box(b"mdat", &[0xEE; 64]));
+    }
+    let high_path = write(dir.path(), "high_tfdt.mp4", &high);
+    let idx = refresh(&high_path, true).unwrap();
+    assert_eq!(
+        idx.keyframes.iter().map(|k| k.t_ms).collect::<Vec<_>>(),
+        vec![0, 1000]
+    );
+    assert_eq!(idx.duration_ms, 2000);
 }

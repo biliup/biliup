@@ -192,8 +192,12 @@ impl KeyframeIndex {
         if self.timescale == 0 {
             return None;
         }
-        let ms = (raw - base).max(0) as i128 * 1000 / self.timescale as i128;
-        Some(ms.min(u32::MAX as i128) as u32)
+        let delta = match self.container {
+            Container::Fmp4 => (raw as u64 as u128).saturating_sub(base as u64 as u128),
+            Container::Flv | Container::Ts => (raw as i128 - base as i128).max(0) as u128,
+        };
+        let ms = delta.saturating_mul(1000) / self.timescale as u128;
+        Some(ms.min(u32::MAX as u128) as u32)
     }
 
     /// 记一个关键帧；段内时间不回退（时间戳回退时贴住上一个）。
@@ -294,6 +298,43 @@ pub fn refresh(segment: &Path, finished: bool) -> io::Result<KeyframeIndex> {
         );
     }
     index.complete = finished;
+    index.source_len = file_len;
+    cache::store(&index_path(segment), &index)?;
+    Ok(index)
+}
+
+/// 关段 / 异常恢复时构建索引：即使分段尾部损坏报错，只要前面已有合法关键帧，就保留并封口前缀索引，
+/// 避免删掉 `.idx` 导致后续每次查询都从头全盘重扫数 GB 文件。
+pub fn refresh_or_salvage(segment: &Path) -> io::Result<KeyframeIndex> {
+    let container = indexable(segment)?;
+    let file = File::open(segment)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(READ_BUFFER, file);
+
+    let cached = load(segment)
+        .filter(|c| c.container == container)
+        .and_then(|c| validate_cache(c, &mut reader, file_len));
+    if let Some(cached) = &cached
+        && cached.complete
+        && cached.source_len == file_len
+    {
+        return Ok(cached.clone());
+    }
+
+    let mut index = cached.unwrap_or_else(|| KeyframeIndex::new(container));
+    if let Err(e) = scan(&mut reader, file_len, &mut index) {
+        if index.keyframes.is_empty() {
+            return Err(e);
+        }
+        tracing::warn!(
+            path = %segment.display(),
+            keyframes = index.keyframes.len(),
+            scanned_upto = index.scanned_upto,
+            error = %e,
+            "分段尾部损坏，保留已建好的前缀关键帧索引"
+        );
+    }
+    index.complete = true;
     index.source_len = file_len;
     cache::store(&index_path(segment), &index)?;
     Ok(index)

@@ -521,10 +521,10 @@ pub(crate) fn place(last_end_ms: i64, since_close: Option<i64>) -> (i64, i64) {
     }
 }
 
-/// 建（续扫）已写完分段的索引，返回段长毫秒；不支持的容器或扫描失败返回 `None`。
+/// 建（续扫）已写完分段的索引，返回段长毫秒；不支持的容器或完全无可用关键帧且扫描失败时返回 `None`。
 async fn refresh_index(path: &Path) -> Option<u32> {
     let owned = path.to_path_buf();
-    match tokio::task::spawn_blocking(move || index::refresh(&owned, true)).await {
+    match tokio::task::spawn_blocking(move || index::refresh_or_salvage(&owned)).await {
         Ok(Ok(index)) => Some(index.duration_ms),
         Ok(Err(e)) => {
             if e.kind() != std::io::ErrorKind::Unsupported {

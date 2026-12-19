@@ -1184,3 +1184,35 @@ async fn recording_search_matches_files_and_merged_sources_before_pagination() {
     assert_eq!(store::search_sessions(&pool,None,20,0,true,"alpha%_").await.unwrap().1,2);
     assert_eq!(store::search_sessions(&pool,None,20,0,false,"not-a-file").await.unwrap().1,0);
 }
+
+#[tokio::test]
+async fn corrupt_ts_segment_keeps_cached_index_on_close() {
+    let (dir, pool) = setup().await;
+    let t0 = 1_700_000_000_000;
+    let session = go_live(&pool, t0, 10).await;
+    let recorder = SessionRecorder::spawn(pool.clone(), target(session.id), None);
+    let handle = recorder.handle();
+    handle.run_started_at(t0);
+
+    let ts = index::tests::build_ts(900_000, 100, false, false);
+    let insert_at = ts.keyframes[1].1 as usize + 188 * 4;
+    let mut corrupted = ts.bytes[..insert_at].to_vec();
+    corrupted.extend_from_slice(&[0xC3; 67]);
+    corrupted.extend_from_slice(&ts.bytes[insert_at..]);
+    let path = dir.path().join("glitch.ts");
+    std::fs::write(&path, &corrupted).unwrap();
+
+    handle.opened_at(&path, t0);
+    handle.closed_at(&path, t0 + 4_000, ClosedSegment::default());
+    recorder.finish().await;
+
+    let rows = segments(&pool, session.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].index_path, Some(s(&index::index_path(&path))));
+    assert!(index::index_path(&path).exists());
+    let keys = session_keyframes(&pool, session.id, 0, 10_000).await.unwrap();
+    assert_eq!(
+        keys.iter().map(|k| k.t_ms).collect::<Vec<_>>(),
+        vec![0, 1000, 2000, 3000]
+    );
+}
