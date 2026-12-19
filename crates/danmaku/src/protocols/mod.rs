@@ -90,6 +90,15 @@ impl ConnectionInfo {
     }
 }
 
+/// Default maximum inbound idle duration before reconnecting a dead connection.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Default interval between active WebSocket `Ping` liveness probes.
+pub const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default timeout waiting for a WebSocket `Pong` acknowledgement after sending `Ping`.
+pub const DEFAULT_WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Heartbeat configuration for a platform.
 #[derive(Debug, Clone)]
 pub struct HeartbeatConfig {
@@ -97,14 +106,28 @@ pub struct HeartbeatConfig {
     pub data: Option<HeartbeatData>,
     /// Interval between heartbeats.
     pub interval: Duration,
+    /// Maximum inbound idle duration before treating a silent connection as dead.
+    pub read_timeout: Option<Duration>,
+    /// Interval for sending WebSocket `Ping` frames for liveness verification.
+    pub ws_ping_interval: Option<Duration>,
+    /// Maximum time to wait for a `Pong` response after sending a WebSocket `Ping`.
+    pub ws_pong_timeout: Option<Duration>,
 }
 
 impl HeartbeatConfig {
-    /// Create a config with no heartbeat.
+    fn default_read_timeout(interval: Duration) -> Duration {
+        interval.saturating_mul(3).max(DEFAULT_READ_TIMEOUT)
+    }
+
+    /// Create a config with no application heartbeat, retaining read timeout and WS ping liveness.
     pub fn none() -> Self {
+        let interval = Duration::from_secs(30);
         Self {
             data: None,
-            interval: Duration::from_secs(30),
+            interval,
+            read_timeout: Some(Self::default_read_timeout(interval)),
+            ws_ping_interval: Some(DEFAULT_WS_PING_INTERVAL),
+            ws_pong_timeout: Some(DEFAULT_WS_PONG_TIMEOUT),
         }
     }
 
@@ -113,6 +136,9 @@ impl HeartbeatConfig {
         Self {
             data: Some(HeartbeatData::Text(msg.into())),
             interval,
+            read_timeout: Some(Self::default_read_timeout(interval)),
+            ws_ping_interval: Some(DEFAULT_WS_PING_INTERVAL),
+            ws_pong_timeout: Some(DEFAULT_WS_PONG_TIMEOUT),
         }
     }
 
@@ -121,7 +147,30 @@ impl HeartbeatConfig {
         Self {
             data: Some(HeartbeatData::Binary(data)),
             interval,
+            read_timeout: Some(Self::default_read_timeout(interval)),
+            ws_ping_interval: Some(DEFAULT_WS_PING_INTERVAL),
+            ws_pong_timeout: Some(DEFAULT_WS_PONG_TIMEOUT),
         }
+    }
+
+    /// Override the inbound read timeout (`None` disables read timeout).
+    pub fn with_read_timeout(mut self, read_timeout: Option<Duration>) -> Self {
+        self.read_timeout = read_timeout;
+        self
+    }
+
+    /// Configure active WebSocket `Ping` / `Pong` liveness intervals.
+    pub fn with_ws_ping(mut self, interval: Duration, pong_timeout: Duration) -> Self {
+        self.ws_ping_interval = Some(interval);
+        self.ws_pong_timeout = Some(pong_timeout);
+        self
+    }
+
+    /// Disable active WebSocket `Ping` probing.
+    pub fn without_ws_ping(mut self) -> Self {
+        self.ws_ping_interval = None;
+        self.ws_pong_timeout = None;
+        self
     }
 }
 
@@ -256,6 +305,15 @@ pub trait Platform: Send + Sync {
             decoded: self.decode_message(msg)?,
             notifications: Vec::new(),
         })
+    }
+
+    /// Whether an error returned by [`Platform::decode_message`] indicates a fatal
+    /// framing or authentication failure that must immediately close and reconnect.
+    fn should_disconnect_on_decode_error(&self, err: &DanmakuError) -> bool {
+        matches!(
+            err,
+            DanmakuError::ConnectionClosed | DanmakuError::Io(_) | DanmakuError::WebSocket(_)
+        )
     }
 
     /// Whether this platform uses text-based WebSocket messages.

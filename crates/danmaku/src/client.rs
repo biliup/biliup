@@ -14,9 +14,10 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::time::interval;
+use tokio::time::{Instant, interval, interval_at, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use tracing::{debug, error, info, warn};
 
@@ -24,8 +25,8 @@ use crate::error::{DanmakuError, Result};
 use crate::message::DanmakuEvent;
 use crate::output::xml::{XmlWriter, XmlWriterConfig};
 use crate::protocols::{
-    ConnectionInfo, ConnectionTransport, DecodeResult, HeartbeatData, Platform, PlatformContext,
-    RecordingDecodeResult, RegistrationData, create_platform,
+    ConnectionInfo, ConnectionTransport, DEFAULT_WS_PONG_TIMEOUT, DecodeResult, HeartbeatData,
+    Platform, PlatformContext, RecordingDecodeResult, RegistrationData, create_platform,
 };
 
 /// Default upper bound for room metadata resolution, single-endpoint TCP/WebSocket
@@ -34,6 +35,10 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum time [`RecorderHandle::stop`] waits for the background task to flush and exit.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+const MAX_WS_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
 /// Configuration for the danmaku recorder.
 #[derive(Debug, Clone)]
@@ -54,8 +59,16 @@ pub struct RecorderConfig {
     /// (best effort — no subscribers or a full ring just drops the copy). Used by the
     /// web UI's live preview to overlay danmaku; never affects the XML recording.
     pub live_tx: Option<broadcast::Sender<DanmakuEvent>>,
-    /// Per-endpoint connect/handshake/poll timeout.
+    /// Per-endpoint connect/handshake/poll/write timeout.
     pub connect_timeout: Duration,
+    /// Optional inbound read timeout override (falls back to platform `HeartbeatConfig`).
+    pub read_timeout: Option<Duration>,
+    /// Optional WebSocket `Ping` interval override (falls back to platform `HeartbeatConfig`).
+    pub ws_ping_interval: Option<Duration>,
+    /// Optional WebSocket `Pong` timeout override (falls back to platform `HeartbeatConfig`).
+    pub ws_pong_timeout: Option<Duration>,
+    /// Delay before reconnecting after a connection failure.
+    pub reconnect_delay: Duration,
 }
 
 impl RecorderConfig {
@@ -70,6 +83,10 @@ impl RecorderConfig {
             xml_preview: None,
             live_tx: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            read_timeout: None,
+            ws_ping_interval: None,
+            ws_pong_timeout: None,
+            reconnect_delay: DEFAULT_RECONNECT_DELAY,
         }
     }
 
@@ -103,9 +120,28 @@ impl RecorderConfig {
         self
     }
 
-    /// Override the per-endpoint connect/handshake/poll timeout.
+    /// Override the per-endpoint connect/handshake/poll/write timeout.
     pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Override the inbound read timeout.
+    pub fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = Some(read_timeout);
+        self
+    }
+
+    /// Override WebSocket `Ping` / `Pong` liveness intervals.
+    pub fn with_ws_ping(mut self, interval: Duration, pong_timeout: Duration) -> Self {
+        self.ws_ping_interval = Some(interval);
+        self.ws_pong_timeout = Some(pong_timeout);
+        self
+    }
+
+    /// Override the reconnect backoff delay.
+    pub fn with_reconnect_delay(mut self, reconnect_delay: Duration) -> Self {
+        self.reconnect_delay = reconnect_delay;
         self
     }
 }
@@ -311,11 +347,12 @@ impl DanmakuRecorder {
                 Ok(()) | Err(DanmakuError::Stopped) => break,
                 Err(e) => {
                     warn!(
-                        "{}: Connection error: {}. Reconnecting in 30s...",
-                        platform_name, e
+                        "{}: Connection error: {}. Reconnecting in {:?}...",
+                        platform_name, e, self.config.reconnect_delay
                     );
 
-                    let mut reconnect_sleep = Box::pin(tokio::time::sleep(Duration::from_secs(30)));
+                    let mut reconnect_sleep =
+                        Box::pin(tokio::time::sleep(self.config.reconnect_delay));
                     let mut stop_now = false;
                     loop {
                         tokio::select! {
@@ -523,6 +560,8 @@ impl DanmakuRecorder {
 
         info!("{}: Connected to WebSocket", platform_name);
 
+        let write_timeout = self.config.connect_timeout;
+
         // Send registration data
         for reg_data in &conn_info.registration_data {
             let msg = match reg_data {
@@ -531,7 +570,7 @@ impl DanmakuRecorder {
             };
             run_with_control(
                 with_timeout(
-                    self.config.connect_timeout,
+                    write_timeout,
                     "WebSocket registration write timed out",
                     async { Ok(ws_sink.send(msg).await?) },
                 ),
@@ -544,8 +583,23 @@ impl DanmakuRecorder {
             .await?;
         }
 
-        // Get heartbeat config
+        // Get heartbeat and liveness config
         let heartbeat_config = self.platform.heartbeat_config();
+        let read_timeout = self.config.read_timeout.or(heartbeat_config.read_timeout);
+        let ws_ping_interval = self
+            .config
+            .ws_ping_interval
+            .or(heartbeat_config.ws_ping_interval);
+        let ws_pong_timeout = self
+            .config
+            .ws_pong_timeout
+            .or(heartbeat_config.ws_pong_timeout)
+            .unwrap_or(DEFAULT_WS_PONG_TIMEOUT);
+
+        let mut ws_ping_ticker =
+            ws_ping_interval.map(|period| interval_at(Instant::now() + period, period));
+        let mut last_inbound = Instant::now();
+        let mut pong_deadline: Option<Instant> = None;
 
         // Create heartbeat receiver
         let mut heartbeat_rx = if let Some(ref hb_data) = heartbeat_config.data {
@@ -584,7 +638,7 @@ impl DanmakuRecorder {
                     }
                 }
 
-                // Handle heartbeat
+                // Handle application heartbeat
                 hb_msg = async {
                     match heartbeat_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -594,7 +648,7 @@ impl DanmakuRecorder {
                     if let Some(msg) = hb_msg {
                         run_with_control(
                             with_timeout(
-                                self.config.connect_timeout,
+                                write_timeout,
                                 "WebSocket heartbeat write timed out",
                                 async { Ok(ws_sink.send(msg).await?) },
                             ),
@@ -608,6 +662,68 @@ impl DanmakuRecorder {
                     }
                 }
 
+                // Active WebSocket Ping liveness probe
+                _ = async {
+                    match ws_ping_ticker.as_mut() {
+                        Some(ticker) => {
+                            ticker.tick().await;
+                        }
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    run_with_control(
+                        with_timeout(
+                            write_timeout,
+                            "WebSocket ping write timed out",
+                            async { Ok(ws_sink.send(Message::Ping(Default::default())).await?) },
+                        ),
+                        cmd_rx,
+                        stop_rx,
+                        &self.config.output_file,
+                        xml_writer,
+                        xml_config,
+                    )
+                    .await?;
+                    if pong_deadline.is_none() {
+                        pong_deadline = Some(Instant::now() + ws_pong_timeout);
+                    }
+                }
+
+                // Verify WebSocket Pong arrives within ws_pong_timeout
+                _ = async {
+                    match pong_deadline {
+                        Some(deadline) => sleep_until(deadline).await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    warn!(
+                        "{}: WebSocket Pong timeout ({:?}) elapsed; closing half-open connection",
+                        platform_name, ws_pong_timeout
+                    );
+                    return Err(DanmakuError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "WebSocket Pong liveness check timed out",
+                    )));
+                }
+
+                // Enforce inbound read timeout
+                _ = async {
+                    match read_timeout {
+                        Some(timeout) => sleep_until(last_inbound + timeout).await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    warn!(
+                        "{}: WebSocket read timeout ({:?}) elapsed without inbound frames; reconnecting",
+                        platform_name,
+                        read_timeout.unwrap_or_default()
+                    );
+                    return Err(DanmakuError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "WebSocket inbound read timed out",
+                    )));
+                }
+
                 // Handle recorder commands
                 Some(command) = cmd_rx.recv() => {
                     if handle_command(command, &self.config.output_file, xml_writer, xml_config)? {
@@ -619,15 +735,17 @@ impl DanmakuRecorder {
                 ws_msg = ws_stream.next() => {
                     match ws_msg {
                         Some(Ok(msg)) => {
-                            let data = match msg {
-                                Message::Text(text) => text.as_str().as_bytes().to_vec(),
-                                Message::Binary(data) => data.to_vec(),
+                            last_inbound = Instant::now();
+                            let data: &[u8] = match &msg {
+                                Message::Text(text) => text.as_str().as_bytes(),
+                                Message::Binary(data) => data.as_ref(),
                                 Message::Ping(data) => {
+                                    let pong_payload = data.clone();
                                     run_with_control(
                                         with_timeout(
-                                            self.config.connect_timeout,
+                                            write_timeout,
                                             "WebSocket pong write timed out",
-                                            async { Ok(ws_sink.send(Message::Pong(data)).await?) },
+                                            async { Ok(ws_sink.send(Message::Pong(pong_payload)).await?) },
                                         ),
                                         cmd_rx,
                                         stop_rx,
@@ -638,7 +756,10 @@ impl DanmakuRecorder {
                                     .await?;
                                     continue;
                                 }
-                                Message::Pong(_) => continue,
+                                Message::Pong(_) => {
+                                    pong_deadline = None;
+                                    continue;
+                                }
                                 Message::Close(_) => {
                                     return Err(DanmakuError::ConnectionClosed);
                                 }
@@ -646,7 +767,7 @@ impl DanmakuRecorder {
                             };
 
                             // Decode message
-                            match self.decode_message_guarded(&data) {
+                            match self.decode_message_guarded(data) {
                                 Ok(result) => {
                                     consecutive_decode_errors = 0;
                                     let result = self.write_decoded(result, xml_writer);
@@ -662,7 +783,7 @@ impl DanmakuRecorder {
                                         };
                                         run_with_control(
                                             with_timeout(
-                                                self.config.connect_timeout,
+                                                write_timeout,
                                                 "WebSocket ack write timed out",
                                                 async { Ok(ws_sink.send(ack_msg).await?) },
                                             ),
@@ -676,6 +797,14 @@ impl DanmakuRecorder {
                                     }
                                 }
                                 Err(e) => {
+                                    if self.platform.should_disconnect_on_decode_error(&e) {
+                                        warn!(
+                                            platform = platform_name,
+                                            error = %e,
+                                            "Fatal danmaku protocol error; disconnecting to reconnect"
+                                        );
+                                        return Err(e);
+                                    }
                                     consecutive_decode_errors += 1;
                                     if consecutive_decode_errors == 1
                                         || consecutive_decode_errors.is_multiple_of(100)
@@ -726,6 +855,8 @@ impl DanmakuRecorder {
         .await?;
         info!("{}: Connected to TCP danmaku endpoint", platform_name);
 
+        let write_timeout = self.config.connect_timeout;
+
         for reg_data in &conn_info.registration_data {
             let bytes = match reg_data {
                 RegistrationData::Text(text) => text.as_bytes(),
@@ -733,7 +864,7 @@ impl DanmakuRecorder {
             };
             run_with_control(
                 with_timeout(
-                    self.config.connect_timeout,
+                    write_timeout,
                     "TCP registration write timed out",
                     async { Ok(tcp_stream.write_all(bytes).await?) },
                 ),
@@ -747,6 +878,8 @@ impl DanmakuRecorder {
         }
 
         let heartbeat_config = self.platform.heartbeat_config();
+        let read_timeout = self.config.read_timeout.or(heartbeat_config.read_timeout);
+        let mut last_inbound = Instant::now();
         let mut heartbeat_rx = if let Some(ref hb_data) = heartbeat_config.data {
             let hb_data = hb_data.clone();
             let interval_duration = heartbeat_config.interval;
@@ -792,7 +925,7 @@ impl DanmakuRecorder {
                     if let Some(data) = hb_data {
                         run_with_control(
                             with_timeout(
-                                self.config.connect_timeout,
+                                write_timeout,
                                 "TCP heartbeat write timed out",
                                 async { Ok(tcp_writer.write_all(&data).await?) },
                             ),
@@ -806,6 +939,23 @@ impl DanmakuRecorder {
                     }
                 }
 
+                _ = async {
+                    match read_timeout {
+                        Some(timeout) => sleep_until(last_inbound + timeout).await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    warn!(
+                        "{}: TCP read timeout ({:?}) elapsed without inbound frames; reconnecting",
+                        platform_name,
+                        read_timeout.unwrap_or_default()
+                    );
+                    return Err(DanmakuError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TCP inbound read timed out",
+                    )));
+                }
+
                 Some(command) = cmd_rx.recv() => {
                     if handle_command(command, &self.config.output_file, xml_writer, xml_config)? {
                         return Err(DanmakuError::Stopped);
@@ -814,6 +964,7 @@ impl DanmakuRecorder {
 
                 frame = frame_reader.read_frame(&mut tcp_reader) => {
                     let frame = frame?;
+                    last_inbound = Instant::now();
                     match self.decode_message_guarded(&frame) {
                         Ok(result) => {
                             consecutive_decode_errors = 0;
@@ -822,7 +973,7 @@ impl DanmakuRecorder {
                             if let Some(ack) = result.ack {
                                 run_with_control(
                                     with_timeout(
-                                        self.config.connect_timeout,
+                                        write_timeout,
                                         "TCP ack write timed out",
                                         async { Ok(tcp_writer.write_all(&ack).await?) },
                                     ),
@@ -836,6 +987,14 @@ impl DanmakuRecorder {
                             }
                         }
                         Err(e) => {
+                            if self.platform.should_disconnect_on_decode_error(&e) {
+                                warn!(
+                                    platform = platform_name,
+                                    error = %e,
+                                    "Fatal danmaku TCP protocol error; disconnecting to reconnect"
+                                );
+                                return Err(e);
+                            }
                             consecutive_decode_errors += 1;
                             if consecutive_decode_errors == 1
                                 || consecutive_decode_errors.is_multiple_of(100)
@@ -1041,6 +1200,9 @@ async fn connect_websocket(
 > {
     let urls = std::iter::once(&conn_info.ws_url).chain(conn_info.fallback_ws_urls.iter());
     let mut last_error = None;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_WS_FRAME_SIZE));
 
     for (index, ws_url) in urls.enumerate() {
         debug!("{}: Connecting to {}", platform_name, ws_url);
@@ -1062,7 +1224,7 @@ async fn connect_websocket(
 
         match tokio::time::timeout(
             connect_timeout,
-            connect_async_tls_with_config(request, None, false, connector),
+            connect_async_tls_with_config(request, Some(ws_config), false, connector),
         )
         .await
         {
@@ -1983,6 +2145,326 @@ mod tests {
         handle.stop().await.unwrap();
         stalled_server.abort();
         fallback_server.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    struct LocalWsPlatform {
+        ws_url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Platform for LocalWsPlatform {
+        fn name(&self) -> &'static str {
+            "LocalWs"
+        }
+
+        async fn get_connection_info(
+            &self,
+            _url: &str,
+            _context: &PlatformContext,
+        ) -> Result<ConnectionInfo> {
+            Ok(ConnectionInfo::new(self.ws_url.clone()))
+        }
+
+        fn heartbeat_config(&self) -> crate::protocols::HeartbeatConfig {
+            crate::protocols::HeartbeatConfig::none()
+        }
+
+        fn decode_message(&self, data: &[u8]) -> Result<DecodeResult> {
+            let text =
+                std::str::from_utf8(data).map_err(|e| DanmakuError::Decode(e.to_string()))?;
+            Ok(DecodeResult::with_events(vec![DanmakuEvent::Chat(
+                crate::message::ChatMessage::new(text.to_string()),
+            )]))
+        }
+    }
+
+    /// Delegate framing/decoding to real `Bilibili` while connecting to a local WS server.
+    struct LocalBilibiliWsPlatform {
+        ws_url: String,
+        inner: crate::protocols::bilibili::Bilibili,
+    }
+
+    #[async_trait::async_trait]
+    impl Platform for LocalBilibiliWsPlatform {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        async fn get_connection_info(
+            &self,
+            _url: &str,
+            _context: &PlatformContext,
+        ) -> Result<ConnectionInfo> {
+            Ok(ConnectionInfo::new(self.ws_url.clone()))
+        }
+
+        fn heartbeat_config(&self) -> crate::protocols::HeartbeatConfig {
+            self.inner.heartbeat_config()
+        }
+
+        fn should_disconnect_on_decode_error(&self, err: &DanmakuError) -> bool {
+            self.inner.should_disconnect_on_decode_error(err)
+        }
+
+        fn decode_message(&self, msg: &[u8]) -> Result<DecodeResult> {
+            self.inner.decode_message(msg)
+        }
+
+        fn decode_recording_message(
+            &self,
+            msg: &[u8],
+            save_detail: bool,
+            save_raw: bool,
+        ) -> Result<RecordingDecodeResult> {
+            self.inner
+                .decode_recording_message(msg, save_detail, save_raw)
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_bilibili_frame_disconnects_and_reconnects_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_count_server = conn_count.clone();
+
+        let server = tokio::spawn(async move {
+            // Connection #1: send a malformed Bilibili frame (packet_len=8 < header_len=16),
+            // then keep the socket open; the client MUST disconnect immediately on its own.
+            let (socket1, _) = listener.accept().await.unwrap();
+            conn_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut ws1 = tokio_tungstenite::accept_async(socket1).await.unwrap();
+            let mut malformed =
+                crate::protocols::bilibili::build_packet(br#"{"cmd":"DANMU_MSG"}"#, 5);
+            malformed[0..4].copy_from_slice(&8u32.to_be_bytes());
+            ws1.send(Message::Binary(malformed.into())).await.unwrap();
+            let hold_bad_conn = tokio::spawn(async move {
+                // Wait until client closes ws1
+                while let Some(Ok(_)) = ws1.next().await {}
+            });
+
+            // Connection #2: send a valid Bilibili DANMU_MSG and keep reading WS frames.
+            let (socket2, _) = listener.accept().await.unwrap();
+            conn_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            let valid_json = serde_json::json!({
+                "cmd": "DANMU_MSG",
+                "info": [
+                    [0, 1, 25, 16777215, 0],
+                    "recovered-after-malformed-frame",
+                    [12345, "Tester"]
+                ]
+            })
+            .to_string();
+            let valid_pkt = crate::protocols::bilibili::build_packet(valid_json.as_bytes(), 5);
+            ws2.send(Message::Binary(valid_pkt.into())).await.unwrap();
+            let _ = hold_bad_conn.await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let dir = test_dir("bili-malformed-reconnect");
+        let (live_tx, mut live_rx) = broadcast::channel(16);
+        let recorder = DanmakuRecorder::with_platform(
+            RecorderConfig::new("https://live.bilibili.com/1", dir.join("danmaku"))
+                .with_live_tx(live_tx)
+                .with_reconnect_delay(Duration::from_millis(25)),
+            Arc::new(LocalBilibiliWsPlatform {
+                ws_url: format!("ws://{addr}"),
+                inner: crate::protocols::bilibili::Bilibili::new(),
+            }),
+        );
+        let handle = recorder.start();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), live_rx.recv())
+            .await
+            .expect("recorder should disconnect on malformed Bilibili frame and reconnect")
+            .unwrap();
+        match event {
+            DanmakuEvent::Chat(chat) => {
+                assert_eq!(chat.content, "recovered-after-malformed-frame");
+            }
+            other => panic!("expected Chat event, got {other:?}"),
+        }
+        assert_eq!(conn_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        handle.stop().await.unwrap();
+        server.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ws_unanswered_ping_heals_half_open_connection_and_reconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection #1: send one message, then freeze without reading/replying Pong.
+            let (socket1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(socket1).await.unwrap();
+            ws1.send(Message::Text("before-half-open".into()))
+                .await
+                .unwrap();
+            let _hold_frozen = tokio::spawn(async move {
+                let _keep_alive = ws1;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+
+            // Connection #2: healthy server after client self-heals via Ping/Pong timeout.
+            let (socket2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(socket2).await.unwrap();
+            ws2.send(Message::Text("after-ws-ping-heal".into()))
+                .await
+                .unwrap();
+            while ws2.next().await.is_some() {}
+        });
+
+        let dir = test_dir("ws-ping-heal");
+        let (live_tx, mut live_rx) = broadcast::channel(16);
+        let recorder = DanmakuRecorder::with_platform(
+            RecorderConfig::new("https://example.invalid/ws", dir.join("danmaku"))
+                .with_live_tx(live_tx)
+                .with_ws_ping(Duration::from_millis(50), Duration::from_millis(60))
+                .with_read_timeout(Duration::from_secs(10))
+                .with_reconnect_delay(Duration::from_millis(25)),
+            Arc::new(LocalWsPlatform {
+                ws_url: format!("ws://{addr}"),
+            }),
+        );
+        let handle = recorder.start();
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), live_rx.recv())
+                .await
+                .expect("expected half-open WS connection to self-heal")
+                .unwrap();
+            if let DanmakuEvent::Chat(chat) = ev {
+                received.push(chat.content);
+            }
+        }
+        assert_eq!(received, vec!["before-half-open", "after-ws-ping-heal"]);
+
+        handle.stop().await.unwrap();
+        server.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ws_answered_ping_keeps_quiet_connection_alive_past_read_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_count_server = conn_count.clone();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            conn_count_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+
+            // Quiet room for ~220ms (> read_timeout=100ms), actively servicing WS Ping -> Pong!
+            let deadline = Instant::now() + Duration::from_millis(220);
+            loop {
+                tokio::select! {
+                    _ = sleep_until(deadline) => break,
+                    msg = ws.next() => {
+                        if let Some(Ok(Message::Ping(payload))) = msg {
+                            ws.send(Message::Pong(payload)).await.unwrap();
+                        }
+                    }
+                }
+            }
+
+            ws.send(Message::Text("still-same-connection".into()))
+                .await
+                .unwrap();
+            while ws.next().await.is_some() {}
+        });
+
+        let dir = test_dir("ws-pong-keepalive");
+        let (live_tx, mut live_rx) = broadcast::channel(16);
+        let recorder = DanmakuRecorder::with_platform(
+            RecorderConfig::new("https://example.invalid/ws", dir.join("danmaku"))
+                .with_live_tx(live_tx)
+                .with_ws_ping(Duration::from_millis(35), Duration::from_millis(80))
+                .with_read_timeout(Duration::from_millis(100))
+                .with_reconnect_delay(Duration::from_secs(5)),
+            Arc::new(LocalWsPlatform {
+                ws_url: format!("ws://{addr}"),
+            }),
+        );
+        let handle = recorder.start();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+            .await
+            .expect("quiet WS connection answering Pong must stay alive")
+            .unwrap();
+        match ev {
+            DanmakuEvent::Chat(chat) => assert_eq!(chat.content, "still-same-connection"),
+            other => panic!("expected Chat, got {other:?}"),
+        }
+        assert_eq!(
+            conn_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must not disconnect when Pong frames arrive within timeout"
+        );
+
+        handle.stop().await.unwrap();
+        server.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tcp_read_timeout_heals_silent_half_open_connection_and_reconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            // Connection #1: send one frame, then stay silent past read_timeout.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            sock1
+                .write_all(&tcp_frame(b"tcp-before-stall"))
+                .await
+                .unwrap();
+            let _hold = tokio::spawn(async move {
+                let mut drain = [0u8; 64];
+                while sock1.read(&mut drain).await.unwrap_or(0) > 0 {}
+            });
+
+            // Connection #2: send recovery frame after read_timeout triggers reconnect.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            sock2
+                .write_all(&tcp_frame(b"tcp-after-heal"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let dir = test_dir("tcp-read-timeout-heal");
+        let (live_tx, mut live_rx) = broadcast::channel(16);
+        let recorder = DanmakuRecorder::with_platform(
+            RecorderConfig::new("tcp-echo", dir.join("danmaku"))
+                .with_live_tx(live_tx)
+                .with_read_timeout(Duration::from_millis(80))
+                .with_reconnect_delay(Duration::from_millis(25)),
+            Arc::new(TcpEchoPlatform { addr }),
+        );
+        let handle = recorder.start();
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), live_rx.recv())
+                .await
+                .expect("silent TCP connection must heal via read_timeout")
+                .unwrap();
+            if let DanmakuEvent::Chat(chat) = ev {
+                received.push(chat.content);
+            }
+        }
+        assert_eq!(received, vec!["tcp-before-stall", "tcp-after-heal"]);
+
+        handle.stop().await.unwrap();
+        server.abort();
         let _ = fs::remove_dir_all(dir);
     }
 }
