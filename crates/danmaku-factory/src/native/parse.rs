@@ -5,10 +5,16 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::io::{self, BufReader, Read};
 
+pub(crate) const MAX_ELEMENT_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ELEMENT_DEPTH: usize = 64;
+const MAX_ATTRIBUTE_BYTES: usize = 256 * 1024;
+const MAX_EVENT_BUFFER_RETAIN: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
     pub xml_bytes: u64,
     pub decoded_bytes: usize,
+    pub element_bytes: usize,
     pub comments: usize,
 }
 
@@ -16,6 +22,7 @@ impl Budget {
     pub const RAW: Self = Self {
         xml_bytes: limits::MAX_XML_BYTES,
         decoded_bytes: limits::MAX_XML_BYTES as usize,
+        element_bytes: MAX_ELEMENT_TEXT_BYTES,
         comments: limits::MAX_COMMENTS,
     };
     pub const NORMALIZED: Self = Self {
@@ -27,12 +34,27 @@ impl Budget {
 struct BoundedRead<R> {
     inner: R,
     remaining: u64,
+    event_remaining: u64,
+}
+impl<R> BoundedRead<R> {
+    fn new(inner: R, remaining: u64) -> Self {
+        Self {
+            inner,
+            remaining,
+            event_remaining: u64::MAX,
+        }
+    }
+
+    fn reset_event_budget(&mut self, limit: u64) {
+        self.event_remaining = limit;
+    }
 }
 impl<R: Read> Read for BoundedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let allowed = self.remaining.min(self.event_remaining);
         let length = buf
             .len()
-            .min(self.remaining.saturating_add(1).min(usize::MAX as u64) as usize);
+            .min(allowed.saturating_add(1).min(usize::MAX as u64) as usize);
         let count = self.inner.read(&mut buf[..length])?;
         if count as u64 > self.remaining {
             return Err(io::Error::new(
@@ -40,7 +62,14 @@ impl<R: Read> Read for BoundedRead<R> {
                 "XML byte budget exceeded",
             ));
         }
+        if count as u64 > self.event_remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "XML element byte budget exceeded",
+            ));
+        }
         self.remaining -= count as u64;
+        self.event_remaining -= count as u64;
         Ok(count)
     }
 }
@@ -69,6 +98,13 @@ impl<R> CrlfRead<R> {
             pending_cr: false,
             eof: false,
         }
+    }
+}
+
+#[cfg(windows)]
+impl<R> CrlfRead<BoundedRead<R>> {
+    fn reset_event_budget(&mut self, limit: u64) {
+        self.inner.reset_event_budget(limit);
     }
 }
 
@@ -131,18 +167,74 @@ fn valid_xml_text(text: &str) -> Result<(), ConvertError> {
     Ok(())
 }
 
-fn attributes(start: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
+fn attributes(start: &BytesStart<'_>, want_p: bool) -> Result<Option<String>, ConvertError> {
     std::str::from_utf8(start.as_ref()).map_err(malformed)?;
     let mut p = None;
     for attribute in start.attributes() {
         let attribute = attribute.map_err(malformed)?;
+        if attribute.value.len() > MAX_ATTRIBUTE_BYTES * limits::XML_ESCAPE_EXPANSION as usize {
+            return Err(malformed("attribute byte budget exceeded"));
+        }
         let value = attribute.unescape_value().map_err(malformed)?;
+        if value.len() > MAX_ATTRIBUTE_BYTES {
+            return Err(malformed("attribute byte budget exceeded"));
+        }
         valid_xml_text(&value)?;
-        if attribute.key.as_ref() == b"p" {
+        if want_p && attribute.key.as_ref() == b"p" {
             p = Some(value.into_owned());
         }
     }
     Ok(p)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagKind {
+    Root,
+    D,
+    S,
+    Gift,
+    Other,
+}
+
+impl TagKind {
+    fn from_name(name: &[u8]) -> Self {
+        match name {
+            b"i" => Self::Root,
+            b"d" => Self::D,
+            b"s" => Self::S,
+            b"gift" => Self::Gift,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElementFrame {
+    tag: TagKind,
+    is_top_d: bool,
+    text_bytes: usize,
+}
+
+fn append_comment_text(
+    body: &mut String,
+    text: &str,
+    frame: &mut ElementFrame,
+    decoded: &mut usize,
+    budget: Budget,
+) -> Result<(), ConvertError> {
+    frame.text_bytes = frame
+        .text_bytes
+        .checked_add(text.len())
+        .filter(|&n| n <= budget.element_bytes)
+        .ok_or_else(|| malformed("element text budget exceeded"))?;
+    *decoded = decoded
+        .checked_add(text.len())
+        .filter(|&n| n <= budget.decoded_bytes)
+        .ok_or_else(|| malformed("decoded text budget exceeded"))?;
+    body.try_reserve(text.len())
+        .map_err(|e| ConvertError::new(ErrorKind::OutOfMemory, e.to_string()))?;
+    body.push_str(text);
+    Ok(())
 }
 
 fn begin(p: Option<String>, sequence: usize) -> Result<Danmaku, ConvertError> {
@@ -233,10 +325,10 @@ fn read_with_capacity(
     budget: Budget,
     capacity: usize,
 ) -> Result<Vec<Danmaku>, ConvertError> {
-    let reader = BoundedRead {
-        inner: reader,
-        remaining: budget.xml_bytes,
-    };
+    let event_raw_limit = (budget.element_bytes as u64)
+        .saturating_mul(8)
+        .saturating_add(64 * 1024);
+    let reader = BoundedRead::new(reader, budget.xml_bytes);
     #[cfg(windows)]
     let reader = CrlfRead::new(reader);
     let mut reader = Reader::from_reader(BufReader::new(reader));
@@ -247,15 +339,21 @@ fn read_with_capacity(
     // still returns OutOfMemory from finish() if its required growth fails.
     let _ = pool.try_reserve_exact(capacity.min(budget.comments));
     let mut pending: Option<(Danmaku, String)> = None;
-    let mut depth = 0usize;
+    let mut stack: Vec<ElementFrame> = Vec::with_capacity(8);
     let mut root_seen = false;
     let mut root_closed = false;
     let mut preceding_text = false;
     let mut decoded = 0usize;
     loop {
+        reader
+            .get_mut()
+            .get_mut()
+            .reset_event_budget(event_raw_limit);
         match reader.read_event_into(&mut buffer).map_err(|error| {
             let mut mapped = malformed(&error);
-            if let quick_xml::Error::Io(source) = &error {
+            if let quick_xml::Error::Io(source) = &error
+                && source.to_string() != "XML element byte budget exceeded"
+            {
                 mapped.upstream_code = 2;
                 if cfg!(unix) {
                     mapped.os_error = source.raw_os_error();
@@ -264,13 +362,18 @@ fn read_with_capacity(
             mapped
         })? {
             Event::Start(start) => {
-                let p = attributes(&start)?;
-                if depth == 0 {
-                    if root_seen || preceding_text || start.name().as_ref() != b"i" {
+                if stack.len() >= MAX_ELEMENT_DEPTH {
+                    return Err(malformed("element nesting depth exceeded"));
+                }
+                let tag = TagKind::from_name(start.name().as_ref());
+                let is_top_d = stack.len() == 1 && tag == TagKind::D;
+                let p = attributes(&start, is_top_d)?;
+                if stack.is_empty() {
+                    if root_seen || preceding_text || tag != TagKind::Root {
                         return Err(malformed("expected single i root"));
                     }
                     root_seen = true;
-                } else if depth == 1 && start.name().as_ref() == b"d" {
+                } else if is_top_d {
                     if pool.len() >= budget.comments {
                         return Err(malformed("comment budget exceeded"));
                     }
@@ -278,19 +381,26 @@ fn read_with_capacity(
                 } else if pending.is_some() {
                     return Err(malformed("nested d content"));
                 }
-                depth = depth
-                    .checked_add(1)
-                    .ok_or_else(|| malformed("depth overflow"))?;
+                stack.push(ElementFrame {
+                    tag,
+                    is_top_d,
+                    text_bytes: 0,
+                });
             }
             Event::Empty(start) => {
-                let p = attributes(&start)?;
-                if depth == 0 {
-                    if root_seen || preceding_text || start.name().as_ref() != b"i" {
+                if stack.len() >= MAX_ELEMENT_DEPTH {
+                    return Err(malformed("element nesting depth exceeded"));
+                }
+                let tag = TagKind::from_name(start.name().as_ref());
+                let is_top_d = stack.len() == 1 && tag == TagKind::D;
+                let p = attributes(&start, is_top_d)?;
+                if stack.is_empty() {
+                    if root_seen || preceding_text || tag != TagKind::Root {
                         return Err(malformed("expected single i root"));
                     }
                     root_seen = true;
                     root_closed = true;
-                } else if depth == 1 && start.name().as_ref() == b"d" {
+                } else if is_top_d {
                     if pool.len() >= budget.comments {
                         return Err(malformed("comment budget exceeded"));
                     }
@@ -303,12 +413,18 @@ fn read_with_capacity(
                 let text = text.unescape().map_err(malformed)?;
                 valid_xml_text(&text)?;
                 if let Some((_, body)) = &mut pending {
-                    decoded = decoded
+                    let frame = stack
+                        .last_mut()
+                        .ok_or_else(|| malformed("missing open d frame"))?;
+                    append_comment_text(body, &text, frame, &mut decoded, budget)?;
+                } else if stack.len() >= 2 {
+                    let frame = stack.last_mut().expect("depth >= 2 has frame");
+                    frame.text_bytes = frame
+                        .text_bytes
                         .checked_add(text.len())
-                        .filter(|&n| n <= budget.decoded_bytes)
-                        .ok_or_else(|| malformed("decoded text budget exceeded"))?;
-                    body.push_str(&text);
-                } else if depth == 0 && !text.trim().is_empty() {
+                        .filter(|&n| n <= budget.element_bytes)
+                        .ok_or_else(|| malformed("element text budget exceeded"))?;
+                } else if stack.is_empty() && !text.trim().is_empty() {
                     // Preserve NoDanmaku for non-XML input, but reject trailing
                     // text after a real root, as the business validator does.
                     if root_seen {
@@ -321,29 +437,44 @@ fn read_with_capacity(
                 let text = std::str::from_utf8(&text).map_err(malformed)?;
                 valid_xml_text(text)?;
                 if let Some((_, body)) = &mut pending {
-                    decoded = decoded
+                    let frame = stack
+                        .last_mut()
+                        .ok_or_else(|| malformed("missing open d frame"))?;
+                    append_comment_text(body, text, frame, &mut decoded, budget)?;
+                } else if stack.len() >= 2 {
+                    let frame = stack.last_mut().expect("depth >= 2 has frame");
+                    frame.text_bytes = frame
+                        .text_bytes
                         .checked_add(text.len())
-                        .filter(|&n| n <= budget.decoded_bytes)
-                        .ok_or_else(|| malformed("decoded text budget exceeded"))?;
-                    body.push_str(text);
-                } else if depth == 0 {
+                        .filter(|&n| n <= budget.element_bytes)
+                        .ok_or_else(|| malformed("element text budget exceeded"))?;
+                } else if stack.is_empty() {
                     return Err(malformed("CDATA outside root"));
                 }
             }
             Event::End(end) => {
                 std::str::from_utf8(end.as_ref()).map_err(malformed)?;
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| malformed("unexpected end"))?;
-                if depth == 1 && end.name().as_ref() == b"d" {
+                let frame = stack.pop().ok_or_else(|| malformed("unexpected end"))?;
+                if frame.tag != TagKind::from_name(end.name().as_ref()) {
+                    return Err(malformed("mismatched end tag"));
+                }
+                if frame.is_top_d {
                     finish(
                         pending
                             .take()
                             .ok_or_else(|| malformed("unexpected d end"))?,
                         &mut pool,
                     )?;
+                } else if stack.len() >= 2
+                    && let Some(parent) = stack.last_mut()
+                {
+                    parent.text_bytes = parent
+                        .text_bytes
+                        .checked_add(frame.text_bytes)
+                        .filter(|&n| n <= budget.element_bytes)
+                        .ok_or_else(|| malformed("element text budget exceeded"))?;
                 }
-                if depth == 0 {
+                if stack.is_empty() {
                     root_closed = true;
                 }
             }
@@ -364,8 +495,11 @@ fn read_with_capacity(
             Event::Eof => break,
         }
         buffer.clear();
+        if buffer.capacity() > MAX_EVENT_BUFFER_RETAIN {
+            buffer.shrink_to(MAX_EVENT_BUFFER_RETAIN);
+        }
     }
-    if depth != 0 || pending.is_some() || root_seen && !root_closed {
+    if !stack.is_empty() || pending.is_some() || root_seen && !root_closed {
         return Err(malformed("unclosed document"));
     }
     if pool.is_empty() {
@@ -479,17 +613,11 @@ mod tests {
                 );
             }
         }
-        let mut exact = CrlfRead::new(BoundedRead {
-            inner: &raw[..],
-            remaining: raw.len() as u64,
-        });
+        let mut exact = CrlfRead::new(BoundedRead::new(&raw[..], raw.len() as u64));
         let mut output = Vec::new();
         exact.read_to_end(&mut output).unwrap();
         assert_eq!(output, b"\nA\rB\nC\r\nD\n\r");
-        let mut excessive = CrlfRead::new(BoundedRead {
-            inner: &raw[..],
-            remaining: raw.len() as u64 - 1,
-        });
+        let mut excessive = CrlfRead::new(BoundedRead::new(&raw[..], raw.len() as u64 - 1));
         assert_eq!(
             excessive.read_to_end(&mut Vec::new()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -551,6 +679,7 @@ mod tests {
         let budget = Budget {
             xml_bytes: 1024,
             decoded_bytes: 1024,
+            element_bytes: 1024,
             comments: 16,
         };
         for _ in 0..1024 {
@@ -569,6 +698,7 @@ mod tests {
         let budget = Budget {
             xml_bytes: xml.len() as u64,
             decoded_bytes: 4,
+            element_bytes: 4,
             comments: 1,
         };
         assert!(read(&xml[..], budget).is_ok());
@@ -641,6 +771,7 @@ mod tests {
         let small = Budget {
             xml_bytes: 36,
             decoded_bytes: 12,
+            element_bytes: 12,
             comments: 2,
         };
         assert_eq!(initial_capacity(Some(u64::MAX), small), 0);
@@ -677,6 +808,7 @@ mod tests {
         let budget = Budget {
             xml_bytes: xml.len() as u64,
             decoded_bytes: 4,
+            element_bytes: 4,
             comments: 3,
         };
         let mut file = tempfile::tempfile().unwrap();
@@ -729,6 +861,7 @@ mod tests {
                 Budget {
                     xml_bytes: 100,
                     decoded_bytes: 0,
+                    element_bytes: 0,
                     comments: 1
                 }
             )
@@ -744,6 +877,7 @@ mod tests {
         let budget = Budget {
             xml_bytes: xml.len() as u64,
             decoded_bytes: 4,
+            element_bytes: 4,
             comments: usize::MAX,
         };
         // This is a deterministic capacity overflow, not an attempted huge
@@ -763,6 +897,119 @@ mod tests {
             )
             .unwrap_err()
             .kind,
+            ErrorKind::InputRead
+        );
+    }
+
+    #[test]
+    fn nested_s_gift_and_d_tags_track_depth_cleanly_without_corrupting_outer_state() {
+        // Nested <s> and <gift> metadata blocks (including inner <d> / <s> / <gift> / <item/>)
+        // track their own depth and never clear or pollute surrounding top-level <d> elements.
+        let xml = concat!(
+            "<i>",
+            "<d p=\"1,1,25,16777215,0\">first</d>",
+            "<s timestamp=\"10\" price=\"30\">",
+            "<item name=\"a\"/>",
+            "<s nested=\"1\">inner s<d p=\"not-a-top-d\">ignored inner d</d></s>",
+            "<gift nested=\"1\"><gift>deep gift</gift>tail</gift>",
+            "outer s tail",
+            "</s>",
+            "<gift timestamp=\"11\">",
+            "<gift>inner gift</gift>",
+            "<s>gift child s</s>",
+            "outer gift tail",
+            "</gift>",
+            "<d p=\"2,5,25,16777215,0\">second</d>",
+            "</i>",
+        );
+        let pool = parse(xml);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool[0].text.as_ref(), "first");
+        assert_eq!(pool[0].source_time_ms, 1000);
+        assert_eq!(pool[1].text.as_ref(), "second");
+        assert_eq!(pool[1].source_time_ms, 2000);
+
+        // Nested <d>, <s>, or <gift> inside a top-level <d> is rejected immediately
+        // rather than clearing pending state or truncating outer text.
+        for bad in [
+            "<i><d p=\"1,1,25,0\">outer<d p=\"2,1,25,0\">inner</d>tail</d></i>",
+            "<i><d p=\"1,1,25,0\">outer<s>inner</s>tail</d></i>",
+            "<i><d p=\"1,1,25,0\">outer<gift>inner</gift>tail</d></i>",
+            "<i><d p=\"1,1,25,0\">outer<d p=\"2,1,25,0\"/>tail</d></i>",
+            "<i><s><gift></s></gift><d p=\"1,1,25,0\">x</d></i>",
+        ] {
+            assert_eq!(
+                read(bad.as_bytes(), Budget::RAW).unwrap_err().kind,
+                ErrorKind::InputRead,
+                "{bad}"
+            );
+        }
+
+        // Excessive element nesting depth is rejected cleanly before exhausting memory/stack.
+        let mut deep = String::from("<i>");
+        for _ in 0..MAX_ELEMENT_DEPTH {
+            deep.push_str("<s>");
+        }
+        for _ in 0..MAX_ELEMENT_DEPTH {
+            deep.push_str("</s>");
+        }
+        deep.push_str("<d p=\"1,1,25,0\">x</d></i>");
+        assert_eq!(
+            read(deep.as_bytes(), Budget::RAW).unwrap_err().kind,
+            ErrorKind::InputRead
+        );
+    }
+
+    #[test]
+    fn per_element_text_accumulation_is_bounded_against_oom() {
+        // Two elements each at MAX_ELEMENT_TEXT_BYTES succeed within Budget::RAW,
+        // while a single <d>, <s>, or <gift> exceeding MAX_ELEMENT_TEXT_BYTES fails.
+        let at_cap = "a".repeat(MAX_ELEMENT_TEXT_BYTES);
+        let ok_xml = format!(
+            "<i><d p=\"1,1,25,16777215,0\">{at_cap}</d><d p=\"2,1,25,16777215,0\">ok</d></i>"
+        );
+        let pool = read(ok_xml.as_bytes(), Budget::RAW).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool[0].text.len(), MAX_ELEMENT_TEXT_BYTES);
+
+        // Single <d> over cap (both contiguous and split across CDATA chunks) is rejected.
+        let over_d = format!("<i><d p=\"1,1,25,16777215,0\">{at_cap}x</d></i>");
+        assert_eq!(
+            read(over_d.as_bytes(), Budget::RAW).unwrap_err().kind,
+            ErrorKind::InputRead
+        );
+        let half = "b".repeat(MAX_ELEMENT_TEXT_BYTES / 2 + 1);
+        let split_d =
+            format!("<i><d p=\"1,1,25,16777215,0\"><![CDATA[{half}]]><![CDATA[{half}]]></d></i>");
+        assert_eq!(
+            read(split_d.as_bytes(), Budget::RAW).unwrap_err().kind,
+            ErrorKind::InputRead
+        );
+
+        // Oversized non-<d> metadata elements (<s> and <gift>, including nested children) are also capped.
+        for tag in ["s", "gift"] {
+            let over_meta = format!("<i><{tag}>{at_cap}x</{tag}><d p=\"1,1,25,0\">ok</d></i>");
+            assert_eq!(
+                read(over_meta.as_bytes(), Budget::RAW).unwrap_err().kind,
+                ErrorKind::InputRead,
+                "{tag}"
+            );
+            let nested_meta = format!(
+                "<i><{tag}><{tag}>{half}</{tag}><{tag}>{half}</{tag}></{tag}><d p=\"1,1,25,0\">ok</d></i>"
+            );
+            assert_eq!(
+                read(nested_meta.as_bytes(), Budget::RAW).unwrap_err().kind,
+                ErrorKind::InputRead,
+                "nested {tag}"
+            );
+        }
+
+        // Streamed huge unbroken element stops early without reading the whole 128 MiB budget.
+        let huge_stream = b"<i><d p=\"1,1,25,0\">"
+            .chain(std::io::repeat(b'x').take(limits::MAX_XML_BYTES / 2))
+            .chain(&b"</d></i>"[..]);
+        assert_eq!(
+            read(huge_stream, Budget::RAW).unwrap_err().kind,
             ErrorKind::InputRead
         );
     }

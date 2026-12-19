@@ -461,106 +461,192 @@ fn density_end(event: &LayoutedDanmaku, roll_ms: i64, hold_ms: i64) -> Result<i6
     add(event.phase.start_ms(), duration, "density end time")
 }
 
-/// The fallback intentionally chooses a single pixel's minimum, excludes the
-/// last forward candidate, and may clear equal times even for blocked nodes.
-fn find_min(array: &mut [i64], stop: usize, reverse: bool) -> usize {
-    if !reverse {
-        if stop == 0 {
-            return 0;
-        }
-        let mut minimum = 0;
-        for at in 1..stop {
-            if array[at] < array[minimum] {
-                minimum = at;
-            }
-        }
-        if minimum == 0 && array[0] == array[stop - 1] {
-            let value = array[0];
-            for time in &mut array[..stop] {
-                if *time == value {
-                    *time = 0;
-                }
-            }
-        }
-        minimum
-    } else {
-        let rows = array.len();
-        if stop >= rows {
-            return rows;
-        }
-        let mut minimum = rows - 1;
-        for at in (stop..rows - 1).rev() {
-            if array[at] < array[minimum] {
-                minimum = at;
-            }
-        }
-        if minimum == rows - 1 && array[minimum] == array[stop] {
-            let value = array[minimum];
-            for time in &mut array[stop..] {
-                if *time == value {
-                    *time = 0;
-                }
-            }
-        }
-        minimum
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollSpan {
+    start: usize,
+    end: usize,
+    entered: i64,
+    left: i64,
 }
 
-#[derive(Debug)]
+/// Coalesced vertical pixel spans `(start..end)` with identical `(entered, left)`
+/// times. Collision scans jump directly to `span.end` instead of stepping `y += 1`
+/// across every pixel inside an occupied track.
+#[derive(Debug, Clone)]
 struct ScrollOccupancy {
-    entered: Vec<i64>,
-    left: Vec<i64>,
+    rows: usize,
+    spans: Vec<ScrollSpan>,
 }
 
 impl ScrollOccupancy {
     fn new(rows: usize) -> Self {
         Self {
-            entered: vec![0; rows],
-            left: vec![0; rows],
+            rows,
+            spans: vec![ScrollSpan {
+                start: 0,
+                end: rows,
+                entered: 0,
+                left: 0,
+            }],
         }
     }
 
     fn choose(
-        &mut self,
+        &self,
         start: i64,
         height: usize,
         width: i64,
         screen_width: i64,
         roll_ms: i64,
     ) -> Result<Option<usize>, ConvertError> {
+        let last = self.rows - height;
         let mut y = 0;
-        let last = self.entered.len() - height;
-        let mut crossing = None;
+        let mut idx = 0;
+        let mut crossing_end = None;
         while y <= last {
+            let target_end = y + height;
+            let mut j = idx;
             let mut conflict = None;
-            for offset in 0..height {
-                let row = y + offset;
-                let occupied = if start < self.entered[row] {
+            loop {
+                let span = self.spans[j];
+                let occupied = if start < span.entered {
                     true
                 } else {
                     // Preserve C's || short circuit. In particular a blocked
                     // node on fully busy rows need not evaluate its velocity.
-                    let crossing = match crossing {
+                    let end = match crossing_end {
                         Some(value) => value,
                         None => {
-                            let value = motion_delta(roll_ms, screen_width, width, screen_width)?;
-                            crossing = Some(value);
+                            let delta = motion_delta(roll_ms, screen_width, width, screen_width)?;
+                            let value = add(start, delta, "scroll crossing time")?;
+                            crossing_end = Some(value);
                             value
                         }
                     };
-                    add(start, crossing, "scroll crossing time")? < self.left[row]
+                    end < span.left
                 };
                 if occupied {
-                    conflict = Some(offset);
+                    conflict = Some((span.end, j + 1));
                     break;
                 }
+                if span.end >= target_end {
+                    break;
+                }
+                j += 1;
             }
             match conflict {
-                Some(offset) => y += offset + 1,
+                Some((next_y, next_idx)) => {
+                    y = next_y;
+                    idx = next_idx;
+                }
                 None => return Ok(Some(y)),
             }
         }
         Ok(None)
+    }
+
+    /// Fallback chooses a single pixel's minimum, excludes the last forward
+    /// candidate, and may clear equal `entered` times even for blocked nodes.
+    fn find_min(&mut self, stop: usize) -> usize {
+        if stop == 0 {
+            return 0;
+        }
+        let first_entered = self.spans[0].entered;
+        let mut min_entered = first_entered;
+        let mut min_pos = 0;
+        let mut last_entered = first_entered;
+        let mut end_idx = 0;
+        for (i, span) in self.spans.iter().enumerate() {
+            if span.start >= stop {
+                break;
+            }
+            end_idx = i;
+            if span.entered < min_entered {
+                min_entered = span.entered;
+                min_pos = span.start;
+            }
+            last_entered = span.entered;
+        }
+        if min_pos == 0 && first_entered == last_entered && first_entered != 0 {
+            if self.spans[end_idx].end > stop && self.spans[end_idx].entered == first_entered {
+                let tail = ScrollSpan {
+                    start: stop,
+                    ..self.spans[end_idx]
+                };
+                self.spans[end_idx].end = stop;
+                self.spans.insert(end_idx + 1, tail);
+            }
+            for span in &mut self.spans[..=end_idx] {
+                if span.entered == first_entered {
+                    span.entered = 0;
+                }
+            }
+            self.coalesce();
+        }
+        min_pos
+    }
+
+    fn fill(&mut self, range: Range<usize>, entered: i64, left: i64) {
+        let first = self.spans.partition_point(|s| s.end <= range.start);
+        let last_excl = self.spans.partition_point(|s| s.start < range.end);
+        let head = self.spans[first];
+        let tail = self.spans[last_excl - 1];
+        let mut replacement = [ScrollSpan {
+            start: 0,
+            end: 0,
+            entered: 0,
+            left: 0,
+        }; 3];
+        let mut len = 0;
+        if head.start < range.start {
+            replacement[len] = ScrollSpan {
+                end: range.start,
+                ..head
+            };
+            len += 1;
+        }
+        replacement[len] = ScrollSpan {
+            start: range.start,
+            end: range.end,
+            entered,
+            left,
+        };
+        len += 1;
+        if tail.end > range.end {
+            replacement[len] = ScrollSpan {
+                start: range.end,
+                ..tail
+            };
+            len += 1;
+        }
+        self.spans
+            .splice(first..last_excl, replacement[..len].iter().copied());
+        let mut i = first.saturating_sub(1);
+        while i + 1 < self.spans.len() && i <= first + len {
+            if self.spans[i].entered == self.spans[i + 1].entered
+                && self.spans[i].left == self.spans[i + 1].left
+            {
+                self.spans[i].end = self.spans[i + 1].end;
+                self.spans.remove(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn coalesce(&mut self) {
+        let mut write = 0;
+        for read in 1..self.spans.len() {
+            if self.spans[write].entered == self.spans[read].entered
+                && self.spans[write].left == self.spans[read].left
+            {
+                self.spans[write].end = self.spans[read].end;
+            } else {
+                write += 1;
+                self.spans[write] = self.spans[read];
+            }
+        }
+        self.spans.truncate(write + 1);
     }
 }
 
@@ -578,25 +664,248 @@ fn motion_delta(
     ass_duration_ms(seconds)
 }
 
-fn fixed_position(array: &[i64], start: i64, height: usize, bottom: bool) -> Option<usize> {
-    if !bottom {
-        let mut y = 0;
-        while y <= array.len() - height {
-            match (0..height).find(|&offset| start < array[y + offset]) {
-                Some(offset) => y += offset + 1,
-                None => return Some(y),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixedSpan {
+    start: usize,
+    end: usize,
+    until: i64,
+}
+
+/// Coalesced vertical pixel spans `(start..end)` for top/bottom fixed danmaku.
+/// Top scans jump to `span.end`; bottom scans jump to `span.start`.
+#[derive(Debug, Clone)]
+struct FixedOccupancy {
+    rows: usize,
+    spans: Vec<FixedSpan>,
+}
+
+impl FixedOccupancy {
+    fn new(rows: usize) -> Self {
+        Self {
+            rows,
+            spans: vec![FixedSpan {
+                start: 0,
+                end: rows,
+                until: 0,
+            }],
+        }
+    }
+
+    fn choose(&self, start: i64, height: usize, bottom: bool) -> Option<usize> {
+        if !bottom {
+            let last = self.rows - height;
+            let mut y = 0;
+            let mut idx = 0;
+            while y <= last {
+                let target_end = y + height;
+                let mut j = idx;
+                let mut conflict = None;
+                loop {
+                    let span = self.spans[j];
+                    if start < span.until {
+                        conflict = Some((span.end, j + 1));
+                        break;
+                    }
+                    if span.end >= target_end {
+                        break;
+                    }
+                    j += 1;
+                }
+                match conflict {
+                    Some((next_y, next_idx)) => {
+                        y = next_y;
+                        idx = next_idx;
+                    }
+                    None => return Some(y),
+                }
+            }
+        } else {
+            let mut y = self.rows;
+            let mut idx = self.spans.len() - 1;
+            while y >= height {
+                let target_start = y - height;
+                let mut j = idx;
+                let mut conflict = None;
+                loop {
+                    let span = self.spans[j];
+                    if start < span.until {
+                        conflict = Some((span.start, j));
+                        break;
+                    }
+                    if span.start <= target_start {
+                        break;
+                    }
+                    j -= 1;
+                }
+                match conflict {
+                    Some((next_y, conflict_idx)) => {
+                        if conflict_idx == 0 {
+                            return None;
+                        }
+                        y = next_y;
+                        idx = conflict_idx - 1;
+                    }
+                    None => return Some(y),
+                }
             }
         }
-    } else {
-        let mut y = array.len();
-        while y >= height {
-            match (0..height).find(|&offset| start < array[y - offset - 1]) {
-                Some(offset) => y -= offset + 1,
-                None => return Some(y),
+        None
+    }
+
+    fn find_min(&mut self, stop: usize, reverse: bool) -> usize {
+        if !reverse {
+            if stop == 0 {
+                return 0;
+            }
+            let first_val = self.spans[0].until;
+            let mut min_val = first_val;
+            let mut min_pos = 0;
+            let mut last_val = first_val;
+            let mut end_idx = 0;
+            for (i, span) in self.spans.iter().enumerate() {
+                if span.start >= stop {
+                    break;
+                }
+                end_idx = i;
+                if span.until < min_val {
+                    min_val = span.until;
+                    min_pos = span.start;
+                }
+                last_val = span.until;
+            }
+            if min_pos == 0 && first_val == last_val && first_val != 0 {
+                if self.spans[end_idx].end > stop && self.spans[end_idx].until == first_val {
+                    let tail = FixedSpan {
+                        start: stop,
+                        ..self.spans[end_idx]
+                    };
+                    self.spans[end_idx].end = stop;
+                    self.spans.insert(end_idx + 1, tail);
+                }
+                for span in &mut self.spans[..=end_idx] {
+                    if span.until == first_val {
+                        span.until = 0;
+                    }
+                }
+                self.coalesce();
+            }
+            min_pos
+        } else {
+            if stop >= self.rows {
+                return self.rows;
+            }
+            let last_row_val = self.spans.last().unwrap().until;
+            let mut min_val = last_row_val;
+            let mut min_pos = self.rows - 1;
+            let mut stop_val = last_row_val;
+            let mut start_idx = self.spans.len() - 1;
+            for (i, span) in self.spans.iter().enumerate().rev() {
+                if span.end <= stop {
+                    break;
+                }
+                start_idx = i;
+                if span.until < min_val {
+                    min_val = span.until;
+                    min_pos = span.end - 1;
+                }
+                stop_val = span.until;
+            }
+            if min_pos == self.rows - 1 && last_row_val == stop_val && last_row_val != 0 {
+                if self.spans[start_idx].start < stop && self.spans[start_idx].until == last_row_val
+                {
+                    let head = FixedSpan {
+                        end: stop,
+                        ..self.spans[start_idx]
+                    };
+                    self.spans[start_idx].start = stop;
+                    self.spans.insert(start_idx, head);
+                    start_idx += 1;
+                }
+                for span in &mut self.spans[start_idx..] {
+                    if span.until == last_row_val {
+                        span.until = 0;
+                    }
+                }
+                self.coalesce();
+            }
+            min_pos
+        }
+    }
+
+    fn fill(&mut self, range: Range<usize>, until: i64) {
+        let first = self.spans.partition_point(|s| s.end <= range.start);
+        let last_excl = self.spans.partition_point(|s| s.start < range.end);
+        let head = self.spans[first];
+        let tail = self.spans[last_excl - 1];
+        let mut replacement = [FixedSpan {
+            start: 0,
+            end: 0,
+            until: 0,
+        }; 3];
+        let mut len = 0;
+        if head.start < range.start {
+            replacement[len] = FixedSpan {
+                end: range.start,
+                ..head
+            };
+            len += 1;
+        }
+        replacement[len] = FixedSpan {
+            start: range.start,
+            end: range.end,
+            until,
+        };
+        len += 1;
+        if tail.end > range.end {
+            replacement[len] = FixedSpan {
+                start: range.end,
+                ..tail
+            };
+            len += 1;
+        }
+        self.spans
+            .splice(first..last_excl, replacement[..len].iter().copied());
+        let mut i = first.saturating_sub(1);
+        while i + 1 < self.spans.len() && i <= first + len {
+            if self.spans[i].until == self.spans[i + 1].until {
+                self.spans[i].end = self.spans[i + 1].end;
+                self.spans.remove(i + 1);
+            } else {
+                i += 1;
             }
         }
     }
-    None
+
+    fn coalesce(&mut self) {
+        let mut write = 0;
+        for read in 1..self.spans.len() {
+            if self.spans[write].until == self.spans[read].until {
+                self.spans[write].end = self.spans[read].end;
+            } else {
+                write += 1;
+                self.spans[write] = self.spans[read];
+            }
+        }
+        self.spans.truncate(write + 1);
+    }
+
+    #[cfg(test)]
+    fn from_slice(values: &[i64]) -> Self {
+        let mut occ = Self::new(values.len());
+        for (row, &until) in values.iter().enumerate() {
+            occ.fill(row..row + 1, until);
+        }
+        occ
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<i64> {
+        let mut out = vec![0; self.rows];
+        for span in &self.spans {
+            out[span.start..span.end].fill(span.until);
+        }
+        out
+    }
 }
 
 /// Active indices avoid rescanning all preceding nodes for every normal event.
@@ -819,7 +1128,7 @@ pub(crate) fn layout(
     roll_rows = roll_rows.max(1);
     let mut right = ScrollOccupancy::new(roll_rows as usize);
     let mut left = ScrollOccupancy::new(roll_rows as usize);
-    let mut fixed = vec![0; hold_rows as usize];
+    let mut fixed = FixedOccupancy::new(hold_rows as usize);
     for source in &mut pool {
         source.normalized_mut().start_ms = int(ass_start_ms(source.source_time_ms)?, "start time")?;
     }
@@ -887,13 +1196,13 @@ pub(crate) fn layout(
         let bottom = kind == DanmakuKind::Bottom;
         let position = if scrolling {
             let occupancy = if kind == DanmakuKind::RightToLeft {
-                &mut right
+                &right
             } else {
-                &mut left
+                &left
             };
             occupancy.choose(start, line_height, width, screen_width, roll_ms)?
         } else {
-            fixed_position(&fixed, start, line_height, bottom)
+            fixed.choose(start, line_height, bottom)
         };
         let position = match position {
             Some(position) => position,
@@ -911,10 +1220,9 @@ pub(crate) fn layout(
                     } else {
                         &mut left
                     };
-                    find_min(&mut occupancy.entered, rows - line_height, false)
+                    occupancy.find_min(rows - line_height)
                 } else {
-                    find_min(
-                        &mut fixed,
+                    fixed.find_min(
                         if bottom {
                             line_height
                         } else {
@@ -945,10 +1253,9 @@ pub(crate) fn layout(
                     motion_delta(roll_ms, screen_width, width, width)?,
                     "scroll entry time",
                 )?;
-                occupancy.entered[range.clone()].fill(entered);
-                occupancy.left[range.clone()].fill(end);
+                occupancy.fill(range.clone(), entered, end);
             } else {
-                fixed[range.clone()].fill(end);
+                fixed.fill(range.clone(), end);
             }
         }
         let source = take_normalized(&mut events[now])?;
@@ -1235,13 +1542,13 @@ mod tests {
         // The blocked fallback clears equal times in [0,20), allowing the
         // next visible node to reuse row 0 even though it never registers.
         assert_eq!(events[4].resolved().pixel_rows, Some(0..10));
-        let mut forward = vec![9, 9, 9, 1];
-        assert_eq!(find_min(&mut forward, 3, false), 0);
-        assert_eq!(forward, [0, 0, 0, 1]);
-        let mut reverse = vec![1, 9, 9, 9];
-        assert_eq!(find_min(&mut reverse, 4, true), 4);
-        assert_eq!(find_min(&mut reverse, 1, true), 3);
-        assert_eq!(reverse, [1, 0, 0, 0]);
+        let mut forward = FixedOccupancy::from_slice(&[9, 9, 9, 1]);
+        assert_eq!(forward.find_min(3, false), 0);
+        assert_eq!(forward.to_vec(), [0, 0, 0, 1]);
+        let mut reverse = FixedOccupancy::from_slice(&[1, 9, 9, 9]);
+        assert_eq!(reverse.find_min(4, true), 4);
+        assert_eq!(reverse.find_min(1, true), 3);
+        assert_eq!(reverse.to_vec(), [1, 0, 0, 0]);
     }
 
     #[test]
@@ -1548,7 +1855,14 @@ mod tests {
             let reader = HEADER
                 .chain(std::io::repeat(b'x').take(body_bytes as u64))
                 .chain(FOOTER);
-            let mut pool = xml::read(reader, xml::Budget::RAW).unwrap();
+            let mut pool = xml::read(
+                reader,
+                xml::Budget {
+                    element_bytes: MAX_XML_BYTES as usize,
+                    ..xml::Budget::RAW
+                },
+            )
+            .unwrap();
             assert_eq!(pool.len(), 1);
             assert_eq!(pool[0].text.len(), body_bytes);
             assert!(pool[0].text.as_bytes().iter().all(|&byte| byte == b'x'));
@@ -1641,6 +1955,228 @@ mod tests {
                 .filter(|event| event.blocked().is_none())
                 .count()
                 <= 16 * 3
+        );
+    }
+
+    #[test]
+    fn span_occupancy_matches_pixel_oracle_and_accelerates_4k_high_density() {
+        fn pixel_find_min(array: &mut [i64], stop: usize, reverse: bool) -> usize {
+            if !reverse {
+                if stop == 0 {
+                    return 0;
+                }
+                let mut minimum = 0;
+                for at in 1..stop {
+                    if array[at] < array[minimum] {
+                        minimum = at;
+                    }
+                }
+                if minimum == 0 && array[0] == array[stop - 1] {
+                    let value = array[0];
+                    for time in &mut array[..stop] {
+                        if *time == value {
+                            *time = 0;
+                        }
+                    }
+                }
+                minimum
+            } else {
+                let rows = array.len();
+                if stop >= rows {
+                    return rows;
+                }
+                let mut minimum = rows - 1;
+                for at in (stop..rows - 1).rev() {
+                    if array[at] < array[minimum] {
+                        minimum = at;
+                    }
+                }
+                if minimum == rows - 1 && array[minimum] == array[stop] {
+                    let value = array[minimum];
+                    for time in &mut array[stop..] {
+                        if *time == value {
+                            *time = 0;
+                        }
+                    }
+                }
+                minimum
+            }
+        }
+
+        fn pixel_scroll_choose(
+            entered: &[i64],
+            left: &[i64],
+            start: i64,
+            height: usize,
+            width: i64,
+            screen_width: i64,
+            roll_ms: i64,
+        ) -> Option<usize> {
+            let mut y = 0;
+            let last = entered.len() - height;
+            let mut crossing = None;
+            while y <= last {
+                let mut conflict = None;
+                for offset in 0..height {
+                    let row = y + offset;
+                    let occupied = if start < entered[row] {
+                        true
+                    } else {
+                        let c = *crossing.get_or_insert_with(|| {
+                            motion_delta(roll_ms, screen_width, width, screen_width).unwrap()
+                        });
+                        start + c < left[row]
+                    };
+                    if occupied {
+                        conflict = Some(offset);
+                        break;
+                    }
+                }
+                match conflict {
+                    Some(offset) => y += offset + 1,
+                    None => return Some(y),
+                }
+            }
+            None
+        }
+
+        fn pixel_fixed_choose(
+            array: &[i64],
+            start: i64,
+            height: usize,
+            bottom: bool,
+        ) -> Option<usize> {
+            if !bottom {
+                let mut y = 0;
+                while y <= array.len() - height {
+                    match (0..height).find(|&offset| start < array[y + offset]) {
+                        Some(offset) => y += offset + 1,
+                        None => return Some(y),
+                    }
+                }
+            } else {
+                let mut y = array.len();
+                while y >= height {
+                    match (0..height).find(|&offset| start < array[y - offset - 1]) {
+                        Some(offset) => y -= offset + 1,
+                        None => return Some(y),
+                    }
+                }
+            }
+            None
+        }
+
+        // 1. Differential parity check against per-pixel oracle on 4K (2160p) with
+        // mixed font heights, bursts, and fallback equal-time resets.
+        let rows = 2160usize;
+        let screen_width = 3840i64;
+        let roll_ms = 12_000i64;
+        let hold_ms = 5_000i64;
+        let mut span_scroll = ScrollOccupancy::new(rows);
+        let mut pix_entered = vec![0i64; rows];
+        let mut pix_left = vec![0i64; rows];
+        let mut span_fixed = FixedOccupancy::new(rows);
+        let mut pix_fixed = vec![0i64; rows];
+
+        let mut seed = 0x2468_ace0_1357_9bdfu64;
+        let mut start = 0i64;
+        for step in 0..3_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if step % 32 == 0 {
+                start += ((seed >> 40) % 250) as i64;
+            }
+            let height = [24usize, 36, 38, 48, 54, 72][((seed >> 16) % 6) as usize];
+            let width = (((seed >> 24) % 900) + 40) as i64;
+            let mode = (seed >> 8) % 3;
+            if mode == 0 {
+                let got = span_scroll
+                    .choose(start, height, width, screen_width, roll_ms)
+                    .unwrap();
+                let exp = pixel_scroll_choose(
+                    &pix_entered,
+                    &pix_left,
+                    start,
+                    height,
+                    width,
+                    screen_width,
+                    roll_ms,
+                );
+                assert_eq!(got, exp, "scroll choose mismatch at step {step}");
+                let pos = match got {
+                    Some(pos) => pos,
+                    None => {
+                        let a = span_scroll.find_min(rows - height);
+                        let b = pixel_find_min(&mut pix_entered, rows - height, false);
+                        assert_eq!(a, b, "scroll find_min mismatch at step {step}");
+                        a
+                    }
+                };
+                if seed & 1 == 0 {
+                    let entered =
+                        start + motion_delta(roll_ms, screen_width, width, width).unwrap();
+                    let end = start + roll_ms;
+                    span_scroll.fill(pos..pos + height, entered, end);
+                    pix_entered[pos..pos + height].fill(entered);
+                    pix_left[pos..pos + height].fill(end);
+                }
+            } else {
+                let bottom = mode == 2;
+                let got = span_fixed.choose(start, height, bottom);
+                let exp = pixel_fixed_choose(&pix_fixed, start, height, bottom);
+                assert_eq!(
+                    got, exp,
+                    "fixed choose mismatch at step {step} bottom={bottom}"
+                );
+                let pos = match got {
+                    Some(pos) => pos,
+                    None => {
+                        let stop = if bottom { height } else { rows - height };
+                        let a = span_fixed.find_min(stop, bottom);
+                        let b = pixel_find_min(&mut pix_fixed, stop, bottom);
+                        assert_eq!(a, b, "fixed find_min mismatch at step {step}");
+                        a
+                    }
+                };
+                if seed & 1 == 0 {
+                    let range = if bottom {
+                        pos - height..pos
+                    } else {
+                        pos..pos + height
+                    };
+                    let end = start + hold_ms;
+                    span_fixed.fill(range.clone(), end);
+                    pix_fixed[range].fill(end);
+                }
+            }
+        }
+
+        // 2. Full 4K (3840x2160) high-density layout throughput sanity check (50,000 comments).
+        let opts_4k = ConvertOptions {
+            width: 3840,
+            height: 2160,
+            font_size: 38,
+            density: -1,
+            scroll_time: 12.0,
+            fix_time: 5.0,
+            ..Default::default()
+        };
+        let mut dense_4k = Vec::with_capacity(50_000);
+        for i in 0..50_000 {
+            let mode = [1, 1, 6, 5, 4][i % 5];
+            dense_4k.push(normal(
+                i,
+                (i as i64 / 50) * 20,
+                mode,
+                "4K高密度弹幕碰撞检测",
+            ));
+        }
+        let started = std::time::Instant::now();
+        let laid_out = run(dense_4k, &opts_4k);
+        assert_eq!(laid_out.len(), 50_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "4K 50k layout took {:?}",
+            started.elapsed()
         );
     }
 }
