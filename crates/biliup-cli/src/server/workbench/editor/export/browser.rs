@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Browser {
-    child: Child,
-    profile: tempfile::TempDir,
+    child: ManagedChild,
+    profile: ManagedProfile,
     socket: Socket,
     seq: u64,
     cancel: CancellationToken,
@@ -159,6 +159,18 @@ impl Browser {
         let mut child = command
             .spawn()
             .map_err(|e| format!("启动工程渲染器失败：{e}"))?;
+        let _ = &mut child;
+        Self::connect_spawned(child, profile, cancel, Duration::from_secs(30)).await
+    }
+
+    pub(super) async fn connect_spawned(
+        child: Child,
+        profile: tempfile::TempDir,
+        cancel: &CancellationToken,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut child = ManagedChild::new(child);
+        let mut profile = ManagedProfile::new(profile);
         let connect = async {
             let client = reqwest::Client::builder()
                 .no_proxy()
@@ -195,9 +207,21 @@ impl Browser {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let socket = tokio::select! {
-            _ = cancel.cancelled() => return Err("导出已取消".into()),
-            result = tokio::time::timeout(Duration::from_secs(30), connect) => result.map_err(|_| "启动渲染器超时")??,
+        let connect_result = tokio::select! {
+            _ = cancel.cancelled() => Err("导出已取消".to_string()),
+            result = tokio::time::timeout(startup_timeout, connect) => match result {
+                Ok(inner) => inner,
+                Err(_) => Err("启动渲染器超时".to_string()),
+            },
+        };
+        let socket = match connect_result {
+            Ok(socket) => socket,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                profile.close_async().await;
+                return Err(err);
+            }
         };
         let mut browser = Self {
             child,
@@ -209,42 +233,50 @@ impl Browser {
             context: None,
             main_frame: None,
         };
-        browser.call("Page.enable", json!({})).await?;
-        browser.main_frame =
-            browser.call("Page.getFrameTree", json!({})).await?["frameTree"]["frame"]["id"]
-                .as_str()
-                .map(str::to_string);
-        browser.call("Runtime.enable", json!({})).await?;
-        browser
-            .call(
-                "Runtime.addBinding",
-                json!({"name":"__biliup_graphic_media"}),
-            )
-            .await?;
-        // Block requests at the protocol level as well as the page CSP. Only embedded data is drawn.
-        browser
-            .call("Fetch.enable", json!({"patterns":[{"urlPattern":"*"}]}))
-            .await?;
-        // A synthetic secure origin enables WebGPU without contacting a server or disabling security.
-        browser
-            .call(
-                "Page.navigate",
-                json!({"url":"https://biliup-editor.invalid/"}),
-            )
-            .await?;
-        browser.eval("new Promise(resolve => document.readyState === 'complete' ? resolve(true) : window.addEventListener('load', () => resolve(true), {once:true}))").await?;
-        browser
-            .call(
-                "Emulation.setDefaultBackgroundColorOverride",
-                json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
-            )
-            .await?;
-        browser
-            .eval(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../resources/editor/export-runtime.js"
-            )))
-            .await?;
+        let init = async {
+            browser.call("Page.enable", json!({})).await?;
+            browser.main_frame =
+                browser.call("Page.getFrameTree", json!({})).await?["frameTree"]["frame"]["id"]
+                    .as_str()
+                    .map(str::to_string);
+            browser.call("Runtime.enable", json!({})).await?;
+            browser
+                .call(
+                    "Runtime.addBinding",
+                    json!({"name":"__biliup_graphic_media"}),
+                )
+                .await?;
+            // Block requests at the protocol level as well as the page CSP. Only embedded data is drawn.
+            browser
+                .call("Fetch.enable", json!({"patterns":[{"urlPattern":"*"}]}))
+                .await?;
+            // A synthetic secure origin enables WebGPU without contacting a server or disabling security.
+            browser
+                .call(
+                    "Page.navigate",
+                    json!({"url":"https://biliup-editor.invalid/"}),
+                )
+                .await?;
+            browser.eval("new Promise(resolve => document.readyState === 'complete' ? resolve(true) : window.addEventListener('load', () => resolve(true), {once:true}))").await?;
+            browser
+                .call(
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+                )
+                .await?;
+            browser
+                .eval(include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../resources/editor/export-runtime.js"
+                )))
+                .await?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(err) = init {
+            browser.close().await;
+            return Err(err);
+        }
         Ok(browser)
     }
 
@@ -388,6 +420,122 @@ impl Browser {
             project, paths,
         ));
     }
+}
+
+pub(super) struct ManagedChild(Option<Child>);
+
+impl ManagedChild {
+    pub(super) fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.0.as_mut() {
+            Some(child) => {
+                let status = child.try_wait()?;
+                if status.is_some() {
+                    self.0 = None;
+                }
+                Ok(status)
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self.0.as_mut() {
+            Some(child) => child.kill().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(mut child) = self.0.take() else {
+            return Err(std::io::Error::other("child already exited"));
+        };
+        child.wait().await
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.start_kill();
+        for _ in 0..200 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+pub(super) struct ManagedProfile(Option<tempfile::TempDir>);
+
+impl ManagedProfile {
+    pub(super) fn new(dir: tempfile::TempDir) -> Self {
+        Self(Some(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0
+            .as_ref()
+            .expect("browser profile active while running")
+            .path()
+    }
+
+    async fn close_async(&mut self) {
+        let Some(dir) = self.0.take() else {
+            return;
+        };
+        let path = dir.keep();
+        for attempt in 0..20 {
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 19 => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn close(mut self) -> std::io::Result<()> {
+        self.remove_sync()
+    }
+
+    fn remove_sync(&mut self) -> std::io::Result<()> {
+        let Some(dir) = self.0.take() else {
+            return Ok(());
+        };
+        let path = dir.keep();
+        for attempt in 0..20 {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) if attempt < 19 => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ManagedProfile {
+    fn drop(&mut self) {
+        let _ = self.remove_sync();
+    }
+}
+
+impl Browser {
 
     pub async fn png(&mut self) -> Result<Vec<u8>, String> {
         let value = self

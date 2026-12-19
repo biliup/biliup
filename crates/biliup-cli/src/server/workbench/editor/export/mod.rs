@@ -309,35 +309,51 @@ pub async fn render_graphics(
     prepared_browser: Option<browser::Browser>,
     mut report: impl FnMut(Progress),
 ) -> Result<Output, String> {
-    let _permit = crate::server::common::processing::transcode::acquire(cancel).await?;
-    if !matches!(options.quality.as_str(), "draft" | "standard" | "high") {
-        return Err("导出质量无效".into());
+    let mut prepared_browser = prepared_browser;
+    let setup = async {
+        let permit = crate::server::common::processing::transcode::acquire(cancel).await?;
+        if !matches!(options.quality.as_str(), "draft" | "standard" | "high") {
+            return Err("导出质量无效".to_string());
+        }
+        let target_lufs = options.target_lufs;
+        if target_lufs
+            .is_some_and(|target| !target.is_finite() || !(-70. ..=-5.).contains(&target))
+        {
+            return Err("响度目标无效".to_string());
+        }
+        let options = json!({"quality":options.quality,"video":options.video,"range":options.range,
+            "burnCaptions":options.burn_captions.unwrap_or(true),"motionBlur":options.motion_blur,"subtitles":options.subtitles});
+        let paths = paths
+            .into_iter()
+            .map(|(id, path)| {
+                std::path::absolute(path)
+                    .map(|path| (id, path.to_string_lossy().into_owned()))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let parent = output.parent().ok_or_else(|| "导出目录无效".to_string())?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+        let temp = tempfile::Builder::new()
+            .prefix("editor-export-")
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
+        let browser = match prepared_browser.take() {
+            Some(browser) => browser,
+            None => browser::Browser::launch(cancel).await?,
+        };
+        Ok::<_, String>((permit, target_lufs, options, paths, temp, browser))
     }
-    let target_lufs = options.target_lufs;
-    if target_lufs.is_some_and(|target| !target.is_finite() || !(-70. ..=-5.).contains(&target)) {
-        return Err("响度目标无效".into());
-    }
-    let options = json!({"quality":options.quality,"video":options.video,"range":options.range,
-        "burnCaptions":options.burn_captions.unwrap_or(true),"motionBlur":options.motion_blur,"subtitles":options.subtitles});
-    let mut paths = paths
-        .into_iter()
-        .map(|(id, path)| {
-            std::path::absolute(path)
-                .map(|path| (id, path.to_string_lossy().into_owned()))
-                .map_err(|e| e.to_string())
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let parent = output.parent().ok_or("导出目录无效")?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|e| e.to_string())?;
-    let temp = tempfile::Builder::new()
-        .prefix("editor-export-")
-        .tempdir_in(parent)
-        .map_err(|e| e.to_string())?;
-    let mut browser = match prepared_browser {
-        Some(browser) => browser,
-        None => browser::Browser::launch(cancel).await?,
+    .await;
+    let (_permit, target_lufs, options, mut paths, temp, mut browser) = match setup {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Some(browser) = prepared_browser {
+                browser.close().await;
+            }
+            return Err(error);
+        }
     };
     let result = async {
         recording_effects::prepare_mask_images(&mut browser, &project, &options["range"], &mut paths, temp.path()).await?;

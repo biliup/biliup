@@ -463,3 +463,121 @@ async fn project_export_queue_freezes_revision_cancels_and_persists_results() {
         "done"
     );
 }
+
+#[tokio::test]
+async fn browser_early_abort_and_sync_drop_clean_up_locked_tempdir() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    fn spawn_locking_child(profile_dir: &std::path::Path) -> tokio::process::Child {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Chromium opens user-data-dir lockfile without FILE_SHARE_DELETE (share_mode = 0).
+            opts.share_mode(0);
+        }
+        let lock_file = opts.open(profile_dir.join("devtools.lock")).unwrap();
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c.creation_flags(0x08000000);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        cmd.current_dir(profile_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(lock_file))
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.spawn().unwrap()
+    }
+
+    // 1. 启动连接阶段超时早退：必须先终止并等待子进程释放目录锁，再清理 TempDir
+    let profile = tempfile::Builder::new()
+        .prefix("biliup-editor-render-")
+        .tempdir()
+        .unwrap();
+    let profile_path = profile.path().to_path_buf();
+    let child = spawn_locking_child(&profile_path);
+    #[cfg(windows)]
+    assert!(
+        std::fs::remove_dir_all(&profile_path).is_err(),
+        "locked profile dir should not be deletable while child holds handle on Windows"
+    );
+    let cancel = CancellationToken::new();
+    let err = match browser::Browser::connect_spawned(
+        child,
+        profile,
+        &cancel,
+        Duration::from_millis(60),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected startup timeout"),
+        Err(err) => err,
+    };
+    assert_eq!(err, "启动渲染器超时");
+    assert!(
+        !profile_path.exists(),
+        "TempDir leaked after startup timeout: {}",
+        profile_path.display()
+    );
+
+    // 2. 启动阶段收到取消信号早退：同样不能残留 TempDir
+    let profile = tempfile::Builder::new()
+        .prefix("biliup-editor-render-")
+        .tempdir()
+        .unwrap();
+    let profile_path = profile.path().to_path_buf();
+    let child = spawn_locking_child(&profile_path);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = match browser::Browser::connect_spawned(
+        child,
+        profile,
+        &cancel,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected cancellation error"),
+        Err(err) => err,
+    };
+    assert_eq!(err, "导出已取消");
+    assert!(
+        !profile_path.exists(),
+        "TempDir leaked after launch cancellation: {}",
+        profile_path.display()
+    );
+
+    // 3. 同步 Drop 兜底（模拟异步任务被 abort 或早退未走 close().await）：
+    // 字段按声明顺序先等待 ManagedChild 退出再由 ManagedProfile 删除临时目录
+    struct GuardOrder {
+        _child: browser::ManagedChild,
+        _profile: browser::ManagedProfile,
+    }
+    let profile = tempfile::Builder::new()
+        .prefix("biliup-editor-render-")
+        .tempdir()
+        .unwrap();
+    let profile_path = profile.path().to_path_buf();
+    let child = spawn_locking_child(&profile_path);
+    let guard = GuardOrder {
+        _child: browser::ManagedChild::new(child),
+        _profile: browser::ManagedProfile::new(profile),
+    };
+    drop(guard);
+    assert!(
+        !profile_path.exists(),
+        "TempDir leaked after synchronous Drop: {}",
+        profile_path.display()
+    );
+}
