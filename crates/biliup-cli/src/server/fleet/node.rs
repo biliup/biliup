@@ -563,6 +563,16 @@ impl NodeAgent {
         managed: ManagedHandle,
         revoked: RevokedHandle,
     ) -> AppResult<Self> {
+        Self::start_with_heartbeat(node_file, services, managed, revoked, HEARTBEAT_INTERVAL).await
+    }
+
+    async fn start_with_heartbeat(
+        node_file: PathBuf,
+        services: ServiceRegister,
+        managed: ManagedHandle,
+        revoked: RevokedHandle,
+        heartbeat_interval: Duration,
+    ) -> AppResult<Self> {
         let file = NodeFile::load(&node_file)?;
         // relay 在每次连接前现挑（见 `pick_relay`），启动时不等探测
         let endpoint = bind_endpoint(file.secret()?, RelayMap::empty(), false)
@@ -586,7 +596,14 @@ impl NodeAgent {
         .await;
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(run_agent(
-            endpoint, node_file, file, services, reconciler, revoked, stopped,
+            endpoint,
+            node_file,
+            file,
+            services,
+            reconciler,
+            revoked,
+            stopped,
+            heartbeat_interval,
         ));
         Ok(NodeAgent { stop, task })
     }
@@ -622,6 +639,7 @@ enum Outcome {
     Stopped,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_agent(
     endpoint: Endpoint,
     node_file: PathBuf,
@@ -630,6 +648,7 @@ async fn run_agent(
     mut reconciler: Reconciler,
     revoked: RevokedHandle,
     mut stopped: watch::Receiver<bool>,
+    heartbeat_interval: Duration,
 ) {
     // 在代理的整个生命周期里持有：断线期间的事件留在通道里，重连后接着发
     let mut events = events::subscribe();
@@ -642,6 +661,7 @@ async fn run_agent(
     )
     .await;
     ha.resume_pair().await;
+    let ha = Arc::new(tokio::sync::RwLock::new(ha));
     let mut backoff = BACKOFF_MIN;
     let mut relays = Vec::new();
     loop {
@@ -653,19 +673,21 @@ async fn run_agent(
             reconciler.release();
             break;
         }
-        let outcome = session(
+        let (outcome, returned_reconciler) = session(
             &endpoint,
             &mut relays,
             &node_file,
             &mut file,
             &services,
-            &mut reconciler,
+            reconciler,
             &mut stopped,
             &mut events,
-            &mut ha,
+            &ha,
+            heartbeat_interval,
         )
         .await;
-        ha.link_down();
+        reconciler = returned_reconciler;
+        ha.read().await.link_down();
         let rejoin = if file.local {
             "要再用请到「节点」页重新启用本机节点"
         } else {
@@ -688,7 +710,7 @@ async fn run_agent(
             }
             // `biliup node leave` 先让控制面移除自己再删 node.json，这期间重连会被当成吊销：那是主动离开，照常录
             Outcome::Revoked(message) if node_file.exists() => {
-                ha.forget_pair();
+                ha.write().await.forget_pair();
                 let paused = reconciler.release_revoked(&revoked).await;
                 if paused > 0 {
                     error!(
@@ -700,7 +722,7 @@ async fn run_agent(
                 break;
             }
             Outcome::Revoked(message) | Outcome::Rejected(message) => {
-                ha.forget_pair();
+                ha.write().await.forget_pair();
                 error!("{message}；节点代理停止重连，控制面分派的房间转为本机房间继续录。{rejoin}");
                 reconciler.release();
                 break;
@@ -716,10 +738,13 @@ async fn run_agent(
             }
             Outcome::Failed => {
                 let wait = backoff;
-                let max = if ha.is_standby() || ha.is_primary() {
-                    STANDBY_BACKOFF_MAX
-                } else {
-                    BACKOFF_MAX
+                let max = {
+                    let guard = ha.read().await;
+                    if guard.is_standby() || guard.is_primary() {
+                        STANDBY_BACKOFF_MAX
+                    } else {
+                        BACKOFF_MAX
+                    }
                 };
                 backoff = (backoff * 2).min(max);
                 wait
@@ -731,8 +756,116 @@ async fn run_agent(
             _ = stopped.changed() => break,
         }
     }
-    ha.shutdown().await;
+    ha.write().await.shutdown().await;
     endpoint.close().await;
+}
+
+struct ReconcileSlot {
+    pending: std::sync::Mutex<Option<super::protocol::DesiredState>>,
+    notify: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ReconcileSlot {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// 放入最新一份期望状态；尚未开始落地的中间快照自动合并覆盖，保留待停源房间列表。
+    fn push(&self, mut desired: super::protocol::DesiredState) {
+        let mut slot = self.pending.lock().unwrap();
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(older) = slot.take() {
+            let mut merged = older.source_stops;
+            for (id, url) in desired.source_stops {
+                if !merged.iter().any(|(existing, _)| *existing == id) {
+                    merged.push((id, url));
+                }
+            }
+            desired.source_stops = merged;
+        }
+        *slot = Some(desired);
+        drop(slot);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.pending.lock().unwrap().take();
+        self.notify.notify_waiters();
+    }
+}
+
+async fn reconcile_worker(
+    slot: Arc<ReconcileSlot>,
+    services: ServiceRegister,
+    mut reconciler: Reconciler,
+    ha: Arc<tokio::sync::RwLock<NodeHa>>,
+    link: Link,
+    state_tx: watch::Sender<reconcile::FleetState>,
+) -> Reconciler {
+    loop {
+        let notified = slot.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let desired = slot.pending.lock().unwrap().take();
+        let Some(mut desired) = desired else {
+            if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+            continue;
+        };
+        if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        for (id, url) in std::mem::take(&mut desired.source_stops) {
+            if !reconciler.state().rooms.values().any(|r| r.local_id == id)
+                && let Err(e) = crate::server::services::streamers::set_monitor_pause(
+                    &services.managers,
+                    id,
+                    Some(&url),
+                    Some(true),
+                )
+                .await
+            {
+                warn!(error = ?e, "could not stop source monitor");
+            }
+        }
+        {
+            let mut guard = ha.write().await;
+            if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            guard.pair(&desired, &link).await;
+            if let Some(report) = guard
+                .assign(desired.ha.clone(), &desired.rooms, &link)
+                .await
+            {
+                link.ha(report);
+            }
+        }
+        let ack = {
+            let guard = ha.read().await;
+            guard.reconcile(desired, &mut reconciler).await
+        };
+        {
+            let mut guard = ha.write().await;
+            guard.set_rooms(reconciler.state());
+        }
+        let _ = state_tx.send(reconciler.state().clone());
+        if let Link::Node(tx) = &link {
+            let _ = tx.send(NodeMessage::Ack(ack));
+        }
+    }
+    reconciler
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,13 +875,17 @@ async fn session(
     node_file: &Path,
     file: &mut NodeFile,
     services: &ServiceRegister,
-    reconciler: &mut Reconciler,
+    reconciler: Reconciler,
     stopped: &mut watch::Receiver<bool>,
     events: &mut broadcast::Receiver<Event>,
-    ha: &mut NodeHa,
-) -> Outcome {
+    ha: &Arc<tokio::sync::RwLock<NodeHa>>,
+    heartbeat_interval: Duration,
+) -> (Outcome, Reconciler) {
     let Ok(controller) = file.controller_id() else {
-        return Outcome::Rejected("node.json 里的控制面 id 无效".into());
+        return (
+            Outcome::Rejected("node.json 里的控制面 id 无效".into()),
+            reconciler,
+        );
     };
     let mut reported_accounts = accounts::public(&accounts::scan(&services.pool).await);
     let hello = Hello {
@@ -771,24 +908,24 @@ async fn session(
     };
     let dialed = tokio::select! {
         dialed = connect => dialed,
-        _ = stopped.changed() => return Outcome::Stopped,
+        _ = stopped.changed() => return (Outcome::Stopped, reconciler),
     };
     let (connection, mut send, mut recv) = match dialed {
         Dial::Connected(connection, send, recv) => (connection, send, recv),
         Dial::Denied(reason) => {
             let message = denial_message(&reason);
             if reason.contains(DENY_REVOKED) {
-                return Outcome::Revoked(message);
+                return (Outcome::Revoked(message), reconciler);
             }
             if reason.contains(DENY_UNKNOWN) {
-                return Outcome::Rejected(message);
+                return (Outcome::Rejected(message), reconciler);
             }
             warn!("{message}");
-            return Outcome::Failed;
+            return (Outcome::Failed, reconciler);
         }
         Dial::Unreachable(e) => {
             warn!(error = %e, "{}", unreachable_message(&file.relays));
-            return Outcome::Failed;
+            return (Outcome::Failed, reconciler);
         }
     };
     let connected = relays.clone();
@@ -797,24 +934,46 @@ async fn session(
             info!(node = node_id, "connected to fleet controller");
             update_relays(node_file, file, &connected, relays);
         }
-        Err(code) => return closed_outcome(code, false),
+        Err(code) => return (closed_outcome(code, false), reconciler),
     }
 
-    // 这条连接上的场次消息与同步消息；连接断了随它一起丢，重连后先发同步队列、再发 `StandbyReport`
+    // 这条连接上的场次消息、同步消息与后台对账 Ack；连接断了随它一起丢，重连后先发同步队列、再发 `StandbyReport`
     let (link_frames, mut frames) = mpsc::unbounded_channel();
     let link = Link::Node(link_frames);
+    let (state_tx, state_rx) = watch::channel(reconciler.state().clone());
+    let slot = Arc::new(ReconcileSlot::new());
+    let worker = tokio::spawn(reconcile_worker(
+        slot.clone(),
+        services.clone(),
+        reconciler,
+        ha.clone(),
+        link.clone(),
+        state_tx,
+    ));
     let mut since = None;
     let mut intake: Option<Vec<super::intake::Ticket>> = None;
-    let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut ticker = tokio::time::interval(heartbeat_interval);
     // 读帧不能在 `select!` 里每轮重建：别的分支先就绪时，读了一半的长度或正文随它丢掉，之后的字节就对不上帧边界了
     let mut reading = Box::pin(next_frame(recv));
-    loop {
+    let outcome = loop {
         tokio::select! {
             _ = ticker.tick() => {
-                if let Some(tickets)= &intake {
-                    match super::intake::report(services,reconciler.state(),tickets).await {
-                        Ok(messages) => for msg in messages { if protocol::write_frame(&mut send,&NodeMessage::Intake(msg)).await.is_err(){return Outcome::Failed;} },
-                        Err(e) => warn!(error=?e,"could not offer standalone rooms"),
+                if let Some(tickets) = &intake {
+                    let current_state = state_rx.borrow().clone();
+                    match super::intake::report(services, &current_state, tickets).await {
+                        Ok(messages) => {
+                            let mut failed = false;
+                            for msg in messages {
+                                if protocol::write_frame(&mut send, &NodeMessage::Intake(msg)).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break Outcome::Failed;
+                            }
+                        }
+                        Err(e) => warn!(error = ?e, "could not offer standalone rooms"),
                     }
                 }
                 let mut heartbeat = heartbeat(services, &mut since).await;
@@ -826,7 +985,7 @@ async fn session(
                 if let Err(e) = protocol::write_frame(&mut send, &NodeMessage::Heartbeat(heartbeat)).await {
                     debug!(error = %e, "fleet heartbeat failed");
                     let reason = connection.closed().await;
-                    return closed_outcome(close_code(&reason), true);
+                    break closed_outcome(close_code(&reason), true);
                 }
             }
             (rest, frame) = &mut reading => {
@@ -836,36 +995,17 @@ async fn session(
                         update_relays(node_file, file, &connected, relays)
                     }
                     Ok(Some(ControllerMessage::DesiredState(mut desired))) => {
-                        for (id,url) in std::mem::take(&mut desired.source_stops){
-                            if !reconciler.state().rooms.values().any(|r|r.local_id==id) && let Err(e)=crate::server::services::streamers::set_monitor_pause(&services.managers,id,Some(&url),Some(true)).await {warn!(error=?e,"could not stop source monitor");}
-                        }
                         intake = desired.intake.take();
-                        ha.pair(&desired, &link).await;
-                        if let Some(report) = ha.assign(desired.ha.clone(), &desired.rooms, &link).await {
-                            link.ha(report);
-                        }
-                        // 同步队列与备机的上报先于落地房间：主机只等上报一会儿
-                        while let Ok(frame) = frames.try_recv() {
-                            if let Err(e) = protocol::write_frame(&mut send, &frame).await {
-                                debug!(error = %e, "fleet HA frame failed");
-                                let reason = connection.closed().await;
-                                return closed_outcome(close_code(&reason), true);
-                            }
-                        }
-                        let ack = ha.reconcile(desired, reconciler).await;
-                        ha.set_rooms(reconciler.state());
-                        if let Err(e) = protocol::write_frame(&mut send, &NodeMessage::Ack(ack)).await {
-                            debug!(error = %e, "fleet ack failed");
-                            let reason = connection.closed().await;
-                            return closed_outcome(close_code(&reason), true);
-                        }
+                        slot.push(desired);
                     }
                     Ok(Some(ControllerMessage::Welcome { .. })) => {}
-                    Ok(Some(ControllerMessage::Ha(message))) => ha.message(message),
-                    Ok(Some(ControllerMessage::Pair(message))) => ha.pair_message(message, &link).await,
+                    Ok(Some(ControllerMessage::Ha(message))) => ha.read().await.message(message),
+                    Ok(Some(ControllerMessage::Pair(message))) => {
+                        ha.read().await.pair_message(message, &link).await
+                    }
                     Ok(None) | Err(_) => {
                         let reason = connection.closed().await;
-                        return closed_outcome(close_code(&reason), true);
+                        break closed_outcome(close_code(&reason), true);
                     }
                 }
             }
@@ -873,23 +1013,31 @@ async fn session(
                 if let Err(e) = protocol::write_frame(&mut send, &message).await {
                     debug!(error = %e, "fleet HA frame failed");
                     let reason = connection.closed().await;
-                    return closed_outcome(close_code(&reason), true);
+                    break closed_outcome(close_code(&reason), true);
                 }
             }
             Some(event) = next_event(events) => {
                 if let Err(e) = protocol::write_frame(&mut send, &NodeMessage::Event(event)).await {
                     debug!(error = %e, "fleet event failed");
                     let reason = connection.closed().await;
-                    return closed_outcome(close_code(&reason), true);
+                    break closed_outcome(close_code(&reason), true);
                 }
             }
-            reason = connection.closed() => return closed_outcome(close_code(&reason), true),
+            reason = connection.closed() => break closed_outcome(close_code(&reason), true),
             _ = stopped.changed() => {
                 close_with(&connection, CloseCode::Normal);
-                return Outcome::Stopped;
+                break Outcome::Stopped;
             }
         }
-    }
+    };
+    slot.close();
+    ha.read().await.link_down();
+    let reconciler = match worker.await {
+        Ok(reconciler) => reconciler,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => unreachable!("reconcile worker is never aborted inside session"),
+    };
+    (outcome, reconciler)
 }
 
 /// 读控制面的下一帧，读取端一起交回，接着读下一帧
@@ -1186,5 +1334,328 @@ mod tests {
             unreachable_message(&["http://10.0.0.2:19160/".into()])
                 .starts_with("连不上控制面的 relay http://10.0.0.2:19160/")
         );
+    }
+
+    #[test]
+    fn reconcile_slot_coalesces_intermediate_versions_and_preserves_source_stops() {
+        use super::super::protocol::DesiredState;
+
+        let slot = ReconcileSlot::new();
+        slot.push(DesiredState {
+            version: 10,
+            source_stops: vec![(1, "https://stuck.example/1".into())],
+            ..DesiredState::default()
+        });
+        slot.push(DesiredState {
+            version: 11,
+            source_stops: vec![
+                (1, "https://stuck.example/1".into()),
+                (2, "https://stuck.example/2".into()),
+            ],
+            ..DesiredState::default()
+        });
+        slot.push(DesiredState {
+            version: 12,
+            source_stops: vec![(3, "https://stuck.example/3".into())],
+            ..DesiredState::default()
+        });
+
+        let taken = slot.pending.lock().unwrap().take().unwrap();
+        assert_eq!(taken.version, 12);
+        assert_eq!(
+            taken.source_stops,
+            vec![
+                (1, "https://stuck.example/1".to_string()),
+                (2, "https://stuck.example/2".to_string()),
+                (3, "https://stuck.example/3".to_string()),
+            ]
+        );
+
+        slot.close();
+        slot.push(DesiredState {
+            version: 13,
+            ..DesiredState::default()
+        });
+        assert!(slot.pending.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_reconcile_never_starves_heartbeats_events_or_migration_acks() {
+        use crate::server::config::Config;
+        use crate::server::core::download_manager::DownloadManager;
+        use crate::server::fleet::model::{DesiredRoom, RoomSpec};
+        use crate::server::fleet::protocol::DesiredState;
+        use crate::server::fleet::relay::{EmbeddedRelay, FleetAccess};
+        use crate::server::fleet::revoked::Revoked;
+        use crate::server::fleet::{FLEET_MIGRATOR, net, store as fleet_store};
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use async_trait::async_trait;
+        use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
+        use std::sync::RwLock;
+        use tracing_subscriber::{EnvFilter, reload};
+
+        struct IdlePlugin;
+
+        #[async_trait]
+        impl LivePlugin for IdlePlugin {
+            fn name(&self) -> &'static str {
+                "stuck"
+            }
+
+            fn matches(&self, url: &str) -> bool {
+                url.starts_with("https://stuck.example/")
+            }
+
+            async fn check_stream(&self, _req: LiveRequest) -> LiveResult<LiveStatus> {
+                Ok(LiveStatus::Offline)
+            }
+        }
+
+        fn desired_room(id: i64, url: &str) -> DesiredRoom {
+            DesiredRoom {
+                id,
+                epoch: 1,
+                spec: RoomSpec {
+                    url: url.into(),
+                    remark: format!("room-{id}"),
+                    ..RoomSpec::default()
+                },
+                template_id: None,
+                paused: false,
+            }
+        }
+
+        let _events_guard = events::test_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let fleet_pool = ConnectionManager::new_pool_with(
+            dir.path().join("fleet.sqlite3").to_str().unwrap(),
+            &FLEET_MIGRATOR,
+        )
+        .await
+        .unwrap();
+        let ctrl_secret = fleet_store::identity(&fleet_pool, now_ms()).await.unwrap();
+        let relay = EmbeddedRelay::spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            FleetAccess::new(ctrl_secret.public(), fleet_pool.clone()),
+        )
+        .await
+        .unwrap();
+        let relay_url = net::local_relay_url(relay.addr());
+        let ctrl_relays = RelayMap::from_iter([RelayConfig::new(relay_url.clone().into(), None)]);
+        let ctrl_endpoint = bind_endpoint(ctrl_secret.clone(), ctrl_relays, true)
+            .await
+            .unwrap();
+
+        let node_secret = SecretKey::generate();
+        let now = now_ms();
+        let (token, join_secret) = fleet_store::create_token(&fleet_pool, None, now, now + 60_000)
+            .await
+            .unwrap();
+        let fleet_store::Redeem::Joined(node_row) = fleet_store::redeem_token(
+            &fleet_pool,
+            &token.id,
+            &join_secret,
+            &node_secret.public().to_string(),
+            "slow-reconcile-node",
+            false,
+            now,
+        )
+        .await
+        .unwrap() else {
+            panic!("join token was not redeemed");
+        };
+
+        let node_dir = dir.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let node_file = node_dir.join("data/node.json");
+        NodeFile::new(
+            ctrl_secret.public(),
+            vec![relay_url.to_string()],
+            node_row.id,
+            &node_secret,
+            false,
+        )
+        .save(&node_file)
+        .unwrap();
+
+        let node_pool =
+            ConnectionManager::new_pool(node_dir.join("data.sqlite3").to_str().unwrap())
+                .await
+                .unwrap();
+        let config = Config::default();
+        let managers =
+            DownloadManager::new(config.pool1_size, config.pool2_size, node_pool.clone());
+        managers.add_plugin(Arc::new(IdlePlugin)).await;
+        let (_layer, log_handle) = reload::Layer::new(EnvFilter::new("info"));
+        let services = ServiceRegister::new(
+            node_pool,
+            Arc::new(RwLock::new(config)),
+            managers,
+            log_handle,
+        )
+        .await;
+        let revoked = Arc::new(Revoked::load(
+            node_file.with_file_name("fleet-revoked.json"),
+            services.clone(),
+        ));
+
+        let hb_interval = Duration::from_millis(60);
+        let agent = NodeAgent::start_with_heartbeat(
+            node_file,
+            services.clone(),
+            ManagedHandle::default(),
+            revoked,
+            hb_interval,
+        )
+        .await
+        .unwrap();
+
+        let connection = timeout(Duration::from_secs(15), async {
+            ctrl_endpoint.accept().await.unwrap().await.unwrap()
+        })
+        .await
+        .expect("node did not connect");
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let hello = protocol::read_frame::<_, NodeMessage>(&mut recv)
+            .await
+            .unwrap();
+        assert!(matches!(hello, Some(NodeMessage::Hello(_))), "{hello:?}");
+        protocol::write_frame(
+            &mut send,
+            &ControllerMessage::Welcome {
+                node_id: node_row.id,
+                relays: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1) 先下发第 1 版分派房间 1，等 Ack(1)
+        protocol::write_frame(
+            &mut send,
+            &ControllerMessage::DesiredState(DesiredState {
+                version: 1,
+                rooms: vec![desired_room(1, "https://stuck.example/1")],
+                ..DesiredState::default()
+            }),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(NodeMessage::Ack(ack)) = protocol::read_frame(&mut recv).await.unwrap()
+                    && ack.version == 1
+                {
+                    assert_eq!(ack.held.len(), 1);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("did not receive Ack(1)");
+
+        let local_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM livestreamers WHERE url = 'https://stuck.example/1'",
+        )
+        .fetch_one(&services.pool)
+        .await
+        .unwrap();
+
+        // 2) 锁住房间 1 的编辑锁以模拟慢停流收尾（阻塞 delete_streamer），期间连续跨越 >5 个心跳周期（远超 3x OFFLINE_AFTER 等效阈值）
+        let slow_stop_guard = services.managers.lock_room_edit(local_id).await;
+        protocol::write_frame(
+            &mut send,
+            &ControllerMessage::DesiredState(DesiredState {
+                version: 2,
+                rooms: Vec::new(),
+                ..DesiredState::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // 给后台 reconcile_worker 一点调度时间进入阻塞中的 delete_streamer，随后连续下发第 3、4 版验证合并
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        protocol::write_frame(
+            &mut send,
+            &ControllerMessage::DesiredState(DesiredState {
+                version: 3,
+                rooms: vec![desired_room(99, "https://stuck.example/99")],
+                ..DesiredState::default()
+            }),
+        )
+        .await
+        .unwrap();
+        protocol::write_frame(
+            &mut send,
+            &ControllerMessage::DesiredState(DesiredState {
+                version: 4,
+                rooms: vec![desired_room(2, "https://stuck.example/2")],
+                ..DesiredState::default()
+            }),
+        )
+        .await
+        .unwrap();
+        events::inject(Event {
+            kind: "slow_reconcile_probe".into(),
+            at: 42,
+            detail: serde_json::Value::Null,
+        });
+
+        // 在 reconcile(2) 全程阻塞期间，断言心跳持续按周期发出（至少收到 4 次心跳）且事件帧零阻塞送达，且 Ack(2) 尚未发出
+        let mut heartbeats_during_block = 0usize;
+        let mut saw_probe_event = false;
+        timeout(Duration::from_secs(5), async {
+            while heartbeats_during_block < 4 || !saw_probe_event {
+                let frame = protocol::read_frame::<_, NodeMessage>(&mut recv)
+                    .await
+                    .unwrap()
+                    .expect("session must stay connected during slow reconcile");
+                match frame {
+                    NodeMessage::Heartbeat(_) => heartbeats_during_block += 1,
+                    NodeMessage::Event(ev) if ev.kind == "slow_reconcile_probe" && ev.at == 42 => {
+                        saw_probe_event = true;
+                    }
+                    NodeMessage::Ack(ack) => {
+                        panic!(
+                            "unexpected Ack({:?}) while slow stop is still blocked",
+                            ack.version
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("heartbeats or events were starved while reconcile blocked");
+
+        // 3) 释放慢停流锁：同一条连接不断连，先收到迁移释放 Ack(2)，随后中间第 3 版被合并跳过、直接收到最新 Ack(4)
+        drop(slow_stop_guard);
+        let mut ack_versions = Vec::new();
+        let mut final_held = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = protocol::read_frame::<_, NodeMessage>(&mut recv)
+                    .await
+                    .unwrap()
+                    .expect("session closed before delivering Acks");
+                if let NodeMessage::Ack(ack) = frame {
+                    ack_versions.push(ack.version);
+                    if ack.version == 4 {
+                        final_held = ack.held;
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("did not receive Ack(2) and Ack(4) after slow stop finished");
+
+        assert_eq!(ack_versions, vec![2, 4]);
+        assert_eq!(final_held.len(), 1);
+        assert_eq!(final_held[0].id, 2);
+
+        agent.shutdown().await;
+        ctrl_endpoint.close().await;
+        relay.shutdown().await;
     }
 }
