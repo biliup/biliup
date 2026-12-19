@@ -7,6 +7,85 @@ import { cachedSize, windowRanks } from "@/app/ui/editor/preview/scrub/frames";
 
 /** Largest byte range read at once while decoding a long GOP. */
 const READ_SPAN = 2 * 1024 * 1024;
+/** Largest full-body 200 OK response accepted at offset 0 when Range is ignored. */
+const MAX_FULL_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function abortError(): Error {
+  if (typeof DOMException !== "undefined") return new DOMException("The operation was aborted.", "AbortError");
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function parseContentLength(headers: Headers): number {
+  const raw = headers.get("content-length");
+  if (raw === null || raw.trim() === "") return NaN;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : NaN;
+}
+
+function cancelResponse(r: Response, controller: AbortController) {
+  controller.abort();
+  void r.body?.cancel().catch(() => {});
+}
+
+async function readBoundedBytes(r: Response, maxBytes: number, controller: AbortController): Promise<Uint8Array> {
+  if (controller.signal.aborted) {
+    void r.body?.cancel().catch(() => {});
+    throw abortError();
+  }
+  if (!r.body) {
+    const buf = await r.arrayBuffer();
+    if (controller.signal.aborted) throw abortError();
+    if (buf.byteLength > maxBytes) {
+      controller.abort();
+      throw new Error(`Response body (${buf.byteLength} bytes) exceeds cap (${maxBytes} bytes)`);
+    }
+    return new Uint8Array(buf);
+  }
+  const reader = r.body.getReader();
+  let exceeded = false;
+  const onAbort = () => {
+    if (!exceeded) void reader.cancel().catch(() => {});
+  };
+  controller.signal.addEventListener("abort", onAbort, { once: true });
+  const chunks: Array<Uint8Array> = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (!exceeded && controller.signal.aborted) throw abortError();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        exceeded = true;
+        chunks.length = 0;
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response stream exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    chunks.length = 0;
+    if (!exceeded && controller.signal.aborted && (error as Error)?.name !== "AbortError") {
+      throw abortError();
+    }
+    throw error;
+  } finally {
+    controller.signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
 
 /** Whether a range response still describes the file the index was made from. */
 export function sameFile(known: { size: number; modified: string | undefined }, contentRange: string | null, modified: string | null) {
@@ -18,6 +97,7 @@ export function sameFile(known: { size: number; modified: string | undefined }, 
 /** What one source's decode is doing. */
 interface Job {
   readonly gen: number;
+  readonly controller: AbortController;
   /** The keyframe it decodes from and the last sample (decode order) it feeds. */
   readonly from: number;
   readonly upTo: number;
@@ -44,6 +124,10 @@ export class ScrubSource {
   private decoder: VideoDecoder | undefined;
   private config: VideoDecoderConfig | undefined;
   private job: Job | undefined;
+  private initController: AbortController | undefined;
+  private readonly activeFetches = new Set<AbortController>();
+  private initializing = false;
+  private dropped = false;
   private gen = 0;
   private target: { sample: number; dir: -1 | 0 | 1 } | undefined;
   private readonly byTimestamp = new Map<number, number>();
@@ -76,32 +160,147 @@ export class ScrubSource {
     this.cache.changed();
   }
 
-  /** Bytes [offset, offset + length) of the file, checked against the file the index came from. */
-  private async read(offset: number, length: number): Promise<Uint8Array> {
-    const r = await fetch(this.url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
-    if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status}`);
-    if (this.state !== "loading" && !sameFile(this.file, r.headers.get("content-range"), r.headers.get("last-modified"))) {
-      this.cache.forget(this);
-      throw new Error("the file changed");
+  private beginFetch(parent?: AbortController): { controller: AbortController; release: () => void } {
+    const controller = new AbortController();
+    this.activeFetches.add(controller);
+    const onParentAbort = () => controller.abort();
+    if (parent) {
+      if (parent.signal.aborted) controller.abort();
+      else parent.signal.addEventListener("abort", onParentAbort, { once: true });
     }
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    return r.status === 200 ? bytes.subarray(offset, offset + length) : bytes;
+    return {
+      controller,
+      release: () => {
+        if (parent) parent.signal.removeEventListener("abort", onParentAbort);
+        this.activeFetches.delete(controller);
+      },
+    };
+  }
+
+  /** Bytes [offset, offset + length) of the file, checked against the file the index came from. */
+  private async read(offset: number, length: number, parent?: AbortController): Promise<Uint8Array> {
+    const { controller, release } = this.beginFetch(parent);
+    try {
+      const r = await fetch(this.url, {
+        credentials: "include",
+        headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+        signal: controller.signal,
+      });
+      if (r.status !== 206 && r.status !== 200) {
+        cancelResponse(r, controller);
+        throw new Error(`HTTP ${r.status}`);
+      }
+      const contentRange = r.headers.get("content-range");
+      const contentLength = parseContentLength(r.headers);
+      if (r.status === 200) {
+        if (offset > 0) {
+          cancelResponse(r, controller);
+          throw new Error("server ignored HTTP Range for non-zero offset");
+        }
+        if ((Number.isFinite(contentLength) && contentLength > MAX_FULL_RESPONSE_BYTES) || this.file.size > MAX_FULL_RESPONSE_BYTES) {
+          cancelResponse(r, controller);
+          throw new Error("unranged HTTP 200 response exceeds size cap");
+        }
+      } else {
+        const rangeMatch = /^bytes\s+(\d+)-(\d+)\//i.exec(contentRange ?? "");
+        if (rangeMatch) {
+          const start = Number(rangeMatch[1]);
+          const end = Number(rangeMatch[2]);
+          if (start !== offset || end < start || end - start + 1 > length) {
+            cancelResponse(r, controller);
+            throw new Error("unexpected HTTP Content-Range");
+          }
+        }
+        if (Number.isFinite(contentLength) && contentLength > length) {
+          cancelResponse(r, controller);
+          throw new Error("ranged response exceeds requested length");
+        }
+      }
+      if (
+        this.state !== "loading" &&
+        (!sameFile(this.file, contentRange, r.headers.get("last-modified")) ||
+          (r.status === 200 && Number.isFinite(contentLength) && this.file.size > 0 && contentLength !== this.file.size))
+      ) {
+        cancelResponse(r, controller);
+        this.cache.forget(this);
+        throw new Error("the file changed");
+      }
+      const cap = r.status === 206 ? length : MAX_FULL_RESPONSE_BYTES;
+      const bytes = await readBoundedBytes(r, cap, controller);
+      if (r.status === 200) {
+        const end = Math.min(bytes.byteLength, length);
+        return bytes.byteLength > end ? bytes.slice(0, end) : bytes;
+      }
+      return bytes;
+    } finally {
+      release();
+    }
   }
 
   private async init() {
+    if (this.initializing || this.dropped) return;
+    this.initializing = true;
+    const initController = new AbortController();
+    this.initController = initController;
+    const { controller: headController, release: releaseHead } = this.beginFetch(initController);
     try {
       if (typeof VideoDecoder === "undefined") return this.fail("no WebCodecs");
-      const head = await fetch(this.url, { headers: { Range: "bytes=0-15" } });
-      const size = Number(/\/(\d+)\s*$/.exec(head.headers.get("content-range") ?? "")?.[1] ?? head.headers.get("content-length"));
-      await head.arrayBuffer().catch(() => {});
-      if (!head.ok || !Number.isFinite(size) || size <= 0) return this.fail(`no size (HTTP ${head.status})`);
-      this.file = { size, modified: head.headers.get("last-modified") ?? undefined };
-      const index = await readMp4Index((o, l) => this.read(o, l), size);
+      let headBytes: Uint8Array | undefined;
+      let size: number;
+      let modified: string | undefined;
+      try {
+        const head = await fetch(this.url, {
+          credentials: "include",
+          headers: { Range: "bytes=0-15" },
+          signal: headController.signal,
+        });
+        if (!head.ok || (head.status !== 206 && head.status !== 200)) {
+          cancelResponse(head, headController);
+          return this.fail(`no size (HTTP ${head.status})`);
+        }
+        modified = head.headers.get("last-modified") ?? undefined;
+        const contentLength = parseContentLength(head.headers);
+        if (head.status === 206) {
+          size = Number(/\/(\d+)\s*$/.exec(head.headers.get("content-range") ?? "")?.[1]);
+          if ((Number.isFinite(contentLength) && contentLength > 16) || !Number.isFinite(size) || size <= 0) {
+            cancelResponse(head, headController);
+            return this.fail(`no size (HTTP ${head.status})`);
+          }
+          await readBoundedBytes(head, 16, headController);
+        } else {
+          if (Number.isFinite(contentLength) && contentLength > MAX_FULL_RESPONSE_BYTES) {
+            cancelResponse(head, headController);
+            return this.fail("server does not support HTTP Range");
+          }
+          headBytes = await readBoundedBytes(head, MAX_FULL_RESPONSE_BYTES, headController);
+          size = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : headBytes.byteLength;
+          if (!Number.isFinite(size) || size <= 0 || size > MAX_FULL_RESPONSE_BYTES || headBytes.byteLength < size) {
+            return this.fail("server does not support HTTP Range");
+          }
+        }
+      } finally {
+        releaseHead();
+      }
+      this.file = { size, modified };
+      const fullHead = headBytes;
+      headBytes = undefined;
+      const index = await readMp4Index(
+        fullHead
+          ? async (o, l) => {
+              if (initController.signal.aborted) throw abortError();
+              const slice = fullHead.subarray(o, o + l);
+              return slice.byteLength < fullHead.byteLength ? slice.slice() : slice;
+            }
+          : (o, l) => this.read(o, l, initController),
+        size,
+      );
+      if (initController.signal.aborted) return;
       if (!index) return this.fail("not an indexable MP4/MOV with H.264 or HEVC");
       const colorSpace = decoderColour(index.colour, index.codedHeight);
       this.colourIn = JSON.stringify({ stream: index.colour ?? "unknown", config: colorSpace ?? "webcodecs" });
       const config: VideoDecoderConfig = { codec: index.codec, description: index.description, codedWidth: index.codedWidth, codedHeight: index.codedHeight, optimizeForLatency: true, ...(colorSpace ? { colorSpace } : {}) };
       const support = await VideoDecoder.isConfigSupported(config).catch(() => undefined);
+      if (initController.signal.aborted) return;
       if (!support?.supported) return this.fail(`${index.codec} isn't decodable here`);
       if (this.state === "broken") return;
       this.index = index;
@@ -111,7 +310,13 @@ export class ScrubSource {
       this.cache.changed();
       this.pump();
     } catch (error) {
+      if ((error as Error)?.name === "AbortError" && initController.signal.aborted && this.state === "loading") {
+        return;
+      }
       this.fail(String((error as Error).message ?? error));
+    } finally {
+      if (this.initController === initController) this.initController = undefined;
+      this.initializing = false;
     }
   }
 
@@ -135,6 +340,7 @@ export class ScrubSource {
 
   /** Have the frame at t (and the window around it, in the direction of travel) decoded. */
   want(t: number, dir: -1 | 0 | 1) {
+    if (this.state === "loading" && !this.initializing && !this.dropped) void this.init();
     if (this.state !== "ready" || !this.index) return;
     const sample = sampleAt(this.index, t);
     if (this.target?.sample === sample && this.target.dir === dir) return;
@@ -174,12 +380,18 @@ export class ScrubSource {
     // The playhead's own frame first and alone (converting the window's other frames would delay it); the window next.
     const inGop = first === sample ? [first] : missing.filter((s) => s >= from && s < nextKey);
     const upTo = Math.max(...inGop);
-    void this.decode({ gen: ++this.gen, from, upTo, wanted: new Set(inGop), fed: from - 1 });
+    void this.decode({ gen: ++this.gen, controller: new AbortController(), from, upTo, wanted: new Set(inGop), fed: from - 1 });
   }
 
-  private abort() {
+  abort() {
+    const job = this.job;
     this.job = undefined;
     this.gen++;
+    job?.controller.abort();
+    if (!job) {
+      this.initController?.abort();
+      for (const c of this.activeFetches) c.abort();
+    }
     if (this.decoder && this.decoder.state === "configured") this.decoder.reset();
   }
 
@@ -221,7 +433,7 @@ export class ScrubSource {
         batches.push({ first: s, last, start, end });
         s = last + 1;
       }
-      const readBatch = (b: (typeof batches)[number]) => this.read(b.start, b.end - b.start);
+      const readBatch = (b: (typeof batches)[number]) => this.read(b.start, b.end - b.start, job.controller);
       let next = readBatch(batches[0]!);
       for (let b = 0; b < batches.length; b++) {
         const batch = batches[b]!;
@@ -304,13 +516,20 @@ export class ScrubSource {
 
   close() {
     this.gen++;
+    const job = this.job;
     this.job = undefined;
+    job?.controller.abort();
+    this.initController?.abort();
+    this.initController = undefined;
+    for (const c of this.activeFetches) c.abort();
+    this.activeFetches.clear();
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = undefined;
   }
 
   /** Its frames out of the cache. */
   drop() {
+    this.dropped = true;
     this.close();
     const prefix = `${this.id}|`;
     this.cache.lru.dropWhere((k) => k.startsWith(prefix));
