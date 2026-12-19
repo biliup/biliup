@@ -19,7 +19,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{error, info};
 
 /// 进程内同时允许的 DVR 回看连接数（所有场次合计），超出返回 429。
 pub const MAX_DVR_CONNECTIONS: usize = 8;
@@ -34,8 +34,8 @@ fn dvr_limit() -> &'static Arc<Semaphore> {
 }
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    warn!(%error, "场次接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    error!(error = %error, "场次接口出错");
+    (StatusCode::INTERNAL_SERVER_ERROR, "场次接口出错").into_response()
 }
 
 fn not_found() -> Response {

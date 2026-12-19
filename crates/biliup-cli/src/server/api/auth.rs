@@ -1,11 +1,11 @@
 use crate::server::infrastructure::users::{
-    AuthSession, Backend, CreateUserError, Credentials, RegisterCredentials,
+    AuthOutcome, AuthSession, Backend, CreateUserError, Credentials, RegisterCredentials,
 };
 use axum::{
     Extension, Json, Router,
     extract::ConnectInfo,
     http::{HeaderMap, StatusCode, Uri, header, uri::Authority},
-    response::{IntoResponse, Redirect},
+    response::IntoResponse,
     routing::{get, post},
 };
 use std::net::{IpAddr, SocketAddr};
@@ -125,8 +125,7 @@ pub fn router() -> Router<()> {
         .route("/v1/users/login", post(post::login))
         .route("/v1/users/register", post(post::signup))
         .route("/v1/users/biliup", get(get::get_user))
-        // GET 保留一个版本给旧前端；新前端用 POST，免得被跨站 <img> 之类触发
-        .route("/v1/logout", get(get::logout).post(post::logout))
+        .route("/v1/logout", post(post::logout))
 }
 
 mod post {
@@ -202,12 +201,28 @@ mod post {
 
     pub async fn login(
         mut auth_session: AuthSession,
+        peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
         Json(creds): Json<Credentials>,
     ) -> impl IntoResponse {
+        let client_ip =
+            peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip().to_canonical());
+        let Some(_permit) = auth_session.backend.try_acquire_login_slot() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(axum::http::header::RETRY_AFTER, "1".to_string())],
+                Json(serde_json::json!({ "message": "登录请求繁忙，请稍后再试" })),
+            )
+                .into_response();
+        };
+
         info!("Web login attempt");
-        let user = match auth_session.authenticate(creds.clone()).await {
-            Ok(Some(user)) => user,
-            Ok(None) => {
+        let user = match auth_session
+            .backend
+            .authenticate_from_ip(creds, client_ip)
+            .await
+        {
+            Ok(AuthOutcome::Authenticated(user)) => user,
+            Ok(AuthOutcome::InvalidCredentials) => {
                 info!("Invalid credentials");
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -215,21 +230,35 @@ mod post {
                 )
                     .into_response();
             }
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Ok(AuthOutcome::RateLimited { retry_after }) => {
+                let secs = retry_after.as_secs().max(1).to_string();
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::RETRY_AFTER, secs)],
+                    Json(serde_json::json!({ "message": "登录尝试过于频繁，请稍后再试" })),
+                )
+                    .into_response();
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "Web login failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "message": "登录服务暂时不可用，请稍后重试" })),
+                )
+                    .into_response();
+            }
         };
 
         if auth_session.login(&user).await.is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": "登录服务暂时不可用，请稍后重试" })),
+            )
+                .into_response();
         }
 
         info!("Successfully logged in as {}", user.username);
         StatusCode::OK.into_response()
-        // if let Some(ref next) = creds.next {
-        //     Redirect::to(next)
-        // } else {
-        //     Redirect::to("/")
-        // }
-        //     .into_response()
     }
 
     pub async fn logout(mut auth_session: AuthSession) -> impl IntoResponse {
@@ -603,29 +632,204 @@ mod tests {
             assert!(backend.current_setup_token().is_none(), "peer={peer:?}");
         }
     }
+
+    async fn make_auth_app() -> (tempfile::TempDir, Backend, axum::Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("data.sqlite3");
+        let pool = ConnectionManager::new_pool(db.to_str().unwrap())
+            .await
+            .unwrap();
+        let session_store = SqliteStore::new(pool.clone());
+        session_store.migrate().await.unwrap();
+        let backend = Backend::with_setup_token_env(pool, None);
+        let auth_layer = AuthManagerLayerBuilder::new(
+            backend.clone(),
+            SessionManagerLayer::new(session_store).with_secure(false),
+        )
+        .build();
+        let app = router()
+            .merge(crate::server::api::web_users::me_router())
+            .layer(auth_layer);
+        (dir, backend, app)
+    }
+
+    #[tokio::test]
+    async fn login_rate_limits_attacker_ip_without_blocking_legitimate_admin_ip() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let (_dir, _backend, app) = make_auth_app().await;
+        let register = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/users/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"biliup","password":"admin-password"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(register.status(), StatusCode::OK);
+
+        let attacker: SocketAddr = "203.0.113.21:40000".parse().unwrap();
+        let admin: SocketAddr = "198.51.100.8:50000".parse().unwrap();
+
+        for _ in 0..5 {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/users/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"biliup","password":"wrong"}"#))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(attacker));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let mut sixth = Request::builder()
+            .method("POST")
+            .uri("/v1/users/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"username":"biliup","password":"admin-password"}"#,
+            ))
+            .unwrap();
+        sixth.extensions_mut().insert(ConnectInfo(attacker));
+        let limited = app.clone().oneshot(sixth).await.unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().contains_key(header::RETRY_AFTER));
+
+        let mut admin_req = Request::builder()
+            .method("POST")
+            .uri("/v1/users/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"username":"biliup","password":"admin-password"}"#,
+            ))
+            .unwrap();
+        admin_req.extensions_mut().insert(ConnectInfo(admin));
+        let ok = app.clone().oneshot(admin_req).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_concurrency_semaphore_sheds_excess_requests() {
+        let (_dir, backend, app) = make_auth_app().await;
+        let mut held = Vec::new();
+        while let Some(permit) = backend.try_acquire_login_slot() {
+            held.push(permit);
+        }
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/users/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"biliup","password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(held);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn get_logout_is_removed_and_post_logout_destroys_session() {
+        let (_dir, _backend, app) = make_auth_app().await;
+        let register = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/users/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"biliup","password":"admin-password"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(register.status(), StatusCode::OK);
+        let cookie = register
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 顶层 GET 导航或 <img> 请求不能销毁会话
+        let get_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/logout")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_logout.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let still_logged_in = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/me")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_logged_in.status(), StatusCode::OK);
+
+        let post_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/logout")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_logout.status(), StatusCode::NO_CONTENT);
+
+        let after_post_logout = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/me")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_post_logout.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 mod get {
     use super::*;
 
     use tracing::error;
-
-    // pub async fn login(
-    //     Query(NextUrl { next }): Query<NextUrl>,
-    // ) -> impl IntoResponse {
-    //     let mut login_url = "/login.html".to_string();
-    //     if let Some(next) = next {
-    //         login_url = format!("{login_url}?next={next}");
-    //     };
-    //     Redirect::permanent(&login_url).into_response()
-    // }
-
-    pub async fn logout(mut auth_session: AuthSession) -> impl IntoResponse {
-        match auth_session.logout().await {
-            Ok(_) => Redirect::to("/login").into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    }
 
     pub async fn get_user(
         auth_session: AuthSession,

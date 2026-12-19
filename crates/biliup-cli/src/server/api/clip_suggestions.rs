@@ -26,9 +26,9 @@ fn reject(status: StatusCode, message: impl Into<String>) -> Rejection {
     (status, Json(ApiError::new(message.into())))
 }
 
-fn internal(error: sqlx::Error) -> Rejection {
-    tracing::error!(%error, "读写候选失败");
-    reject(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+fn internal(error: impl std::fmt::Display) -> Rejection {
+    tracing::error!(error = %error, "读写候选失败");
+    reject(StatusCode::INTERNAL_SERVER_ERROR, "读写候选失败")
 }
 
 fn not_found() -> Rejection {
@@ -67,7 +67,7 @@ pub async fn list_suggestions(
     let suggestions = suggestions::list(&pool, id).await.map_err(internal)?;
     let editor_uses = crate::server::workbench::editor::suggestions::list(&pool, id)
         .await
-        .map_err(|error| reject(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(internal)?;
     Ok(Json(SuggestionList {
         suggestions,
         editor_uses,
@@ -164,5 +164,21 @@ pub async fn dismiss_suggestion(
         DismissOutcome::Dismissed(suggestion) => Ok(Json(*suggestion)),
         DismissOutcome::NotFound => Err(not_found()),
         DismissOutcome::NotPending(suggestion) => Err(not_pending(&suggestion)),
+    }
+}
+
+#[cfg(test)]
+mod error_scrub_tests {
+    use super::*;
+
+    #[test]
+    fn internal_error_scrubs_raw_database_details() {
+        let (status, Json(err)) = internal(sqlx::Error::Protocol(
+            "sqlite3: no such table: clip_suggestions".into(),
+        ));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_string(&err).unwrap();
+        assert!(!body.contains("sqlite3"));
+        assert!(!body.contains("clip_suggestions"));
     }
 }
