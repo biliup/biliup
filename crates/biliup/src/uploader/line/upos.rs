@@ -130,7 +130,7 @@ impl Upos {
     ) -> Result<impl Stream<Item = Result<(UposPart, usize)>> + 'a>
     where
         F: Stream<Item = Result<(B, usize)>> + 'a,
-        B: Into<Body> + Clone,
+        B: Into<Body> + Clone + 'a,
     {
         // let mut parts = Vec::new();
 
@@ -140,7 +140,6 @@ impl Upos {
         let chunk_size = self.bucket.chunk_size;
         // 获取分块数量
         let chunks_num = total_size.div_ceil(chunk_size as u64) as usize;
-        let timeout = chunk_timeout(chunk_size);
         // let file = tokio::io::BufReader::with_capacity(chunk_size, file);
         let client = &self.client.client;
         let url = &self.url;
@@ -148,22 +147,62 @@ impl Upos {
         let stream = stream
             // let mut chunks = read_chunk(file, chunk_size)
             .enumerate()
-            .map(move |(i, chunk)| async move {
-                let (chunk, len) = chunk?;
+            .scan((0u64, false), move |(next_offset, failed), (i, chunk)| {
+                if *failed {
+                    return std::future::ready(None);
+                }
+                let prepared = match chunk {
+                    Ok((chunk, len)) => {
+                        if len == 0 {
+                            *failed = true;
+                            Err(Kind::Custom(
+                                "UPOS stream chunk size must be greater than zero".into(),
+                            ))
+                        } else {
+                            match next_offset.checked_add(len as u64) {
+                                Some(end) if end <= total_size => {
+                                    let start = *next_offset;
+                                    *next_offset = end;
+                                    Ok((i, start, end, chunk, len))
+                                }
+                                Some(end) => {
+                                    *failed = true;
+                                    Err(Kind::Custom(format!(
+                                        "UPOS stream chunk {} exceeds declared total_size (end={} > total={})",
+                                        i + 1,
+                                        end,
+                                        total_size
+                                    )))
+                                }
+                                None => {
+                                    *failed = true;
+                                    Err(Kind::Custom("UPOS stream byte offset overflow".into()))
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        *failed = true;
+                        Err(err)
+                    }
+                };
+                std::future::ready(Some(prepared))
+            })
+            .map(move |prepared| async move {
+                let (i, start, end, chunk, len) = prepared?;
                 if observer.is_some_and(|observer| !observer.can_upload()) {
                     return Err(Kind::Custom("上传已取消".into()));
                 }
-                // let len = chunk.len();
-                // println!("{}", len);
+                let timeout = chunk_timeout(len.max(chunk_size));
                 let params = Protocol {
                     upload_id,
-                    chunks: chunks_num,
+                    chunks: chunks_num.max(i + 1),
                     total: total_size,
                     chunk: i,
                     size: len,
                     part_number: i + 1,
-                    start: i as u64 * chunk_size as u64,
-                    end: i as u64 * chunk_size as u64 + len as u64,
+                    start,
+                    end,
                 };
                 let mut attempts = 0;
                 retry(|| {
@@ -490,5 +529,157 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("chunk_size"));
+    }
+
+    #[tokio::test]
+    async fn variable_sized_chunks_use_cumulative_byte_offsets_under_concurrency() {
+        use crate::uploader::line::UploadObserver;
+
+        #[derive(Default)]
+        struct RangeRecorder {
+            ranges: Mutex<Vec<(usize, u64, usize)>>,
+        }
+        impl UploadObserver for RangeRecorder {
+            fn chunk_confirmed(&self, _part_number: usize, _bytes: usize) -> bool {
+                true
+            }
+            fn chunk_confirmed_range(&self, part_number: usize, offset: u64, bytes: usize) -> bool {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .push((part_number, offset, bytes));
+                true
+            }
+        }
+
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = puts.clone();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let barrier_srv = barrier.clone();
+        let release_first_srv = release_first.clone();
+
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let recorded = recorded.clone();
+                let barrier = barrier_srv.clone();
+                let release_first = release_first_srv.clone();
+                async move {
+                    let query: HashMap<String, String> =
+                        serde_urlencoded::from_str(uri.query().unwrap_or_default()).unwrap();
+                    let part = query.get("partNumber").cloned();
+                    if part.as_deref() == Some("1") {
+                        barrier.wait().await;
+                        release_first.notified().await;
+                    } else if part.as_deref() == Some("2") {
+                        barrier.wait().await;
+                    }
+                    assert_eq!(body.len().to_string(), query["size"]);
+                    recorded.lock().unwrap().push(query);
+                    if part.as_deref() == Some("2") {
+                        release_first.notify_one();
+                    }
+                    ""
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let upos = Upos {
+            client: StatelessClient::default(),
+            bucket: Bucket {
+                chunk_size: 4,
+                auth: "auth".into(),
+                endpoint: format!("//{addr}"),
+                biz_id: 1,
+                upos_uri: "upos://bucket/file.mp4".into(),
+            },
+            url: format!("http://{addr}/bucket/file.mp4"),
+            upload_id: "upload-id".into(),
+        };
+
+        // Variable-sized chunks: 3 + 5 + 2 = 10 bytes (with bucket.chunk_size = 4).
+        let chunks = vec![
+            Ok::<_, Kind>((Bytes::from_static(b"abc"), 3)),
+            Ok((Bytes::from_static(b"defgh"), 5)),
+            Ok((Bytes::from_static(b"ij"), 2)),
+        ];
+        let observer = RangeRecorder::default();
+        let uploaded = upos
+            .upload_stream_with_observer(futures::stream::iter(chunks), 10, 3, Some(&observer))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(uploaded.len(), 3);
+
+        let mut puts = puts.lock().unwrap().clone();
+        puts.sort_by_key(|q| q["partNumber"].parse::<usize>().unwrap());
+        let wire_ranges: Vec<_> = puts
+            .iter()
+            .map(|q| {
+                (
+                    q["partNumber"].as_str(),
+                    q["chunk"].as_str(),
+                    q["size"].as_str(),
+                    q["start"].as_str(),
+                    q["end"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            wire_ranges,
+            [
+                ("1", "0", "3", "0", "3"),
+                ("2", "1", "5", "3", "8"),
+                ("3", "2", "2", "8", "10"),
+            ]
+        );
+
+        let mut observed = observer.ranges.lock().unwrap().clone();
+        observed.sort_by_key(|(part, _, _)| *part);
+        assert_eq!(observed, vec![(1, 0, 3), (2, 3, 5), (3, 8, 2)]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_or_overflowing_stream_chunks_fail_cleanly() {
+        let (upos, _) = fake_upos().await;
+        let zero_err = upos
+            .upload_stream_with_observer(
+                futures::stream::iter([Ok::<_, Kind>((Bytes::new(), 0))]),
+                4,
+                2,
+                None,
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(zero_err.to_string().contains("greater than zero"));
+
+        let overflow_err = upos
+            .upload_stream_with_observer(
+                futures::stream::iter([
+                    Ok::<_, Kind>((Bytes::from_static(b"abcd"), 4)),
+                    Ok((Bytes::from_static(b"efg"), 3)),
+                ]),
+                6,
+                2,
+                None,
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            overflow_err
+                .to_string()
+                .contains("exceeds declared total_size")
+        );
     }
 }

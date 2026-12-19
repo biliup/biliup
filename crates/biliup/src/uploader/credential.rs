@@ -499,6 +499,56 @@ mod redaction_tests {
             serde_json::from_reader(std::fs::File::open(target).unwrap()).unwrap();
         assert_eq!(saved.token_info.access_token, "after");
     }
+
+    #[test]
+    fn rsa_password_encryption_rejects_bad_pem_and_oversized_input_without_panicking() {
+        // Test PKCS#8 public key (deterministic test fixture, non-sensitive).
+        use base64::Engine as _;
+        use rsa::{
+            Pkcs1v15Encrypt, RsaPrivateKey,
+            pkcs8::{EncodePublicKey, LineEnding},
+        };
+
+        let secret_pwd = "my-super-secret-password";
+        let bad_pem_err =
+            super::encrypt_login_password("hash1234", "not-a-valid-pem", secret_pwd).unwrap_err();
+        assert!(bad_pem_err.to_string().contains("parse RSA public key"));
+        assert!(!bad_pem_err.to_string().contains(secret_pwd));
+
+        let mut rng = rand::thread_rng();
+        let priv_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let pub_pem = priv_key
+            .to_public_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+
+        // 1024-bit RSA PKCS#1 v1.5 max payload is 117 bytes; >300 bytes must return Err cleanly.
+        let long_pwd = format!("{secret_pwd}-{}", "x".repeat(300));
+        let too_long_err =
+            super::encrypt_login_password("hash1234", &pub_pem, &long_pwd).unwrap_err();
+        assert!(too_long_err.to_string().contains("encrypt password"));
+        assert!(!too_long_err.to_string().contains(secret_pwd));
+
+        let encoded = super::encrypt_login_password("hash1234", &pub_pem, secret_pwd).unwrap();
+        let cipher = super::general_purpose::STANDARD_NO_PAD
+            .decode(encoded)
+            .unwrap();
+        let plain = priv_key.decrypt(Pkcs1v15Encrypt, &cipher).unwrap();
+        assert_eq!(plain, format!("hash1234{secret_pwd}").as_bytes());
+    }
+}
+
+fn encrypt_login_password(key_hash: &str, pub_key_pem: &str, password: &str) -> Result<String> {
+    let mut rng = rand::thread_rng();
+    let pub_key = RsaPublicKey::from_public_key_pem(pub_key_pem)
+        .map_err(|e| Kind::Custom(format!("failed to parse RSA public key: {e}")))?;
+    let mut plaintext = String::with_capacity(key_hash.len() + password.len());
+    plaintext.push_str(key_hash);
+    plaintext.push_str(password);
+    let enc_data = pub_key
+        .encrypt(&mut rng, Pkcs1v15Encrypt, plaintext.as_bytes())
+        .map_err(|e| Kind::Custom(format!("failed to encrypt password: {e}")))?;
+    Ok(general_purpose::STANDARD_NO_PAD.encode(enc_data))
 }
 
 #[derive(Debug)]
@@ -612,13 +662,8 @@ impl Credential {
 
     pub async fn login_by_password(&self, username: &str, password: &str) -> Result<LoginInfo> {
         // The type of `payload` is `serde_json::Value`
-        let mut rng = rand::thread_rng();
         let (key_hash, pub_key) = self.get_key().await?;
-        let pub_key = RsaPublicKey::from_public_key_pem(&pub_key).unwrap();
-        let enc_data = pub_key
-            .encrypt(&mut rng, Pkcs1v15Encrypt, (key_hash + password).as_bytes())
-            .expect("failed to encrypt");
-        let encrypt_password = general_purpose::STANDARD_NO_PAD.encode(enc_data);
+        let encrypt_password = encrypt_login_password(&key_hash, &pub_key, password)?;
         let mut payload = json!({
             "actionKey": "appkey",
             "appkey": AppKeyStore::Android.app_key(),
