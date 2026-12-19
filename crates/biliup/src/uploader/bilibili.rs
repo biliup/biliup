@@ -366,8 +366,12 @@ impl Video {
             return title.to_string();
         }
 
+        if max_chars <= 3 {
+            return title.chars().take(max_chars).collect();
+        }
+
         // 截断到max_chars-3个字符，然后添加"..."
-        let truncated: String = title.chars().take(max_chars - 3).collect();
+        let truncated: String = title.chars().take(max_chars.saturating_sub(3)).collect();
         format!("{}...", truncated)
     }
 }
@@ -405,6 +409,18 @@ mod video_cid_tests {
             assert!(video.cid.is_none());
             assert!(serde_json::to_value(video).unwrap().get("cid").is_none());
         }
+    }
+
+    #[test]
+    fn truncate_title_handles_tiny_limits_and_unicode_without_underflow() {
+        assert_eq!(Video::truncate_title("abcdef", 0), "");
+        assert_eq!(Video::truncate_title("abcdef", 1), "a");
+        assert_eq!(Video::truncate_title("abcdef", 2), "ab");
+        assert_eq!(Video::truncate_title("abcdef", 3), "abc");
+        assert_eq!(Video::truncate_title("abcdef", 4), "a...");
+        assert_eq!(Video::truncate_title("abc", 3), "abc");
+        assert_eq!(Video::truncate_title("你好世界测试", 2), "你好");
+        assert_eq!(Video::truncate_title("你好世界测试", 5), "你好...");
     }
 }
 
@@ -528,7 +544,7 @@ impl BiliBili {
             payload
         };
 
-        let ret: ResponseData = reqwest::Client::proxy_builder(proxy)
+        let ret: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
             .user_agent("Mozilla/5.0 os/android model/Mi 10 Pro mobi_app/android_bbs build/2800030 channel/master osVer/13 kernel_version/V14.0.4.0.TJACNXM BiliDroid/5.6.0 (bbcallen@gmail.com)")
             .timeout(Duration::new(60, 0))
             .build()?
@@ -577,7 +593,7 @@ impl BiliBili {
             payload
         };
 
-        let ret: ResponseData = reqwest::Client::proxy_builder(proxy)
+        let ret: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
             .user_agent("Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/MI 6 mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2")
             .timeout(Duration::new(60, 0))
             .build()?
@@ -615,7 +631,7 @@ impl BiliBili {
 
         let jar = self.web_cookie_jar(&url)?;
 
-        let ret: ResponseData = reqwest::Client::proxy_builder(proxy)
+        let ret: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
             .cookie_provider(std::sync::Arc::new(jar))
             .timeout(Duration::new(60, 0))
@@ -700,7 +716,7 @@ impl BiliBili {
             payload
         };
 
-        let ret: Value = reqwest::Client::proxy_builder(proxy)
+        let ret: Value = reqwest::Client::try_proxy_builder(proxy)?
             .user_agent("Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/MI 6 mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2")
             .timeout(Duration::new(60, 0))
             .build()?
@@ -722,7 +738,7 @@ impl BiliBili {
 
     /// 查询视频的 json 信息
     pub async fn video_data(&self, vid: &Vid, proxy: Option<&str>) -> Result<Value> {
-        let res: ResponseData = reqwest::Client::proxy_builder(proxy)
+        let res: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
             .timeout(Duration::new(60, 0))
             .build()?

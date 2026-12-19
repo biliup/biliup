@@ -408,11 +408,18 @@ impl<'a> LifecycleFile<'a> {
 }
 
 pub fn format_filename(file_name: &str) -> String {
-    let local: DateTime<Local> = Local::now();
-    // let time_str = local.format("%Y-%m-%dT%H_%M_%S");
-    let time_str = local.format(file_name);
-    // format!("{file_name}{time_str}")
-    time_str.to_string()
+    format_filename_at(file_name, &Local::now())
+}
+
+fn format_filename_at(file_name: &str, local: &DateTime<Local>) -> String {
+    let mut out = String::with_capacity(file_name.len());
+    match local
+        .format_with_items(chrono::format::StrftimeItems::new_lenient(file_name))
+        .write_to(&mut out)
+    {
+        Ok(()) => out,
+        Err(_) => file_name.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -549,5 +556,20 @@ mod tests {
         assert!(seg.size_needed());
 
         Ok(())
+    }
+
+    #[test]
+    fn format_filename_never_panics_on_dangling_or_invalid_percent_specifiers() {
+        use chrono::TimeZone;
+
+        let fixed = Local.with_ymd_and_hms(2026, 5, 6, 7, 8, 9).unwrap();
+        assert_eq!(format_filename_at("%", &fixed), "%");
+        assert_eq!(format_filename_at("live_%", &fixed), "live_%");
+        assert_eq!(format_filename_at("100%游戏_%Q_%", &fixed), "100%游戏_%Q_%");
+        assert_eq!(
+            format_filename_at("100%达成_%Y-%m-%dT%H_%M_%S_%", &fixed),
+            "100%达成_2026-05-06T07_08_09_%"
+        );
+        assert_eq!(format_filename("plain_title_%"), "plain_title_%");
     }
 }
