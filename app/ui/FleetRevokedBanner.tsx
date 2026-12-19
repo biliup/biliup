@@ -4,6 +4,7 @@ import React, { useRef, useState } from 'react'
 import { Banner, Button, Popconfirm, Space, Toast } from '@douyinfe/semi-ui'
 import { mutate } from 'swr'
 import { ME_KEY, proxy } from '@/app/lib/api-streamer'
+import { revalidateStreamers } from '@/app/lib/markers'
 import { useMe } from '@/app/lib/use-me'
 
 export const REVOKED_TITLE = '该节点已被移出机群，原受管主播已暂停，确认后手动恢复'
@@ -49,7 +50,7 @@ export default function FleetRevokedBanner({
         await proxy('/v1/node/revoked', { method: 'DELETE' })
         Toast.info('已关闭提示，这些直播间保持暂停')
       }
-      await Promise.all([mutate(ME_KEY), mutate('/v1/streamers')])
+      await Promise.all([mutate(ME_KEY), revalidateStreamers()])
     } catch (e: any) {
       Toast.error(`${kind === 'resume' ? '恢复' : '操作'}失败：${e?.message ?? String(e)}`)
     } finally {

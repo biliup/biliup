@@ -1,4 +1,4 @@
-import { mutate } from 'swr'
+import { mutate, type Arguments, type ScopedMutator } from 'swr'
 import { apiFetch, handleResponse } from './api-streamer'
 
 /** GET / POST /v1/sessions/{id}/markers 返回的标记 */
@@ -58,10 +58,24 @@ async function sendJson<T>(url: string, method: string, body: unknown): Promise<
   return res.json()
 }
 
-/** 卡片、监视器上的本场标记数来自 /v1/streamers，回看页的列表来自本场的标记接口，标记增删改后各刷新一次 */
+/** 匹配需要随直播间状态/标记数一起刷新的 SWR 缓存键（完整列表、概览页及分页列表） */
+export function isStreamerCacheKey(key?: Arguments): boolean {
+  return (
+    key === '/v1/streamers' ||
+    key === '/v1/overview' ||
+    (typeof key === 'string' && (key === '/v1/streamers/page' || key.startsWith('/v1/streamers/page?')))
+  )
+}
+
+/** 统一失效 `/v1/streamers`、`/v1/overview` 与 `/v1/streamers/page*` 缓存 */
+export function revalidateStreamers(mutateFn: ScopedMutator = mutate) {
+  return mutateFn(isStreamerCacheKey)
+}
+
+/** 卡片、监视器、概览与分页列表上的本场标记数与回看页的标记列表，增删改后各刷新一次 */
 function refreshMarkers(sessionId: number, counts = true) {
   void mutate(markersUrl(sessionId))
-  if (counts) void mutate('/v1/streamers')
+  if (counts) void revalidateStreamers()
 }
 
 /**

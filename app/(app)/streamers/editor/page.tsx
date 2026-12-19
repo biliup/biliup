@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import useSWR, { mutate } from 'swr'
 import { Button, Empty, Notification, Spin } from '@douyinfe/semi-ui'
 import { fetcher, put, sendRequest, type LiveStreamerEntity, type StudioEntity } from '@/app/lib/api-streamer'
+import { revalidateStreamers } from '@/app/lib/markers'
 import { formListToHookStep } from '@/app/lib/postprocessor'
 import { useMe } from '@/app/lib/use-me'
 import StreamerEditor from '@/app/ui/StreamerEditor'
@@ -43,7 +44,7 @@ function EditorPage() {
     try {
       if (entity) await put('/v1/streamers', { arg: payload })
       else await sendRequest('/v1/streamers', { arg: payload })
-      await mutate('/v1/streamers')
+      await revalidateStreamers()
       router.push(BACK.href)
     } catch (error) {
       Notification.error({ title: entity ? '更新失败' : '创建失败', content: error instanceof Error ? error.message : String(error) })
