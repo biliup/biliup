@@ -50,6 +50,8 @@ fn live_options(config: &Config) -> LiveOptions {
                 .unwrap_or_else(|| "stream".to_string()),
             cdn: config.bili_cdn.clone().unwrap_or_default(),
             cdn_fallback: config.bili_cdn_fallback.unwrap_or(false),
+            force_source: config.bili_force_source.unwrap_or(false),
+            replace_cn01: config.bili_replace_cn01.clone().unwrap_or_default(),
             hls_transcode_timeout: config.bili_hls_transcode_timeout.unwrap_or(60),
             anonymous_origin: config.bili_anonymous_origin.unwrap_or(false),
             live_api: config.bili_liveapi.clone(),
@@ -184,6 +186,28 @@ pub fn downloader_runtime(
     stream: &LiveStream,
     output_format: Option<&str>,
 ) -> DownloaderRuntime {
+    downloader_runtime_with_proxy(config_type, stream, output_format, None)
+}
+
+pub fn downloader_runtime_with_config(
+    config: &Config,
+    stream: &LiveStream,
+    output_format: Option<&str>,
+) -> DownloaderRuntime {
+    downloader_runtime_with_proxy(
+        config.downloader,
+        stream,
+        output_format,
+        config.effective_proxy(),
+    )
+}
+
+fn downloader_runtime_with_proxy(
+    config_type: Option<DownloaderType>,
+    stream: &LiveStream,
+    output_format: Option<&str>,
+    proxy: Option<&str>,
+) -> DownloaderRuntime {
     // mesio 与 stream-gears 都不转封装，只把扩展名改成 .mp4 会得到没有可用视频流的文件
     let wants_mp4 = output_format.is_some_and(|format| {
         format
@@ -220,7 +244,9 @@ pub fn downloader_runtime(
         {
             streamlink_runtime(stream)
         }
-        DownloaderType::YtDlp | DownloaderType::Ytarchive => ytdlp_runtime(stream, downloader_type),
+        DownloaderType::YtDlp | DownloaderType::Ytarchive => {
+            ytdlp_runtime(stream, downloader_type, proxy)
+        }
         _ => DownloaderRuntime::from_type(downloader_type),
     }
 }
@@ -272,20 +298,41 @@ fn streamlink_platform(platform: &StreamlinkPlatform) -> Platform {
     }
 }
 
-fn ytdlp_runtime(stream: &LiveStream, downloader_type: DownloaderType) -> DownloaderRuntime {
+fn ytdlp_runtime(
+    stream: &LiveStream,
+    downloader_type: DownloaderType,
+    proxy: Option<&str>,
+) -> DownloaderRuntime {
+    let proxy = proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let cfg = match stream.runtime_options.as_ref() {
-        Some(RuntimeOptions::YtDlp(options)) => ytdlp_config(options, downloader_type),
+        Some(RuntimeOptions::YtDlp(options)) => {
+            ytdlp_config(options, downloader_type, proxy.as_deref())
+        }
         _ => YtDlpConfig {
             webpage_url: stream.url.clone(),
             download_url: Some(stream.raw_stream_url.clone()),
             backend: ytdlp_backend(None, downloader_type),
+            proxy,
             ..Default::default()
         },
     };
     DownloaderRuntime::YtDlp(Box::new(YtDlpDownloader::new(cfg)))
 }
 
-fn ytdlp_config(options: &YtDlpOptions, downloader_type: DownloaderType) -> YtDlpConfig {
+fn ytdlp_config(
+    options: &YtDlpOptions,
+    downloader_type: DownloaderType,
+    proxy: Option<&str>,
+) -> YtDlpConfig {
+    let (arg_proxy, extra_ytdlp_args) = extract_proxy_from_extra_args(&options.extra_ytdlp_args);
+    let proxy = proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or(arg_proxy);
     YtDlpConfig {
         webpage_url: options.webpage_url.clone(),
         download_url: options.download_url.clone(),
@@ -294,14 +341,44 @@ fn ytdlp_config(options: &YtDlpOptions, downloader_type: DownloaderType) -> YtDl
         use_live_cover: options.use_live_cover,
         cover_url: options.cover_url.clone(),
         cookies_file: options.cookies_file.clone(),
+        proxy,
         prefer_vcodec: options.prefer_vcodec.clone(),
         prefer_acodec: options.prefer_acodec.clone(),
         max_filesize: options.max_filesize.clone(),
         max_height: options.max_height,
         download_archive: options.download_archive.clone(),
-        extra_ytdlp_args: options.extra_ytdlp_args.clone(),
+        extra_ytdlp_args,
         ..Default::default()
     }
+}
+
+fn extract_proxy_from_extra_args(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut extracted = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--proxy" {
+            if let Some(val) = args.get(idx + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    extracted = Some(trimmed.to_string());
+                }
+                idx += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--proxy=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                extracted = Some(trimmed.to_string());
+            }
+            idx += 1;
+            continue;
+        }
+        remaining.push(arg.clone());
+        idx += 1;
+    }
+    (extracted, remaining)
 }
 
 fn ytdlp_backend(
@@ -487,5 +564,75 @@ mod tests {
         let runtime =
             downloader_runtime(Some(DownloaderType::Ffmpeg), &twitch, None).with_ffmpeg_args(args);
         assert!(matches!(runtime, DownloaderRuntime::StreamLink(_)));
+    }
+
+    #[test]
+    fn live_options_wires_bili_force_source_and_replace_cn01() {
+        let default_opts = live_options(&Config::default());
+        assert!(!default_opts.bilibili.force_source);
+        assert!(default_opts.bilibili.replace_cn01.is_empty());
+
+        let cfg = Config {
+            bili_force_source: Some(true),
+            bili_replace_cn01: Some(vec!["cn-tj-ct-01-01".into(), "cn-hjlheb-cu-01-01".into()]),
+            ..Config::default()
+        };
+        let opts = live_options(&cfg);
+        assert!(opts.bilibili.force_source);
+        assert_eq!(
+            opts.bilibili.replace_cn01,
+            vec![
+                "cn-tj-ct-01-01".to_string(),
+                "cn-hjlheb-cu-01-01".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn ytdlp_config_and_runtime_wire_proxy_from_config_and_extra_args() {
+        use crate::server::config::MediaProxy;
+
+        let mut yt_stream = stream(DownloaderHint::YtDlp);
+        yt_stream.runtime_options = Some(RuntimeOptions::YtDlp(YtDlpOptions {
+            webpage_url: "https://www.youtube.com/watch?v=abc".into(),
+            download_url: None,
+            backend: YtDlpBackend::YtDlp,
+            is_live: false,
+            use_live_cover: false,
+            cover_url: None,
+            cookies_file: None,
+            prefer_vcodec: None,
+            prefer_acodec: None,
+            max_filesize: None,
+            max_height: None,
+            download_archive: None,
+            extra_ytdlp_args: vec![
+                "--proxy=http://arg-proxy.test:8080".into(),
+                "--no-part".into(),
+            ],
+        }));
+
+        // Explicit Config proxy takes precedence over extra_ytdlp_args and removes duplicate --proxy.
+        let cfg = Config {
+            mesio_media_proxy: Some(
+                MediaProxy::try_from("http://127.0.0.1:7890".to_string()).unwrap(),
+            ),
+            ..Config::default()
+        };
+        let DownloaderRuntime::YtDlp(yt) = downloader_runtime_with_config(&cfg, &yt_stream, None)
+        else {
+            panic!("expected YtDlp runtime");
+        };
+        assert_eq!(yt.proxy(), Some("http://127.0.0.1:7890"));
+        assert_eq!(yt.extra_ytdlp_args(), &["--no-part".to_string()]);
+
+        // Without Config proxy, --proxy in extra_ytdlp_args is wired into YtDlpConfig::proxy.
+        let DownloaderRuntime::YtDlp(yt_from_args) =
+            downloader_runtime_with_config(&Config::default(), &yt_stream, None)
+        else {
+            panic!("expected YtDlp runtime");
+        };
+        assert_eq!(yt_from_args.proxy(), Some("http://arg-proxy.test:8080"));
+        assert_eq!(yt_from_args.extra_ytdlp_args(), &["--no-part".to_string()]);
     }
 }

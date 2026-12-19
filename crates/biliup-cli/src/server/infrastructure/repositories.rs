@@ -95,6 +95,19 @@ pub async fn get_config(pool: &ConnectionPool) -> AppResult<Config> {
             serde_json::from_str(&configuration.value).change_context(AppError::Unknown)?;
         json.normalize_segment_limits();
         json.validate_segment_limits()?;
+        if let Err(reason) = json.validate_pool_sizes() {
+            tracing::warn!(
+                pool1_size = json.pool1_size,
+                pool2_size = json.pool2_size,
+                %reason,
+                "数据库中存在无效线程池大小配置，已恢复默认值以防录制与上传冻结"
+            );
+            json.clamp_zero_pool_sizes();
+        }
+        json.validate_pool_sizes()
+            .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
+        json.validate_mosaic()
+            .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
         Ok(json)
     } else {
         // 如果数据库中没有配置，返回默认配置
@@ -112,6 +125,12 @@ pub async fn upsert_config(pool: &ConnectionPool, config: &Config) -> AppResult<
     let mut config = config.clone();
     config.normalize_segment_limits();
     config.validate_segment_limits()?;
+    config
+        .validate_pool_sizes()
+        .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
+    config
+        .validate_mosaic()
+        .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
     let value_txt = serde_json::to_string(&config).change_context(AppError::Unknown)?;
     let mut tx = pool.begin().await.change_context(AppError::Unknown)?;
 
@@ -920,5 +939,46 @@ mod cookie_tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn get_and_upsert_config_guard_pool_sizes_and_mosaic_settings() {
+        use super::{get_config, upsert_config};
+        use crate::server::config::Config;
+
+        let (_dir, pool) = setup().await;
+
+        // Legacy DB row with pool1_size=0 is repaired to default (>0) while keeping valid pool2_size.
+        sqlx::query(
+            "INSERT INTO configuration (key, value) VALUES ('config', '{\"pool1_size\":0,\"pool2_size\":7}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let loaded = get_config(&pool).await.unwrap();
+        assert_eq!(loaded.pool1_size, Config::default().pool1_size);
+        assert_eq!(loaded.pool2_size, 7);
+
+        // upsert_config rejects zero pool sizes and invalid mosaic_config.
+        let bad_pool = Config {
+            pool2_size: 0,
+            ..Config::default()
+        };
+        assert!(upsert_config(&pool, &bad_pool).await.is_err());
+
+        let bad_mosaic = Config {
+            mosaic_config: Some(serde_json::json!("invalid-mosaic-payload")),
+            ..Config::default()
+        };
+        assert!(upsert_config(&pool, &bad_mosaic).await.is_err());
+
+        // Corrupt mosaic_config in DB fails closed on get_config.
+        sqlx::query(
+            "UPDATE configuration SET value = '{\"mosaic_config\":\"corrupt\"}' WHERE key = 'config'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(get_config(&pool).await.is_err());
     }
 }
