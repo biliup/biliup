@@ -41,8 +41,94 @@ use tracing::{debug, info, warn};
 
 /// 扫一遍凭据文件与配置的间隔（投稿时刷新的凭据靠它发现）
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// 主机侧后台巡检即将过期 B 站 OAuth 凭据的间隔（仅当前 `primary` 侧执行，备机绝不并发消耗一次性 `refresh_token`）
+const OAUTH_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// 距离 Cookie `expires` 不足 24 小时时由主机提前自动续期并同步给备机
+const OAUTH_REFRESH_LEAD_SECS: i64 = 24 * 60 * 60;
 /// 改配对设置时最多等对端回话这么久
 const ASK_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CredentialFreshness {
+    pub oauth_epoch: Option<u64>,
+    pub max_cookie_expires: Option<i64>,
+    pub issued_at: Option<i64>,
+}
+
+pub(crate) fn credential_freshness(info: &LoginInfo) -> CredentialFreshness {
+    let oauth_epoch = info
+        .cookie_info
+        .get("biliup_oauth_epoch")
+        .and_then(Value::as_u64);
+    let issued_at = info
+        .cookie_info
+        .get("biliup_issued_at")
+        .and_then(Value::as_i64)
+        .or_else(|| info.cookie_info.get("timestamp").and_then(Value::as_i64));
+    let max_cookie_expires = info
+        .cookie_info
+        .get("cookies")
+        .and_then(Value::as_array)
+        .and_then(|cookies| {
+            cookies
+                .iter()
+                .filter_map(|cookie| cookie.get("expires").and_then(Value::as_i64))
+                .max()
+        });
+    CredentialFreshness {
+        oauth_epoch,
+        max_cookie_expires,
+        issued_at,
+    }
+}
+
+/// 判断对端发来的 `incoming` 是否在单调代次、Cookie 过期时间或签发时刻上严格旧于本机现存 `local`
+pub(crate) fn credential_is_older(incoming: &LoginInfo, local: &LoginInfo) -> bool {
+    let inc = credential_freshness(incoming);
+    let loc = credential_freshness(local);
+    if let (Some(i), Some(l)) = (inc.oauth_epoch, loc.oauth_epoch)
+        && i != l
+    {
+        return i < l;
+    }
+    if let (Some(i), Some(l)) = (inc.max_cookie_expires, loc.max_cookie_expires)
+        && i != l
+    {
+        return i < l;
+    }
+    if let (Some(i), Some(l)) = (inc.issued_at, loc.issued_at)
+        && i != l
+    {
+        return i < l;
+    }
+    false
+}
+
+/// 给新刷新的 `LoginInfo` 写入单调递增的代次号与签发毫秒时间戳（落在 `cookie_info` 扩展键上，兼容原有 JSON 结构）
+pub(crate) fn stamp_oauth_generation(
+    info: &mut LoginInfo,
+    previous_epoch: Option<u64>,
+    issued_at_ms: i64,
+) {
+    if let Some(obj) = info.cookie_info.as_object_mut() {
+        let next_epoch = previous_epoch.unwrap_or(0).saturating_add(1);
+        obj.insert("biliup_oauth_epoch".into(), Value::from(next_epoch));
+        obj.insert("biliup_issued_at".into(), Value::from(issued_at_ms));
+    }
+}
+
+/// 供备机投稿登录前判断本地凭据是否已过 Cookie 有效期（未过期时备机只读使用，不主动触发 OAuth `refresh_token` 轮换）
+pub(crate) fn cookie_file_expired(path: &Path, now_sec: i64) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return true;
+    };
+    let Ok(info) = serde_json::from_slice::<LoginInfo>(&bytes) else {
+        return true;
+    };
+    credential_freshness(&info)
+        .max_cookie_expires
+        .is_some_and(|expires| expires <= now_sec)
+}
 
 /// 一主一备（H2）允许跨机双向同步的全局配置显式白名单：
 /// 仅包含安全的共享录制/上传参数与经脱敏校验的斗鱼 Web Cookie，
@@ -117,7 +203,6 @@ pub const SYNCED_CONFIG_KEYS: &[&str] = &[
     "twitcasting_danmaku",
     "twitcasting_quality",
 ];
-
 pub fn synced_config_key(name: &str) -> bool {
     SYNCED_CONFIG_KEYS.contains(&name)
 }
@@ -375,6 +460,11 @@ impl Member {
 
     pub fn primary(&self) -> Side {
         *self.primary.lock().unwrap()
+    }
+
+    /// 配对生效期间仅允许当前 `Primary` 侧主动执行后台 OAuth `refresh_token` 轮换，防止主备并发续期互踢
+    pub fn may_refresh_oauth(&self) -> bool {
+        self.side == self.primary()
     }
 
     /// 停下（进程退出、节点代理停止），文件留着，下次接着来
@@ -702,7 +792,12 @@ impl Member {
             let key = account_key(account.mid);
             let hash = digest_bytes(&bytes);
             if state.file.book.get(&key).and_then(|r| r.digest.as_deref()) != Some(hash.as_str()) {
-                let at = modified_ms(Path::new(&account.path)).unwrap_or_else(now_ms);
+                let already_tracked = state.file.book.get(&key).is_some();
+                let at = if already_tracked {
+                    now_ms()
+                } else {
+                    modified_ms(Path::new(&account.path)).unwrap_or_else(now_ms)
+                };
                 state.file.book.write(&key, self.side, at, Some(hash));
                 state.file.enqueue(&key);
                 changed.push(account.mid);
@@ -1157,6 +1252,13 @@ impl Member {
             Some(account) => PathBuf::from(account.path),
             None => self.dir.join(format!("{mid}.json")),
         };
+        if let Ok(existing_bytes) = tokio::fs::read(&path).await
+            && let Ok(local_info) = serde_json::from_slice::<LoginInfo>(&existing_bytes)
+            && local_info.token_info.mid == mid
+            && credential_is_older(&info, &local_info)
+        {
+            return Err("本机持有更新代次或更晚过期的有效 B 站凭据，拒绝被对端旧凭据覆盖".into());
+        }
         save_login_info(&path, &info)
             .await
             .map_err(|e| format!("写不了凭据文件：{e}"))?;
@@ -1194,13 +1296,82 @@ impl Member {
     pub async fn book(&self) -> Book {
         self.state.lock().await.file.book.clone()
     }
+
+    /// 仅在当前本机担任配对 `Primary` 时巡检即将到期的 B 站凭据并提前续期（递增 `biliup_oauth_epoch`），
+    /// 备机侧直接跳过后台续期，避免一次性 `refresh_token` 在双端并发消费失效。
+    pub(crate) async fn refresh_expiring_oauth_if_primary(&self) -> usize {
+        if !self.may_refresh_oauth() {
+            return 0;
+        }
+        let now_sec = now_ms() / 1_000;
+        let mut refreshed = 0usize;
+        for account in registered(&self.services).await {
+            let path = PathBuf::from(&account.path);
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                continue;
+            };
+            let Ok(info) = serde_json::from_slice::<LoginInfo>(&bytes) else {
+                continue;
+            };
+            let freshness = credential_freshness(&info);
+            let Some(expires) = freshness.max_cookie_expires else {
+                continue;
+            };
+            if expires > now_sec.saturating_add(OAUTH_REFRESH_LEAD_SECS) {
+                continue;
+            }
+            if let Ok(_guard) = biliup::uploader::credential::lock_credential_file(&path).await
+                && let Ok(latest_bytes) = tokio::fs::read(&path).await
+                && let Ok(latest_info) = serde_json::from_slice::<LoginInfo>(&latest_bytes)
+            {
+                let latest_freshness = credential_freshness(&latest_info);
+                if latest_freshness
+                    .max_cookie_expires
+                    .is_some_and(|exp| exp <= now_sec.saturating_add(OAUTH_REFRESH_LEAD_SECS))
+                {
+                    match biliup::uploader::credential::Credential::new(None)
+                        .renew_tokens(latest_info)
+                        .await
+                    {
+                        Ok(mut renewed) => {
+                            stamp_oauth_generation(
+                                &mut renewed,
+                                latest_freshness.oauth_epoch,
+                                now_ms(),
+                            );
+                            drop(_guard);
+                            if save_login_info(&path, &renewed).await.is_ok() {
+                                refreshed += 1;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                mid = account.mid,
+                                error = %e,
+                                "配对同步：主机后台续期 B 站 OAuth 凭据失败"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if refreshed > 0 {
+            self.scan().await;
+        }
+        refreshed
+    }
 }
 
 async fn watch(member: Weak<Member>) {
     let mut changes = super::config_changes();
     let mut ticker = tokio::time::interval(SCAN_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut oauth_ticker = tokio::time::interval(OAUTH_CHECK_INTERVAL);
+    oauth_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 跳过首次立即触发，不在启动瞬间发起外部续期请求
+    oauth_ticker.tick().await;
     loop {
+        let mut check_oauth = false;
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
@@ -1208,10 +1379,16 @@ async fn watch(member: Weak<Member>) {
                 }
             }
             _ = ticker.tick() => {}
+            _ = oauth_ticker.tick() => {
+                check_oauth = true;
+            }
         }
         let Some(member) = member.upgrade() else {
             return;
         };
+        if check_oauth {
+            let _ = member.refresh_expiring_oauth_if_primary().await;
+        }
         member.scan().await;
     }
 }
@@ -2206,6 +2383,108 @@ pub(crate) mod tests {
             nm.accounts_status().await["pending"] == 0 && cm.accounts_status().await["count"] == 2
         })
         .await;
+        wire.cut(&cm, &nm);
+        cm.stop();
+        nm.stop();
+    }
+
+    #[tokio::test]
+    async fn primary_is_sole_oauth_refresher_and_stale_credentials_cannot_overwrite_newer_tokens() {
+        let c = machine().await;
+        let n = machine().await;
+        let cm = start(Side::Controller, &c).await;
+        let nm = start(Side::Node, &n).await;
+
+        // 1) 默认控制面是 Primary：仅控制面允许后台续期 OAuth，备机禁止并发续期；角色互换后随之切换
+        assert!(cm.may_refresh_oauth());
+        assert!(!nm.may_refresh_oauth());
+        assert_eq!(nm.refresh_expiring_oauth_if_primary().await, 0);
+        cm.set_primary(Side::Node);
+        nm.set_primary(Side::Node);
+        assert!(!cm.may_refresh_oauth());
+        assert!(nm.may_refresh_oauth());
+        cm.set_primary(Side::Controller);
+        nm.set_primary(Side::Controller);
+
+        let wire = Wire::connect(&cm, &nm, false).await;
+        eventually("起步同步完", || async { cm.pending().await == 0 }).await;
+
+        // 2) 主机持有已轮换的新凭据（expires=2_000_000_000, epoch=2），备机因 mtime 抖动或时钟偏快发来
+        //    更高 Stamp.at 的旧凭据（expires=1_800_000_000, epoch=1）：主机拒绝被旧凭据覆盖并反向把新凭据推回备机！
+        let make_timed_cred = |mid: u64, tag: &str, expires: i64, epoch: u64| {
+            serde_json::json!({
+                "cookie_info": {
+                    "cookies": [{
+                        "name": "SESSDATA",
+                        "value": format!("SESS-{tag}"),
+                        "expires": expires,
+                    }],
+                    "biliup_oauth_epoch": epoch,
+                    "biliup_issued_at": expires * 1000,
+                },
+                "sso": [],
+                "token_info": {
+                    "access_token": format!("ACCESS-{tag}"),
+                    "expires_in": 2592000,
+                    "mid": mid,
+                    "refresh_token": format!("REFRESH-{tag}"),
+                },
+                "platform": "BiliTV",
+            })
+            .to_string()
+        };
+
+        let c_file = c.dir.path().join("8888.json");
+        std::fs::write(&c_file, make_timed_cred(8888, "fresh-v2", 2_000_000_000, 2)).unwrap();
+        register_bilibili_cookie(&c.services.pool, &c_file)
+            .await
+            .unwrap()
+            .unwrap();
+        cm.scan().await;
+        let n_file = n.dir.path().join("8888.json");
+        eventually("备机收到新凭据", || async {
+            std::fs::read_to_string(&n_file)
+                .map(|s| s.contains("ACCESS-fresh-v2"))
+                .unwrap_or(false)
+        })
+        .await;
+
+        // 模拟备机发送一条 Stamp.at 更高（+30s 在允许时钟漂移内）但实际是旧代次的已作废凭据
+        let stale_stamp = Stamp {
+            at: now_ms() + 30_000,
+            side: Side::Node,
+        };
+        cm.receive(
+            PairMessage::Secret(PairSecret {
+                seq: 777,
+                mid: 8888,
+                stamp: stale_stamp,
+                content: Some(make_timed_cred(8888, "stale-v1", 1_800_000_000, 1)),
+            }),
+            None,
+        )
+        .await;
+
+        // 主机本地新凭据绝未被旧凭据覆盖
+        let c_text = std::fs::read_to_string(&c_file).unwrap();
+        assert!(
+            c_text.contains("ACCESS-fresh-v2") && !c_text.contains("stale-v1"),
+            "newer rotated credential on primary must survive stale mtime/stamp jitter: {c_text}"
+        );
+
+        // 若备机磁盘也曾被旧文件污染，主机 restamp 后备机也会收敛回 fresh-v2
+        std::fs::write(&n_file, make_timed_cred(8888, "stale-v1", 1_800_000_000, 1)).unwrap();
+        cm.flush_locked(&mut *cm.state.lock().await).await;
+        eventually("双端收敛回新凭据 fresh-v2", || async {
+            std::fs::read_to_string(&n_file)
+                .map(|s| s.contains("ACCESS-fresh-v2"))
+                .unwrap_or(false)
+        })
+        .await;
+
+        assert!(!cookie_file_expired(&c_file, 1_900_000_000));
+        assert!(cookie_file_expired(&c_file, 2_000_000_000));
+
         wire.cut(&cm, &nm);
         cm.stop();
         nm.stop();

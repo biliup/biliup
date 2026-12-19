@@ -335,8 +335,16 @@ impl StandbyCore {
                 }
                 State::Appending => {
                     let bvid = core.sessions[&id].bvid.clone().unwrap_or_default();
-                    info!(id, bvid, "HA：备机上次追加分 P 到一半退出了，重新追加");
-                    core.outs.push(Out::Append { id, bvid });
+                    if super::upload::parse_append_vid(&bvid).is_none() {
+                        core.require_manual(
+                            now,
+                            &id,
+                            "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
+                        );
+                    } else {
+                        info!(id, bvid, "HA：备机上次追加分 P 到一半退出了，重新追加");
+                        core.outs.push(Out::Append { id, bvid });
+                    }
                 }
                 _ => {}
             }
@@ -700,7 +708,13 @@ impl StandbyCore {
                 latest.bvid.as_deref().unwrap_or_default()
             ));
         }
-        Verdict::Append(latest.bvid.clone().unwrap_or_default())
+        let raw_bvid = latest.bvid.as_deref().unwrap_or_default().trim();
+        if super::upload::parse_append_vid(raw_bvid).is_none() {
+            return Verdict::Manual(
+                "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
+            );
+        }
+        Verdict::Append(raw_bvid.to_string())
     }
 
     /// 录完、分段收齐、还在等的场次，按模式与主机的消息决定去向
@@ -757,20 +771,28 @@ impl StandbyCore {
             }
             Verdict::Upload(reason) => self.start_upload(now, id, reason),
             Verdict::Append(bvid) => {
-                info!(
-                    id,
-                    bvid, "HA：主机投成了它那半，备机把自己这半追加为后续分 P"
-                );
-                if let Some(session) = self.touch(id, now) {
-                    session.state = State::Appending;
-                    session.since = now;
-                    session.bvid = Some(bvid.clone());
-                    session.reason = Some("主机投成了它那半".into());
+                if super::upload::parse_append_vid(&bvid).is_none() {
+                    self.require_manual(
+                        now,
+                        id,
+                        "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
+                    );
+                } else {
+                    info!(
+                        id,
+                        bvid, "HA：主机投成了它那半，备机把自己这半追加为后续分 P"
+                    );
+                    if let Some(session) = self.touch(id, now) {
+                        session.state = State::Appending;
+                        session.since = now;
+                        session.bvid = Some(bvid.clone());
+                        session.reason = Some("主机投成了它那半".into());
+                    }
+                    self.outs.push(Out::Append {
+                        id: id.to_string(),
+                        bvid,
+                    });
                 }
-                self.outs.push(Out::Append {
-                    id: id.to_string(),
-                    bvid,
-                });
             }
             Verdict::Manual(reason) => self.require_manual(now, id, reason),
         }
@@ -1947,6 +1969,64 @@ mod tests {
             }
             core.primary_message(122 * MIN, message);
             assert_eq!(state(&core, &id), expected, "yielded = {yielded}");
+        }
+    }
+
+    #[test]
+    fn takeover_append_supports_av_aid_and_parks_unknown_archive_id_in_manual() {
+        // 1) 主机返回 av{aid}：正常进入 Appending 并输出 Out::Append { bvid: "av987654" }
+        let mut core = linked(HaMode::Takeover);
+        let id = takeover(&mut core, 0, 60 * MIN, 120 * MIN);
+        core.link_up(121 * MIN);
+        outs(&mut core);
+        core.primary_message(
+            122 * MIN,
+            HaMessage::Uploaded {
+                key: primary_key(0),
+                room: ROOM,
+                bvid: "av987654".into(),
+                from: 0,
+                to: Some(59 * MIN),
+                yielded: true,
+            },
+        );
+        assert_eq!(state(&core, &id), State::Appending);
+        let emitted = outs(&mut core);
+        assert!(
+            emitted.iter().any(
+                |o| matches!(o, Out::Append { id: s, bvid } if s == &id && bvid == "av987654")
+            ),
+            "expected Out::Append with av987654, got {emitted:?}"
+        );
+
+        // 2) 主机返回 "unknown"（或空串）：不能盲目发起 Vid::Bvid("unknown") 追加，应转入 Manual 待人工确认
+        for bogus in ["unknown", ""] {
+            let mut core = linked(HaMode::Takeover);
+            let id = takeover(&mut core, 0, 60 * MIN, 120 * MIN);
+            core.link_up(121 * MIN);
+            outs(&mut core);
+            core.primary_message(
+                122 * MIN,
+                HaMessage::Uploaded {
+                    key: primary_key(0),
+                    room: ROOM,
+                    bvid: bogus.into(),
+                    from: 0,
+                    to: Some(59 * MIN),
+                    yielded: true,
+                },
+            );
+            assert_eq!(
+                state(&core, &id),
+                State::Manual,
+                "archive id {bogus:?} should park in Manual"
+            );
+            assert!(
+                !outs(&mut core)
+                    .iter()
+                    .any(|o| matches!(o, Out::Append { .. })),
+                "must not emit Out::Append for {bogus:?}"
+            );
         }
     }
 
