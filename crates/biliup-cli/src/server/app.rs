@@ -40,6 +40,28 @@ impl ApplicationController {
         fleet: Fleet,
         shutdown: Option<BoxFuture<'static, ()>>,
     ) -> AppResult<()> {
+        Self::serve_with_desktop_session(
+            listener,
+            enable_login_guard,
+            secure_session_cookie,
+            service_register,
+            fleet,
+            shutdown,
+            None,
+        )
+        .await
+    }
+
+    /// 启动Web服务器（可选启用桌面端每进程本地会话令牌鉴权与 CSP）
+    pub async fn serve_with_desktop_session(
+        listener: TcpListener,
+        enable_login_guard: bool,
+        secure_session_cookie: bool,
+        service_register: ServiceRegister,
+        fleet: Fleet,
+        shutdown: Option<BoxFuture<'static, ()>>,
+        desktop_session: Option<server::api::desktop_session::DesktopSession>,
+    ) -> AppResult<()> {
         // 会话层配置
         // 使用 tower-sessions 建立会话层，将会话作为请求扩展提供
         let session_store = SqliteStore::new(service_register.pool.clone());
@@ -95,6 +117,9 @@ impl ApplicationController {
         let allow_dev_cors = dev_cors_enabled();
         let mut app =
             with_optional_auth_and_dev_cors(protected_routes, enable_login_guard, allow_dev_cors);
+        if let Some(session) = desktop_session.clone() {
+            app = server::api::desktop_session::protect(app, session);
+        }
         if enable_login_guard {
             let key = server::api::replay_share::ShareKey::load(&service_register.pool)
                 .await
@@ -115,6 +140,9 @@ impl ApplicationController {
             app = app.layer(from_fn(move |request, next| {
                 enforce_loopback_request_with(request, next, allow_dev_cors)
             }));
+        }
+        if desktop_session.is_some() {
+            app = app.layer(from_fn(server::api::desktop_session::attach_desktop_csp));
         }
 
         // 启动HTTP服务器

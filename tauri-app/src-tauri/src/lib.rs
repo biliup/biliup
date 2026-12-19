@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use biliup_cli::entry::{self, Logging, ServeOptions};
+use biliup_cli::server::api::desktop_session::DESKTOP_SESSION_PATH;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,6 +45,9 @@ struct Server {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     logging: Mutex<Option<Logging>>,
+    port: u16,
+    bootstrap_url: Url,
+    ready: Arc<AtomicBool>,
 }
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -129,10 +133,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            focus_or_reopen_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -315,6 +316,16 @@ fn start(
         );
     }
 
+    let session_token = entry::generate_desktop_session_token();
+    let bootstrap_url = match desktop_bootstrap_url(port, &session_token) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::error!("invalid desktop bootstrap url on port {port}: {err}");
+            show_error(window, &format!("无法构建桌面会话引导地址：{err}"));
+            return;
+        }
+    };
+
     let (stop, stopped) = oneshot::channel::<()>();
     let options = ServeOptions {
         bind: Ipv4Addr::LOCALHOST.to_string(),
@@ -335,11 +346,12 @@ fn start(
     };
 
     let failed = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let task = {
         let failed = failed.clone();
         let window = window.clone();
         async_runtime::spawn(async move {
-            if let Err(err) = entry::serve(options).await {
+            if let Err(err) = entry::serve_with_desktop_token(options, Some(session_token)).await {
                 failed.store(true, Ordering::SeqCst);
                 tracing::error!("biliup server stopped: {err:?}");
                 show_error(&window, &format!("{err:?}"));
@@ -350,8 +362,12 @@ fn start(
         stop: Mutex::new(Some(stop)),
         task: Mutex::new(Some(task)),
         logging: Mutex::new(Some(logging)),
+        port,
+        bootstrap_url: bootstrap_url.clone(),
+        ready: ready.clone(),
     });
 
+    let app = app.clone();
     let window = window.clone();
     async_runtime::spawn(async move {
         let started = Instant::now();
@@ -375,15 +391,12 @@ fn start(
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let url = format!("http://127.0.0.1:{port}/");
-        tracing::info!(%url, "Web UI ready");
-        match Url::parse(&url) {
-            Ok(url) => {
-                if let Err(err) = window.navigate(url) {
-                    tracing::error!("could not open the Web UI: {err}");
-                }
-            }
-            Err(err) => tracing::error!("invalid Web UI url {url}: {err}"),
+        ready.store(true, Ordering::SeqCst);
+        let public_url = format!("http://127.0.0.1:{port}/");
+        tracing::info!(url = %public_url, "Web UI ready");
+        let target_window = app.get_webview_window(WINDOW_LABEL).unwrap_or(window);
+        if let Err(err) = target_window.navigate(bootstrap_url) {
+            tracing::error!("could not open the Web UI: {err}");
         }
     });
 }
@@ -549,6 +562,66 @@ fn show_error(window: &WebviewWindow, message: &str) {
     }
 }
 
+fn desktop_bootstrap_url(port: u16, token: &str) -> Result<Url, String> {
+    let mut url = Url::parse(&format!("http://127.0.0.1:{port}{DESKTOP_SESSION_PATH}"))
+        .map_err(|err| err.to_string())?;
+    url.query_pairs_mut().append_pair("token", token);
+    Ok(url)
+}
+
+fn should_rebootstrap_window_url(current: Option<&Url>, port: u16) -> bool {
+    let Some(url) = current else {
+        return true;
+    };
+    if url.scheme() == "about" {
+        return true;
+    }
+    if url.port() != Some(port) {
+        // Stay on the startup error screen if startup failed; otherwise bootstrap into Web UI.
+        return !url
+            .fragment()
+            .is_some_and(|frag| frag.starts_with("error="));
+    }
+    // If the WebView lost its session cookie and bounced to `/login`, re-bootstrap cleanly.
+    matches!(url.path().trim_end_matches('/'), "/login" | "/login.html")
+}
+
+fn focus_or_reopen_main_window(app: &AppHandle) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        if let Some(server) = app.try_state::<Server>() {
+            let current = window.url().ok();
+            if server.ready.load(Ordering::SeqCst)
+                && should_rebootstrap_window_url(current.as_ref(), server.port)
+            {
+                let _ = window.navigate(server.bootstrap_url.clone());
+            }
+        }
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+
+    let Some(server) = app.try_state::<Server>() else {
+        return;
+    };
+    let initial_url = if server.ready.load(Ordering::SeqCst) {
+        WebviewUrl::External(server.bootstrap_url.clone())
+    } else {
+        WebviewUrl::default()
+    };
+    if let Ok(window) = WebviewWindowBuilder::new(app, WINDOW_LABEL, initial_url)
+        .title("biliup")
+        .inner_size(1280.0, 800.0)
+        .build()
+    {
+        let _ = window.set_focus();
+    }
+}
+
 fn percent_encode(text: &str) -> String {
     text.bytes().fold(String::new(), |mut out, byte| {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
@@ -563,6 +636,7 @@ fn percent_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use biliup_cli::server::api::desktop_session::DESKTOP_CSP;
 
     #[test]
     fn percent_encoding_round_trips_through_decode_uri_component() {
@@ -590,5 +664,124 @@ mod tests {
         fs::write(&ffmpeg, b"").unwrap();
         assert_eq!(bundled_ffmpeg(Some(resources.clone())), Some(ffmpeg));
         fs::remove_dir_all(&resources).unwrap();
+    }
+
+    #[test]
+    fn desktop_bootstrap_url_uses_256_bit_token_on_loopback_handshake_route() {
+        let token = entry::generate_desktop_session_token();
+        assert_eq!(token.len(), 64);
+        assert!(token
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
+        let url = desktop_bootstrap_url(19159, &token).unwrap();
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.port(), Some(19159));
+        assert_eq!(url.path(), DESKTOP_SESSION_PATH);
+        assert_eq!(url.query(), Some(format!("token={token}")).as_deref());
+    }
+
+    #[test]
+    fn single_instance_reopen_preserves_active_session_and_recovers_login_bounce() {
+        let parse = |raw: &str| Url::parse(raw).unwrap();
+        assert!(should_rebootstrap_window_url(None, 19159));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("about:blank")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://tauri.localhost/")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("tauri://localhost/")),
+            19159
+        ));
+        assert!(!should_rebootstrap_window_url(
+            Some(&parse("http://tauri.localhost/#error=boom")),
+            19159
+        ));
+        assert!(!should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/")),
+            19159
+        ));
+        assert!(!should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/workbench/projects")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/login?next=%2F")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/login/?next=%2F")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/login.html?next=%2F")),
+            19159
+        ));
+    }
+
+    #[test]
+    fn tauri_conf_csp_matches_server_desktop_csp_and_blocks_remote_script_injection() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("tauri.conf.json must define a non-null CSP string");
+        assert_eq!(csp, DESKTOP_CSP);
+
+        let directives: std::collections::HashMap<&str, &str> = csp
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| part.split_once(' ').expect("directive with sources"))
+            .collect();
+
+        let script_src = directives["script-src"];
+        assert!(script_src.contains("'self'"));
+        assert!(script_src.contains("'wasm-unsafe-eval'"));
+        assert!(
+            !script_src
+                .split_whitespace()
+                .any(|token| { matches!(token, "'unsafe-eval'" | "http:" | "https:" | "*") }),
+            "script-src must not permit remote scripts or arbitrary eval: {script_src}"
+        );
+        let style_src = directives["style-src"];
+        assert!(style_src.contains("'unsafe-inline'"));
+        assert!(
+            !style_src
+                .split_whitespace()
+                .any(|token| matches!(token, "http:" | "https:" | "*")),
+            "style-src must not permit remote stylesheets: {style_src}"
+        );
+        assert_eq!(directives["object-src"], "'none'");
+        assert_eq!(directives["base-uri"], "'self'");
+        assert!(directives["worker-src"].contains("blob:"));
+        assert!(directives["worker-src"].contains("data:"));
+        assert!(directives["img-src"]
+            .split_whitespace()
+            .any(|t| t == "https:"));
+        assert!(directives["img-src"]
+            .split_whitespace()
+            .any(|t| t == "http:"));
+        assert!(directives["media-src"]
+            .split_whitespace()
+            .any(|t| t == "https:"));
+        assert!(directives["media-src"]
+            .split_whitespace()
+            .any(|t| t == "http:"));
+        assert!(directives["media-src"].contains("blob:"));
+        assert!(directives["connect-src"].contains("http://127.0.0.1:*"));
+        assert!(directives["connect-src"].contains("ws://127.0.0.1:*"));
+        assert!(directives["connect-src"].contains("ipc:"));
+        assert!(directives["connect-src"].contains("http://ipc.localhost"));
+        assert!(directives["connect-src"]
+            .split_whitespace()
+            .any(|t| t == "https:"));
+        assert!(directives["connect-src"]
+            .split_whitespace()
+            .any(|t| t == "http:"));
     }
 }

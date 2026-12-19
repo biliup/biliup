@@ -1,6 +1,5 @@
 /// 业务路由的访问控制（登录 + 权限点）
 pub mod access;
-pub mod outputs;
 pub mod activity_events;
 /// 认证相关API
 pub mod auth;
@@ -16,6 +15,8 @@ pub mod clip_suggestions;
 pub mod clips;
 /// 弹幕密度曲线（回看页用）
 pub mod danmaku_density;
+/// 桌面端内嵌服务的本地会话引导鉴权与 CSP
+pub mod desktop_session;
 /// 斗鱼Cookie验证
 pub mod douyu_validation;
 pub mod editor;
@@ -39,14 +40,15 @@ pub mod live_rates;
 /// 切片工作台的标记
 pub mod markers;
 pub mod mosaic_frame;
+pub mod outputs;
 /// 非超管的配置与主播数据脱敏
 pub mod redact;
 /// 录后画面、弹幕合成与遮挡图片资产
 pub mod renders;
+pub mod replay_share;
 pub mod session_groups;
 /// 「保留这场」：改场次的保留期
 pub mod session_retention;
-pub mod replay_share;
 pub mod sessions;
 /// 单页应用静态文件处理
 pub mod spa;

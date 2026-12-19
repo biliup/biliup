@@ -316,10 +316,27 @@ pub struct ServeOptions {
     pub fleet: FleetOptions,
 }
 
+/// Generates a 256-bit cryptographically random hex token for bootstrapping a
+/// local desktop WebView session via [`serve_with_desktop_token`].
+pub fn generate_desktop_session_token() -> String {
+    crate::server::api::desktop_session::generate_token()
+}
+
 /// Runs the Web server until shutdown. It only needs a tokio runtime, so an
 /// embedding host (e.g. the desktop app) can spawn it on its own runtime after
 /// calling [`init_tracing_with`].
 pub async fn serve(opts: ServeOptions) -> AppResult<()> {
+    serve_with_desktop_token(opts, None).await
+}
+
+/// Like [`serve`], with an optional per-launch desktop session token. When
+/// `desktop_session_token` is `Some`, `/__desktop_session?token=<token>` issues
+/// an `HttpOnly; SameSite=Strict` cookie and all `/v1/*` API & WebSocket routes
+/// reject requests without that cookie (`401 Unauthorized`).
+pub async fn serve_with_desktop_token(
+    opts: ServeOptions,
+    desktop_session_token: Option<String>,
+) -> AppResult<()> {
     if let Some(dir) = &opts.work_dir {
         std::fs::create_dir_all(dir)
             .and_then(|()| std::env::set_current_dir(dir))
@@ -335,7 +352,7 @@ pub async fn serve(opts: ServeOptions) -> AppResult<()> {
             .change_context(AppError::Unknown)?,
         None => crate::bind((&opts.bind, opts.port), opts.auth).await?,
     };
-    crate::serve_on(
+    crate::serve_on_with_desktop_token(
         listener,
         opts.auth,
         opts.secure_session_cookie,
@@ -344,6 +361,7 @@ pub async fn serve(opts: ServeOptions) -> AppResult<()> {
         opts.user_cookie,
         opts.fleet,
         opts.shutdown,
+        desktop_session_token,
     )
     .await
 }
