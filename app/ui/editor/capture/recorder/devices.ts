@@ -99,13 +99,14 @@ export function watchMeter(stream:MediaStream,owned=false) {
   void ctx.resume().catch(()=>{});
 }
 
-export function closeMonitor(previewOnly=false) {
+export function closeMonitor(previewOnly=false, stopTracks=false) {
   ++monitorSeq;
   if (!monitor || (previewOnly&&!monitor.owned)) return;
-  cancelAnimationFrame(monitor.raf);
-  if(monitor.owned)stopStream(monitor.stream);
-  void monitor.ctx.close().catch(() => {});
+  const active = monitor;
   monitor = undefined;
+  cancelAnimationFrame(active.raf);
+  if(active.owned||stopTracks)stopStream(active.stream);
+  void active.ctx.close().catch(() => {});
   set({ level: 0, peak: 0 });
 }
 
@@ -124,8 +125,8 @@ export let previewWanted: { readonly id: string | undefined; readonly resolution
 let previewSeq = 0;
 
 /** The preview's stream, stopped unless a take records from it (then the take stops it). */
-const stopPreviewStream = () => {
-  if (state.preview && !running?.streams.includes(state.preview)) stopStream(state.preview);
+const stopPreviewStream = (force = false) => {
+  if (state.preview && (force || !running?.streams.includes(state.preview))) stopStream(state.preview);
 };
 
 export async function openPreview(id: string | undefined, resolution: Resolution) {
@@ -151,14 +152,14 @@ export async function openPreview(id: string | undefined, resolution: Resolution
 }
 
 /** Stops the preview's stream (a camera take shows its own meanwhile). */
-export function pausePreview() {
+export function pausePreview(force = false) {
   ++previewSeq;
-  stopPreviewStream();
+  stopPreviewStream(force);
   if (state.preview || state.previewError) set({ preview: undefined, previewError: undefined });
 }
 
-export function closePreview() {
+export function closePreview(force = false) {
   previewWanted = undefined;
-  pausePreview();
+  pausePreview(force);
 }
 

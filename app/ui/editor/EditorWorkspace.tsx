@@ -12,6 +12,7 @@ import {loadRenderAssets,renderAssetsKey} from '@/app/lib/editor/render-assets'
 import { getPlayback, getPreviewPlayback, playback, previewPlayback } from './preview/playback'
 import { layoutOf } from '@/app/lib/editor/state/project'
 import { cancelEditorDragFor } from './timeline/dnd'
+import { cancelTakeFor } from './capture/recorder/take'
 import { Editor } from './workspace/Editor'
 import { restoreWorkspaceLayout } from './workspace/workspaceLayout'
 import {watchEditorPreferences} from '@/app/lib/editor/browser-preference'
@@ -83,6 +84,7 @@ export default function EditorWorkspace({ projectId, active, onClose, ownedSessi
     window.addEventListener('beforeunload', beforeUnload)
     return () => {
       cancelEditorDragFor(instance.store)
+      cancelTakeFor(instance.store)
       disposed = true;remember();clearInterval(timer);if(!ownedSession)instance.dispose(); playback.pause(); playback.reset()
       window.removeEventListener('beforeunload', beforeUnload)
       releaseLeave(); releaseScrollbars?.(); releaseCommands(); releaseStore(); releaseRoot(); releasePreferences()
@@ -90,7 +92,7 @@ export default function EditorWorkspace({ projectId, active, onClose, ownedSessi
   }, [projectId, ownedSession])
   useEffect(()=>{const snapshot=session?.store.getSnapshot().snapshot;if(snapshot)focusRequestedRange(snapshot.project as Project,initialT,initialEnd)},[session,initialT,initialEnd])
   useEffect(() => {
-    if (!active) { playback.pause(); if(session)cancelEditorDragFor(session.store); return }
+    if (!active) { playback.pause(); if(session){cancelEditorDragFor(session.store);cancelTakeFor(session.store)} return }
     editorEvents.addEventListener('keydown', onKeyDown)
     return () => editorEvents.removeEventListener('keydown', onKeyDown)
   }, [active,session])
