@@ -731,9 +731,8 @@ impl Pairing {
         }
     }
 
-    /// 按配对起控制面这一侧：上传主机是「本机」时起主机，是节点时起备机（`ha-state.json` 里上次当备机时
-    /// 留下的场次属于同一台节点才接着用）。设好钩子的角色
-    async fn start_upload(
+    /// 按配对起控制面这一侧的上传/备机实例（尚未切换全局钩子角色，便于激活失败时无损保留原配对）
+    async fn prepare_upload(
         &self,
         controller: &Controller,
         pair: &Pair,
@@ -750,7 +749,6 @@ impl Pairing {
                 )
                 .await?;
                 primary.set_rooms(room_map(kept));
-                set_role(Some(Role::Primary(primary.clone())));
                 Upload::Primary(primary)
             }
             Side::Node => {
@@ -761,12 +759,18 @@ impl Pairing {
                 let standby =
                     Standby::start(path, &owner, assignment, previous, self.services.clone());
                 standby.set_rooms(standby_rooms(kept));
-                set_role(Some(Role::Standby(standby.clone())));
                 Upload::Standby(standby)
             }
         };
-        self.retired.lock().unwrap().take();
         Ok(upload)
+    }
+
+    fn commit_upload_role(&self, upload: &Upload) {
+        match upload {
+            Upload::Primary(primary) => set_role(Some(Role::Primary(primary.clone()))),
+            Upload::Standby(standby) => set_role(Some(Role::Standby(standby.clone()))),
+        }
+        self.retired.lock().unwrap().take();
     }
 
     async fn activate(&self, controller: &Controller, pair: &Pair) -> AppResult<()> {
@@ -776,7 +780,7 @@ impl Pairing {
         for room in &excluded {
             warn!(room = room.id, url = room.url, "HA：{}", room.reason);
         }
-        let upload = self.start_upload(controller, pair, &kept).await?;
+        let upload = self.prepare_upload(controller, pair, &kept).await?;
         let previous = self.active.lock().unwrap().take();
         if let Some(previous) = &previous {
             previous.upload.stop();
@@ -786,6 +790,7 @@ impl Pairing {
                 previous.member.dissolve();
             }
         }
+        self.commit_upload_role(&upload);
         let member = Member::start(
             Side::Controller,
             &self.dir,
@@ -1279,12 +1284,21 @@ impl Pairing {
         let Some(local) = local else {
             unreachable!("refusal() checks the local node");
         };
-        let pair = store::save_pair(pool, local, standby, mode, &params, now_ms()).await?;
         let current = self.active();
         let replaced = current
             .as_ref()
             .map(|active| active.pair.standby_node_id)
-            .filter(|standby| *standby != pair.standby_node_id);
+            .filter(|old| *old != standby);
+        // 换备机前先在旧同步账本销毁前提取原备机纳入配对的待归还行；激活失败时不提交到 handback，保留原配对
+        let replaced_returning = match (&current, replaced) {
+            (Some(prev_active), Some(old_standby)) => Some((
+                old_standby,
+                handback::collect(pool, &prev_active.member, prev_active.pair.primary_node_id)
+                    .await?,
+            )),
+            _ => None,
+        };
+        let pair = store::save_pair(pool, local, standby, mode, &params, now_ms()).await?;
         match current {
             Some(active)
                 if replaced.is_none() && active.pair.primary_node_id == pair.primary_node_id =>
@@ -1298,9 +1312,21 @@ impl Pairing {
             }
             _ => {
                 if let Err(e) = self.activate(controller, &pair).await {
-                    let _ = store::clear_pair(pool).await;
-                    self.deactivate(true);
+                    match &previous {
+                        Some(prev_pair) => {
+                            if let Err(re) = restore_pair_in_db(pool, prev_pair).await {
+                                warn!(error = ?re, "HA：激活新备机失败后回写原配对设置失败");
+                            }
+                        }
+                        None => {
+                            let _ = store::clear_pair(pool).await;
+                            self.deactivate(true);
+                        }
+                    }
                     return Err(e);
+                }
+                if let Some((old_standby, returning)) = replaced_returning {
+                    self.handback.start(old_standby, returning);
                 }
                 let (rooms, templates) = self.handback.cancel(pair.standby_node_id);
                 if let Some(active) = self.active()
@@ -1381,8 +1407,9 @@ impl Pairing {
             .ok_or_else(|| error_stack::Report::new(AppError::Custom("ha_pair 不见了".into())))?;
         let (rooms, _) = assignments::desired_state(pool, pair.primary_node_id).await?;
         let (kept, _) = split(&self.config(), rooms);
-        let upload = self.start_upload(controller, &pair, &kept).await?;
+        let upload = self.prepare_upload(controller, &pair, &kept).await?;
         active.upload.stop();
+        self.commit_upload_role(&upload);
         active.member.set_primary(primary);
         if let (Upload::Primary(primary), Some((_, outbox))) =
             (&upload, controller.node_link(pair.standby_node_id))
@@ -1600,6 +1627,46 @@ async fn watch_config(pairing: Weak<Pairing>, controller: Weak<Controller>) {
     }
 }
 
+async fn restore_pair_in_db(
+    pool: &crate::server::infrastructure::connection_pool::ConnectionPool,
+    prev: &Pair,
+) -> AppResult<()> {
+    use error_stack::ResultExt as _;
+    let stored = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO ha_pair (id, primary_node_id, standby_node_id, mode, offline_grace, \
+         standby_upload_delay, upload_start_timeout, upload_stall_timeout, progress_interval, \
+         manual_timeout, delete_standby_copy, leader_node_id, created_at, updated_at) \
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (id) DO UPDATE SET primary_node_id = excluded.primary_node_id, \
+         standby_node_id = excluded.standby_node_id, mode = excluded.mode, \
+         offline_grace = excluded.offline_grace, standby_upload_delay = excluded.standby_upload_delay, \
+         upload_start_timeout = excluded.upload_start_timeout, \
+         upload_stall_timeout = excluded.upload_stall_timeout, \
+         progress_interval = excluded.progress_interval, manual_timeout = excluded.manual_timeout, \
+         delete_standby_copy = excluded.delete_standby_copy, \
+         leader_node_id = excluded.leader_node_id, \
+         created_at = excluded.created_at, updated_at = excluded.updated_at",
+    )
+    .bind(prev.primary_node_id)
+    .bind(prev.standby_node_id)
+    .bind(i64::from(u8::from(prev.mode)))
+    .bind(stored(prev.params.offline_grace))
+    .bind(stored(prev.params.standby_upload_delay))
+    .bind(stored(prev.params.upload_start_timeout))
+    .bind(stored(prev.params.upload_stall_timeout))
+    .bind(stored(prev.params.progress_interval))
+    .bind(stored(prev.params.manual_timeout))
+    .bind(prev.params.delete_standby_copy)
+    .bind(prev.leader_node_id)
+    .bind(prev.created_at)
+    .bind(prev.updated_at)
+    .execute(pool)
+    .await
+    .change_context(AppError::Custom("restore ha_pair".into()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1803,5 +1870,258 @@ mod tests {
             [2, 1],
             "只带镜像房间用到的模板，已有的不重复"
         );
+    }
+
+    #[tokio::test]
+    async fn designate_rollback_preserves_previous_pair_and_switching_collects_handback() {
+        use crate::server::fleet::controller::{Controller, CreateRoom, RelaySetup};
+        use crate::server::fleet::guard::ManagedHandle;
+        use crate::server::fleet::local::LocalNode;
+        use crate::server::fleet::node::{NodeAgent, NodeFile};
+        use crate::server::fleet::relay::{EmbeddedRelay, FleetAccess};
+        use crate::server::fleet::revoked::Revoked;
+        use crate::server::fleet::{FLEET_MIGRATOR, now_ms, store as fleet_store};
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use async_trait::async_trait;
+        use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        struct StuckPlatform;
+
+        #[async_trait]
+        impl LivePlugin for StuckPlatform {
+            fn name(&self) -> &'static str {
+                "stuck"
+            }
+
+            fn matches(&self, url: &str) -> bool {
+                url.starts_with("https://stuck.example/")
+            }
+
+            async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
+                std::future::pending().await
+            }
+        }
+
+        let _guard = crate::server::fleet::ha::test_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::member::tests::services(dir.path()).await;
+        services.managers.add_plugin(Arc::new(StuckPlatform)).await;
+        let fleet_db = dir.path().join("fleet.sqlite3");
+        let pool = ConnectionManager::new_pool_with(fleet_db.to_str().unwrap(), &FLEET_MIGRATOR)
+            .await
+            .unwrap();
+        let secret = fleet_store::identity(&pool, now_ms()).await.unwrap();
+        let relay = EmbeddedRelay::spawn(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            FleetAccess::new(secret.public(), pool.clone()),
+        )
+        .await
+        .unwrap();
+        let relay_url: url::Url = format!("http://{}/", relay.addr()).parse().unwrap();
+        let controller = Controller::start(
+            pool.clone(),
+            secret.clone(),
+            RelaySetup {
+                local: vec![relay_url.clone()],
+                advertised: vec![relay_url.clone()],
+                embedded_port: Some(relay.addr().port()),
+            },
+            Some(relay),
+        )
+        .await
+        .unwrap();
+        let pairing = Arc::new(Pairing::new(services.clone(), dir.path()));
+        controller.attach_ha(pairing.clone());
+        let managed = ManagedHandle::default();
+        let revoked = Arc::new(Revoked::load(
+            dir.path().join("fleet-revoked.json"),
+            services.clone(),
+        ));
+        let local = Arc::new(LocalNode::new(
+            dir.path().join("local-node.json"),
+            services.clone(),
+            managed,
+            revoked,
+        ));
+        local.enable(&controller, false).await.unwrap();
+        controller.attach_local(local.clone());
+        pairing.resume(&controller, local.node_id()).await;
+
+        let spawn_worker = |name: &'static str| {
+            let pool = pool.clone();
+            let ctrl_id = controller.endpoint_id();
+            let relay_str = relay_url.to_string();
+            let controller = controller.clone();
+            async move {
+                let wdir = tempfile::tempdir().unwrap();
+                let wservices = super::super::member::tests::services(wdir.path()).await;
+                wservices.managers.add_plugin(Arc::new(StuckPlatform)).await;
+                let key = iroh::SecretKey::generate();
+                let (tok, sec) = fleet_store::create_join_token(&pool, None, 1, i64::MAX, false)
+                    .await
+                    .unwrap();
+                let fleet_store::Redeem::Joined(row) = fleet_store::redeem_token(
+                    &pool,
+                    &tok.id,
+                    &sec,
+                    &key.public().to_string(),
+                    name,
+                    false,
+                    2,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected Joined");
+                };
+                let nf_path = wdir.path().join("node.json");
+                NodeFile::new(ctrl_id, vec![relay_str], row.id, &key, false)
+                    .save(&nf_path)
+                    .unwrap();
+                let wrevoked = Arc::new(Revoked::load(
+                    wdir.path().join("revoked.json"),
+                    wservices.clone(),
+                ));
+                let agent =
+                    NodeAgent::start(nf_path, wservices, ManagedHandle::default(), wrevoked)
+                        .await
+                        .unwrap();
+                for _ in 0..150 {
+                    if controller.node_link(row.id).is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(
+                    controller.node_link(row.id).is_some(),
+                    "{name} must connect"
+                );
+                (wdir, agent, row.id)
+            }
+        };
+
+        let (_dir_a, agent_a, node_a) = spawn_worker("standby-a").await;
+        let (_dir_b, agent_b, node_b) = spawn_worker("standby-b").await;
+
+        // 1) 先与备机 A 配对，并在主机上建一个标记为从备机 A 收编（returns）的房间
+        let (initial, _) = pairing
+            .designate(
+                &controller,
+                Designate {
+                    standby: node_a,
+                    mode: HaMode::DualRecord,
+                    params: None,
+                    adopt: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.standby_node_id, node_a);
+
+        let local_id = local.node_id().unwrap();
+        let create_req: CreateRoom = serde_json::from_value(serde_json::json!({
+            "url": "https://stuck.example/adopted-a",
+            "remark": "A原房间",
+            "node_id": local_id,
+        }))
+        .unwrap();
+        let room = controller.create_room(create_req).await.unwrap();
+        pairing.rescan(&controller).await;
+        pairing
+            .active()
+            .unwrap()
+            .member
+            .mark_returns(&[room.id], &[])
+            .await;
+
+        // 2) 注入一条过期 ha_sessions 行并挂上 BEFORE DELETE 触发器（Primary::start -> prune_sessions 触发），切换至备机 B 失败回滚
+        store::save_session(
+            &pool,
+            &store::SessionRecord {
+                session_key: "expired:1".into(),
+                room_id: room.id,
+                started_at: 1,
+                updated_at: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_ha_activate BEFORE DELETE ON ha_sessions \
+             BEGIN SELECT RAISE(ABORT, 'simulated activate failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let err = pairing
+            .designate(
+                &controller,
+                Designate {
+                    standby: node_b,
+                    mode: HaMode::Takeover,
+                    params: None,
+                    adopt: None,
+                },
+            )
+            .await;
+        assert!(
+            err.is_err(),
+            "expected designate(node_b) to fail during activate"
+        );
+
+        // 回滚后 ha_pair 必须仍是备机 A（绝不能被 clear_pair 删空），且原 Active 与待归还标记完好无损
+        let restored = store::pair(&pool)
+            .await
+            .unwrap()
+            .expect("ha_pair must be restored rather than wiped");
+        assert_eq!(restored.standby_node_id, node_a);
+        assert_eq!(restored.mode, HaMode::DualRecord);
+        assert_eq!(
+            pairing
+                .active()
+                .expect("active pair A must remain alive")
+                .pair
+                .standby_node_id,
+            node_a
+        );
+
+        // 3) 解除故障后再次切换到备机 B：备机 A 的收编房间必须被收集进 handback 待归还账本
+        sqlx::query("DROP TRIGGER fail_ha_activate")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (switched, _) = pairing
+            .designate(
+                &controller,
+                Designate {
+                    standby: node_b,
+                    mode: HaMode::Takeover,
+                    params: None,
+                    adopt: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.standby_node_id, node_b);
+        let view = pairing.view(&controller).await.unwrap();
+        let node_a_key = node_a.to_string();
+        assert!(
+            view["handback"][&node_a_key].is_object()
+                || view["handbacks"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty()),
+            "switching standby A -> B must preserve Standby A's adopted rooms in handback, got {view}"
+        );
+
+        pairing.shutdown();
+        agent_a.shutdown().await;
+        agent_b.shutdown().await;
+        local.shutdown().await;
+        controller.shutdown().await;
+        pool.close().await;
     }
 }
