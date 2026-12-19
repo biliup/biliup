@@ -1,16 +1,20 @@
 //! YouTube live chat polling implementation.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rand::Rng;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep_until};
+use tracing::warn;
 use url::Url;
 use urlencoding::{decode, encode};
 
@@ -26,6 +30,21 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const REPLAY_CONTINUATION_FIELD: u64 = 156_074_452;
 const MAX_ACTION_DEPTH: usize = 4;
 
+/// Minimum allowed poll interval when clamping server `timeoutMs`.
+const MIN_POLL_TIMEOUT_MS: u64 = 1_000;
+/// Default poll interval when server omits `timeoutMs`.
+const DEFAULT_POLL_TIMEOUT_MS: u64 = 2_000;
+/// Maximum allowed poll interval when clamping server `timeoutMs`.
+const MAX_POLL_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum consecutive poll failures before invalidating cached `continuation`
+/// so the next reconnect re-fetches a fresh continuation token.
+const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 3;
+
+/// Threshold separating Unix epoch microsecond timestamps (`>= 1973-03-03`, ~`1e14` us)
+/// from relative stream offsets in microseconds.
+const EPOCH_TIMESTAMP_USEC_THRESHOLD: i64 = 100_000_000_000_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedYouTubeUrl {
     Video { video_id: String },
@@ -36,6 +55,9 @@ enum ParsedYouTubeUrl {
 pub struct YouTube {
     client: reqwest::Client,
     base_url: String,
+    poll_interval_ms: AtomicU64,
+    consecutive_poll_errors: AtomicU32,
+    next_poll_at: Mutex<Option<Instant>>,
 }
 
 impl YouTube {
@@ -43,7 +65,7 @@ impl YouTube {
         Self::with_base_url(DEFAULT_BASE_URL)
     }
 
-    fn with_base_url(base_url: impl Into<String>) -> Self {
+    pub(crate) fn with_base_url(base_url: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -52,6 +74,10 @@ impl YouTube {
         Self {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            // Start with 1s outer ticker granularity; server `timeoutMs` paces subsequent polls.
+            poll_interval_ms: AtomicU64::new(MIN_POLL_TIMEOUT_MS),
+            consecutive_poll_errors: AtomicU32::new(0),
+            next_poll_at: Mutex::new(None),
         }
     }
 
@@ -189,8 +215,8 @@ impl YouTube {
                 r#""currentVideoEndpoint":\s*\{[^{}]*"watchEndpoint":\s*\{[^{}]*"videoId":\s*"([A-Za-z0-9_-]{6,})""#,
                 r#""videoDetails":\s*\{[^{}]*"videoId":\s*"([A-Za-z0-9_-]{6,})"[^{}]*"isLive":\s*true"#,
                 r#""videoDetails":\s*\{[^{}]*"isLive":\s*true[^{}]*"videoId":\s*"([A-Za-z0-9_-]{6,})""#,
-                r#""(?:gridVideoRenderer|videoRenderer)"(?s:.+?)"(?:label":"(?:LIVE|LIVE NOW|PREMIERING NOW)"|style":"(?:LIVE|BADGE_STYLE_TYPE_LIVE_NOW)")(?s:.+?)"videoId":"([A-Za-z0-9_-]{6,})""#,
-                r#""(?:gridVideoRenderer|videoRenderer)"(?s:.+?)"videoId":"([A-Za-z0-9_-]{6,})"(?s:.+?)"(?:label":"(?:LIVE|LIVE NOW|PREMIERING NOW)"|style":"(?:LIVE|BADGE_STYLE_TYPE_LIVE_NOW)")"#,
+                r#""(?:videoRenderer|gridVideoRenderer)"(?s:.+?)"(?:label":"(?:LIVE|LIVE NOW|PREMIERING NOW)"|style":"(?:LIVE|BADGE_STYLE_TYPE_LIVE_NOW)")(?s:.+?)"videoId":"([A-Za-z0-9_-]{6,})""#,
+                r#""(?:videoRenderer|gridVideoRenderer)"(?s:.+?)"videoId":"([A-Za-z0-9_-]{6,})"(?s:.+?)"(?:label":"(?:LIVE|LIVE NOW|PREMIERING NOW)"|style":"(?:LIVE|BADGE_STYLE_TYPE_LIVE_NOW)")"#,
             ]
             .into_iter()
             .filter_map(|p| Regex::new(p).ok())
@@ -207,14 +233,37 @@ impl YouTube {
     }
 
     async fn resolve_channel_id_for_video(&self, video_id: &str) -> Result<String> {
-        let embed_html = self.fetch_page(&format!("/embed/{video_id}")).await?;
-        if let Some(channel_id) = Self::extract_channel_id(&embed_html) {
+        if let Ok(embed_html) = self.fetch_page(&format!("/embed/{video_id}")).await
+            && let Some(channel_id) = Self::extract_channel_id(&embed_html)
+        {
             return Ok(channel_id);
         }
 
         let watch_html = self.fetch_page(&format!("/watch?v={video_id}")).await?;
         Self::extract_channel_id(&watch_html)
             .ok_or_else(|| DanmakuError::Decode("YouTube channel id not found".to_string()))
+    }
+
+    async fn resolve_live_from_base_path(
+        &self,
+        base_path: &str,
+    ) -> Result<(Option<String>, String)> {
+        // Query `/live` first (modern active live endpoint), then fall back to `/streams`
+        // instead of the obsolete `/videos` `gridVideoRenderer` tab.
+        let mut discovered_channel_id = None;
+        for suffix in ["/live", "/streams"] {
+            if let Ok(text) = self.fetch_page(&format!("{base_path}{suffix}")).await {
+                if discovered_channel_id.is_none() {
+                    discovered_channel_id = Self::extract_channel_id(&text);
+                }
+                if let Some(video_id) = Self::extract_live_video_id(&text) {
+                    return Ok((discovered_channel_id, video_id));
+                }
+            }
+        }
+        Err(DanmakuError::Decode(
+            "YouTube live video id not found".to_string(),
+        ))
     }
 
     async fn resolve_channel_id(&self, url: &str) -> Result<String> {
@@ -226,12 +275,15 @@ impl YouTube {
                 self.resolve_channel_id_for_video(&video_id).await
             }
             ParsedYouTubeUrl::ChannelPath { base_path } => {
-                let text = self.fetch_page(&format!("{base_path}/live")).await?;
-                if let Some(channel_id) = Self::extract_channel_id(&text) {
-                    return Ok(channel_id);
-                }
-                if let Some(video_id) = Self::extract_live_video_id(&text) {
-                    return self.resolve_channel_id_for_video(&video_id).await;
+                for suffix in ["/live", "/streams"] {
+                    if let Ok(text) = self.fetch_page(&format!("{base_path}{suffix}")).await {
+                        if let Some(channel_id) = Self::extract_channel_id(&text) {
+                            return Ok(channel_id);
+                        }
+                        if let Some(video_id) = Self::extract_live_video_id(&text) {
+                            return self.resolve_channel_id_for_video(&video_id).await;
+                        }
+                    }
                 }
                 Err(DanmakuError::Decode(
                     "YouTube channel id not found".to_string(),
@@ -241,42 +293,34 @@ impl YouTube {
     }
 
     async fn resolve_live_video_id(&self, channel_id: &str) -> Result<String> {
-        let text = self
-            .fetch_page(&format!("/channel/{channel_id}/live"))
+        let (_, video_id) = self
+            .resolve_live_from_base_path(&format!("/channel/{channel_id}"))
             .await?;
-        Self::extract_live_video_id(&text)
-            .ok_or_else(|| DanmakuError::Decode("YouTube live video id not found".to_string()))
+        Ok(video_id)
     }
 
-    async fn resolve_live_target(&self, url: &str) -> Result<(String, String)> {
+    async fn initial_continuation(&self, url: &str) -> Result<String> {
         match parse_youtube_url(url)
             .ok_or_else(|| DanmakuError::Decode("Invalid YouTube URL".to_string()))?
         {
             ParsedYouTubeUrl::Video { video_id } => {
                 let channel_id = self.resolve_channel_id_for_video(&video_id).await?;
-                Ok((channel_id, video_id))
+                Ok(liveparam(&video_id, &channel_id, 1, false))
             }
             ParsedYouTubeUrl::ChannelId { channel_id } => {
                 let video_id = self.resolve_live_video_id(&channel_id).await?;
-                Ok((channel_id, video_id))
+                Ok(liveparam(&video_id, &channel_id, 1, false))
             }
             ParsedYouTubeUrl::ChannelPath { base_path } => {
-                let text = self.fetch_page(&format!("{base_path}/live")).await?;
-                let video_id = Self::extract_live_video_id(&text).ok_or_else(|| {
-                    DanmakuError::Decode("YouTube live video id not found".to_string())
-                })?;
-                let channel_id = match Self::extract_channel_id(&text) {
-                    Some(channel_id) => channel_id,
+                let (maybe_channel_id, video_id) =
+                    self.resolve_live_from_base_path(&base_path).await?;
+                let channel_id = match maybe_channel_id {
+                    Some(id) => id,
                     None => self.resolve_channel_id_for_video(&video_id).await?,
                 };
-                Ok((channel_id, video_id))
+                Ok(liveparam(&video_id, &channel_id, 1, false))
             }
         }
-    }
-
-    async fn initial_continuation(&self, url: &str) -> Result<String> {
-        let (channel_id, video_id) = self.resolve_live_target(url).await?;
-        Ok(liveparam(&video_id, &channel_id, 1, false))
     }
 
     async fn initial_replay_continuation(
@@ -325,59 +369,17 @@ impl YouTube {
             self.base_url
         )
     }
-}
 
-impl Default for YouTube {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl Platform for YouTube {
-    fn name(&self) -> &'static str {
-        "YouTube"
-    }
-
-    async fn get_connection_info(
-        &self,
-        url: &str,
-        context: &PlatformContext,
-    ) -> Result<ConnectionInfo> {
-        let continuation = match context.extra.get("continuation") {
-            Some(value) if !value.is_empty() => value.clone(),
-            _ if is_truthy_flag(context.extra.get("replay")) => {
-                self.initial_replay_continuation(url, context).await?
-            }
-            _ => self.initial_continuation(url).await?,
-        };
-        Ok(ConnectionInfo::new(format!(
-            "poll://youtube?continuation={continuation}"
-        )))
-    }
-
-    fn heartbeat_config(&self) -> HeartbeatConfig {
-        HeartbeatConfig::none()
-    }
-
-    fn decode_message(&self, _msg: &[u8]) -> Result<DecodeResult> {
-        Ok(DecodeResult::empty())
-    }
-
-    async fn poll_messages(
-        &self,
-        _url: &str,
-        context: &mut PlatformContext,
-    ) -> Result<Vec<DanmakuEvent>> {
+    async fn poll_once(&self, context: &mut PlatformContext) -> Result<Vec<DanmakuEvent>> {
         let continuation = context
             .extra
             .get("continuation")
             .cloned()
-            .filter(|v| !v.is_empty())
+            .filter(|c| !c.is_empty())
             .ok_or_else(|| DanmakuError::Decode("YouTube continuation missing".to_string()))?;
 
-        let use_replay_endpoint = should_use_replay_endpoint(context, &continuation);
-        let endpoint = if use_replay_endpoint {
+        let is_replay = should_use_replay_endpoint(context, &continuation);
+        let endpoint = if is_replay {
             self.replay_api_url()
         } else {
             self.live_api_url()
@@ -413,21 +415,26 @@ impl Platform for YouTube {
                 DanmakuError::Decode("YouTube live chat continuation missing".to_string())
             })?;
 
-        let (next_token, is_replay_continuation) = live_chat
+        let (next_token, server_timeout_ms, next_is_replay) = live_chat
             .get("continuations")
             .and_then(Value::as_array)
-            .and_then(|items| items.iter().find_map(next_continuation_with_kind))
+            .and_then(|items| items.iter().find_map(extract_next_continuation))
             .ok_or_else(|| DanmakuError::Decode("YouTube next continuation missing".to_string()))?;
+
+        let clamped_ms = clamp_timeout_ms(server_timeout_ms);
+        self.poll_interval_ms.store(clamped_ms, Ordering::Relaxed);
+        *self.next_poll_at.lock().await = Some(Instant::now() + Duration::from_millis(clamped_ms));
+
         context.extra.insert("continuation".to_string(), next_token);
+        context
+            .extra
+            .insert("timeout_ms".to_string(), clamped_ms.to_string());
         context.extra.insert(
             "continuation_kind".to_string(),
-            if is_replay_continuation {
-                "replay".to_string()
-            } else {
-                "live".to_string()
-            },
+            if next_is_replay { "replay" } else { "live" }.to_string(),
         );
 
+        let raw_mode = is_truthy_flag(context.extra.get("raw"));
         let mut latest_offset_ms: Option<i64> = None;
         let mut events = Vec::new();
         if let Some(actions) = live_chat.get("actions").and_then(Value::as_array) {
@@ -439,7 +446,7 @@ impl Platform for YouTube {
                 {
                     latest_offset_ms = Some(offset_ms);
                 }
-                events.extend(parse_action_events(action, None, 0));
+                events.extend(parse_action_events(action, raw_mode, None, 0));
             }
         }
 
@@ -457,10 +464,96 @@ impl Platform for YouTube {
 
         Ok(events)
     }
+}
+
+impl Default for YouTube {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Platform for YouTube {
+    fn name(&self) -> &'static str {
+        "YouTube"
+    }
+
+    async fn get_connection_info(
+        &self,
+        url: &str,
+        context: &PlatformContext,
+    ) -> Result<ConnectionInfo> {
+        *self.next_poll_at.lock().await = None;
+        let continuation = match context.extra.get("continuation") {
+            Some(value) if !value.is_empty() => value.clone(),
+            _ if is_truthy_flag(context.extra.get("replay")) => {
+                self.initial_replay_continuation(url, context).await?
+            }
+            _ => self.initial_continuation(url).await?,
+        };
+        Ok(ConnectionInfo::new(format!(
+            "poll://youtube?continuation={continuation}"
+        )))
+    }
+
+    fn heartbeat_config(&self) -> HeartbeatConfig {
+        HeartbeatConfig::none()
+    }
+
+    fn decode_message(&self, _msg: &[u8]) -> Result<DecodeResult> {
+        Ok(DecodeResult::empty())
+    }
+
+    async fn poll_messages(
+        &self,
+        _url: &str,
+        context: &mut PlatformContext,
+    ) -> Result<Vec<DanmakuEvent>> {
+        let scheduled_at = *self.next_poll_at.lock().await;
+        if let Some(deadline) = scheduled_at {
+            let now = Instant::now();
+            if deadline > now {
+                sleep_until(deadline).await;
+            }
+        }
+
+        match self.poll_once(context).await {
+            Ok(events) => {
+                self.consecutive_poll_errors.store(0, Ordering::SeqCst);
+                context.extra.remove("poll_error_count");
+                Ok(events)
+            }
+            Err(err) => {
+                let errors = self.consecutive_poll_errors.fetch_add(1, Ordering::SeqCst) + 1;
+                context
+                    .extra
+                    .insert("poll_error_count".to_string(), errors.to_string());
+                if errors >= MAX_CONSECUTIVE_POLL_ERRORS {
+                    warn!(
+                        consecutive_errors = errors,
+                        error = %err,
+                        "YouTube live chat polling hit bounded error threshold; clearing stale continuation to force re-fetch"
+                    );
+                    context.extra.remove("continuation");
+                    context.extra.remove("continuation_kind");
+                    context.extra.remove("poll_error_count");
+                    self.consecutive_poll_errors.store(0, Ordering::SeqCst);
+                    *self.next_poll_at.lock().await = None;
+                }
+                Err(err)
+            }
+        }
+    }
 
     fn poll_interval(&self) -> Duration {
-        Duration::from_secs(1)
+        Duration::from_millis(self.poll_interval_ms.load(Ordering::Relaxed))
     }
+}
+
+fn clamp_timeout_ms(server_timeout_ms: Option<u64>) -> u64 {
+    server_timeout_ms
+        .unwrap_or(DEFAULT_POLL_TIMEOUT_MS)
+        .clamp(MIN_POLL_TIMEOUT_MS, MAX_POLL_TIMEOUT_MS)
 }
 
 fn is_truthy_flag(value: Option<&String>) -> bool {
@@ -507,6 +600,207 @@ fn read_varint_prefix(bytes: &[u8]) -> Option<u64> {
     None
 }
 
+fn parse_i64_flexible(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn parse_u64_flexible(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// Parse YouTube's `timestampUsec` value into a UTC [`DateTime<Utc>`].
+///
+/// InnerTube live chat renderers emit `timestampUsec` as a Unix epoch timestamp in
+/// microseconds (around `1.7e15`). Even when `raw == false`, epoch microsecond values
+/// (`>= EPOCH_TIMESTAMP_USEC_THRESHOLD`) must be interpreted directly as absolute UTC
+/// timestamps rather than relative offsets; only small values (`< threshold`) represent
+/// relative microsecond offsets from `anchor` when `raw == false`.
+fn parse_timestamp_usec(
+    value: &Value,
+    raw: bool,
+    anchor: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let usec = parse_i64_flexible(value)?;
+    if usec < 0 {
+        return None;
+    }
+
+    if usec >= EPOCH_TIMESTAMP_USEC_THRESHOLD || raw {
+        return DateTime::from_timestamp_micros(usec);
+    }
+
+    if let Some(base) = anchor {
+        base.checked_add_signed(TimeDelta::microseconds(usec))
+    } else {
+        DateTime::from_timestamp_micros(usec)
+    }
+}
+
+fn extract_next_continuation(value: &Value) -> Option<(String, Option<u64>, bool)> {
+    [
+        (
+            "liveChatReplayContinuationData",
+            "timeUntilLastMessageMsec",
+            true,
+        ),
+        ("invalidationContinuationData", "timeoutMs", false),
+        ("timedContinuationData", "timeoutMs", false),
+        ("reloadContinuationData", "timeoutMs", false),
+    ]
+    .into_iter()
+    .find_map(|(key, timeout_key, is_replay)| {
+        let obj = value.get(key)?;
+        let token = obj
+            .get("continuation")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let timeout_ms = obj.get(timeout_key).and_then(parse_u64_flexible);
+        Some((token, timeout_ms, is_replay))
+    })
+}
+
+#[cfg(test)]
+fn next_continuation(value: &Value) -> Option<String> {
+    extract_next_continuation(value).map(|(token, _, _)| token)
+}
+
+fn extract_runs_text(value: &Value) -> Option<String> {
+    if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
+        return Some(simple.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    let content = runs
+        .iter()
+        .filter_map(|run| {
+            if let Some(emoji) = run.get("emoji") {
+                emoji
+                    .get("shortcuts")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .or_else(|| emoji.get("emojiId").and_then(Value::as_str))
+            } else {
+                run.get("text").and_then(Value::as_str)
+            }
+        })
+        .collect::<String>();
+    Some(content)
+}
+
+fn parse_purchase_price(renderer: &Value) -> u64 {
+    let Some(raw) = renderer
+        .get("purchaseAmountText")
+        .and_then(extract_runs_text)
+    else {
+        return 0;
+    };
+    let numeric: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    numeric
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u64)
+        .unwrap_or(0)
+}
+
+fn resolve_action_timestamp(
+    renderer: &Value,
+    raw: bool,
+    replay_offset_ms: Option<i64>,
+) -> DateTime<Utc> {
+    if !raw
+        && let Some(offset_ms) = replay_offset_ms
+        && let Some(dt) = DateTime::from_timestamp_millis(offset_ms.max(0))
+    {
+        return dt;
+    }
+    renderer
+        .get("timestampUsec")
+        .and_then(|v| parse_timestamp_usec(v, raw, None))
+        .or_else(|| replay_offset_ms.and_then(|ms| DateTime::from_timestamp_millis(ms.max(0))))
+        .unwrap_or_else(Utc::now)
+}
+
+fn parse_action_events(
+    action: &Value,
+    raw: bool,
+    replay_offset_ms: Option<i64>,
+    depth: usize,
+) -> Vec<DanmakuEvent> {
+    if depth > MAX_ACTION_DEPTH {
+        return Vec::new();
+    }
+
+    if let Some(replay) = action.get("replayChatItemAction") {
+        let offset_ms = replay
+            .get("videoOffsetTimeMsec")
+            .and_then(parse_i64_flexible)
+            .or(replay_offset_ms);
+        return replay
+            .get("actions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|inner| parse_action_events(inner, raw, offset_ms, depth + 1))
+            .collect();
+    }
+
+    let Some(item) = action.get("addChatItemAction").and_then(|v| v.get("item")) else {
+        return Vec::new();
+    };
+
+    if let Some(renderer) = item.get("liveChatTextMessageRenderer") {
+        let Some(name) = renderer.get("authorName").and_then(extract_runs_text) else {
+            return Vec::new();
+        };
+        let Some(content) = renderer.get("message").and_then(extract_runs_text) else {
+            return Vec::new();
+        };
+        let mut chat = ChatMessage::new(content).with_name(name);
+        chat.timestamp = resolve_action_timestamp(renderer, raw, replay_offset_ms);
+        return vec![DanmakuEvent::Chat(chat)];
+    }
+
+    if let Some(renderer) = item.get("liveChatPaidMessageRenderer") {
+        let name = renderer
+            .get("authorName")
+            .and_then(extract_runs_text)
+            .unwrap_or_default();
+        let content = renderer
+            .get("message")
+            .and_then(extract_runs_text)
+            .unwrap_or_default();
+        let price = parse_purchase_price(renderer);
+        let timestamp = resolve_action_timestamp(renderer, raw, replay_offset_ms);
+        return vec![DanmakuEvent::SuperChat(SuperChatMessage {
+            name,
+            uid: 0,
+            content,
+            price,
+            timestamp,
+        })];
+    }
+
+    Vec::new()
+}
+
+#[cfg(test)]
+fn parse_action(action: &Value) -> Option<DanmakuEvent> {
+    parse_action_events(action, false, None, 0)
+        .into_iter()
+        .next()
+}
+
 fn is_youtube_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     host == "youtube.com"
@@ -515,11 +809,6 @@ fn is_youtube_host(host: &str) -> bool {
         || host.ends_with(".youtu.be")
         || host == "youtube-nocookie.com"
         || host.ends_with(".youtube-nocookie.com")
-}
-
-fn is_youtu_be_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    host == "youtu.be" || host.ends_with(".youtu.be")
 }
 
 fn is_valid_video_id(id: &str) -> bool {
@@ -567,7 +856,8 @@ fn parse_youtube_url(raw_url: &str) -> Option<ParsedYouTubeUrl> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    if is_youtu_be_host(host) {
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "youtu.be" || host_lower.ends_with(".youtu.be") {
         let id = *segments.first()?;
         return is_valid_video_id(id).then(|| ParsedYouTubeUrl::Video {
             video_id: id.to_string(),
@@ -777,166 +1067,6 @@ fn subtree_has_live_indicator(value: &Value) -> bool {
     }
 }
 
-fn next_continuation_with_kind(value: &Value) -> Option<(String, bool)> {
-    [
-        ("liveChatReplayContinuationData", true),
-        ("invalidationContinuationData", false),
-        ("timedContinuationData", false),
-        ("reloadContinuationData", false),
-    ]
-    .into_iter()
-    .find_map(|(key, is_replay)| {
-        value
-            .get(key)
-            .and_then(|v| v.get("continuation"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.to_string(), is_replay))
-    })
-}
-
-#[cfg(test)]
-fn next_continuation(value: &Value) -> Option<String> {
-    next_continuation_with_kind(value).map(|(token, _)| token)
-}
-
-fn parse_i64_flexible(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-}
-
-fn resolve_event_timestamp(renderer: &Value, video_offset_ms: Option<i64>) -> DateTime<Utc> {
-    if let Some(offset_ms) = video_offset_ms
-        && let Some(dt) = DateTime::from_timestamp_millis(offset_ms.max(0))
-    {
-        return dt;
-    }
-    if let Some(usec) = renderer.get("timestampUsec").and_then(parse_i64_flexible)
-        && usec > 0
-        && let Some(dt) = DateTime::from_timestamp_micros(usec)
-    {
-        return dt;
-    }
-    Utc::now()
-}
-
-fn extract_runs_or_simple_text(value: &Value) -> Option<String> {
-    if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
-        return Some(simple.to_string());
-    }
-    let runs = value.get("runs")?.as_array()?;
-    let text: String = runs
-        .iter()
-        .filter_map(|run| {
-            if let Some(emoji) = run.get("emoji") {
-                emoji
-                    .get("shortcuts")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .or_else(|| emoji.get("emojiId").and_then(Value::as_str))
-            } else {
-                run.get("text").and_then(Value::as_str)
-            }
-        })
-        .collect();
-    Some(text)
-}
-
-fn parse_purchase_price(renderer: &Value) -> u64 {
-    let Some(raw) = renderer
-        .get("purchaseAmountText")
-        .and_then(extract_runs_or_simple_text)
-    else {
-        return 0;
-    };
-    let numeric: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    numeric
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| v as u64)
-        .unwrap_or(0)
-}
-
-fn parse_action_events(
-    action: &Value,
-    inherited_offset_ms: Option<i64>,
-    depth: usize,
-) -> Vec<DanmakuEvent> {
-    if depth > MAX_ACTION_DEPTH {
-        return Vec::new();
-    }
-
-    if let Some(replay) = action.get("replayChatItemAction") {
-        let offset_ms = replay
-            .get("videoOffsetTimeMsec")
-            .and_then(parse_i64_flexible)
-            .or(inherited_offset_ms);
-        return replay
-            .get("actions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .flat_map(|inner| parse_action_events(inner, offset_ms, depth + 1))
-            .collect();
-    }
-
-    let Some(item) = action.get("addChatItemAction").and_then(|a| a.get("item")) else {
-        return Vec::new();
-    };
-
-    if let Some(renderer) = item.get("liveChatTextMessageRenderer") {
-        let Some(name) = renderer
-            .get("authorName")
-            .and_then(extract_runs_or_simple_text)
-        else {
-            return Vec::new();
-        };
-        let Some(content) = renderer
-            .get("message")
-            .and_then(extract_runs_or_simple_text)
-        else {
-            return Vec::new();
-        };
-        let mut chat = ChatMessage::new(content).with_name(name);
-        chat.timestamp = resolve_event_timestamp(renderer, inherited_offset_ms);
-        return vec![DanmakuEvent::Chat(chat)];
-    }
-
-    if let Some(renderer) = item.get("liveChatPaidMessageRenderer") {
-        let name = renderer
-            .get("authorName")
-            .and_then(extract_runs_or_simple_text)
-            .unwrap_or_default();
-        let content = renderer
-            .get("message")
-            .and_then(extract_runs_or_simple_text)
-            .unwrap_or_default();
-        let price = parse_purchase_price(renderer);
-        let timestamp = resolve_event_timestamp(renderer, inherited_offset_ms);
-        return vec![DanmakuEvent::SuperChat(SuperChatMessage {
-            name,
-            uid: 0,
-            content,
-            price,
-            timestamp,
-        })];
-    }
-
-    Vec::new()
-}
-
-#[cfg(test)]
-fn parse_action(action: &Value) -> Option<DanmakuEvent> {
-    parse_action_events(action, None, 0).into_iter().next()
-}
-
 fn youtube_client_version() -> String {
     let date = chrono::Utc::now()
         .date_naive()
@@ -1056,19 +1186,67 @@ fn nm(field: u64, value: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use super::*;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::*;
+    async fn spawn_yt_mock<F>(
+        handler: F,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, usize) -> (u16, &'static str, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_server = seen.clone();
+        let handler = Arc::new(handler);
 
-    async fn spawn_mock_http_server<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+        let task = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let call_idx = idx;
+                idx += 1;
+                let seen_server = seen_server.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    seen_server.lock().unwrap().push(first_line.clone());
+
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, content_type, body) = handler(path, call_idx);
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), seen, task)
+    }
+
+    async fn spawn_mock_http_server<F>(handler: F) -> (String, Arc<std::sync::Mutex<Vec<String>>>)
     where
         F: Fn(&str, &str, &str) -> (u16, &'static str, String) + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
         let handler = Arc::new(handler);
 
@@ -1143,7 +1321,8 @@ mod tests {
                 "item": {
                     "liveChatTextMessageRenderer": {
                         "authorName": { "simpleText": "Alice" },
-                        "message": { "runs": [{ "text": "hello" }] }
+                        "message": { "runs": [{ "text": "hello" }] },
+                        "timestampUsec": "1700000000123456"
                     }
                 }
             }
@@ -1154,6 +1333,10 @@ mod tests {
             DanmakuEvent::Chat(chat) => {
                 assert_eq!(chat.name.as_deref(), Some("Alice"));
                 assert_eq!(chat.content, "hello");
+                assert_eq!(
+                    chat.timestamp,
+                    DateTime::from_timestamp_micros(1_700_000_000_123_456).unwrap()
+                );
             }
             _ => panic!("expected chat"),
         }
@@ -1191,7 +1374,7 @@ mod tests {
             }
         });
 
-        let events = parse_action_events(&action, None, 0);
+        let events = parse_action_events(&action, false, None, 0);
         assert_eq!(events.len(), 2);
         match &events[0] {
             DanmakuEvent::Chat(chat) => {
@@ -1545,6 +1728,242 @@ mod tests {
                 .any(|r| r.starts_with("POST /youtubei/v1/live_chat/get_live_chat?")),
             "must not hit live endpoint during replay: {requests:?}"
         );
+    }
+
+    #[test]
+    fn parse_timestamp_usec_preserves_epoch_micros_when_raw_is_false() {
+        let epoch_usec = json!("1700000000654321");
+        let anchor = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+
+        // Both raw=false and raw=true must treat real YouTube epoch microsecond values as
+        // absolute UTC timestamps rather than relative offsets!
+        let ts_non_raw = parse_timestamp_usec(&epoch_usec, false, Some(anchor)).unwrap();
+        let ts_raw = parse_timestamp_usec(&epoch_usec, true, Some(anchor)).unwrap();
+        let expected_epoch = DateTime::from_timestamp_micros(1_700_000_000_654_321).unwrap();
+        assert_eq!(ts_non_raw, expected_epoch);
+        assert_eq!(ts_raw, expected_epoch);
+
+        // Small relative microsecond offset (< threshold) adds to anchor when raw == false.
+        let rel_offset = json!("5000000"); // +5.0s
+        let ts_rel = parse_timestamp_usec(&rel_offset, false, Some(anchor)).unwrap();
+        assert_eq!(ts_rel, anchor + TimeDelta::seconds(5));
+
+        // Negative or non-numeric values return None safely.
+        assert!(parse_timestamp_usec(&json!("-10"), false, Some(anchor)).is_none());
+        assert!(parse_timestamp_usec(&json!("invalid"), false, None).is_none());
+    }
+
+    #[test]
+    fn clamp_timeout_ms_bounds_server_intervals_sanely() {
+        assert_eq!(clamp_timeout_ms(None), DEFAULT_POLL_TIMEOUT_MS);
+        assert_eq!(clamp_timeout_ms(Some(0)), MIN_POLL_TIMEOUT_MS);
+        assert_eq!(clamp_timeout_ms(Some(250)), MIN_POLL_TIMEOUT_MS);
+        assert_eq!(clamp_timeout_ms(Some(4_500)), 4_500);
+        assert_eq!(clamp_timeout_ms(Some(120_000)), MAX_POLL_TIMEOUT_MS);
+    }
+
+    #[tokio::test]
+    async fn channel_resolution_uses_live_and_streams_endpoints_instead_of_obsolete_videos() {
+        let channel_id = "UC1234567890abcdefghijkl";
+        let (base_url, seen, server) = spawn_yt_mock(move |path, _| {
+            if path.ends_with("/live") {
+                // Simulate `/live` without canonical video id so fallback to `/streams` is also exercised.
+                let html = format!(
+                    r#"<html><head><link rel="canonical" href="https://www.youtube.com/channel/{channel_id}"></head></html>"#
+                );
+                (200, "text/html", html)
+            } else if path.ends_with("/streams") {
+                let html = format!(
+                    r#"<html><script>var ytInitialData = {{"metadata":{{"channelMetadataRenderer":{{"externalId":"{channel_id}"}}}},"contents":{{"richItemRenderer":{{"content":{{"videoRenderer":{{"videoId":"LiveVidAbc12","thumbnailOverlays":[{{"thumbnailOverlayTimeStatusRenderer":{{"style":"LIVE","text":{{"runs":[{{"text":"LIVE"}}]}}}}}}]}}}}}}}}}};</script></html>"#
+                );
+                (200, "text/html", html)
+            } else {
+                (404, "text/plain", "obsolete /videos must not be queried".to_string())
+            }
+        })
+        .await;
+
+        let yt = YouTube::with_base_url(base_url);
+        let conn = yt
+            .get_connection_info(
+                &format!("https://www.youtube.com/channel/{channel_id}"),
+                &PlatformContext::new(),
+            )
+            .await
+            .unwrap();
+        assert!(conn.ws_url.starts_with("poll://youtube?continuation="));
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|r| r.contains("/live ")),
+            "expected /live lookup, saw {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|r| r.contains("/streams ")),
+            "expected /streams fallback lookup, saw {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.contains("/videos")),
+            "must never hit obsolete /videos endpoint: {requests:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_messages_honors_clamped_server_timeout_ms_and_recovers_after_bounded_errors() {
+        let channel_id = "UCabcdefghijklmnopqrstuv";
+        let (base_url, seen, server) = spawn_yt_mock(move |path, call_idx| {
+            if path.starts_with("/channel/") && path.ends_with("/live") {
+                let html = format!(
+                    r#"<html><head><link rel="canonical" href="https://www.youtube.com/watch?v=Stream99999"></head><script>var ytInitialData = {{"metadata":{{"channelMetadataRenderer":{{"externalId":"{channel_id}"}}}}}};</script></html>"#
+                );
+                return (200, "text/html", html);
+            }
+            if path.starts_with("/youtubei/v1/live_chat/get_live_chat") {
+                return match call_idx {
+                    // Call #1 (idx 1 after /live idx 0): valid response with timeoutMs = 4200ms
+                    1 => (
+                        200,
+                        "application/json",
+                        json!({
+                            "continuationContents": {
+                                "liveChatContinuation": {
+                                    "continuations": [{
+                                        "timedContinuationData": {
+                                            "continuation": "cont-token-2",
+                                            "timeoutMs": 4200
+                                        }
+                                    }],
+                                    "actions": [{
+                                        "addChatItemAction": {
+                                            "item": {
+                                                "liveChatTextMessageRenderer": {
+                                                    "authorName": { "simpleText": "Viewer1" },
+                                                    "message": { "runs": [{ "text": "msg-1" }] },
+                                                    "timestampUsec": "1700000001000000"
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    // Calls #2, #3, #4: 3 consecutive 503 failures -> must evict stale continuation!
+                    2..=4 => (503, "text/plain", "upstream unavailable".to_string()),
+                    // After re-fetching fresh continuation via `/live`, next poll succeeds with huge timeoutMs (clamped to 10_000ms)
+                    _ => (
+                        200,
+                        "application/json",
+                        json!({
+                            "continuationContents": {
+                                "liveChatContinuation": {
+                                    "continuations": [{
+                                        "timedContinuationData": {
+                                            "continuation": "cont-token-recovered",
+                                            "timeoutMs": 99000
+                                        }
+                                    }],
+                                    "actions": [{
+                                        "addChatItemAction": {
+                                            "item": {
+                                                "liveChatTextMessageRenderer": {
+                                                    "authorName": { "simpleText": "Viewer2" },
+                                                    "message": { "runs": [{ "text": "recovered" }] },
+                                                    "timestampUsec": "1700000009000000"
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                };
+            }
+            (404, "text/plain", "not found".to_string())
+        })
+        .await;
+
+        let yt = YouTube::with_base_url(base_url);
+        let room_url = format!("https://www.youtube.com/channel/{channel_id}");
+        let mut ctx = PlatformContext::new();
+
+        // Initial connection setup fetches `/live`.
+        let conn1 = yt.get_connection_info(&room_url, &ctx).await.unwrap();
+        let initial_token = conn1
+            .ws_url
+            .strip_prefix("poll://youtube?continuation=")
+            .unwrap()
+            .to_string();
+        ctx.extra
+            .insert("continuation".to_string(), initial_token.clone());
+
+        // Poll #1 succeeds and updates poll_interval to 4200ms.
+        let t0 = Instant::now();
+        let events1 = yt.poll_messages(&room_url, &mut ctx).await.unwrap();
+        assert_eq!(events1.len(), 1);
+        assert_eq!(yt.poll_interval(), Duration::from_millis(4_200));
+        assert_eq!(
+            ctx.extra.get("continuation").map(String::as_str),
+            Some("cont-token-2")
+        );
+
+        // Poll #2 honors the 4200ms server `timeoutMs` pacing before sending the request.
+        assert!(yt.poll_messages(&room_url, &mut ctx).await.is_err());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(4_200),
+            "expected poll #2 to wait at least 4200ms, elapsed={:?}",
+            t0.elapsed()
+        );
+        // After 1st & 2nd consecutive errors, continuation is still preserved for transient blips.
+        assert_eq!(
+            ctx.extra.get("continuation").map(String::as_str),
+            Some("cont-token-2")
+        );
+        assert!(yt.poll_messages(&room_url, &mut ctx).await.is_err());
+        assert_eq!(
+            ctx.extra.get("continuation").map(String::as_str),
+            Some("cont-token-2")
+        );
+
+        // 3rd consecutive error reaches MAX_CONSECUTIVE_POLL_ERRORS (3) -> clears stale continuation!
+        assert!(yt.poll_messages(&room_url, &mut ctx).await.is_err());
+        assert!(
+            !ctx.extra.contains_key("continuation"),
+            "stale continuation must be cleared after {MAX_CONSECUTIVE_POLL_ERRORS} consecutive poll errors"
+        );
+
+        // Next `get_connection_info` re-fetches `/live` and mints a fresh continuation!
+        let conn2 = yt.get_connection_info(&room_url, &ctx).await.unwrap();
+        let refreshed_token = conn2
+            .ws_url
+            .strip_prefix("poll://youtube?continuation=")
+            .unwrap()
+            .to_string();
+        assert_ne!(refreshed_token, "cont-token-2");
+        ctx.extra
+            .insert("continuation".to_string(), refreshed_token);
+
+        // Poll after recovery succeeds and clamps huge 99_000ms timeoutMs down to MAX_POLL_TIMEOUT_MS (10_000ms).
+        let events_recovered = yt.poll_messages(&room_url, &mut ctx).await.unwrap();
+        assert_eq!(events_recovered.len(), 1);
+        assert_eq!(
+            yt.poll_interval(),
+            Duration::from_millis(MAX_POLL_TIMEOUT_MS)
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        let live_fetches = requests.iter().filter(|r| r.contains("/live ")).count();
+        assert_eq!(
+            live_fetches, 2,
+            "expected initial + recovery /live fetch: {requests:?}"
+        );
+
+        server.abort();
     }
 
     #[test]
