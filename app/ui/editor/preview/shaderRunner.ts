@@ -147,31 +147,58 @@ export class ShaderRunner {
     this.device.queue.submit([this.encode(pipeline, src, draw, context.getCurrentTexture().createView()).finish()]);
   }
 
+  private readbackQueue: Promise<void> = Promise.resolve();
+
   /** Draw and read the pixels back: width × height RGBA, rows from the top, alpha straight (the export). */
   async drawToPixels(src: ShaderSource, draw: ShaderDraw): Promise<Uint8Array> {
-    const pipeline = await this.pipeline(draw.code, "rgba8unorm");
-    if (typeof pipeline === "string") throw new Error(`The shader doesn't compile: ${pipeline}`);
-    const { width: w, height: h } = draw;
-    if (!this.target || this.target.width !== w || this.target.height !== h) {
-      this.target?.destroy();
-      this.target = this.device.createTexture({ size: [w, h], format: "rgba8unorm", usage: TEXTURE.RENDER_ATTACHMENT | TEXTURE.COPY_SRC });
+    const prev = this.readbackQueue;
+    let release!: () => void;
+    this.readbackQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    let out: Uint8Array;
+    try {
+      if (this.lost) throw new Error("WebGPU device was lost.");
+      const pipeline = await this.pipeline(draw.code, "rgba8unorm");
+      if (typeof pipeline === "string") throw new Error(`The shader doesn't compile: ${pipeline}`);
+      if (this.lost) throw new Error("WebGPU device was lost.");
+      const { width: w, height: h } = draw;
+      if (!this.target || this.target.width !== w || this.target.height !== h) {
+        this.target?.destroy();
+        this.target = this.device.createTexture({ size: [w, h], format: "rgba8unorm", usage: TEXTURE.RENDER_ATTACHMENT | TEXTURE.COPY_SRC });
+      }
+      const row = Math.ceil((w * 4) / 256) * 256;
+      if (!this.readback || this.readback.size !== row * h) {
+        this.readback?.destroy();
+        this.readback = this.device.createBuffer({ size: row * h, usage: BUFFER.COPY_DST | BUFFER.MAP_READ });
+      }
+      const readback = this.readback;
+      this.device.pushErrorScope("validation");
+      const encoder = this.encode(pipeline, src, draw, this.target.createView());
+      encoder.copyTextureToBuffer({ texture: this.target }, { buffer: readback, bytesPerRow: row }, [w, h]);
+      this.device.queue.submit([encoder.finish()]);
+      const error = await this.device.popErrorScope();
+      if (error) throw new Error(`WebGPU: ${error.message}`);
+      if (this.lost || this.readback !== readback) throw new Error("WebGPU device was lost.");
+      await readback.mapAsync(MAP_READ);
+      try {
+        if (this.lost || this.readback !== readback) throw new Error("WebGPU device was lost.");
+        const mapped = new Uint8Array(readback.getMappedRange());
+        out = new Uint8Array(w * h * 4);
+        for (let y = 0; y < h; y++) out.set(mapped.subarray(y * row, y * row + w * 4), y * w * 4);
+      } finally {
+        if (!this.lost && this.readback === readback && readback.mapState !== "unmapped") {
+          try {
+            readback.unmap();
+          } catch {
+            // Ignore if buffer was destroyed/unmapped concurrently during device teardown.
+          }
+        }
+      }
+    } finally {
+      release();
     }
-    const row = Math.ceil((w * 4) / 256) * 256;
-    if (!this.readback || this.readback.size !== row * h) {
-      this.readback?.destroy();
-      this.readback = this.device.createBuffer({ size: row * h, usage: BUFFER.COPY_DST | BUFFER.MAP_READ });
-    }
-    this.device.pushErrorScope("validation");
-    const encoder = this.encode(pipeline, src, draw, this.target.createView());
-    encoder.copyTextureToBuffer({ texture: this.target }, { buffer: this.readback, bytesPerRow: row }, [w, h]);
-    this.device.queue.submit([encoder.finish()]);
-    const error = await this.device.popErrorScope();
-    if (error) throw new Error(`WebGPU: ${error.message}`);
-    await this.readback.mapAsync(MAP_READ);
-    const mapped = new Uint8Array(this.readback.getMappedRange());
-    const out = new Uint8Array(w * h * 4);
-    for (let y = 0; y < h; y++) out.set(mapped.subarray(y * row, y * row + w * 4), y * w * 4);
-    this.readback.unmap();
     return out;
   }
 

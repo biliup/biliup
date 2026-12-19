@@ -53,13 +53,14 @@ let gain: Awaited<ReturnType<typeof planLoudness>> = {}
 let measuring: { pass?: ReturnType<typeof audioCommand>; done?: boolean; error?: string; result?:{gainDb?:number;lufs?:number} } = {}
 let acceptMeasure: ((stderr: string) => void) | undefined
 let shaderRunner: ShaderRunner | undefined
+let shaderRunnerInit: Promise<ShaderRunner> | undefined
 let renderAssets:RenderAssets={fonts:[],logos:{},warnings:[]}
 export function frameAssets(assets:RenderAssets){renderAssets=assets}
 export async function frameShade(width:number,height:number,code:string,frame:number[],params:number[]|undefined,rgba:string){
   if(!Number.isInteger(width)||!Number.isInteger(height)||width<1||height<1||width*height>16_777_216)throw new Error('着色器尺寸无效')
-  await checkShaders()
+  const runner = await ensureShaderRunner()
   const data=Uint8Array.from(atob(rgba),c=>c.charCodeAt(0));if(data.length!==width*height*4)throw new Error('着色器输入大小无效')
-  const pixels=await shaderRunner!.drawToPixels({kind:'rgba',data,width,height},{width,height,code,frame:new Float32Array(frame).buffer,...(params?{params:new Float32Array(params).buffer}:{})})
+  const pixels=await runner.drawToPixels({kind:'rgba',data,width,height},{width,height,code,frame:new Float32Array(frame).buffer,...(params?{params:new Float32Array(params).buffer}:{})})
   const chunks:string[]=[];for(let at=0;at<pixels.length;at+=32768)chunks.push(String.fromCharCode(...pixels.subarray(at,at+32768)))
   return btoa(chunks.join(''))
 }
@@ -135,11 +136,27 @@ export function command(background: string, rasters: Record<number, RasterOutput
     preparedAudio: preparedAudio ? 'range-audio.wav' : undefined })
 }
 
+async function ensureShaderRunner(): Promise<ShaderRunner> {
+  if (shaderRunner && !shaderRunner.lost) return shaderRunner
+  if (!shaderRunnerInit) {
+    if (shaderRunner) {
+      shaderRunner.dispose()
+      shaderRunner = undefined
+    }
+    shaderRunnerInit = (async () => {
+      const runner = await ShaderRunner.create()
+      if ('problem' in runner) throw new Error(`无法导出着色器特效：${runner.problem}`)
+      shaderRunner = runner
+      return runner
+    })().finally(() => {
+      shaderRunnerInit = undefined
+    })
+  }
+  return shaderRunnerInit
+}
+
 export async function checkShaders() {
-  if (shaderRunner && !shaderRunner.lost) return
-  const runner = await ShaderRunner.create()
-  if ('problem' in runner) throw new Error(`无法导出着色器特效：${runner.problem}`)
-  shaderRunner = runner
+  await ensureShaderRunner()
 }
 
 /** Same runner, input colour/alpha, frame clock and parameters as the live preview. */
@@ -148,11 +165,11 @@ export async function shade(index: number, frame: number, rgba: string) {
   const layer = planned.visuals[index]
   if (!layer || (layer.kind !== 'video' && layer.kind !== 'image') || !layer.fx?.shader) throw new Error('着色器图层无效')
   if (!Number.isInteger(frame) || frame < 0 || frame >= layer.f1 - layer.f0) throw new Error('着色器帧无效')
-  await checkShaders()
+  const runner = await ensureShaderRunner()
   const { w: width, h: height, shader: use, start } = layer.fx
   const data = Uint8Array.from(atob(rgba), char => char.charCodeAt(0))
   if (data.length !== width * height * 4) throw new Error('着色器输入帧大小无效')
-  const pixels = await shaderRunner!.drawToPixels({ kind: 'rgba', data, width, height }, {
+  const pixels = await runner.drawToPixels({ kind: 'rgba', data, width, height }, {
     width, height, code: shaderModuleCode(use.def), params: shaderParamBytes(use.def.params, use.values),
     frame: shaderFrameBytes(width, height, shaderTime(layer.f0 + frame, start, planned.fps), false),
   })

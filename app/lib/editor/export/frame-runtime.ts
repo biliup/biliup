@@ -173,6 +173,8 @@ async function planFrames(input:FrameInput){
               pick = "trim=end_frame=1,setpts=0,";
             } catch (error) {
               // Never silently different (D213): the frame shows the clip plain and says why.
+              const reason = (error instanceof Error ? error.message : String(error)).trim() || "unknown error";
+              notes.push(`Frame ${f}: shader "${shader.def.name}" on "${v.item.name ?? v.item.id}" could not be drawn (${reason}); showing the clip without it.`);
             }
           }
           k++;
