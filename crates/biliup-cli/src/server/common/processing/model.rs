@@ -160,6 +160,53 @@ impl RenderRecipe {
     pub fn has_effects(&self) -> bool {
         self.danmaku.enabled || !self.regions.is_empty()
     }
+
+    pub fn required_image_asset_ids(&self) -> Result<Vec<i64>, String> {
+        let mut ids = Vec::new();
+        for region in &self.regions {
+            if region.effect_type != EffectType::Image {
+                continue;
+            }
+            let id = region
+                .asset_id
+                .filter(|id| *id > 0)
+                .ok_or_else(|| "图片遮挡缺少素材".to_string())?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+}
+
+/// Explicit transport-level cap for `/v1/editor/projects/{id}/imports` (aligned with
+/// `workbench::editor::imports::MAX_BYTES` = 20 GiB) so `DefaultBodyLimit::disable()`
+/// is never needed.
+pub const EDITOR_IMPORT_MAX_BODY_BYTES: usize = match usize::MAX as u64 {
+    max if max < 20 * 1024 * 1024 * 1024 => usize::MAX,
+    _ => (20_u64 * 1024 * 1024 * 1024) as usize,
+};
+
+pub(crate) async fn enforce_editor_import_body_limit(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+
+    if let Some(raw_len) = request.headers().get(header::CONTENT_LENGTH) {
+        let Ok(text) = raw_len.to_str() else {
+            return (StatusCode::BAD_REQUEST, "Content-Length 请求头无效").into_response();
+        };
+        let Ok(len) = text.trim().parse::<u64>() else {
+            return (StatusCode::BAD_REQUEST, "Content-Length 请求头无效").into_response();
+        };
+        if len > EDITOR_IMPORT_MAX_BODY_BYTES as u64 {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "单个素材不能超过 20 GB").into_response();
+        }
+    }
+    let limited = axum::RequestExt::with_limited_body(request);
+    next.run(limited).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,4 +222,123 @@ pub struct RenderSource {
     pub source_origin_ms: Option<i64>,
     pub trim_start_ms: i64,
     pub trim_end_ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::{Request, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use futures::StreamExt;
+    use tower::ServiceExt;
+
+    #[test]
+    fn required_image_asset_ids_deduplicates_and_rejects_missing_id() {
+        let mut recipe = RenderRecipe {
+            regions: vec![
+                MaskRegion {
+                    id: "m1".into(),
+                    effect_type: EffectType::Image,
+                    asset_id: Some(7),
+                    ..Default::default()
+                },
+                MaskRegion {
+                    id: "m2".into(),
+                    effect_type: EffectType::Mosaic,
+                    ..Default::default()
+                },
+                MaskRegion {
+                    id: "m3".into(),
+                    effect_type: EffectType::Image,
+                    asset_id: Some(7),
+                    ..Default::default()
+                },
+                MaskRegion {
+                    id: "m4".into(),
+                    effect_type: EffectType::Image,
+                    asset_id: Some(12),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(recipe.required_image_asset_ids().unwrap(), vec![7, 12]);
+
+        recipe.regions[0].asset_id = None;
+        assert!(recipe.required_image_asset_ids().is_err());
+    }
+
+    #[tokio::test]
+    async fn editor_import_body_limit_caps_content_length_and_streaming_body() {
+        let cap: usize = 1024;
+        let app = Router::new().route(
+            "/imports",
+            post(|body: Body| async move {
+                let mut total = 0usize;
+                let mut stream = body.into_data_stream();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(bytes) => total += bytes.len(),
+                        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                    }
+                }
+                (StatusCode::OK, total.to_string()).into_response()
+            })
+            .layer::<_, std::convert::Infallible>(axum::middleware::from_fn(
+                enforce_editor_import_body_limit,
+            ))
+            .layer(DefaultBodyLimit::max(cap)),
+        );
+
+        // 1) Within cap succeeds
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/imports")
+                    .body(Body::from(vec![b'a'; 512]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 2) Declared Content-Length exceeding EDITOR_IMPORT_MAX_BODY_BYTES is rejected upfront with 413
+        let huge_len = (EDITOR_IMPORT_MAX_BODY_BYTES as u64).saturating_add(1);
+        let too_large_header = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/imports")
+                    .header(header::CONTENT_LENGTH, huge_len.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_large_header.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3) Chunked stream exceeding DefaultBodyLimit::max(cap) is cut off via with_limited_body
+        let stream = futures::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 700])),
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'y'; 700])),
+        ]);
+        let chunked_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/imports")
+                    .body(Body::from_stream(stream))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunked_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

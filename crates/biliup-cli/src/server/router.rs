@@ -234,7 +234,13 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         )
         .route(
             "/v1/editor/projects/{id}/imports",
-            post(crate::server::api::editor::import_media).layer(axum::extract::DefaultBodyLimit::disable()),
+            post(crate::server::api::editor::import_media)
+                .layer::<_, std::convert::Infallible>(axum::middleware::from_fn(
+                    crate::server::common::processing::model::enforce_editor_import_body_limit,
+                ))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::server::common::processing::model::EDITOR_IMPORT_MAX_BODY_BYTES,
+                )),
         )
         .route(
             "/v1/editor/sessions/{id}/media/{media}/{kind}",
