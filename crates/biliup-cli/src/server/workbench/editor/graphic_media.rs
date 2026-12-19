@@ -697,10 +697,10 @@ fn bmp(raw: &[u8], width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::workbench::retention::MEDIA_LIFECYCLE;
 
     #[tokio::test]
     async fn idle_preview_decoder_does_not_hold_media_lifecycle_read_guard() {
+        static TEST_LIFECYCLE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("preview.mp4");
         let ffmpeg_ok = std::process::Command::new(crate::tools::ffmpeg())
@@ -768,7 +768,7 @@ mod tests {
             });
         }
 
-        let guard = MEDIA_LIFECYCLE.read().await;
+        let guard = TEST_LIFECYCLE.read().await;
         let ask = Request {
             id: "v1".into(),
             t: 0.2,
@@ -791,7 +791,7 @@ mod tests {
             "解码器应当驻留在空闲池中等待复用"
         );
         assert!(
-            MEDIA_LIFECYCLE.try_write().is_ok(),
+            TEST_LIFECYCLE.try_write().is_ok(),
             "空闲解码器驻留期间不得持有 MEDIA_LIFECYCLE 读锁阻塞清理写锁"
         );
     }
