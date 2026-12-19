@@ -1,6 +1,6 @@
 use crate::downloader::flv_parser::{
     AACPacketType, AVCPacketType, CodecId, FrameType, ScriptData, SoundFormat, SoundRate,
-    SoundSize, SoundType, TagHeader,
+    SoundSize, SoundType, TagHeader, TagType,
 };
 
 use crate::downloader::index_tap::FileTap;
@@ -23,53 +23,84 @@ const FLV_HEADER: [u8; 9] = [
 ]; // 9
 
 pub struct FlvFile<'a> {
-    pub buf_writer: BufWriter<File>,
+    buf_writer: Option<BufWriter<File>>,
     pub file: LifecycleFile<'a>,
     /// 当前分段已交给 [`LifecycleFile::finish`]，`Drop` 不再重复改名、触发钩子。
     finished: bool,
+    /// 当前分段是否已写入至少一个音视频媒体 tag（避免仅含 13 字节文件头或脚本 tag 的空文件落盘转正）。
+    has_media_tag: bool,
     /// 当前分段已写的字节数（含文件头），即下一个 tag 的偏移。
     pos: u64,
     index: Option<FileTap>,
 }
 
 impl<'a> FlvFile<'a> {
-    pub fn new(mut file: LifecycleFile<'a>) -> std::io::Result<Self> {
-        // let file_name = util::format_filename(file_name);
-        let path = file.create()?;
-        let buf_writer = Self::create(path)?;
-        let index = file.index.as_ref().map(|tap| tap.open(&file.path));
+    pub fn new(file: LifecycleFile<'a>) -> std::io::Result<Self> {
         Ok(Self {
-            buf_writer,
+            buf_writer: None,
             file,
             finished: false,
-            pos: (FLV_HEADER.len() + 4) as u64,
-            index,
+            has_media_tag: false,
+            pos: 0,
+            index: None,
         })
+    }
+
+    pub fn has_media_tag(&self) -> bool {
+        self.has_media_tag
+    }
+
+    fn ensure_open(&mut self) -> std::io::Result<&mut BufWriter<File>> {
+        if self.buf_writer.is_none() {
+            let path = self.file.create()?;
+            let buf_writer = Self::create(path)?;
+            let index = self
+                .file
+                .index
+                .as_ref()
+                .map(|tap| tap.open(&self.file.path));
+            self.pos = (FLV_HEADER.len() + 4) as u64;
+            self.index = index;
+            self.buf_writer = Some(buf_writer);
+        }
+        Ok(self.buf_writer.as_mut().expect("buf_writer initialized"))
     }
 
     /// 结束当前分段并开始下一个。当前分段 flush 失败时返回错误，不再开新文件。
     pub fn create_new(&mut self) -> std::io::Result<()> {
         self.finish()?;
-        let path = self.file.create()?;
-        self.buf_writer = Self::create(path)?;
+        self.buf_writer = None;
         self.finished = false;
-        self.pos = (FLV_HEADER.len() + 4) as u64;
-        self.index = self
-            .file
-            .index
-            .as_ref()
-            .map(|tap| tap.open(&self.file.path));
+        self.has_media_tag = false;
+        self.pos = 0;
+        self.index = None;
         Ok(())
     }
 
     /// flush 并检查错误 → 去掉 `.part` → 触发钩子，见 [`LifecycleFile::finish`]。
+    ///
+    /// 若当前分段未写入任何音视频媒体 tag（例如仅创建了文件头或仅收到 `onMetaData` 脚本 tag 即断流），
+    /// 则直接关闭句柄并清理临时 `.part` 文件，不转正为 `.flv`、也不触发分段完成钩子。
     fn finish(&mut self) -> std::io::Result<()> {
         self.finished = true;
+        if !self.has_media_tag {
+            if let Some(index) = self.index.take() {
+                index.mark_lost();
+            }
+            drop(self.buf_writer.take());
+            if !self.file.path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&self.file.path);
+            }
+            return Ok(());
+        }
+        let Some(mut buf_writer) = self.buf_writer.take() else {
+            return Ok(());
+        };
         // 先于改名钩子发出：录制器收到分段关闭时，索引任务队列里已有这个文件的全部事件
         if let Some(index) = self.index.take() {
             index.closed(self.pos);
         }
-        self.file.finish(&mut self.buf_writer)
+        self.file.finish(&mut buf_writer)
     }
 
     fn create<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<BufWriter<File>> {
@@ -97,9 +128,13 @@ impl<'a> FlvFile<'a> {
         previous_tag_size: &[u8],
     ) -> std::io::Result<usize> {
         self.write_tag_header(tag_header)?;
-        self.buf_writer.write_all(body)?;
+        let buf_writer = self.ensure_open()?;
+        buf_writer.write_all(body)?;
         // write 允许部分写入，短写会静默丢字节并破坏 FLV 结构，必须用 write_all
-        self.buf_writer.write_all(previous_tag_size)?;
+        buf_writer.write_all(previous_tag_size)?;
+        if matches!(tag_header.tag_type, TagType::Audio | TagType::Video) {
+            self.has_media_tag = true;
+        }
         let len = (11 + body.len() + previous_tag_size.len()) as u64;
         self.file.bytes_written.add(len);
         if let Some(index) = &self.index {
@@ -115,14 +150,13 @@ impl<'a> FlvFile<'a> {
     }
 
     pub fn write_tag_header(&mut self, tag_header: &TagHeader) -> std::io::Result<()> {
-        self.buf_writer.write_u8(tag_header.tag_type as u8)?;
-        self.buf_writer
-            .write_u24::<BigEndian>(tag_header.data_size)?;
-        self.buf_writer
-            .write_u24::<BigEndian>(tag_header.timestamp & 0xffffff)?;
+        let buf_writer = self.ensure_open()?;
+        buf_writer.write_u8(tag_header.tag_type as u8)?;
+        buf_writer.write_u24::<BigEndian>(tag_header.data_size)?;
+        buf_writer.write_u24::<BigEndian>(tag_header.timestamp & 0xffffff)?;
         let timestamp_ext = ((tag_header.timestamp >> 24) & 0xff) as u8;
-        self.buf_writer.write_u8(timestamp_ext)?;
-        self.buf_writer.write_u24::<BigEndian>(tag_header.stream_id)
+        buf_writer.write_u8(timestamp_ext)?;
+        buf_writer.write_u24::<BigEndian>(tag_header.stream_id)
     }
 
     pub fn write_previous_tag_size(
@@ -215,5 +249,38 @@ mod tests {
         let mut writer = ShortWriter(Vec::new());
         to_json(&mut writer, &serde_json::json!({"k": "v"})).unwrap();
         assert!(writer.0.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn flv_file_without_media_tags_cleans_up_part_without_promoting_or_calling_hook() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stem = dir.path().join("script_only");
+        let hooked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let file = LifecycleFile::with_hook(stem.to_str().unwrap(), "flv", {
+            let hooked = hooked.clone();
+            move |name: &str| hooked.lock().unwrap().push(name.to_string())
+        });
+
+        let mut flv = FlvFile::new(file).unwrap();
+        let script_body = Bytes::from_static(&[
+            0x02, 0x00, 0x0A, b'o', b'n', b'M', b'e', b't', b'a', b'D', b'a', b't', b'a', 0x05,
+        ]);
+        let script_header = TagHeader {
+            tag_type: TagType::Script,
+            data_size: script_body.len() as u32,
+            timestamp: 0,
+            stream_id: 0,
+        };
+        let prev = ((11 + script_body.len()) as u32).to_be_bytes();
+        flv.write_tag(&script_header, &script_body, &prev).unwrap();
+        assert!(dir.path().join("script_only.flv.part").exists());
+        assert!(!flv.has_media_tag());
+
+        drop(flv);
+        assert!(hooked.lock().unwrap().is_empty());
+        assert!(!dir.path().join("script_only.flv").exists());
+        assert!(!dir.path().join("script_only.flv.part").exists());
     }
 }
