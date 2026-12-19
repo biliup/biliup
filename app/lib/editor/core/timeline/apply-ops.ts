@@ -62,6 +62,8 @@ function findTrack(project: Draft, trackId: Id): DraftTrack {
 // Keys that would reach an object's prototype instead of setting a field. Ops come from
 // clients and the agent, so they are refused rather than trusted.
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const PROJECT_SET_KEYS = new Set(["name", "canvas", "theme", "scenes", "markers", "sections", "master", "checks", "motionBlur"]);
+const MOTION_BLUR_KEYS = new Set(["on", "samples", "shutter"]);
 
 function merge(target: object, set: FieldSet) {
   const fields = target as Record<string, unknown>;
@@ -272,13 +274,19 @@ function applyOp(project: Draft, op: Op) {
     }
     case "update_project": {
       // A2: motionBlur merges field by field (the motion-film skill raises samples alone; on and shutter stay).
+      for (const k of Object.keys(op.set)) {
+        if (UNSAFE_KEYS.has(k)) throw new EditError(`"${k}" can't be set`);
+        if (!PROJECT_SET_KEYS.has(k)) throw new EditError(`update_project can't set "${k}"`);
+      }
       const set = structuredClone(op.set) as Record<string, unknown>;
       const blur = set.motionBlur;
       if (blur && typeof blur === "object") {
+        if (Array.isArray(blur)) throw new EditError("update_project: motionBlur must be an object or null");
         const next: Record<string, unknown> = { ...((project as { motionBlur?: object }).motionBlur ?? {}) };
         for (const [k, v] of Object.entries(blur)) {
           if (UNSAFE_KEYS.has(k)) throw new EditError(`"${k}" can't be set`);
-          if (v === null) delete next[k];
+          if (!MOTION_BLUR_KEYS.has(k)) throw new EditError(`update_project motionBlur can't set "${k}"`);
+          if (v === null || v === undefined) delete next[k];
           else next[k] = v;
         }
         set.motionBlur = Object.keys(next).length ? next : null;

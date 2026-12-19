@@ -40,6 +40,7 @@ export async function change(run: () => Promise<Result<ProjectSnapshot>>, { inli
   const owner=currentEditorStore();
   const work = owner && editingFor(owner);
   const projectDir = state.snapshot?.dir;
+  const previousName = state.snapshot ? projectOf(state.snapshot).name : undefined;
   if (work) work.inflight++;
   let result: Result<ProjectSnapshot>;
   try {
@@ -49,8 +50,8 @@ export async function change(run: () => Promise<Result<ProjectSnapshot>>, { inli
   }
   if (currentEditorStore()!==owner||state.snapshot?.dir !== projectDir) return undefined;
   if (result.ok) {
-    const renamed = state.snapshot && projectOf(state.snapshot).name !== projectOf(result.value).name;
-    applyFromCall(result.value);
+    const renamed = previousName !== undefined && previousName !== projectOf(result.value).name;
+    applyFromCall(result.value, { dirty: Boolean(state.biliupDirty) });
     set({ notice: undefined });
     if (renamed) void refreshRecents(); // the Open Recent menu shows the new name
     return undefined;
