@@ -1,4 +1,6 @@
 import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
+import { isTextComposition } from '@/app/lib/editor/keyboard';
+import { currentEditorStore } from '@/app/lib/editor/state/store/core';
 import {useMe} from '@/app/lib/use-me';
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 import type { SetupCheck, KeyInfo } from "@/app/lib/editor/contracts";
@@ -169,18 +171,36 @@ export function KeyRows() {
   );
 }
 
-function KeyRow({ info: k, offline }: { info: KeyInfo; offline: boolean }) {
+export function KeyRow({ info: k, offline }: { info: KeyInfo; offline: boolean }) {
   useEditorLanguage();
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
+  const pending = useRef(false);
+  const mounted = useRef(true);
   const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const save = async () => {
-    if (offline || !value.trim() || saving) return;
+    const trimmed = value.trim();
+    if (offline || !trimmed || saving || pending.current) return;
+    pending.current = true;
     setSaving(true);
-    const ok = await actions.setKey(k.provider, value);
-    setSaving(false);
-    // The field forgets it once it's stored.
-    if (ok) setValue("");
+    try {
+      const ok = await actions.setKey(k.provider, trimmed);
+      // The field forgets it once it's stored.
+      if (ok && mounted.current) setValue("");
+    } catch (error) {
+      if (mounted.current) {
+        currentEditorStore()?.set({ keysError: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      pending.current = false;
+      if (mounted.current) setSaving(false);
+    }
   };
   const mark = KEY_MARKS[k.provider];
   return (
@@ -218,10 +238,13 @@ function KeyRow({ info: k, offline }: { info: KeyInfo; offline: boolean }) {
               aria-label={editorText("{0} API key", { 0: k.name })}
               data-testid={`key-input-${k.provider}`}
               value={value}
-              disabled={offline}
+              disabled={offline || saving}
               onChange={(e) => setValue(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void save();
+                if (e.key === "Enter" && !isTextComposition(e.nativeEvent)) {
+                  e.preventDefault();
+                  void save();
+                }
               }}
             />
             <button className="btn" data-testid={`key-save-${k.provider}`} disabled={offline || !value.trim() || saving} onClick={() => void save()}>

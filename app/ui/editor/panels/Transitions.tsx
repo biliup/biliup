@@ -141,7 +141,7 @@ const DRAG_START_PX = 4;
  * follows the pointer as a chip, the timeline highlights the cut it would land on with a ghost of
  * its length, and releasing over the timeline puts it there (one edit); Esc cancels.
  */
-function startTileDrag(e: React.PointerEvent<HTMLElement>, t: TransitionInfo, onDragged: () => void) {
+export function startTileDrag(e: React.PointerEvent<HTMLElement>, t: TransitionInfo, onDragged: () => void) {
   if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
   const root = editorRoot();
   const release = beginEditorDrag({kind:'transition',id:t.id});
@@ -195,6 +195,8 @@ function startTileDrag(e: React.PointerEvent<HTMLElement>, t: TransitionInfo, on
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", up);
     window.removeEventListener("pointercancel", pointerCancel);
+    window.removeEventListener("blur", cancel);
+    document.removeEventListener("visibilitychange", cancel);
     editorEvents.removeEventListener("keydown", key, true);
     if (chip) {
       onDragged();
@@ -217,6 +219,8 @@ function startTileDrag(e: React.PointerEvent<HTMLElement>, t: TransitionInfo, on
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);
   window.addEventListener("pointercancel", pointerCancel);
+  window.addEventListener("blur", cancel);
+  document.addEventListener("visibilitychange", cancel);
   editorEvents.addEventListener("keydown", key, true);
   return cancel;
 }
