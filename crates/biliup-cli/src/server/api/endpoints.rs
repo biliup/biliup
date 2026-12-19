@@ -225,7 +225,16 @@ pub async fn put_streamers_endpoint(
     validate_streamer_mosaic(&payload.override_cfg).map_err(IntoResponse::into_response)?;
     let mut streamer = update_streamer(&service_register, payload)
         .await
-        .map_err(report_to_response)?;
+        .map_err(|err| {
+            if matches!(
+                err.downcast_ref::<AppError>(),
+                Some(AppError::Custom(msg)) if msg == "Not supported url"
+            ) {
+                (StatusCode::BAD_REQUEST, "Not supported url").into_response()
+            } else {
+                report_to_response(err)
+            }
+        })?;
     if !caller.can_access(Field::StreamerHooks) {
         strip_hooks(&mut streamer);
     }

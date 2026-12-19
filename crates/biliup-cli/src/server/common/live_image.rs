@@ -10,6 +10,7 @@ use bytes::Bytes;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use tracing::{info, warn};
 /// 单张图片上限；封面 / 头像通常几十到几百 KB，超出的不缓存、不落盘、不转发
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REDIRECT_HOPS: usize = 5;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 /// 头像落盘目录，与 `use_live_cover` 的 `data/cover` 并列
 const AVATAR_DIR: &str = "data/avatar";
@@ -68,10 +70,232 @@ pub fn upstream_url(url: &str, kind: LiveImage) -> String {
     }
 }
 
-/// 图片抓取用的 HTTP 客户端：浏览器 UA、15 秒总超时
+/// 判定 IP 是否属于可直连的公网单播地址（拒绝环回、私网、链路本地 169.254.0.0/16、CGNAT、未指定、多播及保留网段）。
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            (s[0] & 0xe000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
+        }
+    }
+}
+
+pub(crate) fn is_disallowed_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "local"
+        || lower.ends_with(".local")
+        || lower == "invalid"
+        || lower.ends_with(".invalid")
+        || lower == "internal"
+        || lower.ends_with(".internal")
+}
+
+/// 校验 HTTP(S) URL 语法及字面量主机地址（拒绝非 http/https、内嵌凭据、本机域名与私网/保留 IP 字面量）。
+pub(crate) fn validate_public_http_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| "请求地址格式无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("仅支持 http 或 https 协议地址".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("请求地址不允许包含用户凭据".to_string());
+    }
+    if url.port_or_known_default().is_none() {
+        return Err("请求地址端口无效".to_string());
+    }
+    match url.host() {
+        None => return Err("请求地址缺少主机名".to_string()),
+        Some(url::Host::Ipv4(v4)) => {
+            if !is_public_ip(IpAddr::V4(v4)) {
+                return Err("地址不能指向本机、内网或保留网络".to_string());
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if !is_public_ip(IpAddr::V6(v6)) {
+                return Err("地址不能指向本机、内网或保留网络".to_string());
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if let Ok(ip) = domain.parse::<IpAddr>()
+                && !is_public_ip(ip)
+            {
+                return Err("地址不能指向本机、内网或保留网络".to_string());
+            }
+            if is_disallowed_hostname(domain) {
+                return Err("地址不能指向本机、内网或保留网络".to_string());
+            }
+        }
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+type TestEndpointMap = std::collections::HashMap<(String, u16), SocketAddr>;
+#[cfg(test)]
+type TestDnsMap = std::collections::HashMap<(String, u16), Vec<IpAddr>>;
+
+#[cfg(test)]
+static TEST_PUBLIC_ENDPOINTS: LazyLock<std::sync::Mutex<TestEndpointMap>> =
+    LazyLock::new(Default::default);
+#[cfg(test)]
+static TEST_DNS_RECORDS: LazyLock<std::sync::Mutex<TestDnsMap>> = LazyLock::new(Default::default);
+#[cfg(test)]
+static NEXT_TEST_HOST_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(test)]
+pub(crate) fn register_test_public_origin(addr: SocketAddr) -> String {
+    let id = NEXT_TEST_HOST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let host = format!("public-mock-{id}.example");
+    TEST_PUBLIC_ENDPOINTS
+        .lock()
+        .unwrap()
+        .insert((host.clone(), addr.port()), addr);
+    format!("http://{host}:{}", addr.port())
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_dns_records(host: &str, port: u16, ips: Vec<IpAddr>) {
+    TEST_DNS_RECORDS
+        .lock()
+        .unwrap()
+        .insert((host.to_ascii_lowercase(), port), ips);
+}
+
+async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("地址不能指向本机、内网或保留网络".to_string());
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if is_disallowed_hostname(host) {
+        return Err("地址不能指向本机、内网或保留网络".to_string());
+    }
+
+    #[cfg(test)]
+    {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some(&addr) = TEST_PUBLIC_ENDPOINTS.lock().unwrap().get(&key) {
+            return Ok(vec![addr]);
+        }
+        if let Some(ips) = TEST_DNS_RECORDS.lock().unwrap().get(&key).cloned() {
+            if ips.is_empty() || ips.iter().any(|&ip| !is_public_ip(ip)) {
+                return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
+            }
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect());
+        }
+    }
+
+    let resolved: Vec<SocketAddr> =
+        tokio::time::timeout(FETCH_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| "DNS 解析超时".to_string())?
+            .map_err(|_| "无法解析上游主机地址".to_string())?
+            .collect();
+
+    if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
+    }
+
+    Ok(resolved)
+}
+
+/// 发送防 DNS 重绑定与防内网重定向的公网 HTTP(S) GET 请求（最多手动校验 5 跳重定向）。
+pub(crate) async fn send_public_get(raw: &str, referer: &str) -> Result<reqwest::Response, String> {
+    let mut current = validate_public_http_url(raw)?;
+    let mut current_referer = HeaderValue::from_str(referer).ok();
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let host = current
+            .host_str()
+            .ok_or_else(|| "请求地址无效".to_string())?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = current
+            .port_or_known_default()
+            .ok_or_else(|| "请求地址端口无效".to_string())?;
+
+        let addresses = resolve_public_addrs(&host, port).await?;
+
+        let client = Client::builder()
+            .no_proxy()
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addresses)
+            .connect_timeout(FETCH_TIMEOUT)
+            .timeout(FETCH_TIMEOUT)
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+        let mut request = client.get(current.clone());
+        if let Some(ref value) = current_referer {
+            request = request.header(header::REFERER, value.clone());
+        }
+
+        let response = tokio::time::timeout(FETCH_TIMEOUT, request.send())
+            .await
+            .map_err(|_| "请求上游超时".to_string())?
+            .map_err(|e| e.without_url().to_string())?;
+
+        if response.status().is_redirection() {
+            if hop >= MAX_REDIRECT_HOPS {
+                return Err("上游重定向次数过多".to_string());
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "上游重定向缺少有效 Location".to_string())?;
+            let next_url = current
+                .join(location)
+                .map_err(|_| "上游重定向地址无效".to_string())?;
+            let validated = validate_public_http_url(next_url.as_str())?;
+            if current.scheme() == "https" && validated.scheme() == "http" {
+                current_referer = None;
+            }
+            current = validated;
+            continue;
+        }
+
+        return Ok(response);
+    }
+
+    Err("上游重定向次数过多".to_string())
+}
+
+/// 图片抓取用的 HTTP 客户端：浏览器 UA、禁用自动重定向、15 秒总超时
 pub fn image_client() -> Client {
     Client::builder()
+        .no_proxy()
         .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(FETCH_TIMEOUT)
         .timeout(FETCH_TIMEOUT)
         .build()
         .expect("reqwest client for live images")
@@ -117,17 +341,13 @@ fn thumbnail(image: FetchedImage, kind: LiveImage) -> FetchedImage {
     }
 }
 
-/// 带 Referer 拉一张图。非 2xx、超过大小上限、上游不是图片都算失败。
+/// 带 Referer 拉一张图。拦截私网/环回/重定向 SSRF，非 2xx、超过大小上限、上游不是图片都算失败。
 pub async fn fetch_image(
-    client: &Client,
+    _client: &Client,
     url: &str,
     referer: &str,
 ) -> Result<FetchedImage, String> {
-    let mut request = client.get(url);
-    if let Ok(referer) = HeaderValue::from_str(referer) {
-        request = request.header(header::REFERER, referer);
-    }
-    let mut response = request.send().await.map_err(|e| e.to_string())?;
+    let mut response = send_public_get(url, referer).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("上游返回 {status}"));
@@ -144,8 +364,12 @@ pub async fn fetch_image(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string());
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if body.len() + chunk.len() > MAX_IMAGE_BYTES {
+    while let Some(chunk) = tokio::time::timeout(FETCH_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| "读取图片响应超时".to_string())?
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
             return Err(format!("图片超过 {MAX_IMAGE_BYTES} 字节"));
         }
         body.extend_from_slice(&chunk);
@@ -282,9 +506,7 @@ impl AvatarStore {
     /// 确保本地有 `url` 对应的头像：已存且地址相同就直接用；否则带 Referer 下载后写盘。
     /// 下载失败时返回错误，磁盘上的旧文件原样保留。
     pub async fn ensure(&self, id: i64, url: &str, referer: &str) -> Result<StoredAvatar, String> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("头像地址不是 http(s)".to_string());
-        }
+        validate_public_http_url(url)?;
         if let Some(stored) = self.load(id).await
             && self.is_current(id, &stored, url).await
         {
@@ -614,7 +836,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
+        (register_test_public_origin(addr), seen)
     }
 
     #[tokio::test]
@@ -737,6 +959,178 @@ mod tests {
         assert!(
             reopened.load(4).await.is_some(),
             "offline file survives a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_image_blocks_direct_and_redirected_private_or_metadata_ips() {
+        use axum::response::Redirect;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let internal_hits = Arc::new(AtomicUsize::new(0));
+        let internal_app = Router::new().route(
+            "/secret.png",
+            get({
+                let internal_hits = internal_hits.clone();
+                move || {
+                    let internal_hits = internal_hits.clone();
+                    async move {
+                        internal_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [("content-type", "image/png")],
+                            Bytes::from_static(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                        )
+                    }
+                }
+            }),
+        );
+        let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal_addr = internal_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(internal_listener, internal_app).await.unwrap() });
+
+        let client = image_client();
+        let referer = "https://live.bilibili.com/1";
+
+        // 1. 直接访问环回 / 云元数据 / RFC1918 私网 / CGNAT / IPv6 映射地址均被阻断
+        for blocked in [
+            format!("http://127.0.0.1:{}/secret.png", internal_addr.port()),
+            format!("http://localhost:{}/secret.png", internal_addr.port()),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://10.0.0.1/secret.png".to_string(),
+            "http://172.16.0.1/secret.png".to_string(),
+            "http://192.168.1.1/secret.png".to_string(),
+            "http://100.64.0.1/secret.png".to_string(),
+            "http://[::1]/secret.png".to_string(),
+            "http://[::ffff:127.0.0.1]/secret.png".to_string(),
+        ] {
+            let err = fetch_image(&client, &blocked, referer).await.unwrap_err();
+            assert!(
+                err.contains("本机") || err.contains("内网") || err.contains("保留"),
+                "expected SSRF block for {blocked}, got: {err}"
+            );
+        }
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+
+        // 2. DNS 重绑定（域名解析结果含 127.0.0.1 / 169.254.169.254 / 10.x）被阻断
+        register_test_dns_records(
+            "rebind-loopback.example",
+            80,
+            vec![
+                "93.184.216.34".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            ],
+        );
+        register_test_dns_records(
+            "rebind-imds.example",
+            80,
+            vec!["169.254.169.254".parse().unwrap()],
+        );
+        register_test_dns_records(
+            "rebind-lan.example",
+            80,
+            vec!["10.20.30.40".parse().unwrap()],
+        );
+        for host in [
+            "http://rebind-loopback.example/a.png",
+            "http://rebind-imds.example/a.png",
+            "http://rebind-lan.example/a.png",
+        ] {
+            assert!(fetch_image(&client, host, referer).await.is_err());
+        }
+
+        // 3. 公网地址通过 302 重定向跳往 127.0.0.1 / 169.254.169.254 / 10.x 或超过 5 跳均被阻断
+        let loop_port = internal_addr.port();
+        let redirect_app = Router::new()
+            .route(
+                "/to-loopback",
+                get(move || async move {
+                    Redirect::temporary(&format!("http://127.0.0.1:{loop_port}/secret.png"))
+                }),
+            )
+            .route(
+                "/to-imds",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data/") }),
+            )
+            .route(
+                "/to-private",
+                get(|| async { Redirect::temporary("http://10.0.0.8/secret.png") }),
+            )
+            .route(
+                "/hop/{n}",
+                get(
+                    |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                        Redirect::temporary(&format!("/hop/{}", n + 1))
+                    },
+                ),
+            );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_origin = register_test_public_origin(redirect_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(redirect_listener, redirect_app).await.unwrap() });
+
+        for path in ["/to-loopback", "/to-imds", "/to-private"] {
+            let err = fetch_image(&client, &format!("{redirect_origin}{path}"), referer)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("本机") || err.contains("内网") || err.contains("保留"),
+                "expected 302 SSRF block for {path}, got: {err}"
+            );
+        }
+        let loop_err = fetch_image(&client, &format!("{redirect_origin}/hop/0"), referer)
+            .await
+            .unwrap_err();
+        assert!(loop_err.contains("重定向次数过多"), "{loop_err}");
+        assert_eq!(
+            internal_hits.load(Ordering::SeqCst),
+            0,
+            "内网目标服务绝不应收到任何探测或重定向请求"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_image_aborts_oversized_chunked_stream_without_buffering_full_body() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/huge.jpg",
+            get({
+                let chunks_sent = chunks_sent.clone();
+                move || {
+                    let chunks_sent = chunks_sent.clone();
+                    async move {
+                        let stream = futures::stream::iter(0..20usize).map(move |_| {
+                            chunks_sent.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::convert::Infallible>(Bytes::from(vec![
+                                0xFFu8;
+                                1024 * 1024
+                            ]))
+                        });
+                        (
+                            [("content-type", "image/jpeg")],
+                            axum::body::Body::from_stream(stream),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = register_test_public_origin(listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let err = fetch_image(
+            &image_client(),
+            &format!("{origin}/huge.jpg"),
+            "https://live.bilibili.com/1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("超过"), "{err}");
+        assert!(
+            chunks_sent.load(Ordering::SeqCst) <= 8,
+            "应在超过 4 MiB 上限后立即中断读取，实际拉取分块数: {}",
+            chunks_sent.load(Ordering::SeqCst)
         );
     }
 }

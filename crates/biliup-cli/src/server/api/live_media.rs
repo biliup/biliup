@@ -8,7 +8,9 @@
 //! 只按已注册主播 id 获取缓存或公共房间元数据，不接受任意代理 URL。
 //! 路由注册在 `router()` 里，`--auth` 时与 `/v1/streamers` 同一道登录校验。
 
-use crate::server::common::live_image::{AvatarStore, LiveImage, avatar_store, cover_store};
+use crate::server::common::live_image::{
+    AvatarStore, LiveImage, avatar_store, cover_store, validate_public_http_url,
+};
 use crate::server::common::room_metadata::refresh_room_cover;
 use crate::server::core::download_manager::DownloadManager;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
@@ -125,8 +127,7 @@ fn resolve_target(
         LiveImage::Cover => media.cover_url,
         LiveImage::Avatar => media.avatar_url,
     };
-    let Some(url) = url.filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-    else {
+    let Some(url) = url.filter(|url| validate_public_http_url(url).is_ok()) else {
         return Err((
             StatusCode::NOT_FOUND,
             format!("该直播间没有可用的{}", kind.label()),
@@ -164,7 +165,9 @@ fn image_response(content_type: &str, body: Bytes, cache_control: &'static str) 
 mod tests {
     use super::*;
     use crate::server::common::download::DownloadTask;
-    use crate::server::common::live_image::{fetch_image, image_client};
+    use crate::server::common::live_image::{
+        fetch_image, image_client, register_test_public_origin,
+    };
     use crate::server::config::Config;
     use crate::server::core::downloader::{DownloaderRuntime, DownloaderType};
     use crate::server::infrastructure::context::Stage;
@@ -298,12 +301,12 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let origin = register_test_public_origin(listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let dir = tempfile::tempdir().unwrap();
         let store = AvatarStore::new(dir.path());
-        let url = format!("http://{addr}/cover.jpg");
+        let url = format!("{origin}/cover.jpg");
         let referer = "https://live.bilibili.com/1";
         let first = store.ensure(7, &url, referer).await.unwrap();
         assert_eq!(first.content_type, "image/jpeg");
@@ -365,13 +368,13 @@ mod tests {
                 get(|| async { (StatusCode::FORBIDDEN, "denied") }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let origin = register_test_public_origin(listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = image_client();
         let err = fetch_image(
             &client,
-            &format!("http://{addr}/html"),
+            &format!("{origin}/html"),
             "https://live.bilibili.com/1",
         )
         .await
@@ -379,7 +382,7 @@ mod tests {
         assert!(err.contains("不是图片"), "{err}");
         let err = fetch_image(
             &client,
-            &format!("http://{addr}/missing"),
+            &format!("{origin}/missing"),
             "https://live.bilibili.com/1",
         )
         .await
@@ -410,12 +413,12 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let origin = register_test_public_origin(listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let dir = tempfile::tempdir().unwrap();
         let store = AvatarStore::new(dir.path());
-        let url = format!("http://{addr}/face.png");
+        let url = format!("{origin}/face.png");
         let working = working_worker("", Some(&url)).await;
 
         let response = serve_avatar(&working, &store).await;
