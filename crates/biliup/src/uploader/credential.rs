@@ -413,6 +413,88 @@ mod redaction_tests {
         assert!(header.contains("bili_jct=csrf"));
     }
 
+    #[tokio::test]
+    async fn get_key_sends_query_params_without_request_body_on_http_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/x/passport-login/web/key",
+            axum::routing::get(
+                |headers: axum::http::HeaderMap,
+                 axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >,
+                 body: axum::body::Bytes| async move {
+                    assert!(
+                        body.is_empty(),
+                        "HTTP GET /web/key must not carry a request body, got {} bytes",
+                        body.len()
+                    );
+                    assert!(
+                        headers.get(axum::http::header::CONTENT_TYPE).is_none(),
+                        "HTTP GET /web/key must not send Content-Type header"
+                    );
+                    let expected_key = super::AppKeyStore::Android.app_key();
+                    let expected_sign = super::Credential::sign(
+                        &format!("appkey={expected_key}"),
+                        super::AppKeyStore::Android.appsec(),
+                    );
+                    assert_eq!(params.get("appkey").map(String::as_str), Some(expected_key));
+                    assert_eq!(
+                        params.get("sign").map(String::as_str),
+                        Some(expected_sign.as_str())
+                    );
+                    axum::Json(json!({
+                        "code": 0,
+                        "data": {
+                            "hash": "deadbeef",
+                            "key": "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----"
+                        }
+                    }))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let cred = super::Credential::new(None);
+        let (hash, key) = cred
+            .get_key_at(&format!("http://{addr}/x/passport-login/web/key"))
+            .await
+            .unwrap();
+        assert_eq!(hash, "deadbeef");
+        assert!(key.contains("BEGIN PUBLIC KEY"));
+        server.abort();
+    }
+
+    #[test]
+    fn web_qrcode_oauth_key_rejects_missing_empty_or_nonzero_code() {
+        assert!(
+            super::Credential::extract_web_qrcode_oauth_key(&json!({
+                "code": -400,
+                "data": {"oauthKey": "still_present"}
+            }))
+            .is_err()
+        );
+        assert!(super::Credential::extract_web_qrcode_oauth_key(&json!({"code": 0})).is_err());
+        assert!(
+            super::Credential::extract_web_qrcode_oauth_key(&json!({
+                "code": 0,
+                "data": {"oauthKey": ""}
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            super::Credential::extract_web_qrcode_oauth_key(&json!({
+                "code": 0,
+                "data": {"oauthKey": "oauth_abc"}
+            }))
+            .unwrap(),
+            "oauth_abc"
+        );
+    }
+
     #[test]
     fn malformed_cookie_refresh_preserves_the_previous_cookie_store() {
         use reqwest::cookie::CookieStore;
@@ -987,19 +1069,30 @@ impl Credential {
     }
 
     pub async fn get_key(&self) -> Result<(String, String)> {
-        let payload = json!({
-            "appkey": AppKeyStore::Android.app_key(),
-            "sign": Credential::sign(&format!("appkey={}", AppKeyStore::Android.app_key()), AppKeyStore::Android.appsec()),
-        });
+        self.get_key_at("https://passport.bilibili.com/x/passport-login/web/key")
+            .await
+    }
+
+    async fn get_key_at(&self, url: &str) -> Result<(String, String)> {
+        let appkey = AppKeyStore::Android.app_key();
+        let sign = Credential::sign(&format!("appkey={appkey}"), AppKeyStore::Android.appsec());
         let response: Value = self
             .0
             .client
-            .get("https://passport.bilibili.com/x/passport-login/web/key")
-            .json(&payload)
+            .get(url)
+            .query(&[("appkey", appkey), ("sign", sign.as_str())])
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
+        if response
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+        {
+            return Err(Kind::Custom(response.to_string()));
+        }
         let response = response
             .get("data")
             .ok_or_else(|| Kind::Custom(response.to_string()))?;
@@ -1014,6 +1107,26 @@ impl Credential {
         Ok((hash.to_string(), key.to_string()))
     }
 
+    fn extract_web_qrcode_oauth_key(qrcode: &Value) -> Result<&str> {
+        if qrcode
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+        {
+            return Err(Kind::Custom(format!(
+                "getLoginUrl returned error response: {qrcode}"
+            )));
+        }
+        qrcode["data"]["oauthKey"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                Kind::Custom(format!(
+                    "missing oauthKey in getLoginUrl response: {qrcode}"
+                ))
+            })
+    }
+
     pub async fn login_by_web_qrcode(
         &self,
         sess_data: &str,
@@ -1025,9 +1138,10 @@ impl Credential {
             .header(USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp")
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
-        let oauth_key = qrcode["data"]["oauthKey"].as_str();
+        let oauth_key = Self::extract_web_qrcode_oauth_key(&qrcode)?;
         let cookies = format!("SESSDATA={sess_data}; DedeUserID={dede_user_id}");
         self.0.client
             .post("https://passport.bilibili.com/qrcode/login/confirm")

@@ -29,6 +29,8 @@ const PRE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_LINE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 服务端没有给出 POST 探测体大小时的默认值（MB），对齐 B 站网页端与 Python 版。
 const DEFAULT_PROBE_POST_MB: f64 = 0.1;
+/// 服务端返回异常或超大 `probe.post` 时的硬上限（MB），防止 `vec![0; N]` 触发 OOM。
+const MAX_PROBE_POST_MB: f64 = 16.0;
 
 pub mod upos;
 
@@ -135,20 +137,59 @@ impl Parcel {
 pub struct Probe {
     #[serde(rename = "OK")]
     ok: u8,
+    #[serde(default, deserialize_with = "deserialize_probe_lines")]
     lines: Vec<Line>,
+    #[serde(default)]
     probe: serde_json::Value,
+}
+
+fn deserialize_probe_lines<'de, D>(deserializer: D) -> std::result::Result<Vec<Line>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_lines: Vec<serde_json::Value> = Vec::deserialize(deserializer)?;
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for raw in raw_lines {
+        match serde_json::from_value::<Line>(raw) {
+            Ok(line) => lines.push(line),
+            Err(err) => {
+                warn!("跳过无法解析的探测线路条目: {err}");
+            }
+        }
+    }
+    Ok(lines)
 }
 
 impl Probe {
     pub async fn probe(client: &reqwest::Client) -> Result<Line> {
+        Self::probe_from_url(
+            client,
+            "https://member.bilibili.com/preupload?r=probe",
+            PROBE_LINE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn probe_from_url(
+        client: &reqwest::Client,
+        url: &str,
+        per_line_timeout: Duration,
+    ) -> Result<Line> {
         let res: Self = client
-            .get("https://member.bilibili.com/preupload?r=probe")
+            .get(url)
             .timeout(PROBE_LIST_TIMEOUT)
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
-        Self::select_line(client, &res.probe, res.lines, PROBE_LINE_TIMEOUT).await
+        if res.ok != 1 {
+            return Err(Custom(format!(
+                "上传线路探测接口返回异常状态: OK={}",
+                res.ok
+            )));
+        }
+        Self::select_line(client, &res.probe, res.lines, per_line_timeout).await
     }
 
     /// 逐条线路测速并选出耗时最短者。
@@ -162,6 +203,10 @@ impl Probe {
     ) -> Result<Line> {
         let mut choice_line: Line = Default::default();
         for mut line in lines {
+            if line.os != Uploader::Upos {
+                warn!("跳过不支持的上传线路存储类型 {:?}: {}", line.os, line.query);
+                continue;
+            }
             let instant = Instant::now();
             let request = Probe::ping(probe, &probe_url(&line.probe_url), client)
                 .timeout(per_line_timeout)
@@ -223,7 +268,8 @@ fn probe_post_bytes(probe: &serde_json::Value) -> usize {
     let mb = probe["post"]
         .as_f64()
         .filter(|mb| mb.is_finite() && *mb > 0.0)
-        .unwrap_or(DEFAULT_PROBE_POST_MB);
+        .unwrap_or(DEFAULT_PROBE_POST_MB)
+        .min(MAX_PROBE_POST_MB);
     (mb * 1024.0 * 1024.0) as usize
 }
 
@@ -401,6 +447,9 @@ impl Line {
         file_name: &str,
         total_size: u64,
     ) -> Result<Bucket> {
+        if self.os != Uploader::Upos {
+            return Err(Custom(format!("不支持的上传线路存储类型: {:?}", self.os)));
+        }
         let profile = "ugcupos/bup"; // ugcfx/bup 需上传视频metadata和frame.zip
         let params = json!({
             "name": file_name,
@@ -455,6 +504,7 @@ impl Line {
 
         match self.os {
             Uploader::Upos => Ok(Bucket::Upos(response.json().await?)),
+            ref other => Err(Custom(format!("不支持的上传线路存储类型: {other:?}"))),
         }
     }
 
@@ -589,7 +639,7 @@ pub fn cntx() -> Line {
     Line {
         os: Uploader::Upos,
         query: "zone=cs&upcdn=cntx&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdntx.bilivideo.com/OK".into(),
+        probe_url: "//upos-cs-upcdntx.bilivideo.cn/OK".into(),
         cost: 0,
     }
 }
@@ -912,6 +962,179 @@ mod tests {
         assert_eq!(probe_post_bytes(&serde_json::json!({})), fallback);
         assert_eq!(probe_post_bytes(&serde_json::json!({"post": 0})), fallback);
         assert_eq!(probe_post_bytes(&serde_json::json!({"post": -1})), fallback);
+        let max_bytes = (MAX_PROBE_POST_MB * 1024.0 * 1024.0) as usize;
+        assert_eq!(
+            probe_post_bytes(&serde_json::json!({"post": 50_000})),
+            max_bytes
+        );
+        assert_eq!(
+            probe_post_bytes(&serde_json::json!({"post": 1e12})),
+            max_bytes
+        );
+    }
+
+    #[test]
+    fn cntx_uses_bilivideo_cn_probe_domain() {
+        assert_eq!(cntx().probe_url, "//upos-cs-upcdntx.bilivideo.cn/OK");
+        assert_ne!(cntx().probe_url, tx().probe_url);
+        assert_eq!(cntx().upcdn(), Some("cntx"));
+    }
+
+    #[test]
+    fn uploader_deserializes_non_upos_and_unknown_variants_without_failing() {
+        for (raw, expected) in [
+            ("\"upos\"", Uploader::Upos),
+            ("\"cos\"", Uploader::Cos),
+            ("\"kodo\"", Uploader::Kodo),
+            ("\"bos\"", Uploader::Bos),
+            ("\"gcs\"", Uploader::Gcs),
+            ("\"s3\"", Uploader::Unsupported),
+            ("\"unknown_vendor\"", Uploader::Unsupported),
+        ] {
+            let parsed: Uploader = serde_json::from_str(raw).expect(raw);
+            assert_eq!(parsed, expected);
+        }
+        assert_eq!(serde_json::to_string(&Uploader::Upos).unwrap(), "\"upos\"");
+    }
+
+    #[tokio::test]
+    async fn probe_skips_non_upos_and_malformed_candidates_and_selects_upos_line() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let non_upos_hits = Arc::new(AtomicUsize::new(0));
+        let non_upos_hits_route = non_upos_hits.clone();
+        let upos_hits = Arc::new(AtomicUsize::new(0));
+        let upos_hits_route = upos_hits.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/probe",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "OK": 1,
+                        "probe": { "get": "?probe_version=20221109" },
+                        "lines": [
+                            {
+                                "os": "cos",
+                                "probe_url": format!("http://{addr}/non_upos_ok"),
+                                "query": "upcdn=cos1&probe_version=20221109"
+                            },
+                            {
+                                "os": "kodo",
+                                "probe_url": format!("http://{addr}/non_upos_ok"),
+                                "query": "upcdn=kodo1&probe_version=20221109"
+                            },
+                            {
+                                "os": "gcs",
+                                "probe_url": format!("http://{addr}/non_upos_ok"),
+                                "query": "upcdn=gcs1&probe_version=20221109"
+                            },
+                            {
+                                "os": "bos",
+                                "probe_url": format!("http://{addr}/non_upos_ok"),
+                                "query": "upcdn=bos1&probe_version=20221109"
+                            },
+                            {
+                                "os": "future_cdn",
+                                "probe_url": format!("http://{addr}/non_upos_ok"),
+                                "query": "upcdn=future1&probe_version=20221109"
+                            },
+                            {
+                                "os": null,
+                                "query": "broken_entry"
+                            },
+                            {
+                                "os": "upos",
+                                "probe_url": format!("http://{addr}/upos_ok"),
+                                "query": "zone=cs&upcdn=bldsa&probe_version=20221109"
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/non_upos_ok",
+                axum::routing::get(move || {
+                    let hits = non_upos_hits_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "OK"
+                    }
+                }),
+            )
+            .route(
+                "/upos_ok",
+                axum::routing::get(move || {
+                    let hits = upos_hits_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "OK"
+                    }
+                }),
+            )
+            .route(
+                "/probe_not_ok",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "OK": 0,
+                        "probe": { "get": {} },
+                        "lines": []
+                    }))
+                }),
+            )
+            .route(
+                "/probe_500",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let selected = Probe::probe_from_url(
+            &client,
+            &format!("http://{addr}/probe"),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("probe must succeed when at least one upos line is healthy");
+
+        assert_eq!(selected.os, Uploader::Upos);
+        assert_eq!(selected.upcdn(), Some("bldsa"));
+        assert_eq!(
+            non_upos_hits.load(Ordering::SeqCst),
+            0,
+            "unsupported storage lines must not be probed"
+        );
+        assert_eq!(upos_hits.load(Ordering::SeqCst), 1);
+
+        assert!(
+            Probe::probe_from_url(
+                &client,
+                &format!("http://{addr}/probe_not_ok"),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            Probe::probe_from_url(
+                &client,
+                &format!("http://{addr}/probe_500"),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+
+        server.abort();
     }
 
     /// 真实网络测速仍能选出可用线路。默认忽略，本地验证：

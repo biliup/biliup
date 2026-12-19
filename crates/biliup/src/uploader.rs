@@ -17,14 +17,16 @@ pub mod line;
 pub mod season;
 pub mod util;
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Uploader {
     Upos,
-    // Kodo,
-    // Bos,
-    // Gcs,
-    // Cos,
+    Kodo,
+    Bos,
+    Gcs,
+    Cos,
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
