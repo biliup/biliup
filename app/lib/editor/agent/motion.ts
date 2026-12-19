@@ -1316,13 +1316,15 @@ export function flatFindings(strips: ReadonlyArray<FlatStrip>, fps: number, foot
   return [{ rule: "scale", key: "scale:flat", frame: worst.at, hard: false, message: `The footage sits small on flat background: over ${Math.round(FLAT_MAX * 100)} % of the frame is one flat colour at ${over.length} of ${strips.length} scene changes (worst ${Math.round(worst.flat * 100)} % at ${secs(worst.at, fps)}). At rest the hero shape should fill most of the frame (70 % or more, margins of about 6 %), flood past the corners on the big beats, and the type sit large inside or over it.` }];
 }
 
-/** The words a beat says it shows: text in quotes in its title, entry and exit ("…", '…', “…”, ‘…’), at most 4. */
+/** The words a beat says it shows: text in quotes in its title, entry and exit ("…", '…', “…”, ‘…’, 「…」, 『…』), at most 4. */
 export function beatWords(beat: { readonly title?: string; readonly entry?: string; readonly exit?: string }): Array<string> {
   const text = [beat.title, beat.entry, beat.exit].filter(Boolean).join("\n");
   const out: Array<string> = [];
-  for (const m of text.matchAll(/"([^"\n]{2,120})"|“([^”\n]{2,120})”|‘([^’\n]{2,120})’|(?:^|[\s(:→])'([^'\n]{2,120})'(?=[\s.,;:)→]|$)/g)) {
-    const w = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
-    if (w && /[A-Za-z0-9]/.test(w) && !out.includes(w)) out.push(w);
+  const quoteRe = /"([^"\n]{1,120})"|“([^”\n]{1,120})”|‘([^’\n]{1,120})’|「([^」\n]{1,120})」|『([^』\n]{1,120})』|(?:^|[\s(:→，。！？、；：（【])'([^'\n]{1,120})'(?=[\s.,;:)→，。！？、；：）】]|$)/gu;
+  const cjkRe = /[\p{Unified_Ideograph}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+  for (const m of text.matchAll(quoteRe)) {
+    const w = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? "").trim();
+    if (w && /[\p{L}\p{N}]/u.test(w) && (w.length >= 2 || cjkRe.test(w)) && !out.includes(w)) out.push(w);
   }
   return out.slice(0, 4);
 }

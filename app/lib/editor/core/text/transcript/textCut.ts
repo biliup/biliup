@@ -6,12 +6,12 @@ import type { Op, Project, Item, Track } from "@/app/lib/editor/core/timeline/ty
 import { type CutWord, ceilF, plural, floorF, spansFor, freeId, keptPieces, runsOf, quote, wordsText, wordIds, fitPiece } from "@/app/lib/editor/core/text/transcript/cutSpans";
 import { sourceSpans, sourceRange, type SourceSpan } from '@/app/lib/editor/core/timeline/sourceSpans';
 import { type SpeechSegment, type SpeechEnvelope, speechEdges } from "@/app/lib/editor/core/text/transcript/speech";
-import { fillersOf, type Pause, pausesOf, tailFrames, handleFrames } from "@/app/lib/editor/core/text/transcript/fillers";
+import { FILLERS, fillersOf, type Pause, pausesOf, tailFrames, handleFrames } from "@/app/lib/editor/core/text/transcript/fillers";
 import { soundParts } from "@/app/lib/editor/core/text/transcript/editWords";
 
 export interface CutTranscript {
   readonly words: ReadonlyArray<CutWord>;
-  /** The spoken language (fillers are recognised for en and pl). */
+  /** The spoken language (fillers are recognised for en, pl and zh). */
   readonly language?: string | undefined;
   /** The file's length in seconds (for the pause after the last word). */
   readonly seconds?: number | undefined;
@@ -129,7 +129,10 @@ export function planTextCut(project: Project, mediaId: string, transcript: CutTr
   }
   const fillerWords = new Set<number>();
   if (request.fillers) {
-    if (transcript.language !== "en" && transcript.language !== "pl") notes.push(`Fillers are only recognised in English and Polish (this transcript is ${transcript.language ?? "in an unknown language"}).`);
+    const lang = transcript.language?.toLowerCase().split(/[-_]/)[0];
+    if (!lang || !Object.hasOwn(FILLERS.hesitation, lang)) {
+      notes.push(`Fillers are only recognised in English, Polish and Chinese (this transcript is ${transcript.language ?? "in an unknown language"}).`);
+    }
     for (const fl of fillersOf(words, transcript.language)) if (fl.kind === "hesitation") for (let k = 0; k < fl.n; k++) (everywhere.add(fl.i + k), fillerWords.add(fl.i + k));
   }
   let pauses: Array<Pause> = [];
