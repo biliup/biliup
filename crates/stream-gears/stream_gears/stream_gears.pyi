@@ -236,9 +236,9 @@ def upload(
     :param dtime: 定时发布的 10 位时间戳，须在提交后 2 小时到 15 天之间
     :param line: 上传线路，`None` 时自动测速
     :param extra_fields: 追加到投稿请求里的 JSON 对象字符串；`None` 或空串表示没有
-    :param submit: 投稿接口：`web`（默认）、`app`、`bcutandroid`，不区分大小写，无法识别时用 `web`
+    :param submit: 投稿接口：`web`（默认）、`app`、`bcutandroid` / `b-cut-android` / `bcut_android`，不区分大小写
     :param proxy: 代理
     :raises StreamGearsError: 登录、上传或投稿失败
-    :raises ValueError: `extra_fields` 不是合法的 JSON 对象
+    :raises ValueError: `extra_fields` 不是合法的 JSON 对象，或 `submit` / `proxy` 参数不合法
     :raises TypeError: `desc_v2` 元素缺少必填字段
     """

@@ -291,3 +291,72 @@ def test_login_by_sms_failure_does_not_write_file(tmp_path, closed_port):
     )
     assert not target.exists()
     assert not (tmp_path / "cookies.json").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_proxy",
+    ["", "not-a-url", "http://", "ftp://127.0.0.1:21", "http://[::1"],
+)
+def test_invalid_proxy_raises_value_error(tmp_path, bad_proxy):
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.download(
+            "http://127.0.0.1:1/live.flv",
+            {},
+            str(tmp_path / "out"),
+            stream_gears.PySegment(),
+            proxy=bad_proxy,
+        )
+    with pytest.raises(ValueError, match="proxy"):
+        download("http://127.0.0.1:1/live.flv", tmp_path, proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.get_qrcode(proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.send_sms(86, 13800000000, proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.login_by_cookies(str(tmp_path / "cookies.json"), proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.login_by_qrcode("{}", proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.login_by_sms(123456, "{}", proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.login_by_web_cookies("sess", "csrf", proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        stream_gears.login_by_web_qrcode("sess", "123", proxy=bad_proxy)
+    with pytest.raises(ValueError, match="proxy"):
+        upload(tmp_path, proxy=bad_proxy)
+
+
+@pytest.mark.parametrize("bad_submit", ["", "   ", "unknown", "client", "web2"])
+def test_upload_invalid_submit_raises_value_error(tmp_path, bad_submit):
+    with pytest.raises(ValueError, match="Unknown submit option"):
+        upload(tmp_path, submit=bad_submit)
+
+
+@pytest.mark.parametrize(
+    "submit",
+    [
+        None,
+        "web",
+        "WEB",
+        "app",
+        "APP",
+        "bcutandroid",
+        "BCutAndroid",
+        "b-cut-android",
+        "B-Cut-Android",
+        "bcut_android",
+    ],
+)
+def test_upload_valid_submit_variants_reach_login(tmp_path, submit):
+    assert_stream_gears_error(lambda: upload(tmp_path, submit=submit))
+
+
+def test_unwritable_cwd_log_files_fall_back_without_panicking(server, tmp_path):
+    # Directory collision makes opening `download.log` / `upload.log` in CWD fail on all OSes.
+    (tmp_path / "download.log").mkdir()
+    (tmp_path / "upload.log").mkdir()
+
+    download(f"{server}/header-only.flv", tmp_path)
+    assert_stream_gears_error(lambda: download(f"{server}/missing", tmp_path))
+    assert_stream_gears_error(lambda: upload(tmp_path))
+
