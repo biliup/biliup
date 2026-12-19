@@ -88,9 +88,24 @@ impl PairFile {
         let body = serde_json::to_vec_pretty(self).change_context(AppError::Unknown)?;
         {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&tmp)
                 .change_context(AppError::Unknown)
                 .attach_with(|| format!("could not write {}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .change_context(AppError::Unknown)
+                    .attach_with(|| format!("could not set 0600 on {}", tmp.display()))?;
+            }
             file.write_all(&body).change_context(AppError::Unknown)?;
             file.sync_all().change_context(AppError::Unknown)?;
         }
@@ -167,6 +182,12 @@ mod tests {
         );
         file.enqueue(&config_key("segment_time"));
         file.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "同步账本权限必须限制为 0600");
+        }
 
         assert!(PairFile::load(&path, "other").is_none(), "换了对端就作废");
         let mut back = PairFile::load(&path, "abc").unwrap();
