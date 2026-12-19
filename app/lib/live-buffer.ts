@@ -99,6 +99,8 @@ export function attachLiveBufferControl(
     lastAlignAt = performance.now()
     video.currentTime = t
   }
+  const clampLiveTarget = (edge: { start: number; end: number }, target: number) =>
+    Math.min(edge.end, Math.max(edge.start, edge.end - Math.max(0, target)))
 
   const tick = () => {
     if (disposed) return
@@ -107,6 +109,7 @@ export function attachLiveBufferControl(
     const policy = getPolicy()
     const now = performance.now()
     const latency = edge.end - video.currentTime
+    const b = video.buffered
 
     if (!aligned) {
       // 起播：跳到「末尾 − target」（fMP4 的时间戳从一个很大的值起步，不跳进缓冲区根本放不起来）；
@@ -114,28 +117,48 @@ export function attachLiveBufferControl(
       aligned = true
       alignedAt = now
       settleUntil = now + SETTLE_MS
-      seekTo(Math.max(edge.start, edge.end - policy.target))
+      seekTo(clampLiveTarget(edge, policy.target))
       return
     }
     if (now < settleUntil) {
+      if (b.length >= 1 && video.currentTime < b.start(0) - 0.05) {
+        seekTo(Math.min(b.end(0), b.start(0) + 0.05))
+        return
+      }
       if (latency > policy.target + ALIGN_SLACK_S && now - lastAlignAt >= 500) {
-        seekTo(edge.end - policy.target)
+        seekTo(clampLiveTarget(edge, policy.target))
         settleUntil = Math.min(alignedAt + SETTLE_MAX_MS, now + SETTLE_EXTEND_MS)
       }
       return
     }
 
+    // 首段前置空洞恢复：单段缓冲被裁剪或起播偏移在 b.start(0) 之前时立即跳入可播区间，避免卡等 policy.hard
+    if (b.length >= 1 && video.currentTime < b.start(0) - 0.05) {
+      const preGapTarget = Math.min(b.end(0), b.start(0) + 0.05)
+      if (!video.paused && latency > policy.hard) {
+        seekTo(Math.max(preGapTarget, clampLiveTarget(edge, policy.target)))
+        if (video.playbackRate !== 1) video.playbackRate = 1
+      } else {
+        seekTo(preGapTarget)
+      }
+      return
+    }
+
     // 掉队重对齐后时间戳前跳，缓冲区出现空洞：停在空洞前沿就跳到下一段的起点
-    const b = video.buffered
     for (let i = 0; i + 1 < b.length; i++) {
-      if (video.currentTime >= b.end(i) - 0.3 && video.currentTime < b.start(i + 1) && video.readyState < 3) {
-        seekTo(b.start(i + 1) + 0.05)
+      const inGap = video.currentTime > b.end(i) && video.currentTime < b.start(i + 1)
+      const stalledAtGapEdge =
+        video.currentTime >= b.end(i) - 0.3 &&
+        video.currentTime < b.start(i + 1) &&
+        (video.readyState === undefined || video.readyState < 3)
+      if (inGap || stalledAtGapEdge) {
+        seekTo(Math.min(b.end(i + 1), b.start(i + 1) + 0.05))
         return
       }
     }
     if (video.paused) return
     if (latency > policy.hard) {
-      seekTo(edge.end - policy.target)
+      seekTo(clampLiveTarget(edge, policy.target))
       if (video.playbackRate !== 1) video.playbackRate = 1
     } else if (latency > policy.max) {
       if (video.playbackRate !== policy.rate) video.playbackRate = policy.rate
@@ -165,5 +188,6 @@ export function attachLiveBufferControl(
     clearInterval(timer)
     video.removeEventListener('waiting', onWaiting)
     video.removeEventListener('playing', onPlaying)
+    if (video.playbackRate !== 1) video.playbackRate = 1
   }
 }
