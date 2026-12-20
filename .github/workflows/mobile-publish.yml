@@ -6,14 +6,14 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: '要构建并上传移动安装包的 Release tag，如 v1.3.9'
+        description: '要构建并上传移动安装包的 Release tag，如 v1.4.0'
         required: true
         type: string
   # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 且安装包已正式签名时上传至对应 Release
   workflow_dispatch:
     inputs:
       tag:
-        description: '可选：要对齐校验（或上传）的 Release tag，如 v1.3.9'
+        description: '可选：要对齐校验（或上传）的 Release tag，如 v1.4.0'
         required: false
         type: string
       upload_release:
