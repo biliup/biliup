@@ -1,5 +1,6 @@
 'use client'
 
+import type { RefObject } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { Download, Film, LayoutGrid, MoreHorizontal, Radio } from 'lucide-react'
@@ -9,6 +10,9 @@ interface MobileTabBarProps {
   onOpenMore: () => void
   fleetMode?: boolean
   moreOpen?: boolean
+  moreButtonRef?: RefObject<HTMLButtonElement | null>
+  inert?: boolean
+  ariaHidden?: boolean
 }
 
 const matchesRoute = (pathname: string, href: string) => {
@@ -22,6 +26,9 @@ export default function MobileTabBar({
   onOpenMore,
   fleetMode = false,
   moreOpen = false,
+  moreButtonRef,
+  inert = false,
+  ariaHidden = false,
 }: MobileTabBarProps) {
   const pathname = usePathname()
 
@@ -61,7 +68,12 @@ export default function MobileTabBar({
   ]
 
   return (
-    <nav className={styles.tabBar} aria-label="移动端快捷导航">
+    <nav
+      className={styles.tabBar}
+      aria-label="移动端快捷导航"
+      inert={inert}
+      aria-hidden={ariaHidden || undefined}
+    >
       {tabs.map((tab) => (
         <Link
           key={tab.key}
@@ -75,6 +87,7 @@ export default function MobileTabBar({
         </Link>
       ))}
       <button
+        ref={moreButtonRef}
         type="button"
         className={`${styles.tab} ${moreOpen ? styles.tabActive : ''}`}
         onClick={onOpenMore}

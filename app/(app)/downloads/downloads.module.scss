@@ -79,6 +79,11 @@
   color: var(--biliup-text-primary);
 }
 
+.advancedToggle:active {
+  background: var(--biliup-bg-active);
+  color: var(--biliup-text-primary);
+}
+
 .advancedToggle:focus-visible {
   outline: 2px solid var(--biliup-accent);
   outline-offset: 2px;
@@ -178,10 +183,9 @@
   bottom: 8px;
   padding: 2px 8px;
   border-radius: var(--biliup-radius-sm);
-  background: var(--biliup-glass-regular-bg);
-  -webkit-backdrop-filter: var(--biliup-glass-blur);
-  backdrop-filter: var(--biliup-glass-blur);
-  border: 1px solid var(--biliup-glass-regular-border);
+  background: var(--biliup-bg-elevated);
+  border: 1px solid var(--biliup-border-subtle);
+  box-shadow: var(--biliup-shadow-sm);
   color: var(--biliup-text-primary);
   font-size: var(--biliup-type-caption);
   font-weight: 500;
@@ -247,6 +251,7 @@
   font-size: var(--biliup-type-ui);
   font-weight: 500;
   color: var(--biliup-text-secondary);
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
@@ -254,6 +259,7 @@
   min-width: 240px;
   max-width: 420px;
   flex: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 清晰度选择区 */
@@ -311,21 +317,33 @@
   color: var(--biliup-text-primary);
 }
 
+.filterPill:active {
+  background: var(--biliup-bg-active);
+  color: var(--biliup-text-primary);
+}
+
 .filterPill:focus-visible {
   outline: 2px solid var(--biliup-accent);
   outline-offset: 2px;
 }
 
 .filterPillActive {
-  background: var(--biliup-accent-soft);
-  border-color: var(--biliup-accent);
-  color: var(--biliup-accent);
+  background: var(--biliup-accent-solid-bg);
+  border-color: var(--biliup-accent-solid-bg);
+  color: var(--biliup-accent-fg);
   font-weight: 600;
 }
 
 .filterPillActive:hover {
-  background: var(--biliup-accent-soft-hover);
-  color: var(--biliup-accent);
+  background: var(--biliup-accent-solid-hover);
+  border-color: var(--biliup-accent-solid-hover);
+  color: var(--biliup-accent-fg);
+}
+
+.filterPillActive:active {
+  background: var(--biliup-accent-solid-active);
+  border-color: var(--biliup-accent-solid-active);
+  color: var(--biliup-accent-fg);
 }
 
 .pillCount {
@@ -335,7 +353,7 @@
 }
 
 .filterPillActive .pillCount {
-  color: var(--biliup-accent);
+  color: var(--biliup-accent-fg);
 }
 
 .qualityGrid {
@@ -367,6 +385,11 @@
   background: var(--biliup-bg-hover);
 }
 
+.qualityCard:active {
+  border-color: var(--biliup-border-strong);
+  background: var(--biliup-bg-active);
+}
+
 .qualityCard:focus-visible {
   outline: 2px solid var(--biliup-accent);
   outline-offset: 2px;
@@ -376,6 +399,11 @@
 .qualityCardSelected:hover {
   border-color: var(--biliup-accent);
   background: var(--biliup-accent-soft);
+}
+
+.qualityCardSelected:active {
+  border-color: var(--biliup-accent);
+  background: var(--biliup-accent-soft-hover);
 }
 
 .qualityTopRow {
@@ -450,11 +478,17 @@
   gap: 4px;
   padding: 2px 6px;
   border-radius: var(--biliup-radius-sm);
+  border: 1px solid transparent;
   background: var(--biliup-status-warn-bg);
   color: var(--biliup-status-warn);
   font-size: var(--biliup-type-micro);
   font-weight: 500;
   line-height: 1.35;
+}
+
+.qualityCardSelected .loginChip {
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-status-warn);
 }
 
 .probeSubmitBar {
@@ -513,6 +547,10 @@
   font-weight: 500;
   color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
+}
+
+.taskSectionBody {
+  margin-top: 12px;
 }
 
 .taskList {
@@ -650,6 +688,7 @@
 }
 
 .progressTrack {
+  position: relative;
   width: 100%;
   height: 6px;
   border-radius: var(--biliup-radius-pill);
@@ -666,6 +705,29 @@
 
 .progressFillMuxing {
   background: var(--biliup-status-warn);
+}
+
+.progressFillIndeterminate {
+  width: 40%;
+  animation: vodProgressIndeterminate 1.4s var(--biliup-ease-standard) infinite;
+}
+
+@keyframes vodProgressIndeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progressFillIndeterminate {
+    width: 100%;
+    opacity: 0.55;
+    animation: none;
+    transform: none;
+  }
 }
 
 .progressStats {
@@ -690,6 +752,11 @@
   font-size: var(--biliup-type-caption);
   line-height: 1.45;
   word-break: break-word;
+}
+
+.errorIcon {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .taskActions {
@@ -724,9 +791,15 @@
 }
 
 .downloadLinkBtn:hover {
-  background: var(--biliup-bg-hover);
+  background: var(--biliup-bg-active);
   border-color: var(--biliup-border-strong);
   color: var(--biliup-text-primary);
+}
+
+.downloadLinkBtn:active {
+  background: var(--biliup-bg-active);
+  border-color: var(--biliup-border-strong);
+  opacity: 0.85;
 }
 
 .downloadLinkBtn:focus-visible {
@@ -782,6 +855,54 @@
   height: 100%;
   display: block;
   object-fit: contain;
+}
+
+.previewError {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+  margin: 16px;
+  max-width: 420px;
+  border-radius: var(--biliup-radius-lg);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  color: var(--biliup-text-primary);
+}
+
+.previewErrorIcon {
+  color: var(--biliup-status-danger);
+  flex-shrink: 0;
+}
+
+.previewErrorTitle {
+  margin: 0;
+  font-size: var(--biliup-type-card-title);
+  font-weight: 600;
+  color: var(--biliup-text-primary);
+}
+
+.previewErrorDesc {
+  margin: 0;
+  font-size: var(--biliup-type-caption);
+  line-height: 1.5;
+  color: var(--biliup-text-secondary);
+}
+
+.previewErrorActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.templateSelect {
+  width: 100%;
 }
 
 .dialogBody {
@@ -851,6 +972,12 @@
     min-height: 44px;
   }
 
+  .advancedToggle {
+    min-height: 44px;
+    padding: 10px;
+    margin-left: -10px;
+  }
+
   .advancedPanel {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -864,6 +991,30 @@
     min-width: 0;
     width: 100%;
     max-width: none;
+  }
+
+  .pageSelect:global(.semi-select),
+  .templateSelect:global(.semi-select) {
+    min-height: 44px;
+    height: auto;
+  }
+
+  .filterPills {
+    gap: 8px;
+  }
+
+  .filterPill {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+
+  .bannerActionBtn {
+    min-height: 44px;
+    height: auto;
+  }
+
+  .emptyCard button {
+    min-height: 44px;
   }
 
   .qualityGrid {
@@ -902,7 +1053,9 @@
   }
 
   .taskActions button,
-  .taskActions a {
-    min-height: 40px;
+  .taskActions a,
+  .previewErrorActions button,
+  .previewErrorActions a {
+    min-height: 44px;
   }
 }

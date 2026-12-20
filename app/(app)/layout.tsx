@@ -235,6 +235,8 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const asideRef = useRef<HTMLElement>(null)
   const burgerRef = useRef<HTMLButtonElement>(null)
+  const moreTabBtnRef = useRef<HTMLButtonElement>(null)
+  const mobileNavTriggerRef = useRef<'burger' | 'more'>('burger')
   const wasMobileNavOpen = useRef(false)
   const previousMobileBreakpoint = useRef<boolean | null>(null)
   const accountMenuEscapeHandled = useRef(false)
@@ -277,7 +279,11 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
       const initialFocusTarget = firstNavItem ?? asideRef.current
       initialFocusTarget?.focus()
     } else if (!mobileNavOpen && wasMobileNavOpen.current && !passwordOpen) {
-      burgerRef.current?.focus()
+      if (mobileNavTriggerRef.current === 'more' && moreTabBtnRef.current) {
+        moreTabBtnRef.current.focus()
+      } else {
+        burgerRef.current?.focus()
+      }
     }
     wasMobileNavOpen.current = mobileNavOpen
   }, [isMobile, mobileNavOpen, passwordOpen])
@@ -436,7 +442,10 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
           ref={burgerRef}
           type="button"
           className={`${styles.burger} ${mobileNavOpen ? styles.burgerOpen : ''}`}
-          onClick={() => setMobileNavOpen((open) => !open)}
+          onClick={() => {
+            if (!mobileNavOpen) mobileNavTriggerRef.current = 'burger'
+            setMobileNavOpen((open) => !open)
+          }}
           aria-label={mobileNavOpen ? '关闭导航' : '打开导航'}
           aria-expanded={mobileNavOpen}
           aria-controls="app-mobile-navigation"
@@ -614,9 +623,15 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
       </main>
       {isMobile && (
         <MobileTabBar
-          onOpenMore={() => setMobileNavOpen(true)}
+          onOpenMore={() => {
+            mobileNavTriggerRef.current = 'more'
+            setMobileNavOpen(true)
+          }}
           fleetMode={!!me?.fleet_mode}
           moreOpen={mobileNavOpen}
+          moreButtonRef={moreTabBtnRef}
+          inert={mobileNavOpen}
+          ariaHidden={mobileNavOpen}
         />
       )}
       {showUser && (

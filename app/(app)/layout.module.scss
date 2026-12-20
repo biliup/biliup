@@ -450,8 +450,19 @@
     border-color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 
+.burger::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
 .burger:hover {
   background: var(--biliup-bg-surface);
+  border-color: var(--biliup-border-strong);
+}
+
+.burger:active {
+  background: var(--biliup-bg-active);
   border-color: var(--biliup-border-strong);
 }
 
@@ -477,6 +488,18 @@
   .main {
     padding-bottom: calc(64px + env(safe-area-inset-bottom));
     scroll-padding-bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+
+  .siderMobile .item {
+    min-height: 44px;
+    box-sizing: border-box;
+  }
+
+  .siderMobile .subnavItem {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    box-sizing: border-box;
   }
 }
 

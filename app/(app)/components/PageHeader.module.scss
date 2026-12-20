@@ -8,7 +8,7 @@
   align-items: center;
   gap: 12px;
   min-height: 64px;
-  padding: 12px 28px;
+  padding: 12px calc(28px + env(safe-area-inset-right)) 12px calc(28px + env(safe-area-inset-left));
   box-sizing: border-box;
   background: var(--biliup-glass-regular-bg);
   -webkit-backdrop-filter: var(--biliup-glass-blur);
@@ -16,10 +16,11 @@
   border-bottom: 1px solid var(--biliup-glass-regular-border);
 }
 
-/* 窄屏左上角固定着菜单按钮（left 12 + 36 宽），页头内容从它右边开始，图标 / 返回按钮不被盖住 */
+/* 窄屏左上角固定着菜单按钮（left 12 + 36 宽），页头内容从它右边开始，并避开顶部安全区（Dynamic Island / 刘海） */
 @media (max-width: 640px) {
   .header {
-    padding: 12px 16px 12px 60px;
+    min-height: calc(64px + env(safe-area-inset-top));
+    padding: calc(12px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 12px calc(60px + env(safe-area-inset-left));
   }
 }
 

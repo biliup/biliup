@@ -32,7 +32,7 @@
   margin: 0;
   border: 0;
   background: transparent;
-  color: var(--biliup-text-tertiary);
+  color: var(--biliup-text-secondary);
   text-decoration: none;
   font-family: var(--biliup-font-sans);
   cursor: pointer;
@@ -53,6 +53,10 @@
 }
 
 .tabActive {
+  color: var(--biliup-accent-active);
+}
+
+:global(html[theme-mode="dark"]) .tabActive {
   color: var(--biliup-accent);
 }
 

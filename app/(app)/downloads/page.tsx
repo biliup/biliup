@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   Banner,
   Button,
@@ -39,6 +39,7 @@ import {
 import PageHeader from '../components/PageHeader'
 import { FormDialog } from '@/app/ui/shell'
 import { useMe } from '@/app/lib/use-me'
+import { useIsMobile } from '@/app/lib/useIsMobile'
 import {
   cancelVodTask,
   createVodTask,
@@ -52,6 +53,7 @@ import {
   getVodStageLabel,
   getVodStreamTypeLabel,
   isVodTaskActive,
+  isVodTaskCanceled,
   parseVodErrorMessage,
   probeVod,
   retryVodTask,
@@ -61,6 +63,7 @@ import {
   useVodTasks,
   type VodFormat,
   type VodInfo,
+  type VodTaskId,
   type VodTaskStatus,
   type VodTaskView,
 } from '@/app/lib/use-vod'
@@ -96,7 +99,7 @@ function Thumbnail({
   )
 }
 
-function getStatusMeta(status: VodTaskStatus, stage: string | null) {
+function getStatusMeta(status: VodTaskStatus | string, stage: string | null) {
   switch (status) {
     case 'queued':
       return {
@@ -135,16 +138,24 @@ function getStatusMeta(status: VodTaskStatus, stage: string | null) {
         icon: <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />,
       }
     case 'canceled':
+    case 'cancelled':
       return {
         label: '已取消',
         className: styles.statusIdle,
         icon: <Ban size={14} strokeWidth={1.75} aria-hidden="true" />,
+      }
+    default:
+      return {
+        label: status || '未知状态',
+        className: styles.statusIdle,
+        icon: <Clock size={14} strokeWidth={1.75} aria-hidden="true" />,
       }
   }
 }
 
 export default function DownloadsPage() {
   const { me, can } = useMe()
+  const isMobile = useIsMobile()
   const canControl = can('recording.control')
   const canUpload = can('upload.submit')
 
@@ -153,6 +164,11 @@ export default function DownloadsPage() {
 
   // URL 解析状态
   const urlInputRef = useRef<HTMLInputElement>(null)
+  const probeSeqRef = useRef(0)
+  const probeAbortRef = useRef<AbortController | null>(null)
+  const lastProbedUrlRef = useRef('')
+  const qualityBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+
   const [urlInput, setUrlInput] = useState('')
   const [cookieInput, setCookieInput] = useState('')
   const [filenameInput, setFilenameInput] = useState('')
@@ -167,10 +183,11 @@ export default function DownloadsPage() {
 
   // 任务队列状态
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all')
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null)
+  const [busyTaskIds, setBusyTaskIds] = useState<Set<VodTaskId>>(() => new Set())
 
   // 弹窗状态
   const [previewTask, setPreviewTask] = useState<VodTaskView | null>(null)
+  const [previewError, setPreviewError] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<VodTaskView | null>(null)
   const [deleteLocalFile, setDeleteLocalFile] = useState(true)
   const [deleting, setDeleting] = useState(false)
@@ -184,39 +201,106 @@ export default function DownloadsPage() {
     templates: uploadTemplates,
     error: templatesError,
     isLoading: templatesLoading,
+    mutate: mutateTemplates,
   } = useUploadTemplates(Boolean(uploadTarget))
 
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort()
+    }
+  }, [])
+
+  const clearProbedState = () => {
+    setProbedInfo(null)
+    setProbedSourceUrl('')
+    setSelectedFormatId(null)
+    setFormatFilter('all')
+  }
+
+  const handleUrlInputChange = (val: string) => {
+    setUrlInput(val)
+    if (probeError) setProbeError(null)
+    const trimmed = val.trim()
+    if (probedSourceUrl && trimmed !== probedSourceUrl) {
+      clearProbedState()
+    }
+    if (lastProbedUrlRef.current && trimmed !== lastProbedUrlRef.current) {
+      setFilenameInput('')
+      lastProbedUrlRef.current = ''
+    }
+  }
+
+  const markTaskBusy = (id: VodTaskId, busy: boolean) => {
+    setBusyTaskIds((prev) => {
+      const next = new Set(prev)
+      if (busy) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
   const handleProbe = async (targetUrl?: string, page?: number) => {
+    if (!canControl) return
     const cleanUrl = (targetUrl ?? urlInput).trim()
     if (!cleanUrl) {
       setProbeError('请先粘贴视频链接')
       urlInputRef.current?.focus()
       return
     }
+    const isNewSourceUrl =
+      Boolean(lastProbedUrlRef.current) && cleanUrl !== lastProbedUrlRef.current
+    if (isNewSourceUrl) {
+      setFilenameInput('')
+    }
+    if (probedSourceUrl && cleanUrl !== probedSourceUrl) {
+      clearProbedState()
+    }
+
+    probeAbortRef.current?.abort()
+    const controller = new AbortController()
+    probeAbortRef.current = controller
+    const seq = ++probeSeqRef.current
+
     setProbing(true)
     setProbeError(null)
     try {
-      const info = await probeVod({
-        url: cleanUrl,
-        page,
-        cookie: cookieInput.trim() || undefined,
-      })
+      const info = await probeVod(
+        {
+          url: cleanUrl,
+          page,
+          cookie: cookieInput.trim() || undefined,
+        },
+        { signal: controller.signal },
+      )
+      if (seq !== probeSeqRef.current) return
       setProbedInfo(info)
       setProbedSourceUrl(cleanUrl)
+      lastProbedUrlRef.current = cleanUrl
       setFormatFilter('all')
       const defaultFmt = info.formats.find((f) => !f.audio_only) ?? info.formats[0]
       setSelectedFormatId(defaultFmt?.format_id ?? null)
     } catch (err) {
+      if (seq !== probeSeqRef.current) return
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return
+      }
+      clearProbedState()
       setProbeError(parseVodErrorMessage(err, '解析失败，请确认链接有效或尝试填写 Cookie'))
     } finally {
-      setProbing(false)
+      if (seq === probeSeqRef.current) {
+        setProbing(false)
+      }
     }
   }
 
   const handlePaste = async () => {
+    if (!canControl) return
     try {
       if (!navigator.clipboard?.readText) {
-        Toast.warning({ content: '当前浏览器不支持读取剪贴板，请手动粘贴链接' })
+        Toast.warning({ content: '当前浏览器不支持读取剪贴板，请长按输入框粘贴或按 Ctrl/Cmd+V' })
         urlInputRef.current?.focus()
         return
       }
@@ -225,88 +309,12 @@ export default function DownloadsPage() {
         Toast.info({ content: '剪贴板为空' })
         return
       }
-      setUrlInput(text)
-      setProbeError(null)
+      handleUrlInputChange(text)
       Toast.success({ content: '已粘贴剪贴板链接' })
     } catch {
-      Toast.warning({ content: '无法访问剪贴板，请手动按 Ctrl/Cmd+V 粘贴' })
+      Toast.warning({ content: '无法访问剪贴板，请长按输入框粘贴或按 Ctrl/Cmd+V' })
       urlInputRef.current?.focus()
     }
-  }
-
-  const handleStartDownload = async () => {
-    if (!probedInfo || !canControl) return
-    const targetUrl = probedSourceUrl || urlInput.trim()
-    if (!targetUrl) return
-    setSubmitting(true)
-    try {
-      await createVodTask({
-        url: targetUrl,
-        format_id: selectedFormatId ?? undefined,
-        page: probedInfo.current_page ?? undefined,
-        filename: filenameInput.trim() || undefined,
-        cookie: cookieInput.trim() || undefined,
-      })
-      Toast.success({ content: '已加入下载队列' })
-      await mutateTasks()
-    } catch (err) {
-      Toast.error({ content: parseVodErrorMessage(err, '创建下载任务失败') })
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  const handleCancelTask = async (task: VodTaskView) => {
-    setBusyTaskId(task.id)
-    try {
-      await cancelVodTask(task.id)
-      Toast.success({ content: '已请求取消下载' })
-      await mutateTasks()
-    } catch (err) {
-      Toast.error({ content: parseVodErrorMessage(err, '取消任务失败') })
-    } finally {
-      setBusyTaskId(null)
-    }
-  }
-
-  const handleRetryTask = async (task: VodTaskView) => {
-    setBusyTaskId(task.id)
-    try {
-      await retryVodTask(task.id)
-      Toast.success({ content: '已重新加入下载队列' })
-      await mutateTasks()
-    } catch (err) {
-      Toast.error({ content: parseVodErrorMessage(err, '重试任务失败') })
-    } finally {
-      setBusyTaskId(null)
-    }
-  }
-
-  const openDeleteDialog = (task: VodTaskView) => {
-    setDeleteTarget(task)
-    setDeleteLocalFile(task.status === 'completed')
-  }
-
-  const confirmDelete = async () => {
-    if (!deleteTarget) return
-    setDeleting(true)
-    try {
-      await deleteVodTask(deleteTarget.id, deleteLocalFile)
-      Toast.success({ content: '已删除任务记录' })
-      setDeleteTarget(null)
-      await mutateTasks()
-    } catch (err) {
-      Toast.error({ content: parseVodErrorMessage(err, '删除任务失败') })
-      throw err
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  const openUploadDialog = (task: VodTaskView) => {
-    setUploadTarget(task)
-    setUploadTitle(task.title || '')
-    setUploadTemplateId(null)
   }
 
   // 解析结果格式过滤与计数
@@ -325,9 +333,129 @@ export default function DownloadsPage() {
   }, [probedInfo, formatFilter])
 
   const selectedFormat = useMemo(
-    () => probedInfo?.formats.find((f) => f.format_id === selectedFormatId) ?? null,
-    [probedInfo, selectedFormatId],
+    () => filteredFormats.find((f) => f.format_id === selectedFormatId) ?? null,
+    [filteredFormats, selectedFormatId],
   )
+
+  const activeRadioFormatId = selectedFormat?.format_id ?? filteredFormats[0]?.format_id ?? null
+
+  const handleStartDownload = async () => {
+    if (!probedInfo || !canControl || probing || !selectedFormat) return
+    const targetUrl = probedSourceUrl || urlInput.trim()
+    if (!targetUrl) return
+    setSubmitting(true)
+    try {
+      await createVodTask({
+        url: targetUrl,
+        format_id: selectedFormat.format_id,
+        page: probedInfo.current_page ?? undefined,
+        filename: filenameInput.trim() || undefined,
+        cookie: cookieInput.trim() || undefined,
+      })
+      Toast.success({ content: '已加入下载队列' })
+      await mutateTasks()
+    } catch (err) {
+      Toast.error({ content: parseVodErrorMessage(err, '创建下载任务失败') })
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleCancelTask = async (task: VodTaskView) => {
+    if (!canControl) return
+    markTaskBusy(task.id, true)
+    try {
+      await cancelVodTask(task.id)
+      Toast.success({ content: '已请求取消下载' })
+      await mutateTasks()
+    } catch (err) {
+      Toast.error({ content: parseVodErrorMessage(err, '取消任务失败') })
+    } finally {
+      markTaskBusy(task.id, false)
+    }
+  }
+
+  const handleRetryTask = async (task: VodTaskView) => {
+    if (!canControl) return
+    markTaskBusy(task.id, true)
+    try {
+      await retryVodTask(task.id)
+      Toast.success({ content: '已重新加入下载队列' })
+      await mutateTasks()
+    } catch (err) {
+      Toast.error({ content: parseVodErrorMessage(err, '重试任务失败') })
+    } finally {
+      markTaskBusy(task.id, false)
+    }
+  }
+
+  const openDeleteDialog = (task: VodTaskView) => {
+    if (!canControl) return
+    setDeleteTarget(task)
+    setDeleteLocalFile(task.status === 'completed')
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteTarget || !canControl) return
+    setDeleting(true)
+    try {
+      await deleteVodTask(deleteTarget.id, deleteLocalFile)
+      Toast.success({ content: '已删除任务记录' })
+      setDeleteTarget(null)
+      await mutateTasks()
+    } catch (err) {
+      Toast.error({ content: parseVodErrorMessage(err, '删除任务失败') })
+      throw err
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const openPreviewDialog = (task: VodTaskView) => {
+    setPreviewError(false)
+    setPreviewTask(task)
+  }
+
+  const openUploadDialog = (task: VodTaskView) => {
+    setUploadTarget(task)
+    setUploadTitle(task.title || '')
+    setUploadTemplateId(null)
+  }
+
+  const handleFormatFilterChange = (nextFilter: FormatFilter) => {
+    setFormatFilter(nextFilter)
+    const all = probedInfo?.formats ?? []
+    const nextList =
+      nextFilter === 'video'
+        ? all.filter((f) => !f.audio_only)
+        : nextFilter === 'audio'
+          ? all.filter((f) => f.audio_only)
+          : all
+    if (!nextList.some((f) => f.format_id === selectedFormatId)) {
+      setSelectedFormatId(nextList[0]?.format_id ?? null)
+    }
+  }
+
+  const handleQualityKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const len = filteredFormats.length
+    if (len === 0) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (index + 1) % len
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (index - 1 + len) % len
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = len - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextFmt = filteredFormats[nextIndex]
+    if (!nextFmt) return
+    setSelectedFormatId(nextFmt.format_id)
+    qualityBtnRefs.current.get(nextFmt.format_id)?.focus()
+  }
 
   // 任务队列过滤与计数
   const taskCounts = useMemo(() => {
@@ -337,7 +465,7 @@ export default function DownloadsPage() {
     for (const task of tasks) {
       if (isVodTaskActive(task.status)) active += 1
       else if (task.status === 'completed') completed += 1
-      else failed += 1
+      else if (task.status === 'failed' || isVodTaskCanceled(task.status)) failed += 1
     }
     return { all: tasks.length, active, completed, failed }
   }, [tasks])
@@ -346,13 +474,18 @@ export default function DownloadsPage() {
     if (taskFilter === 'active') return tasks.filter((t) => isVodTaskActive(t.status))
     if (taskFilter === 'completed') return tasks.filter((t) => t.status === 'completed')
     if (taskFilter === 'failed') {
-      return tasks.filter((t) => t.status === 'failed' || t.status === 'canceled')
+      return tasks.filter((t) => t.status === 'failed' || isVodTaskCanceled(t.status))
     }
     return tasks
   }, [tasks, taskFilter])
 
+  const usableUploadTemplates = useMemo(
+    () => uploadTemplates.filter((tpl) => tpl.uploader?.trim().toLowerCase() !== 'noop'),
+    [uploadTemplates],
+  )
+  const hasOnlyNoopTemplates = uploadTemplates.length > 0 && usableUploadTemplates.length === 0
   const effectiveTemplateId =
-    uploadTemplateId ?? (uploadTemplates.length > 0 ? uploadTemplates[0].id : null)
+    uploadTemplateId ?? (usableUploadTemplates.length > 0 ? usableUploadTemplates[0].id : null)
 
   return (
     <>
@@ -371,15 +504,14 @@ export default function DownloadsPage() {
                 ref={urlInputRef}
                 size="large"
                 value={urlInput}
-                onChange={(val) => {
-                  setUrlInput(val)
-                  if (probeError) setProbeError(null)
+                onChange={handleUrlInputChange}
+                onEnterPress={() => {
+                  if (canControl && !probing) handleProbe()
                 }}
-                onEnterPress={() => handleProbe()}
                 placeholder="粘贴视频链接，例如 https://www.bilibili.com/video/BV..."
                 prefix={<Link2 size={16} strokeWidth={1.75} aria-hidden="true" />}
                 showClear
-                disabled={probing}
+                disabled={probing || !canControl}
                 aria-label="视频链接"
               />
             </div>
@@ -388,7 +520,7 @@ export default function DownloadsPage() {
                 size="large"
                 icon={<ClipboardPaste size={16} strokeWidth={1.75} aria-hidden="true" />}
                 onClick={handlePaste}
-                disabled={probing}
+                disabled={probing || !canControl}
               >
                 粘贴
               </Button>
@@ -398,12 +530,22 @@ export default function DownloadsPage() {
                 type="primary"
                 icon={<Search size={16} strokeWidth={1.75} aria-hidden="true" />}
                 loading={probing}
+                disabled={!canControl}
                 onClick={() => handleProbe()}
               >
                 解析视频
               </Button>
             </div>
           </div>
+
+          {me && !canControl && (
+            <Banner
+              type="info"
+              fullMode={false}
+              closeIcon={null}
+              description="当前账号为只读观察者（缺少「启停录制」权限），仅可查看队列、预览播放与保存已完成的文件。"
+            />
+          )}
 
           <div className={styles.advancedToggleRow}>
             <button
@@ -435,6 +577,7 @@ export default function DownloadsPage() {
                   onChange={setCookieInput}
                   placeholder="仅本次解析/下载生效，用于 4K、会员或登录可见视频"
                   showClear
+                  disabled={probing || !canControl}
                 />
                 <span className={styles.fieldExtra}>
                   不会明文显示；留空时自动尝试使用服务端已配置的平台凭证。
@@ -450,6 +593,7 @@ export default function DownloadsPage() {
                   onChange={setFilenameInput}
                   placeholder="留空时自动使用视频标题命名"
                   showClear
+                  disabled={probing || !canControl}
                 />
                 <span className={styles.fieldExtra}>
                   无需填写扩展名，系统将按所选清晰度自动补全容器格式。
@@ -465,7 +609,12 @@ export default function DownloadsPage() {
               closeIcon={null}
               description={probeError}
             >
-              <Button size="small" onClick={() => handleProbe()}>
+              <Button
+                size={isMobile ? 'default' : 'small'}
+                className={styles.bannerActionBtn}
+                disabled={probing || !canControl}
+                onClick={() => handleProbe()}
+              >
                 重试解析
               </Button>
             </Banner>
@@ -534,9 +683,10 @@ export default function DownloadsPage() {
                       <span>分 P（共 {probedInfo.pages.length} P）</span>
                     </span>
                     <Select
+                      size={isMobile ? 'large' : 'default'}
                       className={styles.pageSelect}
                       value={probedInfo.current_page ?? probedInfo.pages[0].index}
-                      disabled={probing}
+                      disabled={probing || !canControl}
                       onChange={(value) => {
                         const pageIndex = Number(value)
                         if (Number.isFinite(pageIndex)) {
@@ -560,7 +710,7 @@ export default function DownloadsPage() {
               <div className={styles.qualityHeader}>
                 <span className={styles.qualityTitle}>选择清晰度</span>
                 {formatCounts.audio > 0 && formatCounts.video > 0 && (
-                  <div className={styles.filterPills} role="tablist" aria-label="清晰度筛选">
+                  <div className={styles.filterPills} role="group" aria-label="清晰度筛选">
                     {(
                       [
                         { key: 'all', label: '全部', count: formatCounts.all },
@@ -571,12 +721,11 @@ export default function DownloadsPage() {
                       <button
                         key={item.key}
                         type="button"
-                        role="tab"
-                        aria-selected={formatFilter === item.key}
+                        aria-pressed={formatFilter === item.key}
                         className={`${styles.filterPill} ${
                           formatFilter === item.key ? styles.filterPillActive : ''
                         }`}
-                        onClick={() => setFormatFilter(item.key)}
+                        onClick={() => handleFormatFilterChange(item.key)}
                       >
                         <span>{item.label}</span>
                         <span className={styles.pillCount}>{item.count}</span>
@@ -596,20 +745,26 @@ export default function DownloadsPage() {
                 </div>
               ) : (
                 <div className={styles.qualityGrid} role="radiogroup" aria-label="可选清晰度">
-                  {filteredFormats.map((fmt) => {
-                    const selected = selectedFormatId === fmt.format_id
+                  {filteredFormats.map((fmt, index) => {
+                    const selected = selectedFormat?.format_id === fmt.format_id
                     const resolution =
                       fmt.width && fmt.height ? `${fmt.width}×${fmt.height}` : null
                     return (
                       <button
                         key={fmt.format_id}
+                        ref={(el) => {
+                          if (el) qualityBtnRefs.current.set(fmt.format_id, el)
+                          else qualityBtnRefs.current.delete(fmt.format_id)
+                        }}
                         type="button"
                         role="radio"
                         aria-checked={selected}
+                        tabIndex={fmt.format_id === activeRadioFormatId ? 0 : -1}
                         className={`${styles.qualityCard} ${
                           selected ? styles.qualityCardSelected : ''
                         }`}
                         onClick={() => setSelectedFormatId(fmt.format_id)}
+                        onKeyDown={(e) => handleQualityKeyDown(e, index)}
                       >
                         <div className={styles.qualityTopRow}>
                           <span className={styles.qualityLabel}>
@@ -677,7 +832,7 @@ export default function DownloadsPage() {
                   theme="solid"
                   type="primary"
                   icon={<Download size={16} strokeWidth={1.75} aria-hidden="true" />}
-                  disabled={!canControl || !selectedFormatId}
+                  disabled={!canControl || probing || !selectedFormat}
                   loading={submitting}
                   onClick={handleStartDownload}
                 >
@@ -695,7 +850,7 @@ export default function DownloadsPage() {
               <h2 className={styles.sectionTitle}>下载队列与历史</h2>
               <span className={styles.sectionCount}>共 {taskCounts.all} 项</span>
             </div>
-            <div className={styles.filterPills} role="tablist" aria-label="任务状态筛选">
+            <div className={styles.filterPills} role="group" aria-label="任务状态筛选">
               {(
                 [
                   { key: 'all', label: '全部', count: taskCounts.all },
@@ -707,8 +862,7 @@ export default function DownloadsPage() {
                 <button
                   key={item.key}
                   type="button"
-                  role="tab"
-                  aria-selected={taskFilter === item.key}
+                  aria-pressed={taskFilter === item.key}
                   className={`${styles.filterPill} ${
                     taskFilter === item.key ? styles.filterPillActive : ''
                   }`}
@@ -721,7 +875,7 @@ export default function DownloadsPage() {
             </div>
           </div>
 
-          <div style={{ marginTop: 12 }}>
+          <div className={styles.taskSectionBody}>
             {tasksError ? (
               <Banner
                 type="danger"
@@ -729,7 +883,11 @@ export default function DownloadsPage() {
                 closeIcon={null}
                 description={parseVodErrorMessage(tasksError, '无法加载下载队列，请稍后重试')}
               >
-                <Button size="small" onClick={() => mutateTasks()}>
+                <Button
+                  size={isMobile ? 'default' : 'small'}
+                  className={styles.bannerActionBtn}
+                  onClick={() => mutateTasks()}
+                >
                   重新加载
                 </Button>
               </Banner>
@@ -744,19 +902,23 @@ export default function DownloadsPage() {
                   title={taskFilter === 'all' ? '暂无下载任务' : '当前筛选下没有任务'}
                   description={
                     taskFilter === 'all'
-                      ? '在上方粘贴 B 站、YouTube、抖音等视频链接，解析后即可选择清晰度下载。'
+                      ? canControl
+                        ? '在上方粘贴 B 站、YouTube、抖音等视频链接，解析后即可选择清晰度下载。'
+                        : '当前暂无下载任务记录。'
                       : '可以切换其他状态筛选查看历史记录。'
                   }
                 >
                   {taskFilter === 'all' ? (
-                    <Button
-                      theme="light"
-                      type="primary"
-                      icon={<Link2 size={16} strokeWidth={1.75} aria-hidden="true" />}
-                      onClick={() => urlInputRef.current?.focus()}
-                    >
-                      去解析视频链接
-                    </Button>
+                    canControl ? (
+                      <Button
+                        theme="light"
+                        type="primary"
+                        icon={<Link2 size={16} strokeWidth={1.75} aria-hidden="true" />}
+                        onClick={() => urlInputRef.current?.focus()}
+                      >
+                        去解析视频链接
+                      </Button>
+                    ) : null
                   ) : (
                     <Button onClick={() => setTaskFilter('all')}>查看全部任务</Button>
                   )}
@@ -766,8 +928,12 @@ export default function DownloadsPage() {
               <div className={styles.taskList}>
                 {filteredTasks.map((task) => {
                   const active = isVodTaskActive(task.status)
+                  const canceled = isVodTaskCanceled(task.status)
                   const statusMeta = getStatusMeta(task.status, task.stage)
-                  const isBusy = busyTaskId === task.id
+                  const isBusy = busyTaskIds.has(task.id)
+                  const hasActions =
+                    task.status === 'completed' ||
+                    (canControl && (active || task.status === 'failed' || canceled))
 
                   const bytePercent =
                     task.total_bytes && task.total_bytes > 0
@@ -834,12 +1000,20 @@ export default function DownloadsPage() {
 
                         {active && (
                           <div className={styles.progressWrap}>
-                            <div className={styles.progressTrack} aria-hidden="true">
+                            <div
+                              className={styles.progressTrack}
+                              role="progressbar"
+                              aria-label={`${task.title || '下载任务'} ${statusMeta.label}`}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={percent ?? undefined}
+                              aria-valuetext={percent !== null ? `${percent}%` : statusMeta.label}
+                            >
                               <div
                                 className={`${styles.progressFill} ${
                                   task.status === 'muxing' ? styles.progressFillMuxing : ''
-                                }`}
-                                style={{ width: `${percent ?? (task.status === 'muxing' ? 100 : 12)}%` }}
+                                } ${percent === null ? styles.progressFillIndeterminate : ''}`}
+                                style={percent !== null ? { width: `${percent}%` } : undefined}
                               />
                             </div>
                             <div className={styles.progressStats}>
@@ -862,85 +1036,97 @@ export default function DownloadsPage() {
 
                         {task.status === 'failed' && task.error ? (
                           <div className={styles.errorText}>
-                            <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                            <AlertCircle
+                              size={14}
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                              className={styles.errorIcon}
+                            />
                             <span>{task.error}</span>
                           </div>
                         ) : null}
                       </div>
 
-                      <div className={styles.taskActions}>
-                        {active && (
-                          <Button
-                            type="warning"
-                            theme="borderless"
-                            icon={<XCircle size={16} strokeWidth={1.75} aria-hidden="true" />}
-                            loading={isBusy}
-                            onClick={() => handleCancelTask(task)}
-                          >
-                            取消
-                          </Button>
-                        )}
-
-                        {(task.status === 'failed' || task.status === 'canceled') && (
-                          <>
+                      {hasActions && (
+                        <div className={styles.taskActions}>
+                          {active && canControl && (
                             <Button
-                              theme="light"
-                              type="primary"
-                              icon={<RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />}
+                              type="warning"
+                              theme="borderless"
+                              icon={<XCircle size={16} strokeWidth={1.75} aria-hidden="true" />}
                               loading={isBusy}
-                              onClick={() => handleRetryTask(task)}
+                              onClick={() => handleCancelTask(task)}
                             >
-                              重试
+                              取消
                             </Button>
-                            <Button
-                              type="danger"
-                              theme="borderless"
-                              icon={<Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />}
-                              onClick={() => openDeleteDialog(task)}
-                            >
-                              删除
-                            </Button>
-                          </>
-                        )}
+                          )}
 
-                        {task.status === 'completed' && (
-                          <>
-                            <Button
-                              theme="light"
-                              type="primary"
-                              icon={<Play size={16} strokeWidth={1.75} aria-hidden="true" />}
-                              onClick={() => setPreviewTask(task)}
-                            >
-                              预览播放
-                            </Button>
-                            <a
-                              href={getVodFileUrl(task.id, true)}
-                              download={task.file_name || undefined}
-                              className={styles.downloadLinkBtn}
-                            >
-                              <Save size={16} strokeWidth={1.75} aria-hidden="true" />
-                              <span>保存文件</span>
-                            </a>
-                            {canUpload && (
+                          {(task.status === 'failed' || canceled) && canControl && (
+                            <>
                               <Button
-                                icon={<Upload size={16} strokeWidth={1.75} aria-hidden="true" />}
-                                onClick={() => openUploadDialog(task)}
+                                theme="light"
+                                type="primary"
+                                icon={<RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />}
+                                loading={isBusy}
+                                disabled={isBusy}
+                                onClick={() => handleRetryTask(task)}
                               >
-                                投稿到 B 站
+                                重试
                               </Button>
-                            )}
-                            <Button
-                              type="danger"
-                              theme="borderless"
-                              icon={<Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />}
-                              onClick={() => openDeleteDialog(task)}
-                              aria-label="删除任务"
-                            >
-                              删除
-                            </Button>
-                          </>
-                        )}
-                      </div>
+                              <Button
+                                type="danger"
+                                theme="borderless"
+                                icon={<Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />}
+                                disabled={isBusy}
+                                onClick={() => openDeleteDialog(task)}
+                              >
+                                删除
+                              </Button>
+                            </>
+                          )}
+
+                          {task.status === 'completed' && (
+                            <>
+                              <Button
+                                theme="light"
+                                type="primary"
+                                icon={<Play size={16} strokeWidth={1.75} aria-hidden="true" />}
+                                onClick={() => openPreviewDialog(task)}
+                              >
+                                预览播放
+                              </Button>
+                              <a
+                                href={getVodFileUrl(task.id, true)}
+                                download={task.file_name || undefined}
+                                className={styles.downloadLinkBtn}
+                              >
+                                <Save size={16} strokeWidth={1.75} aria-hidden="true" />
+                                <span>保存文件</span>
+                              </a>
+                              {canUpload && (
+                                <Button
+                                  icon={<Upload size={16} strokeWidth={1.75} aria-hidden="true" />}
+                                  onClick={() => openUploadDialog(task)}
+                                >
+                                  投稿到 B 站
+                                </Button>
+                              )}
+                              {canControl && (
+                                <Button
+                                  type="danger"
+                                  theme="borderless"
+                                  icon={<Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />}
+                                  disabled={isBusy}
+                                  onClick={() => openDeleteDialog(task)}
+                                  aria-label="删除任务"
+                                >
+                                  删除
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </article>
                   )
                 })}
@@ -956,18 +1142,54 @@ export default function DownloadsPage() {
         title={previewTask?.title || '预览播放'}
         immersive
         footer={null}
-        onCancel={() => setPreviewTask(null)}
+        onCancel={() => {
+          setPreviewTask(null)
+          setPreviewError(false)
+        }}
       >
         {previewTask && (
           <div className={styles.previewPlayerWrap}>
-            <video
-              controls
-              playsInline
-              autoPlay
-              src={getVodFileUrl(previewTask.id)}
-              poster={previewTask.cover_url || undefined}
-              className={styles.previewVideo}
-            />
+            {previewError ? (
+              <div className={styles.previewError} role="alert">
+                <AlertCircle
+                  size={28}
+                  strokeWidth={1.75}
+                  className={styles.previewErrorIcon}
+                  aria-hidden="true"
+                />
+                <p className={styles.previewErrorTitle}>无法在线预览该视频</p>
+                <p className={styles.previewErrorDesc}>
+                  浏览器可能不支持当前视频编码格式，或本地文件已被移动/删除。你可以尝试重新加载，或直接保存文件后使用本地播放器观看。
+                </p>
+                <div className={styles.previewErrorActions}>
+                  <Button
+                    icon={<RotateCcw size={16} strokeWidth={1.75} aria-hidden="true" />}
+                    onClick={() => setPreviewError(false)}
+                  >
+                    重试播放
+                  </Button>
+                  <a
+                    href={getVodFileUrl(previewTask.id, true)}
+                    download={previewTask.file_name || undefined}
+                    className={styles.downloadLinkBtn}
+                  >
+                    <Save size={16} strokeWidth={1.75} aria-hidden="true" />
+                    <span>保存文件</span>
+                  </a>
+                </div>
+              </div>
+            ) : (
+              <video
+                key={String(previewTask.id)}
+                controls
+                playsInline
+                autoPlay
+                src={getVodFileUrl(previewTask.id)}
+                poster={previewTask.cover_url || undefined}
+                className={styles.previewVideo}
+                onError={() => setPreviewError(true)}
+              />
+            )}
           </div>
         )}
       </FormDialog>
@@ -981,7 +1203,7 @@ export default function DownloadsPage() {
         okIcon={<Upload size={16} strokeWidth={1.75} aria-hidden="true" />}
         closable={!uploading}
         confirmLoading={uploading}
-        okDisabled={uploadTemplates.length === 0 || effectiveTemplateId === null}
+        okDisabled={usableUploadTemplates.length === 0 || effectiveTemplateId === null}
         onCancel={() => {
           if (!uploading) setUploadTarget(null)
         }}
@@ -995,6 +1217,7 @@ export default function DownloadsPage() {
             Toast.warning({ content: '请先选择一个投稿模板' })
             throw new Error('template_required')
           }
+          let toastShown = false
           setUploading(true)
           try {
             const res = await uploadVodTask(uploadTarget.id, {
@@ -1005,17 +1228,14 @@ export default function DownloadsPage() {
               Toast.success({ content: res.message || '已提交到 B 站投稿队列' })
               setUploadTarget(null)
             } else {
+              toastShown = true
               Toast.error({ content: res.message || '提交投稿失败' })
               throw new Error(res.message || 'upload_failed')
             }
           } catch (err) {
-            if (
-              err instanceof Error &&
-              (err.message === 'template_required' || err.message === 'upload_failed')
-            ) {
-              throw err
+            if (!toastShown) {
+              Toast.error({ content: parseVodErrorMessage(err, '提交投稿失败') })
             }
-            Toast.error({ content: parseVodErrorMessage(err, '提交投稿失败') })
             throw err
           } finally {
             setUploading(false)
@@ -1028,13 +1248,28 @@ export default function DownloadsPage() {
               type="danger"
               fullMode={false}
               closeIcon={null}
-              description="无法加载投稿模板列表，请确认已在投稿管理中创建模板。"
-            />
+              description="无法加载投稿模板列表，请确认网络或服务状态后重试。"
+            >
+              <Button
+                size={isMobile ? 'default' : 'small'}
+                className={styles.bannerActionBtn}
+                onClick={() => mutateTemplates()}
+              >
+                重新加载
+              </Button>
+            </Banner>
           ) : templatesLoading ? (
             <div className={styles.loadingWrap}>
               <Spin tip="正在加载投稿模板…" />
             </div>
-          ) : uploadTemplates.length === 0 ? (
+          ) : hasOnlyNoopTemplates ? (
+            <Banner
+              type="warning"
+              fullMode={false}
+              closeIcon={null}
+              description="当前所有投稿模板的上传器均为「仅本地不上传 (Noop)」，请前往「投稿管理」将模板上传器改为 B 站上传后再投稿。"
+            />
+          ) : usableUploadTemplates.length === 0 ? (
             <Banner
               type="warning"
               fullMode={false}
@@ -1049,15 +1284,21 @@ export default function DownloadsPage() {
                 </label>
                 <Select
                   id="vod-upload-template"
-                  style={{ width: '100%' }}
+                  size={isMobile ? 'large' : 'default'}
+                  className={styles.templateSelect}
                   value={effectiveTemplateId ?? undefined}
                   onChange={(value) => setUploadTemplateId(Number(value))}
-                  optionList={uploadTemplates.map((tpl) => ({
+                  optionList={usableUploadTemplates.map((tpl) => ({
                     value: tpl.id,
                     label: tpl.template_name || tpl.title || `模板 #${tpl.id}`,
                   }))}
                   placeholder="请选择投稿模板"
                 />
+                {uploadTemplates.length > usableUploadTemplates.length && (
+                  <span className={styles.fieldExtra}>
+                    已自动过滤「不上传 (Noop)」类型的模板。
+                  </span>
+                )}
               </div>
               <div className={styles.fieldGroup}>
                 <label htmlFor="vod-upload-title" className={styles.fieldLabel}>

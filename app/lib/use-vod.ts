@@ -70,6 +70,8 @@ export interface VodInfo {
   formats: VodFormat[]
 }
 
+export type VodTaskId = number | string
+
 export type VodTaskStatus =
   | 'queued'
   | 'probing'
@@ -78,9 +80,10 @@ export type VodTaskStatus =
   | 'completed'
   | 'failed'
   | 'canceled'
+  | 'cancelled'
 
 export interface VodTaskView {
-  id: string
+  id: VodTaskId
   url: string
   platform: string
   title: string
@@ -183,6 +186,14 @@ export const DEFAULT_VOD_PLATFORMS: VodPlatformMeta[] = [
     supports_multi_page: false,
   },
   {
+    id: 'acfun',
+    name: 'AcFun',
+    display_name: 'AcFun',
+    example_urls: ['https://www.acfun.cn/v/ac12345678'],
+    supports_quality_selection: true,
+    supports_multi_page: true,
+  },
+  {
     id: 'kuaishou',
     name: 'kuaishou',
     display_name: '快手',
@@ -206,6 +217,22 @@ export const DEFAULT_VOD_PLATFORMS: VodPlatformMeta[] = [
     supports_quality_selection: true,
     supports_multi_page: false,
   },
+  {
+    id: 'vimeo',
+    name: 'Vimeo',
+    display_name: 'Vimeo',
+    example_urls: ['https://vimeo.com/76979871'],
+    supports_quality_selection: true,
+    supports_multi_page: false,
+  },
+  {
+    id: 'direct',
+    name: 'Direct',
+    display_name: '直链 / HLS / 通用网页',
+    example_urls: ['https://example.com/video.mp4'],
+    supports_quality_selection: true,
+    supports_multi_page: false,
+  },
 ]
 
 /* ============ SWR Hooks ============ */
@@ -217,13 +244,17 @@ export const UPLOAD_TEMPLATES_KEY = '/v1/upload/streamers'
 export const ACTIVE_POLL_MS = 1000
 export const IDLE_POLL_MS = 8000
 
-export function isVodTaskActive(status: VodTaskStatus): boolean {
+export function isVodTaskActive(status: VodTaskStatus | string): boolean {
   return (
     status === 'queued' ||
     status === 'probing' ||
     status === 'downloading' ||
     status === 'muxing'
   )
+}
+
+export function isVodTaskCanceled(status: VodTaskStatus | string): boolean {
+  return status === 'canceled' || status === 'cancelled'
 }
 
 export function useVodPlatforms() {
@@ -260,7 +291,7 @@ export function useVodTasks() {
 }
 
 export function useUploadTemplates(enabled: boolean) {
-  const { data, error, isLoading } = useSWR<StudioEntity[]>(
+  const { data, error, isLoading, mutate } = useSWR<StudioEntity[]>(
     enabled ? UPLOAD_TEMPLATES_KEY : null,
     fetcher,
     {
@@ -272,16 +303,21 @@ export function useUploadTemplates(enabled: boolean) {
     templates: data ?? [],
     error,
     isLoading,
+    mutate,
   }
 }
 
 /* ============ API 请求方法 ============ */
 
-export async function probeVod(body: VodProbeRequest): Promise<VodInfo> {
+export async function probeVod(
+  body: VodProbeRequest,
+  options?: { signal?: AbortSignal },
+): Promise<VodInfo> {
   const res = await apiFetch('/v1/vod/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: options?.signal,
   })
   await handleResponse(res)
   return res.json()
@@ -297,35 +333,35 @@ export async function createVodTask(body: VodCreateTaskRequest): Promise<VodTask
   return res.json()
 }
 
-export async function cancelVodTask(id: string): Promise<VodTaskView> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(id)}/cancel`, {
+export async function cancelVodTask(id: VodTaskId): Promise<VodTaskView> {
+  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/cancel`, {
     method: 'POST',
   })
   await handleResponse(res)
   return res.json()
 }
 
-export async function retryVodTask(id: string): Promise<VodTaskView> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(id)}/retry`, {
+export async function retryVodTask(id: VodTaskId): Promise<VodTaskView> {
+  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/retry`, {
     method: 'POST',
   })
   await handleResponse(res)
   return res.json()
 }
 
-export async function deleteVodTask(id: string, deleteFile: boolean): Promise<void> {
+export async function deleteVodTask(id: VodTaskId, deleteFile: boolean): Promise<void> {
   const res = await apiFetch(
-    `/v1/vod/tasks/${encodeURIComponent(id)}?delete_file=${deleteFile ? 'true' : 'false'}`,
+    `/v1/vod/tasks/${encodeURIComponent(String(id))}?delete_file=${deleteFile ? 'true' : 'false'}`,
     { method: 'DELETE' },
   )
   await handleResponse(res)
 }
 
 export async function uploadVodTask(
-  id: string,
+  id: VodTaskId,
   body: VodUploadRequest,
 ): Promise<VodUploadResponse> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(id)}/upload`, {
+  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/upload`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -334,8 +370,8 @@ export async function uploadVodTask(
   return res.json()
 }
 
-export function getVodFileUrl(id: string, download = false): string {
-  const base = `${API_BASE}/v1/vod/tasks/${encodeURIComponent(id)}/file`
+export function getVodFileUrl(id: VodTaskId, download = false): string {
+  const base = `${API_BASE}/v1/vod/tasks/${encodeURIComponent(String(id))}/file`
   return download ? `${base}?download=1` : base
 }
 
@@ -346,9 +382,12 @@ export function parseVodErrorMessage(err: unknown, fallback = '操作失败，�
   const trimmed = raw.trim()
   if (!trimmed) return fallback
   try {
-    const parsed = JSON.parse(trimmed) as { message?: string; error?: string }
-    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim()
-    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim()
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object') {
+      const record = parsed as { message?: unknown; error?: unknown }
+      if (typeof record.message === 'string' && record.message.trim()) return record.message.trim()
+      if (typeof record.error === 'string' && record.error.trim()) return record.error.trim()
+    }
   } catch {
     // 非 JSON 文本直接返回
   }
@@ -436,5 +475,8 @@ export function getVodPlatformLabel(platform: string, platforms: VodPlatformMeta
   if (matched) return matched.display_name
   if (lower === 'bilibili') return 'B 站'
   if (lower === 'twitter' || lower === 'x') return 'X (Twitter)'
+  if (lower === 'acfun') return 'AcFun'
+  if (lower === 'vimeo') return 'Vimeo'
+  if (lower === 'direct') return '直链 / HLS / 通用网页'
   return platform || '未知平台'
 }
