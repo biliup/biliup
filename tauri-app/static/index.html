@@ -248,11 +248,57 @@
         detail.textContent = message;
       }
 
-      document.getElementById("retry-btn").addEventListener("click", function () {
-        if (location.hash.indexOf("#error=") === 0) {
-          location.hash = "";
+      function invokeTauri(cmd, args) {
+        if (
+          window.__TAURI_INTERNALS__ &&
+          typeof window.__TAURI_INTERNALS__.invoke === "function"
+        ) {
+          return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
         }
-        location.reload();
+        if (
+          window.__TAURI__ &&
+          window.__TAURI__.core &&
+          typeof window.__TAURI__.core.invoke === "function"
+        ) {
+          return window.__TAURI__.core.invoke(cmd, args || {});
+        }
+        return null;
+      }
+
+      function showErrorMessage(message) {
+        location.hash = "error=" + encodeURIComponent(String(message || "未知错误"));
+      }
+
+      var retrying = false;
+      document.getElementById("retry-btn").addEventListener("click", function () {
+        if (retrying) return;
+        retrying = true;
+        var main = document.getElementById("main");
+        var title = document.getElementById("title");
+        var subtitle = document.getElementById("subtitle");
+        var detail = document.getElementById("detail");
+        if (location.hash.indexOf("#error=") === 0) {
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+        main.className = "card";
+        title.textContent = "正在重试启动…";
+        subtitle.textContent = "正在重新初始化本地服务，请稍候";
+        detail.textContent = "";
+
+        var promise = invokeTauri("retry_startup");
+        if (!promise) {
+          retrying = false;
+          showErrorMessage("无法通过应用内通道重试启动，请完全关闭并重新打开 biliup 应用。");
+          return;
+        }
+        promise
+          .then(function () {
+            retrying = false;
+          })
+          .catch(function (err) {
+            retrying = false;
+            showErrorMessage(err || "重试启动本地服务失败，请重新打开应用。");
+          });
       });
 
       window.addEventListener("hashchange", render);

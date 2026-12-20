@@ -29,6 +29,10 @@ tracing = "0.1"
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier = "0.7"
+
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
 

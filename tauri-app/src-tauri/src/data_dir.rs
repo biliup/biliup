@@ -48,10 +48,10 @@ enum Plan {
     Ask,
 }
 
+#[cfg(desktop)]
 #[derive(Debug, PartialEq)]
 pub enum InitialDataDir {
     Ready(PathBuf),
-    #[cfg(desktop)]
     NeedsPrompt,
 }
 
@@ -59,18 +59,26 @@ pub fn downloads_dir_for(data_dir: &Path) -> PathBuf {
     data_dir.join("downloads")
 }
 
+/// Resolves mobile `(data_dir, downloads_dir)`.
+///
+/// Always keeps private application state (`cookies.json`, `data/data.sqlite3`,
+/// logs) in `app_data_dir` (`Library/Application Support` on iOS, app files dir
+/// on Android) so credentials and session databases are never exposed through
+/// Apple Files or USB File Sharing. On iOS, only user-facing `downloads_dir`
+/// maps to `document_dir` (falling back to `<data_dir>/downloads`).
 #[cfg(any(mobile, test))]
-pub(crate) fn select_mobile_base_dir(
+pub(crate) fn select_mobile_dirs(
     is_ios: bool,
     document_dir: Option<PathBuf>,
     app_data_dir: Option<PathBuf>,
-) -> Result<PathBuf, String> {
-    if is_ios {
-        if let Some(dir) = document_dir {
-            return Ok(dir);
-        }
-    }
-    app_data_dir.ok_or_else(|| "无法确定应用数据目录".to_string())
+) -> Result<(PathBuf, PathBuf), String> {
+    let data_dir = app_data_dir.ok_or_else(|| "无法确定应用数据目录".to_string())?;
+    let downloads_dir = if is_ios {
+        document_dir.unwrap_or_else(|| downloads_dir_for(&data_dir))
+    } else {
+        downloads_dir_for(&data_dir)
+    };
+    Ok((data_dir, downloads_dir))
 }
 
 #[cfg(mobile)]
@@ -82,27 +90,12 @@ pub fn resolve_mobile_data_dir(app: &AppHandle) -> Result<(PathBuf, PathBuf), St
         None
     };
     let app_data_dir = app.path().app_data_dir().ok();
-    let data_dir = select_mobile_base_dir(is_ios, document_dir, app_data_dir)?;
-    let downloads_dir = downloads_dir_for(&data_dir);
+    let (data_dir, downloads_dir) = select_mobile_dirs(is_ios, document_dir, app_data_dir)?;
     fs::create_dir_all(&data_dir)
         .map_err(|err| format!("无法创建应用数据目录 {}：{err}", data_dir.display()))?;
     fs::create_dir_all(&downloads_dir)
         .map_err(|err| format!("无法创建下载目录 {}：{err}", downloads_dir.display()))?;
     Ok((data_dir, downloads_dir))
-}
-
-#[cfg(mobile)]
-pub fn resolve_before_runtime(
-    _identifier: &str,
-    _install_dir: &Path,
-) -> Option<Result<InitialDataDir, String>> {
-    None
-}
-
-#[cfg(mobile)]
-pub fn resolve_with_app(app: &AppHandle, _install_dir: &Path) -> Result<InitialDataDir, String> {
-    let (data_dir, _) = resolve_mobile_data_dir(app)?;
-    Ok(InitialDataDir::Ready(data_dir))
 }
 
 #[cfg(mobile)]

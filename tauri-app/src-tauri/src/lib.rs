@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 
 const DEFAULT_PORT: u16 = 19159;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(desktop)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Synchronous fallback bound inside `RunEvent::Exit` when the event loop is
 /// torn down directly without going through `CloseRequested` / `ExitRequested`
@@ -36,27 +37,53 @@ const STARTUP_PAGE: &str = "tauri://localhost/";
 /// workflow adds it through `tauri.ffmpeg.conf.json`.
 #[cfg(windows)]
 const BUNDLED_FFMPEG: [&str; 2] = ["ffmpeg", "ffmpeg.exe"];
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 const BUNDLED_FFMPEG: [&str; 2] = ["ffmpeg", "ffmpeg"];
 /// Fonts shared by the danmaku preview and FFmpeg (`render-tools/fonts`).
 /// Danmaku conversion itself is linked into this executable.
+#[cfg(not(target_os = "android"))]
 const BUNDLED_RENDER_TOOLS: &str = "render-tools";
 
 struct Server {
-    stop: Mutex<Option<oneshot::Sender<()>>>,
-    task: Mutex<Option<JoinHandle<()>>>,
-    logging: Mutex<Option<Logging>>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
     port: u16,
     bootstrap_url: Url,
     ready: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct ServerSlot(Mutex<Option<Server>>);
+
+#[derive(Default)]
+struct LoggingSlot(Mutex<Option<Logging>>);
+
+#[derive(Clone)]
+struct StartupParams {
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+}
+
+#[derive(Default)]
+struct StartupState(Mutex<Option<StartupParams>>);
+
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+struct StartingGuard;
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        STARTING.store(false, Ordering::SeqCst);
+    }
+}
 
 enum StartupWorkdir {
     Ready {
         install_dir: PathBuf,
         data_dir: PathBuf,
+        downloads_dir: PathBuf,
     },
     Deferred {
         install_dir: PathBuf,
@@ -74,6 +101,16 @@ fn switch_working_dir(data_dir: &Path) -> Result<(), String> {
         .map_err(|err| format!("无法使用数据目录 {}：{err}", data_dir.display()))
 }
 
+#[cfg(target_os = "ios")]
+fn configure_ios_downloads_env(downloads_dir: &Path) {
+    // Point `biliup-cli`'s `VodDownloadManager` at the user-accessible iOS
+    // `Documents/` directory while keeping `data_dir` (`cookies.json`,
+    // `data/data.sqlite3`) private inside `Library/Application Support`.
+    if downloads_dir.is_absolute() {
+        std::env::set_var("BILIUP_VOD_DOWNLOADS_DIR", downloads_dir);
+    }
+}
+
 /// Resolves and switches into the data directory before `tauri::Builder` creates
 /// any plugin, runtime or WebView threads, avoiding multi-threaded `chdir`.
 #[cfg(desktop)]
@@ -84,10 +121,14 @@ fn prepare_workdir_before_runtime(identifier: &str) -> StartupWorkdir {
     match data_dir::resolve_before_runtime(identifier, &install_dir) {
         Some(Ok(data_dir::InitialDataDir::Ready(data_dir))) => {
             match switch_working_dir(&data_dir) {
-                Ok(()) => StartupWorkdir::Ready {
-                    install_dir,
-                    data_dir,
-                },
+                Ok(()) => {
+                    let downloads_dir = data_dir::downloads_dir_for(&data_dir);
+                    StartupWorkdir::Ready {
+                        install_dir,
+                        data_dir,
+                        downloads_dir,
+                    }
+                }
                 Err(message) => StartupWorkdir::Failed(message),
             }
         }
@@ -120,6 +161,21 @@ fn spawn_server_startup(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) {
+    if let Some(startup_state) = app.try_state::<StartupState>() {
+        *startup_state.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(StartupParams {
+            install_dir: install_dir.clone(),
+            data_dir: data_dir.clone(),
+            downloads_dir: downloads_dir.clone(),
+        });
+    }
+    if STARTING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let starting_guard = StartingGuard;
+
     let resource_dir = app.path().resource_dir().ok();
     let ffmpeg = bundled_ffmpeg(resource_dir.clone());
     let render_tools = bundled_render_tools(resource_dir);
@@ -135,13 +191,142 @@ fn spawn_server_startup(
             &legacy_roots,
             ffmpeg,
             render_tools,
+            starting_guard,
         );
+    });
+}
+
+pub(crate) fn active_server_endpoint(app: &AppHandle) -> Option<(u16, Url)> {
+    let slot = app.try_state::<ServerSlot>()?;
+    let guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let server = guard.as_ref()?;
+    if !server.ready.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some((server.port, server.bootstrap_url.clone()))
+}
+
+fn resolve_retry_params(app: &AppHandle) -> Result<StartupParams, String> {
+    if let Some(startup_state) = app.try_state::<StartupState>() {
+        if let Some(params) = startup_state
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            switch_working_dir(&params.data_dir)?;
+            return Ok(params);
+        }
+    }
+
+    #[cfg(mobile)]
+    {
+        let (data_dir, downloads_dir) = data_dir::resolve_mobile_data_dir(app)?;
+        switch_working_dir(&data_dir)?;
+        #[cfg(target_os = "ios")]
+        configure_ios_downloads_env(&downloads_dir);
+        Ok(StartupParams {
+            install_dir: PathBuf::new(),
+            data_dir,
+            downloads_dir,
+        })
+    }
+
+    #[cfg(desktop)]
+    {
+        let install_dir =
+            install_dir().ok_or_else(|| "无法确定程序所在目录".to_string())?;
+        match data_dir::resolve_with_app(app, &install_dir)? {
+            data_dir::InitialDataDir::Ready(data_dir) => {
+                switch_working_dir(&data_dir)?;
+                let downloads_dir = data_dir::downloads_dir_for(&data_dir);
+                Ok(StartupParams {
+                    install_dir,
+                    data_dir,
+                    downloads_dir,
+                })
+            }
+            data_dir::InitialDataDir::NeedsPrompt => {
+                Err("请重新打开 biliup 以选择数据目录".to_string())
+            }
+        }
+    }
+}
+
+/// Retries embedded server startup when invoked from the local startup page
+/// (`#retry-btn` after a startup error).
+#[tauri::command]
+fn retry_startup(app: AppHandle) -> Result<(), String> {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("应用正在退出，无法重试启动".to_string());
+    }
+    if STARTING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let window = app
+        .get_webview_window(WINDOW_LABEL)
+        .ok_or_else(|| "找不到主窗口，请重新打开 biliup".to_string())?;
+    if let Some((_port, bootstrap_url)) = active_server_endpoint(&app) {
+        window
+            .navigate(bootstrap_url)
+            .map_err(|err| format!("无法打开 Web UI：{err}"))?;
+        return Ok(());
+    }
+
+    let params = resolve_retry_params(&app)?;
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        stop_server_instance(&app_clone);
+        spawn_server_startup(
+            app_clone,
+            window,
+            params.install_dir,
+            params.data_dir,
+            params.downloads_dir,
+        );
+    });
+    Ok(())
+}
+
+/// Restarts the embedded loopback server on mobile when the OS reclaimed the
+/// TCP listener while the app was suspended (e.g. on iOS).
+#[cfg(mobile)]
+pub(crate) fn restart_server_on_resume(app: &AppHandle) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || STARTING.load(Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        stop_server_instance(&app);
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+            tracing::warn!("main window unavailable while restarting server on mobile resume");
+            return;
+        };
+        if let Ok(startup_url) = Url::parse(STARTUP_PAGE) {
+            let _ = window.navigate(startup_url);
+        }
+        match resolve_retry_params(&app) {
+            Ok(params) => {
+                spawn_server_startup(
+                    app,
+                    window,
+                    params.install_dir,
+                    params.data_dir,
+                    params.downloads_dir,
+                );
+            }
+            Err(message) => {
+                tracing::error!("could not resolve data dir on mobile resume restart: {message}");
+                show_error(&window, &message);
+            }
+        }
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
+    STARTING.store(false, Ordering::SeqCst);
     let context = tauri::generate_context!();
     let startup_dir = prepare_workdir_before_runtime(&context.config().identifier);
 
@@ -154,19 +339,30 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init());
 
     let app = builder
+        .manage(ServerSlot::default())
+        .manage(LoggingSlot::default())
+        .manage(StartupState::default())
         .manage(mobile::RuntimeState::new(mobile::initial_runtime_info()))
-        .invoke_handler(tauri::generate_handler![mobile::get_runtime_info])
+        .invoke_handler(tauri::generate_handler![
+            mobile::get_runtime_info,
+            retry_startup
+        ])
         .setup(move |app| {
             let startup_dir = match startup_dir {
                 StartupWorkdir::Deferred { install_dir } => {
                     #[cfg(mobile)]
                     {
                         match data_dir::resolve_mobile_data_dir(app.handle()) {
-                            Ok((data_dir, _downloads_dir)) => match switch_working_dir(&data_dir) {
-                                Ok(()) => StartupWorkdir::Ready {
-                                    install_dir,
-                                    data_dir,
-                                },
+                            Ok((data_dir, downloads_dir)) => match switch_working_dir(&data_dir) {
+                                Ok(()) => {
+                                    #[cfg(target_os = "ios")]
+                                    configure_ios_downloads_env(&downloads_dir);
+                                    StartupWorkdir::Ready {
+                                        install_dir,
+                                        data_dir,
+                                        downloads_dir,
+                                    }
+                                }
                                 Err(message) => StartupWorkdir::Failed(message),
                             },
                             Err(message) => StartupWorkdir::Failed(message),
@@ -176,10 +372,14 @@ pub fn run() {
                     match data_dir::resolve_with_app(app.handle(), &install_dir) {
                         Ok(data_dir::InitialDataDir::Ready(data_dir)) => {
                             match switch_working_dir(&data_dir) {
-                                Ok(()) => StartupWorkdir::Ready {
-                                    install_dir,
-                                    data_dir,
-                                },
+                                Ok(()) => {
+                                    let downloads_dir = data_dir::downloads_dir_for(&data_dir);
+                                    StartupWorkdir::Ready {
+                                        install_dir,
+                                        data_dir,
+                                        downloads_dir,
+                                    }
+                                }
                                 Err(message) => StartupWorkdir::Failed(message),
                             }
                         }
@@ -196,8 +396,8 @@ pub fn run() {
                 StartupWorkdir::Ready {
                     install_dir,
                     data_dir,
+                    downloads_dir,
                 } => {
-                    let downloads_dir = data_dir::downloads_dir_for(&data_dir);
                     let window = build_main_window(app)?;
                     spawn_server_startup(
                         app.handle().clone(),
@@ -303,6 +503,7 @@ fn start(
     legacy_roots: &[PathBuf],
     ffmpeg: Option<PathBuf>,
     render_tools: Option<PathBuf>,
+    starting_guard: StartingGuard,
 ) {
     if let Err(err) = fs::create_dir_all(data_dir) {
         show_error(
@@ -316,7 +517,28 @@ fn start(
         &entry::log_filter_directives(None, env_filter.as_deref()),
         true,
     );
-    tracing::info!(data_dir = %data_dir.display(), "biliup desktop starting");
+    let log_handle = logging.handle();
+    if let Some(logging_slot) = app.try_state::<LoggingSlot>() {
+        let mut slot = logging_slot
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Preserve the initial `Logging` guard so its non-blocking file appender
+        // stays alive across startup retries and mobile resume restarts.
+        if slot.is_none() {
+            *slot = Some(logging);
+        }
+    }
+    tracing::info!(
+        data_dir = %data_dir.display(),
+        platform = mobile::current_platform(),
+        "{}",
+        if mobile::is_mobile_platform() {
+            "biliup mobile starting"
+        } else {
+            "biliup desktop starting"
+        }
+    );
     match &ffmpeg {
         Some(path) => tracing::info!(path = %path.display(), "bundled ffmpeg found"),
         None => tracing::info!("no bundled ffmpeg; using the ffmpeg_path setting or PATH"),
@@ -389,7 +611,7 @@ fn start(
         config: None,
         user_cookie: data_dir.join("cookies.json"),
         work_dir: None,
-        log_handle: logging.handle(),
+        log_handle,
         ffmpeg,
         render_tools_dir: render_tools,
         fleet: Default::default(),
@@ -403,27 +625,32 @@ fn start(
     let ready = Arc::new(AtomicBool::new(false));
     let task = {
         let failed = failed.clone();
+        let ready = ready.clone();
         let window = window.clone();
         async_runtime::spawn(async move {
             if let Err(err) = entry::serve_with_desktop_token(options, Some(session_token)).await {
                 failed.store(true, Ordering::SeqCst);
+                ready.store(false, Ordering::SeqCst);
                 tracing::error!("biliup server stopped: {err:?}");
                 show_error(&window, &format!("{err:?}"));
             }
         })
     };
-    app.manage(Server {
-        stop: Mutex::new(Some(stop)),
-        task: Mutex::new(Some(task)),
-        logging: Mutex::new(Some(logging)),
+    let server = Server {
+        stop: Some(stop),
+        task: Some(task),
         port,
         bootstrap_url: bootstrap_url.clone(),
         ready: ready.clone(),
-    });
+    };
+    if let Some(slot) = app.try_state::<ServerSlot>() {
+        *slot.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+    }
 
     let app = app.clone();
     let window = window.clone();
     async_runtime::spawn(async move {
+        let _starting_guard = starting_guard;
         let started = Instant::now();
         loop {
             if failed.load(Ordering::SeqCst) {
@@ -460,14 +687,15 @@ fn start(
 /// the background shutdown task to call `app.exit(0)`.
 #[cfg(desktop)]
 fn request_async_shutdown(app: &AppHandle) -> bool {
-    let Some(server) = app.try_state::<Server>() else {
+    let Some(slot) = app.try_state::<ServerSlot>() else {
         return false;
     };
-    let has_running_server = server
-        .task
+    let has_running_server = slot
+        .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .is_some();
+        .as_ref()
+        .is_some_and(|server| server.task.is_some());
     if !has_running_server && SHUTTING_DOWN.load(Ordering::SeqCst) {
         return true;
     }
@@ -492,35 +720,43 @@ fn request_async_shutdown(app: &AppHandle) -> bool {
 
 #[cfg(desktop)]
 async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
-    let Some(server) = app.try_state::<Server>() else {
-        return;
-    };
-    if let Some(stop) = take(&server.stop) {
-        let _ = stop.send(());
-    }
-    if let Some(task) = take(&server.task) {
-        match tokio::time::timeout(timeout, task).await {
-            Ok(_) => tracing::info!("biliup server stopped"),
-            Err(_) => tracing::warn!(
-                "biliup server did not stop within {} s, exiting anyway",
-                timeout.as_secs()
-            ),
+    let server = app
+        .try_state::<ServerSlot>()
+        .and_then(|slot| take(&slot.0));
+    if let Some(mut server) = server {
+        server.ready.store(false, Ordering::SeqCst);
+        if let Some(stop) = server.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = server.task.take() {
+            match tokio::time::timeout(timeout, task).await {
+                Ok(_) => tracing::info!("biliup server stopped"),
+                Err(_) => tracing::warn!(
+                    "biliup server did not stop within {} s, exiting anyway",
+                    timeout.as_secs()
+                ),
+            }
         }
     }
-    drop(take(&server.logging));
+    if let Some(logging) = app.try_state::<LoggingSlot>() {
+        drop(take(&logging.0));
+    }
 }
 
-/// Fallback cleanup inside `RunEvent::Exit` when the event loop is terminated
-/// directly without `CloseRequested`. Bounded by `EXIT_PUMP_TIMEOUT` (2 s) so
-/// the main UI message pump is never blocked for 10 s.
-fn stop_server(app: &AppHandle) {
-    let Some(server) = app.try_state::<Server>() else {
+/// Stops the currently managed server instance without tearing down app-wide
+/// tracing file logging (used by startup retry and mobile resume recovery).
+fn stop_server_instance(app: &AppHandle) {
+    let server = app
+        .try_state::<ServerSlot>()
+        .and_then(|slot| take(&slot.0));
+    let Some(mut server) = server else {
         return;
     };
-    if let Some(stop) = take(&server.stop) {
+    server.ready.store(false, Ordering::SeqCst);
+    if let Some(stop) = server.stop.take() {
         let _ = stop.send(());
     }
-    if let Some(task) = take(&server.task) {
+    if let Some(task) = server.task.take() {
         let stopped =
             async_runtime::block_on(async { tokio::time::timeout(EXIT_PUMP_TIMEOUT, task).await });
         match stopped {
@@ -531,7 +767,16 @@ fn stop_server(app: &AppHandle) {
             ),
         }
     }
-    drop(take(&server.logging));
+}
+
+/// Fallback cleanup inside `RunEvent::Exit` when the event loop is terminated
+/// directly without `CloseRequested`. Bounded by `EXIT_PUMP_TIMEOUT` (2 s) so
+/// the main UI message pump is never blocked for 10 s.
+fn stop_server(app: &AppHandle) {
+    stop_server_instance(app);
+    if let Some(logging) = app.try_state::<LoggingSlot>() {
+        drop(take(&logging.0));
+    }
 }
 
 fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
@@ -594,10 +839,20 @@ fn bundled_ffmpeg(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 fn bundled_render_tools(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
-    let path = dunce::simplified(&resource_dir?)
-        .to_path_buf()
-        .join(BUNDLED_RENDER_TOOLS);
-    Some(path).filter(|path| path.is_dir())
+    #[cfg(target_os = "android")]
+    {
+        // `app.path().resource_dir()` returns `asset://localhost/` on Android,
+        // which is not a readable filesystem directory.
+        let _ = resource_dir;
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let path = dunce::simplified(&resource_dir?)
+            .to_path_buf()
+            .join(BUNDLED_RENDER_TOOLS);
+        Some(path).filter(|path| path.is_dir())
+    }
 }
 
 /// Where this executable lives. The old PyInstaller sidecar used it as its
@@ -656,12 +911,10 @@ fn focus_or_reopen_main_window(app: &AppHandle) {
         return;
     }
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        if let Some(server) = app.try_state::<Server>() {
+        if let Some((port, bootstrap_url)) = active_server_endpoint(app) {
             let current = window.url().ok();
-            if server.ready.load(Ordering::SeqCst)
-                && should_rebootstrap_window_url(current.as_ref(), server.port)
-            {
-                let _ = window.navigate(server.bootstrap_url.clone());
+            if should_rebootstrap_window_url(current.as_ref(), port) {
+                let _ = window.navigate(bootstrap_url);
             }
         }
         let _ = window.show();
@@ -670,13 +923,15 @@ fn focus_or_reopen_main_window(app: &AppHandle) {
         return;
     }
 
-    let Some(server) = app.try_state::<Server>() else {
+    let has_server = app
+        .try_state::<ServerSlot>()
+        .is_some_and(|slot| slot.0.lock().unwrap_or_else(PoisonError::into_inner).is_some());
+    if !has_server {
         return;
-    };
-    let initial_url = if server.ready.load(Ordering::SeqCst) {
-        WebviewUrl::External(server.bootstrap_url.clone())
-    } else {
-        WebviewUrl::default()
+    }
+    let initial_url = match active_server_endpoint(app) {
+        Some((_port, bootstrap_url)) => WebviewUrl::External(bootstrap_url),
+        None => WebviewUrl::default(),
     };
     if let Ok(window) = WebviewWindowBuilder::new(app, WINDOW_LABEL, initial_url)
         .title("biliup")
@@ -711,6 +966,7 @@ mod tests {
     #[test]
     fn exit_pump_fallback_timeout_stays_below_windows_hung_threshold() {
         assert!(EXIT_PUMP_TIMEOUT <= Duration::from_secs(3));
+        #[cfg(desktop)]
         assert!(EXIT_PUMP_TIMEOUT < SHUTDOWN_TIMEOUT);
     }
 
@@ -859,34 +1115,72 @@ mod tests {
     }
 
     #[test]
-    fn mobile_data_dir_prefers_documents_on_ios_and_app_data_on_android() {
+    fn mobile_data_dir_keeps_ios_state_private_and_maps_downloads_to_documents() {
         let ios_doc = PathBuf::from("/var/mobile/Documents");
         let ios_data = PathBuf::from("/var/mobile/Library/Application Support/com.biliup.app");
         let android_data = PathBuf::from("/data/user/0/com.biliup.app/files");
 
         assert_eq!(
-            data_dir::select_mobile_base_dir(true, Some(ios_doc.clone()), Some(ios_data.clone()))
+            data_dir::select_mobile_dirs(true, Some(ios_doc.clone()), Some(ios_data.clone()))
                 .unwrap(),
-            ios_doc
+            (ios_data.clone(), ios_doc.clone())
         );
         assert_eq!(
-            data_dir::select_mobile_base_dir(true, None, Some(ios_data.clone())).unwrap(),
-            ios_data
+            data_dir::select_mobile_dirs(true, None, Some(ios_data.clone())).unwrap(),
+            (ios_data.clone(), ios_data.join("downloads"))
         );
+        // Never leak private cookies/SQLite into Documents if app_data_dir is unavailable.
+        assert!(data_dir::select_mobile_dirs(true, Some(ios_doc.clone()), None).is_err());
+
         assert_eq!(
-            data_dir::select_mobile_base_dir(
+            data_dir::select_mobile_dirs(
                 false,
                 Some(ios_doc),
                 Some(android_data.clone())
             )
             .unwrap(),
-            android_data
+            (android_data.clone(), android_data.join("downloads"))
         );
-        assert!(data_dir::select_mobile_base_dir(false, None, None).is_err());
+        assert!(data_dir::select_mobile_dirs(false, None, None).is_err());
         assert_eq!(
             data_dir::downloads_dir_for(&android_data),
             android_data.join("downloads")
         );
+    }
+
+    #[test]
+    fn android_config_override_clears_unreadable_render_tools_resources() {
+        fn merge_rfc7396(target: &mut serde_json::Value, patch: &serde_json::Value) {
+            if let serde_json::Value::Object(patch_map) = patch {
+                if !target.is_object() {
+                    *target = serde_json::Value::Object(serde_json::Map::new());
+                }
+                let target_map = target.as_object_mut().unwrap();
+                for (key, value) in patch_map {
+                    if value.is_null() {
+                        target_map.remove(key);
+                    } else {
+                        merge_rfc7396(
+                            target_map
+                                .entry(key.clone())
+                                .or_insert(serde_json::Value::Null),
+                            value,
+                        );
+                    }
+                }
+            } else {
+                *target = patch.clone();
+            }
+        }
+
+        let mut base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let android: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.android.conf.json")).unwrap();
+        merge_rfc7396(&mut base, &android);
+
+        assert_eq!(base["identifier"], "com.biliup.app");
+        assert_eq!(base["bundle"]["resources"], serde_json::json!([]));
     }
 
     #[test]
@@ -917,12 +1211,16 @@ mod tests {
     fn android_ffmpeg_discovery_parses_proc_maps_and_checks_candidates() {
         let maps = "\
 7a12340000-7a12350000 r-xp 00000000 fd:00 123 /system/lib64/libc.so\n\
+7a99990000-7a999a0000 r-xp 00000000 fd:00 321 /data/app/~~xyz/com.biliup.app-abc/base.apk!/lib/arm64-v8a/libbiliup_desktop_lib.so\n\
 7b12340000-7b12350000 r-xp 00000000 fd:00 456 /data/app/~~xyz/com.biliup.app-abc/lib/arm64/libbiliup_desktop_lib.so\n\
 7c12340000-7c12350000 r-xp 00000000 fd:00 789 /data/app/~~other/lib/arm64/libother.so\n";
         assert_eq!(
             mobile::parse_native_lib_dir_from_proc_maps(maps),
             Some(PathBuf::from("/data/app/~~xyz/com.biliup.app-abc/lib/arm64"))
         );
+        let apk_only_maps = "\
+7a99990000-7a999a0000 r-xp 00000000 fd:00 321 /data/app/~~xyz/com.biliup.app-abc/base.apk!/lib/arm64-v8a/libbiliup_desktop_lib.so\n";
+        assert_eq!(mobile::parse_native_lib_dir_from_proc_maps(apk_only_maps), None);
 
         let root = std::env::temp_dir().join(format!(
             "biliup-android-ffmpeg-test-{}",

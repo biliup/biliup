@@ -1,7 +1,9 @@
 //! Cross-platform runtime metadata, Android bundled FFmpeg discovery, and
 //! mobile foreground-resume helpers.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "android", test))]
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +74,7 @@ pub fn initial_runtime_info() -> RuntimeInfo {
     }
 }
 
-/// Exposes native shell runtime information to the embedded WebView UI.
+/// Exposes native shell runtime information to the local startup page.
 #[tauri::command]
 pub fn get_runtime_info(app: AppHandle) -> RuntimeInfo {
     if let Some(state) = app.try_state::<RuntimeState>() {
@@ -80,11 +82,37 @@ pub fn get_runtime_info(app: AppHandle) -> RuntimeInfo {
     }
     let mut info = initial_runtime_info();
     if let Ok(data_dir) = app.path().app_data_dir() {
-        let downloads_dir = crate::data_dir::downloads_dir_for(&data_dir);
+        let downloads_dir = if cfg!(target_os = "ios") {
+            app.path()
+                .document_dir()
+                .ok()
+                .unwrap_or_else(|| crate::data_dir::downloads_dir_for(&data_dir))
+        } else {
+            crate::data_dir::downloads_dir_for(&data_dir)
+        };
         info.data_dir = Some(data_dir.display().to_string());
         info.downloads_dir = Some(downloads_dir.display().to_string());
     }
     info
+}
+
+/// Initializes `rustls-platform-verifier` on Android using the application
+/// `Context` so `reqwest`, `iroh`, and other `rustls` clients can validate
+/// certificates against Android's trust store without panicking.
+///
+/// Called from `com.biliup.app.MainActivity.onCreate` right after loading
+/// `libbiliup_desktop_lib.so` and before `super.onCreate` starts Tauri.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_biliup_app_MainActivity_initTlsVerifier<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: jni::objects::JObject<'local>,
+    context: jni::objects::JObject<'local>,
+) {
+    unowned_env
+        .with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 
 /// Builds candidate locations for an optional bundled Android FFmpeg binary.
@@ -117,7 +145,12 @@ pub(crate) fn android_ffmpeg_candidates(
 }
 
 /// Extracts an app `nativeLibraryDir` from `/proc/self/maps` lines, preferring
-/// the library directory hosting the app's own `.so` file.
+/// the extracted library directory hosting the app's own `.so` file.
+///
+/// Note: Under AGP 8+ default `jniLibs.useLegacyPackaging = false`, libraries
+/// are mapped directly from `base.apk!/lib/<abi>/...`, which is not an
+/// executable filesystem directory and is therefore skipped. Bundling an
+/// executable `libffmpeg.so` requires enabling `jniLibs.useLegacyPackaging = true`.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn parse_native_lib_dir_from_proc_maps(maps: &str) -> Option<PathBuf> {
     let mut fallback = None;
@@ -125,7 +158,11 @@ pub(crate) fn parse_native_lib_dir_from_proc_maps(maps: &str) -> Option<PathBuf>
         let Some(path_str) = line.split_whitespace().last() else {
             continue;
         };
-        if !path_str.starts_with('/') || !path_str.ends_with(".so") || !path_str.contains("/lib/") {
+        if !path_str.starts_with('/')
+            || !path_str.ends_with(".so")
+            || !path_str.contains("/lib/")
+            || path_str.contains("!/")
+        {
             continue;
         }
         let path = Path::new(path_str);
@@ -171,25 +208,25 @@ pub fn discover_android_ffmpeg(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Verifies the embedded loopback server is still responsive after Android/iOS
-/// resumes the app from background, and re-bootstraps the WebView if it was
-/// discarded (`about:blank`) or bounced back to `/login`.
+/// resumes the app from background, restarts it if the OS reclaimed the
+/// loopback listener while suspended (e.g. on iOS), and re-bootstraps the
+/// WebView if it was discarded (`about:blank`) or bounced back to `/login`.
 #[cfg(mobile)]
 pub fn handle_mobile_resume(app: &AppHandle) {
     if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let Some(server) = app.try_state::<crate::Server>() else {
+    let Some((port, bootstrap_url)) = crate::active_server_endpoint(app) else {
         return;
     };
-    if !server.ready.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let port = server.port;
-    let bootstrap_url = server.bootstrap_url.clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if !crate::web_ui_ready(port).await {
-            tracing::warn!(port, "embedded loopback server did not respond on mobile resume");
+            tracing::warn!(
+                port,
+                "embedded loopback server did not respond on mobile resume; restarting server"
+            );
+            crate::restart_server_on_resume(&app);
             return;
         }
         let main_app = app.clone();

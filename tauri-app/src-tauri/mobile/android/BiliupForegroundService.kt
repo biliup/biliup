@@ -25,13 +25,13 @@ class BiliupForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
-        acquireWakeLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -47,7 +47,18 @@ class BiliupForegroundService : Service() {
         }
 
         acquireWakeLock()
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ (API 35+) enforces a 6-hour/24h budget for `dataSync`
+     * foreground services and throws `RemoteServiceException` unless the
+     * service stops itself inside `onTimeout`.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
@@ -78,11 +89,21 @@ class BiliupForegroundService : Service() {
         val pendingIntent = launchIntent?.let {
             PendingIntent.getActivity(
                 this,
-                0,
+                REQUEST_LAUNCH,
                 it,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
+
+        val stopIntent = Intent(this, BiliupForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            REQUEST_STOP,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("biliup 本地服务运行中")
@@ -92,6 +113,11 @@ class BiliupForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "停止后台保活",
+                stopPendingIntent,
+            )
         if (pendingIntent != null) {
             builder.setContentIntent(pendingIntent)
         }
@@ -99,15 +125,15 @@ class BiliupForegroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = powerManager.newWakeLock(
+        val lock = wakeLock ?: powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "biliup:foreground-service",
         ).apply {
             setReferenceCounted(false)
-            acquire()
+            wakeLock = this
         }
+        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
     }
 
     private fun releaseWakeLock() {
@@ -127,6 +153,9 @@ class BiliupForegroundService : Service() {
         const val CHANNEL_NAME = "biliup 本地服务"
         const val NOTIFICATION_ID = 19159
         const val ACTION_STOP = "com.biliup.app.action.STOP_SERVICE"
+        private const val REQUEST_LAUNCH = 0
+        private const val REQUEST_STOP = 1
+        private const val WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L // 2 hours, refreshed on start
 
         fun start(context: Context) {
             val intent = Intent(context, BiliupForegroundService::class.java)
