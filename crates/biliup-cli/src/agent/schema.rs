@@ -1,0 +1,1464 @@
+//! Runtime command discovery (`biliup commands`) and self-describing command
+//! schema extraction (`biliup schema [command_path...]`) directly from
+//! `&clap::Command`, enriched with static safety/auth descriptors and installed
+//! plugin commands (Issue #1963, Part 1.4).
+
+use crate::agent::error::{AgentError, AgentResult, ErrorCode};
+use crate::agent::protocol::OUTPUT_PROTOCOL_VERSION;
+use clap::{Arg, ArgAction, Args, Command};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// CLI arguments for `biliup commands`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CommandsListArgs {
+    /// Filter commands by top-level domain/command name (e.g. `auth`, `video`, `search`)
+    #[arg(long)]
+    pub domain: Option<String>,
+
+    /// Show only mutating (write) commands
+    #[arg(long, conflicts_with = "read_only_only")]
+    pub mutating_only: bool,
+
+    /// Show only read-only commands
+    #[arg(long, conflicts_with = "mutating_only")]
+    pub read_only_only: bool,
+
+    /// Emit a flat list of leaf command paths instead of a nested tree
+    #[arg(long)]
+    pub flat: bool,
+
+    /// Exclude dynamically discovered commands from `<config_dir>/plugins/*/plugin.json`
+    #[arg(long)]
+    pub no_plugins: bool,
+}
+
+/// CLI arguments for `biliup schema [command_path...]`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SchemaArgs {
+    /// Command path segments (e.g. `auth switch` or `video upload`); omit for root schema
+    pub command_path: Vec<String>,
+
+    /// Exclude dynamically discovered plugin commands
+    #[arg(long)]
+    pub no_plugins: bool,
+}
+
+/// Static governance, safety, and usage metadata enriching a Clap command node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandDescriptor {
+    pub path: String,
+    pub auth_required: bool,
+    pub permission: String,
+    pub mutating: bool,
+    pub high_risk: bool,
+    pub side_effects: Vec<String>,
+    pub examples: Vec<String>,
+    pub output_schema: Value,
+    pub error_codes: Vec<ErrorCode>,
+}
+
+/// Schema description for a single CLI flag or positional argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgSchema {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<char>,
+    pub positional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positional_index: Option<usize>,
+    pub required: bool,
+    pub global: bool,
+    pub multiple: bool,
+    pub value_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_with: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+/// Schema description for a Clap argument group (mutual exclusion or required-any sets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgGroupSchema {
+    pub id: String,
+    pub args: Vec<String>,
+    pub multiple: bool,
+    pub required: bool,
+}
+
+/// Complete self-describing schema for a CLI command (and its subcommands).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSchema {
+    pub protocol_version: String,
+    pub name: String,
+    pub path: Vec<String>,
+    pub full_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub source: String,
+    pub auth_required: bool,
+    pub permission: String,
+    pub mutating: bool,
+    pub high_risk: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    pub output_schema: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_codes: Vec<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<ArgSchema>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ArgGroupSchema>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<CommandSchema>,
+}
+
+/// Compact summary row used by `biliup commands`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSummary {
+    pub command: String,
+    pub path: Vec<String>,
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    pub source: String,
+    pub auth_required: bool,
+    pub permission: String,
+    pub mutating: bool,
+    pub high_risk: bool,
+}
+
+/// Extracts a full recursive [`CommandSchema`] from a `&clap::Command`.
+pub fn extract_command_schema(cmd: &Command, path: &[String]) -> CommandSchema {
+    let mut built = cmd.clone();
+    built.build();
+    extract_built_command_schema(&built, path, "builtin")
+}
+
+fn extract_built_command_schema(cmd: &Command, path: &[String], source: &str) -> CommandSchema {
+    let name = cmd.get_name().to_string();
+    let path_str = path.join(" ");
+    let descriptor = resolve_descriptor(&path_str);
+
+    let full_command = if path.is_empty() {
+        if name == "biliup-cli" {
+            "biliup".to_string()
+        } else {
+            name.clone()
+        }
+    } else {
+        format!("biliup {path_str}")
+    };
+
+    let args: Vec<ArgSchema> = cmd
+        .get_arguments()
+        .filter(|arg| {
+            let id = arg.get_id().as_str();
+            id != "help" && id != "version" && !arg.is_hide_set()
+        })
+        .map(|arg| extract_arg_schema(cmd, arg))
+        .collect();
+
+    let groups: Vec<ArgGroupSchema> = cmd
+        .get_groups()
+        .filter(|g| g.get_args().next().is_some())
+        .map(|g| ArgGroupSchema {
+            id: g.get_id().as_str().to_string(),
+            args: g.get_args().map(|a| a.as_str().to_string()).collect(),
+            multiple: g.clone().is_multiple(),
+            required: g.is_required_set(),
+        })
+        .collect();
+
+    let subcommands: Vec<CommandSchema> = cmd
+        .get_subcommands()
+        .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
+        .map(|sub| {
+            let mut next_path = path.to_vec();
+            next_path.push(sub.get_name().to_string());
+            extract_built_command_schema(sub, &next_path, source)
+        })
+        .collect();
+
+    let aliases: Vec<String> = cmd.get_visible_aliases().map(ToOwned::to_owned).collect();
+
+    CommandSchema {
+        protocol_version: OUTPUT_PROTOCOL_VERSION.to_string(),
+        name,
+        path: path.to_vec(),
+        full_command,
+        about: cmd.get_about().map(ToString::to_string),
+        aliases,
+        source: source.to_string(),
+        auth_required: descriptor.auth_required,
+        permission: descriptor.permission,
+        mutating: descriptor.mutating,
+        high_risk: descriptor.high_risk,
+        side_effects: descriptor.side_effects,
+        examples: descriptor.examples,
+        output_schema: descriptor.output_schema,
+        error_codes: descriptor.error_codes,
+        args,
+        groups,
+        subcommands,
+    }
+}
+
+fn extract_arg_schema(cmd: &Command, arg: &Arg) -> ArgSchema {
+    let possible_values: Vec<String> = arg
+        .get_possible_values()
+        .into_iter()
+        .filter(|pv| !pv.is_hide_set())
+        .map(|pv| pv.get_name().to_string())
+        .collect();
+
+    let default_values: Vec<String> = arg
+        .get_default_values()
+        .iter()
+        .map(|v| v.to_string_lossy().into_owned())
+        .collect();
+
+    let value_names: Vec<String> = arg
+        .get_value_names()
+        .map(|names| names.iter().map(|n| n.as_str().to_string()).collect())
+        .unwrap_or_default();
+
+    let conflicts_with: Vec<String> = cmd
+        .get_arg_conflicts_with(arg)
+        .into_iter()
+        .map(|c| c.get_id().as_str().to_string())
+        .collect();
+
+    let multiple = matches!(arg.get_action(), ArgAction::Append | ArgAction::Count)
+        || arg
+            .get_num_args()
+            .is_some_and(|range| range.max_values() > 1);
+
+    let value_type = infer_arg_type(arg, &possible_values, &value_names);
+
+    ArgSchema {
+        id: arg.get_id().as_str().to_string(),
+        name: arg
+            .get_long()
+            .map(|l| format!("--{l}"))
+            .unwrap_or_else(|| arg.get_id().as_str().to_string()),
+        long: arg.get_long().map(ToOwned::to_owned),
+        short: arg.get_short(),
+        positional: arg.is_positional(),
+        positional_index: arg.get_index(),
+        required: arg.is_required_set(),
+        global: arg.is_global_set(),
+        multiple,
+        value_type,
+        value_names,
+        default_values,
+        possible_values,
+        conflicts_with,
+        help: arg.get_help().map(ToString::to_string),
+    }
+}
+
+fn infer_arg_type(arg: &Arg, possible_values: &[String], value_names: &[String]) -> String {
+    match arg.get_action() {
+        ArgAction::SetTrue | ArgAction::SetFalse => return "boolean".to_string(),
+        ArgAction::Count => return "integer".to_string(),
+        _ => {}
+    }
+    if !possible_values.is_empty() {
+        return "enum".to_string();
+    }
+    let parser_type = format!("{:?}", arg.get_value_parser().type_id());
+    let _ = parser_type;
+    let hint_name = value_names
+        .first()
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| arg.get_id().as_str().to_ascii_uppercase());
+
+    if hint_name.contains("FILE")
+        || hint_name.contains("DIR")
+        || hint_name.contains("PATH")
+        || hint_name.contains("COOKIE")
+        || hint_name.contains("CONFIG")
+    {
+        "path".to_string()
+    } else if hint_name.contains("DURATION") || hint_name.contains("TIMEOUT") {
+        "duration".to_string()
+    } else if hint_name.contains("URL") {
+        "url".to_string()
+    } else if hint_name.contains("PORT")
+        || hint_name.contains("PAGE")
+        || hint_name.contains("LIMIT")
+        || hint_name.contains("TID")
+        || hint_name.contains("RPID")
+        || hint_name.contains("SIZE")
+        || hint_name.contains("UID")
+        || hint_name.contains("COUNT")
+        || hint_name.contains("DAYS")
+    {
+        "integer".to_string()
+    } else {
+        "string".to_string()
+    }
+}
+
+/// Discovers extension commands declared by installed plugins under
+/// `<config_dir>/plugins/*/plugin.json`.
+pub fn discover_plugin_commands(config_dir: &Path) -> Vec<CommandSchema> {
+    let plugins_dir = config_dir.join("plugins");
+    let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+        return Vec::new();
+    };
+
+    let mut discovered = Vec::new();
+    let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+
+    for plugin_dir in dirs {
+        if plugin_dir.join(".disabled").exists() {
+            continue;
+        }
+        let manifest_path = plugin_dir.join("plugin.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if manifest.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let plugin_name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                plugin_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let source = format!("plugin:{plugin_name}");
+        let plugin_desc = manifest
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let needs_creds = manifest
+            .get("permissions")
+            .and_then(Value::as_array)
+            .is_some_and(|perms| {
+                perms
+                    .iter()
+                    .any(|p| p.as_str() == Some("credentials"))
+            });
+
+        let Some(commands) = manifest.get("commands").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for cmd_val in commands {
+            let schema = match cmd_val {
+                Value::String(cmd_name) if !cmd_name.trim().is_empty() => {
+                    let path = vec!["plugin".to_string(), "run".to_string(), plugin_name.clone(), cmd_name.clone()];
+                    CommandSchema {
+                        protocol_version: OUTPUT_PROTOCOL_VERSION.to_string(),
+                        name: cmd_name.clone(),
+                        full_command: format!("biliup {}", path.join(" ")),
+                        path,
+                        about: plugin_desc.clone(),
+                        aliases: Vec::new(),
+                        source: source.clone(),
+                        auth_required: needs_creds,
+                        permission: if needs_creds { "write".into() } else { "read".into() },
+                        mutating: false,
+                        high_risk: false,
+                        side_effects: vec![format!("Executes plugin '{plugin_name}' subprocess")],
+                        examples: vec![format!("biliup plugin run {plugin_name} {cmd_name}")],
+                        output_schema: json!({"type": "object"}),
+                        error_codes: vec![
+                            ErrorCode::InvalidArgument,
+                            ErrorCode::PermissionDenied,
+                            ErrorCode::InternalError,
+                        ],
+                        args: Vec::new(),
+                        groups: Vec::new(),
+                        subcommands: Vec::new(),
+                    }
+                }
+                Value::Object(obj) => {
+                    let Some(cmd_name) = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let about = obj
+                        .get("about")
+                        .or_else(|| obj.get("description"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| plugin_desc.clone());
+                    let mutating = obj
+                        .get("mutating")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let high_risk = obj
+                        .get("high_risk")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let examples: Vec<String> = obj
+                        .get("examples")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![format!("biliup plugin run {plugin_name} {cmd_name}")]
+                        });
+                    let path = vec![
+                        "plugin".to_string(),
+                        "run".to_string(),
+                        plugin_name.clone(),
+                        cmd_name.to_string(),
+                    ];
+                    let args: Vec<ArgSchema> = obj
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|a| {
+                                    let a_name = a.get("name")?.as_str()?;
+                                    Some(ArgSchema {
+                                        id: a_name.to_string(),
+                                        name: a
+                                            .get("long")
+                                            .and_then(Value::as_str)
+                                            .map(|l| format!("--{l}"))
+                                            .unwrap_or_else(|| a_name.to_string()),
+                                        long: a.get("long").and_then(Value::as_str).map(ToOwned::to_owned),
+                                        short: None,
+                                        positional: a.get("long").is_none(),
+                                        positional_index: None,
+                                        required: a
+                                            .get("required")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                        global: false,
+                                        multiple: false,
+                                        value_type: a
+                                            .get("type")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("string")
+                                            .to_string(),
+                                        value_names: Vec::new(),
+                                        default_values: Vec::new(),
+                                        possible_values: Vec::new(),
+                                        conflicts_with: Vec::new(),
+                                        help: a
+                                            .get("help")
+                                            .or_else(|| a.get("description"))
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    CommandSchema {
+                        protocol_version: OUTPUT_PROTOCOL_VERSION.to_string(),
+                        name: cmd_name.to_string(),
+                        full_command: format!("biliup {}", path.join(" ")),
+                        path,
+                        about,
+                        aliases: Vec::new(),
+                        source: source.clone(),
+                        auth_required: needs_creds,
+                        permission: if mutating { "write".into() } else { "read".into() },
+                        mutating,
+                        high_risk,
+                        side_effects: vec![format!("Executes plugin '{plugin_name}' command '{cmd_name}'")],
+                        examples,
+                        output_schema: obj
+                            .get("output_schema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object"})),
+                        error_codes: vec![
+                            ErrorCode::InvalidArgument,
+                            ErrorCode::PermissionDenied,
+                            ErrorCode::InternalError,
+                        ],
+                        args,
+                        groups: Vec::new(),
+                        subcommands: Vec::new(),
+                    }
+                }
+                _ => continue,
+            };
+            discovered.push(schema);
+        }
+    }
+
+    discovered
+}
+
+/// Runs `biliup commands` and returns structured `(json_data, human_table)`.
+pub fn run_commands_list(
+    root: &Command,
+    args: &CommandsListArgs,
+    config_dir: &Path,
+) -> AgentResult<(Value, String)> {
+    let mut root_schema = extract_command_schema(root, &[]);
+    let plugin_commands = if args.no_plugins {
+        Vec::new()
+    } else {
+        discover_plugin_commands(config_dir)
+    };
+    root_schema.subcommands.extend(plugin_commands);
+
+    let mut flat_items = Vec::new();
+    collect_command_summaries(&root_schema.subcommands, args.flat, &mut flat_items);
+
+    flat_items.retain(|item| {
+        if let Some(domain) = &args.domain
+            && !item.domain.eq_ignore_ascii_case(domain)
+            && !item.command.contains(domain)
+        {
+            return false;
+        }
+        if args.mutating_only && !item.mutating {
+            return false;
+        }
+        if args.read_only_only && item.mutating {
+            return false;
+        }
+        true
+    });
+
+    let mut lines = vec![format!(
+        "{:<34} {:<10} {:<6} {:<16} {}",
+        "COMMAND", "MODE", "AUTH", "SOURCE", "DESCRIPTION"
+    )];
+    for item in &flat_items {
+        let mode = if item.high_risk {
+            "write*"
+        } else if item.mutating {
+            "write"
+        } else {
+            "read"
+        };
+        let auth = if item.auth_required { "yes" } else { "no" };
+        let desc = item.about.as_deref().unwrap_or("");
+        lines.push(format!(
+            "{:<34} {:<10} {:<6} {:<16} {}",
+            item.command, mode, auth, item.source, desc
+        ));
+    }
+
+    let data = json!({
+        "protocol_version": OUTPUT_PROTOCOL_VERSION,
+        "total": flat_items.len(),
+        "items": flat_items,
+    });
+    Ok((data, lines.join("\n")))
+}
+
+fn collect_command_summaries(
+    nodes: &[CommandSchema],
+    leaf_only: bool,
+    out: &mut Vec<CommandSummary>,
+) {
+    for node in nodes {
+        let domain = node
+            .path
+            .first()
+            .cloned()
+            .unwrap_or_else(|| node.name.clone());
+        if !leaf_only || node.subcommands.is_empty() {
+            out.push(CommandSummary {
+                command: node.full_command.clone(),
+                path: node.path.clone(),
+                domain,
+                about: node.about.clone(),
+                source: node.source.clone(),
+                auth_required: node.auth_required,
+                permission: node.permission.clone(),
+                mutating: node.mutating,
+                high_risk: node.high_risk,
+            });
+        }
+        if !node.subcommands.is_empty() {
+            collect_command_summaries(&node.subcommands, leaf_only, out);
+        }
+    }
+}
+
+/// Runs `biliup schema [command_path...]` and returns structured `(json_data, human_text)`.
+pub fn run_schema(
+    root: &Command,
+    args: &SchemaArgs,
+    config_dir: &Path,
+) -> AgentResult<(Value, String)> {
+    let mut root_schema = extract_command_schema(root, &[]);
+    let plugin_commands = if args.no_plugins {
+        Vec::new()
+    } else {
+        discover_plugin_commands(config_dir)
+    };
+
+    let target = if args.command_path.is_empty() {
+        root_schema.subcommands.extend(plugin_commands);
+        root_schema
+    } else if let Some(found) = find_subcommand_schema(&root_schema, &args.command_path) {
+        found.clone()
+    } else if let Some(plugin_match) = plugin_commands.into_iter().find(|p| {
+        p.path == args.command_path
+            || (args.command_path.len() == 1 && p.name == args.command_path[0])
+    }) {
+        plugin_match
+    } else {
+        return Err(AgentError::not_found(format!(
+            "Unknown command path '{}'",
+            args.command_path.join(" ")
+        ))
+        .with_hint("Run `biliup commands` to list all available commands."));
+    };
+
+    let human = format_schema_human(&target);
+    Ok((serde_json::to_value(&target)?, human))
+}
+
+fn find_subcommand_schema<'a>(
+    current: &'a CommandSchema,
+    segments: &[String],
+) -> Option<&'a CommandSchema> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Some(current);
+    };
+    let next = current.subcommands.iter().find(|sub| {
+        sub.name.eq_ignore_ascii_case(first)
+            || sub.aliases.iter().any(|a| a.eq_ignore_ascii_case(first))
+    })?;
+    find_subcommand_schema(next, rest)
+}
+
+fn format_schema_human(schema: &CommandSchema) -> String {
+    let mut lines = vec![
+        format!("Command: {} (protocol v{})", schema.full_command, schema.protocol_version),
+        format!(
+            "Source: {} | Permission: {} | Auth: {} | Mutating: {} | High-Risk: {}",
+            schema.source,
+            schema.permission,
+            schema.auth_required,
+            schema.mutating,
+            schema.high_risk
+        ),
+    ];
+    if let Some(about) = &schema.about {
+        lines.push(format!("About: {about}"));
+    }
+    if !schema.args.is_empty() {
+        lines.push("Arguments:".to_string());
+        for arg in &schema.args {
+            let short = arg
+                .short
+                .map(|c| format!("-{c}, "))
+                .unwrap_or_default();
+            let req = if arg.required { " [required]" } else { "" };
+            let choices = if arg.possible_values.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", arg.possible_values.join("|"))
+            };
+            let help = arg.help.as_deref().unwrap_or("");
+            lines.push(format!(
+                "  {}{} <{}>{}{}  {}",
+                short, arg.name, arg.value_type, choices, req, help
+            ));
+        }
+    }
+    if !schema.subcommands.is_empty() {
+        lines.push("Subcommands:".to_string());
+        for sub in &schema.subcommands {
+            lines.push(format!(
+                "  {:<20} {}",
+                sub.name,
+                sub.about.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    if !schema.examples.is_empty() {
+        lines.push("Examples:".to_string());
+        for ex in &schema.examples {
+            lines.push(format!("  {ex}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Returns the static governance descriptor registry for built-in CLI commands.
+pub fn builtin_descriptors() -> BTreeMap<&'static str, CommandDescriptor> {
+    let entries = vec![
+        desc(
+            "auth status",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json auth status", "biliup --json auth status --offline"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "logged_in": {"type": "boolean"},
+                    "status": {"type": "string"},
+                    "uid": {"type": ["integer", "null"]},
+                    "nickname": {"type": ["string", "null"]}
+                }
+            }),
+            &[ErrorCode::InvalidArgument, ErrorCode::NetworkError],
+        ),
+        desc(
+            "auth list",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json auth list"],
+            json!({"type": "object", "properties": {"active": {"type": ["string", "null"]}, "items": {"type": "array"}}}),
+            &[ErrorCode::InternalError],
+        ),
+        desc(
+            "auth login",
+            false,
+            "write",
+            true,
+            false,
+            &["Writes private credential file (0600)", "Updates accounts.json"],
+            &["biliup auth login --name main --method qrcode --activate"],
+            json!({"type": "object", "properties": {"uid": {"type": "integer"}}}),
+            &[
+                ErrorCode::InteractionRequired,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::NetworkError,
+            ],
+        ),
+        desc(
+            "auth switch",
+            false,
+            "write",
+            true,
+            false,
+            &["Updates active account in accounts.json"],
+            &["biliup --json auth switch work"],
+            json!({"type": "object", "properties": {"active": {"type": "string"}}}),
+            &[ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "auth refresh",
+            true,
+            "write",
+            true,
+            false,
+            &["Refreshes OAuth/cookie tokens with Bilibili", "Rewrites credential file atomically"],
+            &["biliup --json auth refresh"],
+            json!({"type": "object", "properties": {"refreshed": {"type": "boolean"}}}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::AuthExpired,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::NetworkError,
+            ],
+        ),
+        desc(
+            "auth logout",
+            false,
+            "admin",
+            true,
+            true,
+            &["Deletes stored local credential file", "Removes account from accounts.json"],
+            &["biliup --json --dry-run auth logout --name work", "biliup --json --yes auth logout --name work"],
+            json!({"type": "object", "properties": {"logged_out": {"type": "boolean"}}}),
+            &[
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::ConfirmationRequired,
+                ErrorCode::NotFound,
+            ],
+        ),
+        desc(
+            "auth import",
+            false,
+            "write",
+            true,
+            false,
+            &["Copies validated credential file into <config_dir>/accounts/<name>.json (0600)"],
+            &["biliup --json auth import cookies.json --name main --activate"],
+            json!({"type": "object", "properties": {"imported": {"type": "boolean"}}}),
+            &[ErrorCode::NotFound, ErrorCode::InvalidArgument, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "auth export-meta",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json auth export-meta"],
+            json!({"type": "object"}),
+            &[ErrorCode::NotFound],
+        ),
+        desc(
+            "context list",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json context list"],
+            json!({"type": "object", "properties": {"active": {"type": "string"}, "items": {"type": "array"}}}),
+            &[],
+        ),
+        desc(
+            "context show",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json context show"],
+            json!({"type": "object"}),
+            &[ErrorCode::NotFound],
+        ),
+        desc(
+            "context set",
+            false,
+            "write",
+            true,
+            false,
+            &["Writes contexts.json"],
+            &["biliup context set prod --kind remote --server-url http://127.0.0.1:19159 --activate"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "context use",
+            false,
+            "write",
+            true,
+            false,
+            &["Updates active context in contexts.json"],
+            &["biliup context use prod"],
+            json!({"type": "object"}),
+            &[ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "context delete",
+            false,
+            "admin",
+            true,
+            true,
+            &["Deletes context entry from contexts.json"],
+            &["biliup --dry-run context delete prod", "biliup --yes context delete prod"],
+            json!({"type": "object"}),
+            &[
+                ErrorCode::NotFound,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::ConfirmationRequired,
+            ],
+        ),
+        desc(
+            "commands",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json commands", "biliup commands --domain auth"],
+            json!({"type": "object", "properties": {"total": {"type": "integer"}, "items": {"type": "array"}}}),
+            &[],
+        ),
+        desc(
+            "schema",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json schema", "biliup --json schema auth switch"],
+            json!({"type": "object", "properties": {"protocol_version": {"type": "string"}, "args": {"type": "array"}}}),
+            &[ErrorCode::NotFound],
+        ),
+        desc(
+            "doctor",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json doctor", "biliup --json doctor --offline"],
+            json!({"type": "object", "properties": {"overall_status": {"type": "string"}, "checks": {"type": "array"}}}),
+            &[ErrorCode::InternalError],
+        ),
+        desc(
+            "self version",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json self version"],
+            json!({"type": "object", "properties": {"version": {"type": "string"}}}),
+            &[],
+        ),
+        desc(
+            "self completions",
+            false,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup self completions bash", "biliup self completions powershell"],
+            json!({"type": "object", "properties": {"shell": {"type": "string"}, "script": {"type": "string"}}}),
+            &[ErrorCode::InvalidArgument],
+        ),
+        desc(
+            "self update",
+            false,
+            "read",
+            false,
+            false,
+            &["Queries GitHub Releases API for latest version"],
+            &["biliup --json self update --check"],
+            json!({"type": "object", "properties": {"update_available": {"type": "boolean"}}}),
+            &[ErrorCode::NetworkError, ErrorCode::Timeout],
+        ),
+        desc(
+            "upload",
+            true,
+            "write",
+            true,
+            true,
+            &["Uploads video chunks to Bilibili", "Publishes a new archive"],
+            &["biliup upload video.mp4 --title \"Demo\" --tid 171"],
+            json!({"type": "object", "properties": {"bvid": {"type": "string"}, "aid": {"type": "integer"}}}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::AuthExpired,
+                ErrorCode::DuplicateSubmission,
+                ErrorCode::RateLimited,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::ConfirmationRequired,
+            ],
+        ),
+        desc(
+            "video upload",
+            true,
+            "write",
+            true,
+            true,
+            &["Uploads video files and submits a new Bilibili archive"],
+            &["biliup --json --dry-run video upload clip.mp4 --title \"Demo\""],
+            json!({"type": "object", "properties": {"bvid": {"type": "string"}, "aid": {"type": "integer"}}}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::DuplicateSubmission,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::ConfirmationRequired,
+            ],
+        ),
+        desc(
+            "video delete",
+            true,
+            "admin",
+            true,
+            true,
+            &["Deletes an archive on Bilibili"],
+            &["biliup --json --dry-run video delete BV1xx411c7mD"],
+            json!({"type": "object"}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::ReadOnlyMode,
+                ErrorCode::ConfirmationRequired,
+                ErrorCode::NotFound,
+            ],
+        ),
+        desc(
+            "download",
+            false,
+            "write",
+            true,
+            false,
+            &["Downloads media files to the local workspace"],
+            &["biliup download https://www.bilibili.com/video/BV1xx411c7mD -q 1080p"],
+            json!({"type": "object"}),
+            &[
+                ErrorCode::UnsupportedPlatform,
+                ErrorCode::NetworkError,
+                ErrorCode::ReadOnlyMode,
+            ],
+        ),
+        desc(
+            "reply",
+            true,
+            "write",
+            true,
+            true,
+            &["Posts a public comment reply on Bilibili when `--execute` is set"],
+            &["biliup reply BV1xx411c7mD 123456 \"Thanks!\""],
+            json!({"type": "object"}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::ConfirmationRequired,
+                ErrorCode::RateLimited,
+            ],
+        ),
+        desc(
+            "edit",
+            true,
+            "write",
+            true,
+            false,
+            &["Updates metadata on an existing Bilibili archive"],
+            &["biliup edit BV1xx411c7mD --title \"Updated\""],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "show",
+            true,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup show BV1xx411c7mD"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::NotFound],
+        ),
+        desc(
+            "list",
+            true,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup list --pubed"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired],
+        ),
+        desc(
+            "comments",
+            true,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup comments BV1xx411c7mD"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::NotFound],
+        ),
+        desc(
+            "server",
+            false,
+            "admin",
+            true,
+            false,
+            &["Starts HTTP Web UI / API server and SQLite migrations"],
+            &["biliup server --bind 127.0.0.1 --port 19159"],
+            json!({"type": "object"}),
+            &[ErrorCode::Conflict, ErrorCode::PermissionDenied],
+        ),
+    ];
+
+    entries.into_iter().map(|d| (leak_or_static_key(&d.path), d)).collect()
+}
+
+/// Static lookup helper returning descriptor for exact match or semantic inference.
+fn resolve_descriptor(path_str: &str) -> CommandDescriptor {
+    if let Some(exact) = lookup_builtin_descriptor(path_str) {
+        return exact;
+    }
+
+    let tokens: Vec<&str> = path_str.split_whitespace().collect();
+    let domain = tokens.first().copied().unwrap_or("");
+    let verb = tokens.last().copied().unwrap_or("");
+
+    let high_risk = matches!(
+        verb,
+        "delete"
+            | "remove"
+            | "logout"
+            | "cleanup"
+            | "clean"
+            | "publish"
+            | "upload"
+            | "send"
+            | "post"
+            | "reply"
+            | "reset-password"
+            | "leave"
+            | "stop"
+    );
+    let mutating = high_risk
+        || matches!(
+            verb,
+            "set"
+                | "use"
+                | "switch"
+                | "add"
+                | "create"
+                | "update"
+                | "edit"
+                | "save"
+                | "import"
+                | "refresh"
+                | "renew"
+                | "login"
+                | "install"
+                | "upgrade"
+                | "enable"
+                | "disable"
+                | "pause"
+                | "resume"
+                | "cancel"
+                | "retry"
+                | "approve"
+                | "reject"
+                | "move"
+                | "top"
+                | "repost"
+                | "append"
+                | "start"
+                | "join"
+                | "clip"
+                | "remux"
+                | "repair"
+                | "split"
+                | "concat"
+                | "mux"
+                | "render-danmaku"
+        );
+
+    let auth_required = matches!(
+        domain,
+        "history"
+            | "watchlater"
+            | "favorite"
+            | "analytics"
+            | "message"
+            | "season"
+            | "upload"
+            | "append"
+            | "edit"
+            | "list"
+            | "reply"
+    ) || (domain == "video" && mutating)
+        || (domain == "comment" && (mutating || verb == "inbox"))
+        || (domain == "dynamic" && (mutating || verb == "feed"))
+        || (domain == "live" && (mutating || verb == "following" || verb == "my-room"))
+        || (domain == "user" && matches!(verb, "me" | "mutuals"));
+
+    let permission = if high_risk {
+        "admin"
+    } else if mutating {
+        "write"
+    } else {
+        "read"
+    };
+
+    let mut error_codes = vec![ErrorCode::InvalidArgument];
+    if auth_required {
+        error_codes.push(ErrorCode::AuthRequired);
+        error_codes.push(ErrorCode::AuthExpired);
+    }
+    if mutating {
+        error_codes.push(ErrorCode::ReadOnlyMode);
+    }
+    if high_risk {
+        error_codes.push(ErrorCode::ConfirmationRequired);
+    }
+
+    CommandDescriptor {
+        path: path_str.to_string(),
+        auth_required,
+        permission: permission.to_string(),
+        mutating,
+        high_risk,
+        side_effects: if mutating {
+            vec![format!("Mutates state for '{path_str}'")]
+        } else {
+            Vec::new()
+        },
+        examples: if path_str.is_empty() {
+            vec!["biliup --json commands".into(), "biliup --json doctor".into()]
+        } else {
+            vec![format!("biliup --json {path_str}")]
+        },
+        output_schema: json!({"type": "object"}),
+        error_codes,
+    }
+}
+
+fn lookup_builtin_descriptor(path_str: &str) -> Option<CommandDescriptor> {
+    builtin_descriptor_list()
+        .into_iter()
+        .find(|d| d.path == path_str)
+}
+
+fn leak_or_static_key(path: &str) -> &'static str {
+    match path {
+        "auth status" => "auth status",
+        "auth list" => "auth list",
+        "auth login" => "auth login",
+        "auth switch" => "auth switch",
+        "auth refresh" => "auth refresh",
+        "auth logout" => "auth logout",
+        "auth import" => "auth import",
+        "auth export-meta" => "auth export-meta",
+        "context list" => "context list",
+        "context show" => "context show",
+        "context set" => "context set",
+        "context use" => "context use",
+        "context delete" => "context delete",
+        "commands" => "commands",
+        "schema" => "schema",
+        "doctor" => "doctor",
+        "self version" => "self version",
+        "self completions" => "self completions",
+        "self update" => "self update",
+        "upload" => "upload",
+        "video upload" => "video upload",
+        "video delete" => "video delete",
+        "download" => "download",
+        "reply" => "reply",
+        "edit" => "edit",
+        "show" => "show",
+        "list" => "list",
+        "comments" => "comments",
+        "server" => "server",
+        _ => "",
+    }
+}
+
+fn builtin_descriptor_list() -> Vec<CommandDescriptor> {
+    builtin_descriptors().into_values().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desc(
+    path: &str,
+    auth_required: bool,
+    permission: &str,
+    mutating: bool,
+    high_risk: bool,
+    side_effects: &[&str],
+    examples: &[&str],
+    output_schema: Value,
+    error_codes: &[ErrorCode],
+) -> CommandDescriptor {
+    CommandDescriptor {
+        path: path.to_string(),
+        auth_required,
+        permission: permission.to_string(),
+        mutating,
+        high_risk,
+        side_effects: side_effects.iter().map(|s| (*s).to_string()).collect(),
+        examples: examples.iter().map(|s| (*s).to_string()).collect(),
+        output_schema,
+        error_codes: error_codes.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn extracts_dynamic_clap_tree_args_enums_defaults_and_conflicts() {
+        let cmd = Cli::command();
+        let schema = extract_command_schema(&cmd, &[]);
+        assert_eq!(schema.protocol_version, OUTPUT_PROTOCOL_VERSION);
+        assert!(schema.subcommands.iter().any(|s| s.name == "download"));
+        assert!(schema.subcommands.iter().any(|s| s.name == "upload"));
+
+        let download = schema
+            .subcommands
+            .iter()
+            .find(|s| s.name == "download")
+            .unwrap();
+        let vod_arg = download
+            .args
+            .iter()
+            .find(|a| a.long.as_deref() == Some("vod"))
+            .unwrap();
+        assert_eq!(vod_arg.value_type, "boolean");
+        assert!(vod_arg.conflicts_with.contains(&"live".to_string()));
+
+        let upload = schema
+            .subcommands
+            .iter()
+            .find(|s| s.name == "upload")
+            .unwrap();
+        assert!(upload.mutating);
+        assert!(upload.high_risk);
+        let line_arg = upload
+            .args
+            .iter()
+            .find(|a| a.long.as_deref() == Some("line"))
+            .unwrap();
+        assert_eq!(line_arg.value_type, "enum");
+        assert!(line_arg.possible_values.contains(&"bda2".to_string()));
+
+        let limit_arg = upload
+            .args
+            .iter()
+            .find(|a| a.long.as_deref() == Some("limit"))
+            .unwrap();
+        assert_eq!(limit_arg.default_values, vec!["3".to_string()]);
+    }
+
+    #[test]
+    fn discovers_plugin_commands_and_serves_commands_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugins").join("asr-whisper");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "asr-whisper",
+                "version": "0.1.0",
+                "description": "Local Whisper ASR plugin",
+                "kind": "asr",
+                "entrypoint": "run.sh",
+                "permissions": ["filesystem"],
+                "commands": [
+                    {
+                        "name": "transcribe-local",
+                        "about": "Transcribe audio with local Whisper",
+                        "mutating": false,
+                        "args": [
+                            {"name": "input", "required": true, "type": "path"}
+                        ]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cmd = Cli::command();
+        let (list_val, human_table) =
+            run_commands_list(&cmd, &CommandsListArgs::default(), dir.path()).unwrap();
+        assert!(human_table.contains("plugin:asr-whisper"));
+        assert!(list_val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["source"] == json!("plugin:asr-whisper")));
+
+        let (plugin_schema, _) = run_schema(
+            &cmd,
+            &SchemaArgs {
+                command_path: vec!["transcribe-local".into()],
+                no_plugins: false,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(plugin_schema["source"], json!("plugin:asr-whisper"));
+        assert_eq!(plugin_schema["args"][0]["id"], json!("input"));
+
+        let missing = run_schema(
+            &cmd,
+            &SchemaArgs {
+                command_path: vec!["nonexistent".into()],
+                no_plugins: false,
+            },
+            dir.path(),
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn full_agent_core_subcommands_mount_cleanly_and_expose_schemas() {
+        use crate::agent::{
+            AuthCmd, ContextCmd, DoctorArgs, GlobalAgentFlags, SelfCmd,
+        };
+        use clap::{Parser, Subcommand};
+
+        #[derive(Parser)]
+        #[command(name = "biliup")]
+        struct Wave2PreviewCli {
+            #[command(flatten)]
+            global: GlobalAgentFlags,
+            #[command(subcommand)]
+            cmd: Wave2Sub,
+        }
+
+        #[derive(Subcommand)]
+        enum Wave2Sub {
+            Auth(AuthCmd),
+            Context(ContextCmd),
+            Doctor(DoctorArgs),
+            #[command(name = "self")]
+            SelfMgmt(SelfCmd),
+            Schema(SchemaArgs),
+            Commands(CommandsListArgs),
+        }
+
+        let cmd = Wave2PreviewCli::command();
+        cmd.clone().debug_assert();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (logout_schema, _) = run_schema(
+            &cmd,
+            &SchemaArgs {
+                command_path: vec!["auth".into(), "logout".into()],
+                no_plugins: true,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(logout_schema["mutating"], json!(true));
+        assert_eq!(logout_schema["high_risk"], json!(true));
+
+        let (mutating_only, _) = run_commands_list(
+            &cmd,
+            &CommandsListArgs {
+                domain: Some("auth".into()),
+                mutating_only: true,
+                read_only_only: false,
+                flat: true,
+                no_plugins: true,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        let items = mutating_only["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|i| i["mutating"] == json!(true)));
+    }
+}
