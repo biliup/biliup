@@ -444,14 +444,12 @@ impl<'a> TarsInputStream<'a> {
 
     fn read_non_negative_len(&mut self) -> Result<usize, TarsError> {
         let size = self.read_int_value()?;
-        if size < 0 {
-            return Err(TarsError::NegativeLength(size));
-        }
-        let len = usize::try_from(size).map_err(|_| TarsError::LengthOverflow)?;
-        if len > self.remaining() {
+        let size_u64 = u64::try_from(size).map_err(|_| TarsError::NegativeLength(size))?;
+        let remaining = u64::try_from(self.remaining()).unwrap_or(u64::MAX);
+        if size_u64 > remaining {
             return Err(TarsError::UnexpectedEof);
         }
-        Ok(len)
+        usize::try_from(size_u64).map_err(|_| TarsError::LengthOverflow)
     }
 
     fn read_list_count(&mut self) -> Result<usize, TarsError> {
@@ -460,14 +458,13 @@ impl<'a> TarsInputStream<'a> {
 
     fn read_map_count(&mut self) -> Result<usize, TarsError> {
         let raw_count = self.read_int_value()?;
-        if raw_count < 0 {
-            return Err(TarsError::NegativeLength(raw_count));
-        }
-        let count = usize::try_from(raw_count).map_err(|_| TarsError::LengthOverflow)?;
-        if count.saturating_mul(2) > self.remaining() {
+        let count_u64 =
+            u64::try_from(raw_count).map_err(|_| TarsError::NegativeLength(raw_count))?;
+        let remaining = u64::try_from(self.remaining()).unwrap_or(u64::MAX);
+        if count_u64.saturating_mul(2) > remaining {
             return Err(TarsError::UnexpectedEof);
         }
-        Ok(count)
+        usize::try_from(count_u64).map_err(|_| TarsError::LengthOverflow)
     }
 
     /// 读取一个 tag 0 整数值（用于 Map/List 元素计数与 SimpleList 字节长度）。
@@ -878,12 +875,38 @@ mod tests {
             start.elapsed()
         );
 
-        // 12 字节截断包：tag 0 的 TYPE_MAP 声明 i64::MAX 对键值
+        // 12 字节截断包：tag 0 的 TYPE_MAP 声明 i64::MAX 对键值（在 32 位与 64 位平台上都应返回 UnexpectedEof）
         let map_i64_max: [u8; 12] = [
             0x08, 0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0C, 0x1C,
         ];
         let mut s = TarsInputStream::new(&map_i64_max);
         assert_eq!(s.skip_to_tag(1), Err(TarsError::UnexpectedEof));
+        let mut s = TarsInputStream::new(&map_i64_max);
+        assert_eq!(
+            s.read_map(0, |inner| inner.read_int32(0), |inner| inner.read_int32(1)),
+            Err(TarsError::UnexpectedEof)
+        );
+
+        // 12 字节截断包：tag 0 的 TYPE_LIST 声明 i64::MAX 个元素（覆盖 32 位平台 read_non_negative_len）
+        let list_i64_max: [u8; 12] = [
+            0x09, 0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0C, 0x0C,
+        ];
+        let mut s = TarsInputStream::new(&list_i64_max);
+        assert_eq!(s.skip_to_tag(1), Err(TarsError::UnexpectedEof));
+        let mut s = TarsInputStream::new(&list_i64_max);
+        assert_eq!(
+            s.read_list(0, |inner| inner.read_int32(0)),
+            Err(TarsError::UnexpectedEof)
+        );
+
+        // 12 字节截断包：tag 0 的 TYPE_SIMPLE_LIST 声明 i64::MAX 字节长度
+        let simple_list_i64_max: [u8; 12] = [
+            0x0D, 0x00, 0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        let mut s = TarsInputStream::new(&simple_list_i64_max);
+        assert_eq!(s.skip_to_tag(1), Err(TarsError::UnexpectedEof));
+        let mut s = TarsInputStream::new(&simple_list_i64_max);
+        assert_eq!(s.read_bytes(0), Err(TarsError::UnexpectedEof));
 
         // 计数通过首字节预检但中途遭遇 EOF（声明 3 个元素，第 1 个元素占满剩余缓冲）
         let mid_eof_list: [u8; 12] = [
