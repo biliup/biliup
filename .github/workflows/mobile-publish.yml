@@ -308,7 +308,7 @@ jobs:
 
             npx tauri ios build --config src-tauri/tauri.ios.conf.json --export-method app-store-connect --ci -- --locked
             find src-tauri/gen/apple/build -type f -name '*.ipa' -exec cp {} ../dist-ios/ \;
-            if ! find ../dist-ios -maxdepth 1 -type f -name '*.ipa' | grep -q .; then
+            if ! [ -n "$(find ../dist-ios -maxdepth 1 -type f -name '*.ipa' -print -quit)" ]; then
               echo "::error::Signed iOS build succeeded but produced no .ipa artifact"
               exit 1
             fi
@@ -362,7 +362,7 @@ jobs:
     if: >-
       (
         (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-        startsWith(github.ref, 'refs/tags/v') ||
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
         (inputs.tag != '' && inputs.upload_release)
       ) && needs.build-android.outputs.signed == 'true'
     permissions:
@@ -401,8 +401,12 @@ jobs:
           # 推 tag 发版时 release.yml 可能尚未创建 Release 对象，轮询等待最多 90 分钟
           max_attempts=180
           attempt=1
+          release_flags=""
           last_err=""
-          while ! last_err="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; do
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          while ! release_flags="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2>"$err_file")"; do
+            last_err="$(cat "$err_file" 2>/dev/null || true)"
             if [ "$attempt" -ge "$max_attempts" ]; then
               echo "::error::Timed out after 90 minutes waiting for release $TAG: $last_err"
               exit 1
@@ -411,6 +415,11 @@ jobs:
             sleep 30
             attempt=$((attempt + 1))
           done
+          read -r is_draft is_prerelease <<< "$release_flags"
+          if [ "$is_draft" = "true" ] || [ "$is_prerelease" = "true" ]; then
+            echo "Skipping upload for release $TAG (isDraft=$is_draft, isPrerelease=$is_prerelease)."
+            exit 0
+          fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
 
   publish-ios:
@@ -420,7 +429,7 @@ jobs:
     # 不会等于 'workflow_call'；统一通过 inputs.tag && inputs.upload_release（workflow_call 默认 true）控制。
     if: >-
       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (inputs.tag != '' && inputs.upload_release)
     permissions:
       contents: write
@@ -452,8 +461,12 @@ jobs:
           # 推 tag 发版时 release.yml 可能尚未创建 Release 对象，轮询等待最多 90 分钟
           max_attempts=180
           attempt=1
+          release_flags=""
           last_err=""
-          while ! last_err="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; do
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          while ! release_flags="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2>"$err_file")"; do
+            last_err="$(cat "$err_file" 2>/dev/null || true)"
             if [ "$attempt" -ge "$max_attempts" ]; then
               echo "::error::Timed out after 90 minutes waiting for release $TAG: $last_err"
               exit 1
@@ -462,4 +475,9 @@ jobs:
             sleep 30
             attempt=$((attempt + 1))
           done
+          read -r is_draft is_prerelease <<< "$release_flags"
+          if [ "$is_draft" = "true" ] || [ "$is_prerelease" = "true" ]; then
+            echo "Skipping upload for release $TAG (isDraft=$is_draft, isPrerelease=$is_prerelease)."
+            exit 0
+          fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

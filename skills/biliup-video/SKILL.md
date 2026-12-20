@@ -46,7 +46,7 @@ biliup --json video upload-file <video_paths...> [--line <line>] [--limit 3] [--
 biliup --json video upload-cover <image_path>
 biliup --json video publish [--config <toml|yaml|json> | --draft <name>] [--videos-json <file_or_inline>] --dry-run
 biliup --json video upload <video_paths...> [--template <name>] [--title <title>] [--tid <tid>] --dry-run
-biliup --json video draft save <name> --config <file> [--dtime <unix_ts>]
+biliup --json video draft save <name> --from-config <file> [--dtime <unix_ts>]
 biliup --json video draft get <name>
 biliup --json video draft publish <name> --dry-run
 biliup --json video draft delete <name> --dry-run

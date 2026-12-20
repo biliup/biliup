@@ -313,7 +313,15 @@ pub async fn download_with_extended_options(
     let check_client = build_stateless_client(HeaderMap::new(), proxy)?;
 
     if cli_opts.has_vod_only_mode() {
-        return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts).await;
+        return run_vod_download(
+            check_client.client,
+            url,
+            &output,
+            user_cookie,
+            proxy,
+            &cli_opts,
+        )
+        .await;
     }
 
     if !cli_opts.force_live && matches_specific_vod_url(url) {
@@ -324,6 +332,7 @@ pub async fn download_with_extended_options(
                     info,
                     &output,
                     user_cookie,
+                    proxy,
                     &cli_opts,
                 )
                 .await;
@@ -560,6 +569,7 @@ async fn run_vod_download(
     url: &str,
     output: &str,
     user_cookie: Option<&Path>,
+    proxy: Option<&str>,
     cli_opts: &ExtendedDownloadOptions,
 ) -> AppResult<()> {
     let first_page = cli_opts.page.or(Some(1));
@@ -582,8 +592,15 @@ async fn run_vod_download(
 
     if let Some(pages) = target_pages {
         if pages.len() == 1 && pages[0] == info.current_page.unwrap_or(1) {
-            return download_probed_vod_with_opts(client, info, output, user_cookie, cli_opts)
-                .await;
+            return download_probed_vod_with_opts(
+                client,
+                info,
+                output,
+                user_cookie,
+                proxy,
+                cli_opts,
+            )
+            .await;
         }
         let multi = pages.len() > 1;
         for (idx, page_num) in pages.iter().copied().enumerate() {
@@ -609,6 +626,7 @@ async fn run_vod_download(
                 page_info,
                 &page_output,
                 user_cookie,
+                proxy,
                 cli_opts,
             )
             .await?;
@@ -616,7 +634,7 @@ async fn run_vod_download(
         return Ok(());
     }
 
-    download_probed_vod_with_opts(client, info, output, user_cookie, cli_opts).await
+    download_probed_vod_with_opts(client, info, output, user_cookie, proxy, cli_opts).await
 }
 
 fn make_page_output_template(output: &str, page_num: usize) -> String {
@@ -646,6 +664,7 @@ async fn download_probed_vod_with_opts(
     info: VodInfo,
     output: &str,
     user_cookie: Option<&Path>,
+    proxy: Option<&str>,
     cli_opts: &ExtendedDownloadOptions,
 ) -> AppResult<()> {
     if cli_opts.cover_only {
@@ -657,6 +676,7 @@ async fn download_probed_vod_with_opts(
             &info,
             output,
             user_cookie,
+            proxy,
             cli_opts.subtitle_lang.as_deref(),
         )
         .await;
@@ -665,6 +685,37 @@ async fn download_probed_vod_with_opts(
         return download_vod_audio_only(client, info, output).await;
     }
     download_probed_vod(client, info, output, cli_opts.quality.as_deref()).await
+}
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> AppResult<Vec<u8>> {
+    if let Some(declared) = resp.content_length()
+        && declared > max_bytes as u64
+    {
+        return Err(Report::new(AppError::Custom(format!(
+            "{label}响应体过大 ({declared} bytes > {max_bytes} bytes)"
+        ))));
+    }
+    let initial = resp
+        .content_length()
+        .map_or(0, |n| n.min(max_bytes as u64).min(64 * 1024) as usize);
+    let mut out = Vec::with_capacity(initial);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::Custom(format!("读取{label}响应体失败: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Report::new(AppError::Custom(format!(
+                "{label}响应体超过最大允许上限 ({max_bytes} bytes)"
+            ))));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn download_vod_cover(
@@ -700,15 +751,9 @@ async fn download_vod_cover(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
     );
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Custom(format!("读取封面响应体失败: {e}")))?;
-    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
-        return Err(Report::new(AppError::Custom(format!(
-            "封面文件大小异常 ({} bytes)",
-            bytes.len()
-        ))));
+    let bytes = read_response_bytes_bounded(resp, MAX_COVER_BYTES, "封面").await?;
+    if bytes.is_empty() {
+        return Err(Report::new(AppError::Custom("封面文件为空 (0 bytes)".into())));
     }
     let out_path = resolve_asset_output_path(output, &info.title, ext);
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -785,13 +830,67 @@ async fn download_vod_audio_only(
     )))
 }
 
+fn validate_bilibili_subtitle_cdn_url(raw_sub_url: &str) -> AppResult<url::Url> {
+    let trimmed = raw_sub_url.trim();
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| AppError::Custom(format!("无效的字幕链接 `{raw_sub_url}`: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Report::new(AppError::Custom(format!(
+            "拒绝非法的字幕链接协议或内嵌凭据: `{raw_sub_url}`"
+        ))));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(Report::new(AppError::Custom(format!(
+            "字幕链接缺少主机名: `{raw_sub_url}`"
+        ))));
+    };
+    let host_norm = host.trim_end_matches('.').to_ascii_lowercase();
+    const ALLOWED_CDN_DOMAINS: &[&str] =
+        &["hdslb.com", "bilibili.com", "bilivideo.com", "biliimg.com"];
+    let allowed = ALLOWED_CDN_DOMAINS
+        .iter()
+        .any(|d| host_norm == *d || host_norm.ends_with(&format!(".{d}")));
+    if !allowed {
+        return Err(Report::new(AppError::Custom(format!(
+            "拒绝请求非 B 站字幕 CDN 域名 `{host}`（仅允许 *.hdslb.com / *.bilibili.com / *.bilivideo.com / *.biliimg.com）"
+        ))));
+    }
+    Ok(parsed)
+}
+
+fn build_unauth_subtitle_cdn_client(proxy: Option<&str>) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.proxy(
+            reqwest::Proxy::all(p)
+                .map_err(|e| AppError::Custom(format!("无效的代理地址 `{p}`: {e}")))?,
+        );
+    }
+    builder
+        .build()
+        .map_err(|e| Report::new(AppError::Custom(format!("初始化字幕下载客户端失败: {e}"))))
+}
+
 async fn download_vod_subtitle(
     client: &reqwest::Client,
     info: &VodInfo,
     output: &str,
     user_cookie: Option<&Path>,
+    proxy: Option<&str>,
     lang: Option<&str>,
 ) -> AppResult<()> {
+    const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
     if !info.platform.eq_ignore_ascii_case("bilibili") {
         return Err(Report::new(AppError::Custom(format!(
             "当前 `--subtitle-only` 仅内置支持 B 站字幕提取（当前平台: {}）",
@@ -822,13 +921,20 @@ async fn download_vod_subtitle(
     } else {
         ("aid", info.id.trim_start_matches("av").to_string())
     };
-    let view: Value = client
+    let view_resp = client
         .get("https://api.bilibili.com/x/web-interface/view")
         .headers(headers.clone())
         .query(&[view_query])
         .send()
         .await
-        .map_err(|e| AppError::Custom(format!("获取视频详情失败: {e}")))?
+        .map_err(|e| AppError::Custom(format!("获取视频详情失败: {e}")))?;
+    if !view_resp.status().is_success() {
+        return Err(Report::new(AppError::Custom(format!(
+            "获取视频详情返回 HTTP {}",
+            view_resp.status()
+        ))));
+    }
+    let view: Value = view_resp
         .json()
         .await
         .map_err(|e| AppError::Custom(format!("解析视频详情失败: {e}")))?;
@@ -847,13 +953,20 @@ async fn download_vod_subtitle(
         .ok_or_else(|| AppError::Custom("无法解析视频 cid".into()))?;
 
     // 2. 查 player/v2 获取字幕轨列表
-    let player: Value = client
+    let player_resp = client
         .get("https://api.bilibili.com/x/player/v2")
-        .headers(headers.clone())
+        .headers(headers)
         .query(&[("aid", aid.to_string()), ("cid", cid.to_string())])
         .send()
         .await
-        .map_err(|e| AppError::Custom(format!("获取字幕列表失败: {e}")))?
+        .map_err(|e| AppError::Custom(format!("获取字幕列表失败: {e}")))?;
+    if !player_resp.status().is_success() {
+        return Err(Report::new(AppError::Custom(format!(
+            "获取字幕列表返回 HTTP {}",
+            player_resp.status()
+        ))));
+    }
+    let player: Value = player_resp
         .json()
         .await
         .map_err(|e| AppError::Custom(format!("解析字幕列表失败: {e}")))?;
@@ -881,19 +994,27 @@ async fn download_vod_subtitle(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Custom("字幕轨缺少 subtitle_url".into()))?;
-    let sub_url = if raw_sub_url.starts_with("//") {
-        format!("https:{raw_sub_url}")
-    } else {
-        raw_sub_url.to_string()
-    };
-    let bcc: Value = client
-        .get(&sub_url)
-        .headers(headers)
+    let validated_sub_url = validate_bilibili_subtitle_cdn_url(raw_sub_url)?;
+    // 拉取字幕 CDN 使用独立无 Cookie + 禁重定向客户端，彻底杜绝 SESSDATA 跨站泄漏与重定向 SSRF。
+    let sub_client = build_unauth_subtitle_cdn_client(proxy)?;
+    let sub_resp = sub_client
+        .get(validated_sub_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        )
+        .header(reqwest::header::REFERER, "https://www.bilibili.com/")
         .send()
         .await
-        .map_err(|e| AppError::Custom(format!("下载字幕内容失败: {e}")))?
-        .json()
-        .await
+        .map_err(|e| AppError::Custom(format!("下载字幕内容失败: {}", e.without_url())))?;
+    if !sub_resp.status().is_success() {
+        return Err(Report::new(AppError::Custom(format!(
+            "下载字幕内容返回 HTTP {}",
+            sub_resp.status()
+        ))));
+    }
+    let sub_bytes = read_response_bytes_bounded(sub_resp, MAX_SUBTITLE_BYTES, "字幕").await?;
+    let bcc: Value = serde_json::from_slice(&sub_bytes)
         .map_err(|e| AppError::Custom(format!("解析 BCC 字幕 JSON 失败: {e}")))?;
     let srt = bcc_json_to_srt(&bcc)?;
     let out_path = resolve_asset_output_path(output, &info.title, "srt");
@@ -916,7 +1037,8 @@ pub fn bcc_json_to_srt(bcc: &Value) -> AppResult<String> {
         .and_then(Value::as_array)
         .ok_or_else(|| AppError::Custom("BCC 字幕 JSON 缺少 body 数组".into()))?;
     let mut out = String::new();
-    for (idx, item) in body.iter().enumerate() {
+    let mut seq = 0usize;
+    for item in body {
         let from = item.get("from").and_then(Value::as_f64).unwrap_or(0.0);
         let to = item.get("to").and_then(Value::as_f64).unwrap_or(from);
         let content = item
@@ -927,9 +1049,10 @@ pub fn bcc_json_to_srt(bcc: &Value) -> AppResult<String> {
         if content.is_empty() {
             continue;
         }
+        seq += 1;
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
+            seq,
             format_srt_time(from),
             format_srt_time(to),
             content
@@ -1240,6 +1363,16 @@ impl Drop for TempMuxGuard {
     }
 }
 
+fn utf8_tail_snippet(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().rev().nth(max_chars.saturating_sub(1)) {
+        Some((start, _)) => &text[start..],
+        None => text,
+    }
+}
+
 pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
     if cfg!(target_os = "ios") {
         return None;
@@ -1278,11 +1411,7 @@ pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Opti
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     let tail = stderr.trim();
-                    let snippet = if tail.len() > 400 {
-                        &tail[tail.len() - 400..]
-                    } else {
-                        tail
-                    };
+                    let snippet = utf8_tail_snippet(tail, 400);
                     return Err(VodError::Mux(format!(
                         "FFmpeg 封装退出码 {}: {}",
                         output.status, snippet
@@ -2451,5 +2580,79 @@ mod tests {
         let client = reqwest::Client::new();
         download_vod_cover(&client, &info, &out_base).await.unwrap();
         assert_eq!(std::fs::read(dir.path().join("my_cover.jpg")).unwrap(), jpeg_bytes);
+    }
+
+    #[test]
+    fn utf8_tail_snippet_bcc_contiguous_numbering_and_subtitle_cdn_whitelist() {
+        // Multibyte Chinese string >400 bytes and >400 chars must never panic.
+        let chinese_err = "错误路径/中文标题_".repeat(60);
+        assert!(chinese_err.len() > 400);
+        let snippet = utf8_tail_snippet(&chinese_err, 400);
+        assert_eq!(snippet.chars().count(), 400);
+        assert!(chinese_err.ends_with(snippet));
+
+        // Short multibyte string (<400 chars but >400 bytes) returns full text safely.
+        let medium_chinese = "中".repeat(200); // 600 bytes, 200 chars
+        assert_eq!(utf8_tail_snippet(&medium_chinese, 400), medium_chinese);
+
+        // BCC with empty cues must produce contiguous SRT indices 1, 2 (not 1, 3).
+        let bcc = serde_json::json!({
+            "body": [
+                {"from": 0.5, "to": 1.5, "content": "第一句"},
+                {"from": 2.0, "to": 3.0, "content": "   "},
+                {"from": 4.0, "to": 5.0, "content": ""},
+                {"from": 6.0, "to": 7.5, "content": "第二句"}
+            ]
+        });
+        let srt = bcc_json_to_srt(&bcc).unwrap();
+        assert!(srt.starts_with("1\n00:00:00,500 --> 00:00:01,500\n第一句\n\n2\n00:00:06,000 --> 00:00:07,500\n第二句\n\n"));
+        assert!(!srt.contains("\n3\n"));
+        assert!(!srt.contains("\n4\n"));
+
+        // Subtitle CDN whitelist allows Bilibili CDN domains and blocks external/internal hosts.
+        assert!(validate_bilibili_subtitle_cdn_url("//aisubtitle.hdslb.com/bfs/ai_subtitle/prod/1.json").is_ok());
+        assert!(validate_bilibili_subtitle_cdn_url("https://i0.hdslb.com/sub.json").is_ok());
+        assert!(validate_bilibili_subtitle_cdn_url("https://api.bilibili.com/sub.json").is_ok());
+        assert!(validate_bilibili_subtitle_cdn_url("https://upos.bilivideo.com/sub.json").is_ok());
+        assert!(validate_bilibili_subtitle_cdn_url("https://static.biliimg.com/sub.json").is_ok());
+        assert!(validate_bilibili_subtitle_cdn_url("https://evil.example/sub.json").is_err());
+        assert!(validate_bilibili_subtitle_cdn_url("https://hdslb.com.evil.example/sub.json").is_err());
+        assert!(validate_bilibili_subtitle_cdn_url("http://127.0.0.1:8080/sub.json").is_err());
+        assert!(validate_bilibili_subtitle_cdn_url("http://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_vod_cover_rejects_oversized_response_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                // Declare Content-Length > 32 MiB without needing to send 33 MiB.
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 40000000\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let out_base = dir.path().join("huge_cover").to_string_lossy().into_owned();
+        let info = VodInfo {
+            platform: "bilibili".into(),
+            id: "BV1test".into(),
+            title: "HugeCover".into(),
+            uploader: None,
+            duration_secs: None,
+            cover_url: Some(format!("http://{addr}/huge.jpg")),
+            webpage_url: "https://www.bilibili.com/video/BV1test".into(),
+            description: None,
+            current_page: Some(1),
+            pages: vec![],
+            formats: vec![],
+        };
+        let client = reqwest::Client::new();
+        let err = download_vod_cover(&client, &info, &out_base)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("过大") || err.to_string().contains("上限"));
     }
 }

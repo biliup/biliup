@@ -44,10 +44,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use url::{Host, Url};
 
 const MAX_BOX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const HYPE_KEYWORDS: &[&str] = &[
@@ -236,6 +238,9 @@ pub enum MediaAction {
         /// 转写热词提示词
         #[arg(long)]
         prompt: Option<String>,
+        /// 允许请求回环/私网/局域网转写端点（如本机 Whisper 服务）
+        #[arg(long)]
+        allow_private_endpoint: bool,
     },
     /// 结合弹幕密度峰值与字幕时间轴计算高光候选切片区间（可直接喂给 `media clip`）
     Highlights {
@@ -555,16 +560,7 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
             let out_dir = output_dir
                 .map(expand_path)
                 .unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
-            let stem = prefix.unwrap_or_else(|| {
-                input
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("segment")
-                    .to_string()
-            });
-            let ext = file_ext_lower(&input);
-            let ext = if ext.is_empty() { "mp4" } else { ext.as_str() };
-            let pattern = out_dir.join(format!("{stem}_%03d.{ext}"));
+            let (stem, ext, pattern) = build_split_pattern(&out_dir, &input, prefix.as_deref())?;
 
             if let Some(out) = ctx.check_write_gate(
                 "media.split",
@@ -624,10 +620,13 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                 bail!(AppError::Custom("[INVALID_ARGUMENT] concat 至少需要 2 个输入文件".into()));
             }
             let expanded: Vec<PathBuf> = inputs.into_iter().map(expand_path).collect();
+            let output = expand_path(output);
+            let mut concat_lines = Vec::with_capacity(expanded.len());
             for p in &expanded {
                 ensure_input_file(p)?;
+                ensure_distinct_paths(p, &output)?;
+                concat_lines.push(format_ffmpeg_concat_entry(p)?);
             }
-            let output = expand_path(output);
             if let Some(out) = ctx.check_write_gate(
                 "media.concat",
                 &output.display().to_string(),
@@ -645,15 +644,15 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                 .suffix(".txt")
                 .tempfile()
                 .map_err(|e| AppError::Custom(format!("创建临时 concat 清单失败: {e}")))?;
-            for p in &expanded {
-                let abs = p.canonicalize().unwrap_or_else(|_| p.clone());
-                let escaped = abs.to_string_lossy().replace('\'', "'\\''");
-                writeln!(list_file, "file '{escaped}'")
+            for line in &concat_lines {
+                writeln!(list_file, "{line}")
                     .map_err(|e| AppError::Custom(format!("写入 concat 清单失败: {e}")))?;
             }
             list_file
                 .flush()
                 .map_err(|e| AppError::Custom(format!("刷新 concat 清单失败: {e}")))?;
+            // 先关闭写入句柄再交给 FFmpeg，避免 Windows 文件锁冲突，同时保留临时文件至退出作用域。
+            let temp_list_path = list_file.into_temp_path();
             let args = vec![
                 "-y".into(),
                 "-f".into(),
@@ -661,12 +660,15 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                 "-safe".into(),
                 "0".into(),
                 "-i".into(),
-                list_file.path().to_string_lossy().into_owned(),
+                safe_ffmpeg_path_arg(&temp_list_path)
+                    .to_string_lossy()
+                    .into_owned(),
                 "-c".into(),
                 "copy".into(),
                 safe_ffmpeg_path_arg(&output).to_string_lossy().into_owned(),
             ];
             run_ffmpeg_args(&args).await?;
+            drop(temp_list_path);
             let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
             Ok((
                 json!({
@@ -731,6 +733,8 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
             let output = expand_path(output);
             ensure_input_file(&video)?;
             ensure_input_file(&audio)?;
+            ensure_distinct_paths(&video, &output)?;
+            ensure_distinct_paths(&audio, &output)?;
             let can_pure_rust = !use_ffmpeg
                 && matches!(file_ext_lower(&output).as_str(), "mp4" | "m4v" | "mov")
                 && is_isobmff_file(&video)
@@ -931,6 +935,7 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
             ensure_input_file(&video)?;
             ensure_input_file(&danmaku)?;
             ensure_distinct_paths(&video, &output)?;
+            ensure_distinct_paths(&danmaku, &output)?;
             let is_xml = file_ext_lower(&danmaku) == "xml";
             if let Some(out) = ctx.check_write_gate(
                 "media.render-danmaku",
@@ -950,11 +955,13 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                 return Ok(out);
             }
             ensure_parent_dir(&output)?;
+            let abs_video = absolutize_existing_path(&video)?;
+            let abs_output = absolutize_output_path(&output)?;
 
             let temp_dir = tempfile::tempdir()
                 .map_err(|e| AppError::Custom(format!("创建临时目录失败: {e}")))?;
-            let (ass_path, xml_stats) = if is_xml {
-                let target_ass = temp_dir.path().join("danmaku.ass");
+            let target_ass = temp_dir.path().join("danmaku.ass");
+            let xml_stats = if is_xml {
                 let mut opts = ConvertOptions {
                     width: width.clamp(1, 16384),
                     height: height.clamp(1, 16384),
@@ -973,34 +980,39 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                 .await
                 .map_err(|e| AppError::Custom(format!("弹幕 XML->ASS 线程异常: {e}")))?
                 .map_err(|e| AppError::Custom(format!("内置 danmaku-factory 转换 XML 失败: {e}")))?;
-                (target_ass, Some(stats))
+                Some(stats)
             } else {
-                (danmaku.clone(), None)
+                std::fs::copy(&danmaku, &target_ass)
+                    .map_err(|e| AppError::Custom(format!("复制弹幕 ASS 至临时目录失败: {e}")))?;
+                None
             };
 
-            let escaped_ass = escape_ffmpeg_filter_path(&ass_path);
             let vf = if let Some(fonts_dir) = render_fonts_dir() {
                 format!(
-                    "ass='{escaped_ass}':fontsdir='{}'",
+                    "ass=danmaku.ass:fontsdir={}",
                     escape_ffmpeg_filter_path(&fonts_dir)
                 )
             } else {
-                format!("ass='{escaped_ass}'")
+                "ass=danmaku.ass".to_string()
             };
             let args = vec![
                 "-y".into(),
                 "-i".into(),
-                safe_ffmpeg_path_arg(&video).to_string_lossy().into_owned(),
+                safe_ffmpeg_path_arg(&abs_video)
+                    .to_string_lossy()
+                    .into_owned(),
                 "-vf".into(),
                 vf,
                 "-c:v".into(),
                 "libx264".into(),
                 "-c:a".into(),
                 "copy".into(),
-                safe_ffmpeg_path_arg(&output).to_string_lossy().into_owned(),
+                safe_ffmpeg_path_arg(&abs_output)
+                    .to_string_lossy()
+                    .into_owned(),
             ];
-            run_ffmpeg_args(&args).await?;
-            let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            run_ffmpeg_args_in_dir(&args, Some(temp_dir.path())).await?;
+            let size = std::fs::metadata(&abs_output).map(|m| m.len()).unwrap_or(0);
             Ok((
                 json!({
                     "output": output.display().to_string(),
@@ -1024,6 +1036,7 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
             base_url,
             api_key,
             prompt,
+            allow_private_endpoint,
         } => {
             let input = expand_path(input);
             ensure_input_file(&input)?;
@@ -1031,13 +1044,18 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
             let cfg = bridge.get_config().await.unwrap_or_default();
             let auto_clip = cfg.auto_clip.as_ref();
 
-            let resolved_base_url = base_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    auto_clip
-                        .and_then(|ac| ac.asr_base_url())
-                        .map(str::to_string)
-                })
+            let cli_base_url = base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let cfg_base_url = auto_clip.and_then(|ac| ac.asr_base_url());
+            let base_url_overrides_origin = cli_base_url
+                .as_deref()
+                .is_some_and(|cli_u| !cfg_base_url.is_some_and(|cfg_u| same_endpoint_origin(cli_u, cfg_u)));
+
+            let resolved_base_url = cli_base_url
+                .or_else(|| cfg_base_url.map(str::to_string))
                 .ok_or_else(|| {
                     AppError::Custom(
                         "[MISSING_INPUT] 未配置语音转写接口地址（OpenAI 兼容 `/v1`）：\n\
@@ -1050,12 +1068,28 @@ pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutp
                     )
                 })?;
 
-            let resolved_key = api_key
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| auto_clip.and_then(|ac| ac.asr_key()))
-                .or_else(|| std::env::var(ASR_API_KEY_ENV).ok().filter(|s| !s.trim().is_empty()))
-                .or_else(|| std::env::var(API_KEY_ENV).ok().filter(|s| !s.trim().is_empty()))
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()));
+            validate_asr_endpoint_url(&resolved_base_url, allow_private_endpoint).await?;
+
+            let explicit_key = api_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let resolved_key = if explicit_key.is_some() {
+                explicit_key
+            } else if base_url_overrides_origin {
+                if !allow_private_endpoint {
+                    bail!(AppError::Custom(
+                        "[INVALID_ARGUMENT] `--base-url` 显式覆盖了配置文件中的接口来源，为防止 API Key 跨源泄漏，已禁止自动读取配置文件或环境变量中的 API Key；请显式传入 `--api-key <KEY>`（若是免鉴权本机/私网 Whisper 服务请同时传入 `--allow-private-endpoint`）"
+                            .to_string()
+                    ));
+                }
+                None
+            } else {
+                auto_clip
+                    .and_then(|ac| ac.asr_key())
+                    .or_else(|| std::env::var(ASR_API_KEY_ENV).ok().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| std::env::var(API_KEY_ENV).ok().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+            };
 
             let resolved_model = model
                 .filter(|s| !s.trim().is_empty())
@@ -1353,7 +1387,7 @@ fn probe_flv_pure_rust(path: &Path, file: &mut File, size_bytes: u64) -> AppResu
             FlvTagType::Video => {
                 min_ts = Some(min_ts.map_or(parsed.timestamp_ms, |m| m.min(parsed.timestamp_ms)));
                 max_ts = max_ts.max(parsed.timestamp_ms);
-                let peek_len = (data_size as usize).min(8);
+                let peek_len = data_size.min(8) as usize;
                 let mut peek = [0u8; 8];
                 if peek_len > 0 && reader.read_exact(&mut peek[..peek_len]).is_ok() {
                     let first = peek[0];
@@ -1823,7 +1857,7 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<(MediaStreamInfo, Option<usize>)> {
 }
 
 fn probe_ts_pure_rust(path: &Path, file: &mut File, size_bytes: u64) -> AppResult<MediaInfo> {
-    let mut buf = vec![0u8; (size_bytes as usize).min(2 * 1024 * 1024)];
+    let mut buf = vec![0u8; size_bytes.min(2 * 1024 * 1024) as usize];
     let n = file.read(&mut buf).unwrap_or(0);
     let mut sync_packets = 0usize;
     let mut pos = 0usize;
@@ -2109,28 +2143,94 @@ async fn repair_flv_pure_rust(input: &Path, output: &Path) -> AppResult<Value> {
 }
 
 fn repair_ts_pure_rust(input: &Path, output: &Path) -> AppResult<Value> {
+    const TS_PACKET_SIZE: usize = 188;
+    const LOOKAHEAD_BYTES: usize = TS_PACKET_SIZE * 2;
+    const READ_CHUNK_SIZE: usize = 64 * 1024;
+
     ensure_parent_dir(output)?;
-    let raw = std::fs::read(input)
-        .map_err(|e| AppError::Custom(format!("读取 TS 文件失败: {e}")))?;
-    let mut cleaned = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    let mut packets_kept = 0usize;
-    let mut bytes_dropped = 0usize;
-    while i + 188 <= raw.len() {
-        if raw[i] == 0x47 && (i + 376 > raw.len() || raw[i + 188] == 0x47) {
-            cleaned.extend_from_slice(&raw[i..i + 188]);
-            packets_kept += 1;
-            i += 188;
-        } else {
-            bytes_dropped += 1;
-            i += 1;
+    let in_file = File::open(input)
+        .map_err(|e| AppError::Custom(format!("打开 TS 文件失败: {e}")))?;
+    let mut reader = BufReader::with_capacity(READ_CHUNK_SIZE, in_file);
+
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let tmp = tempfile::NamedTempFile::new_in(tmp_dir)
+        .map_err(|e| AppError::Custom(format!("创建临时 TS 输出文件失败: {e}")))?;
+    let mut writer = BufWriter::with_capacity(READ_CHUNK_SIZE, tmp);
+
+    let mut chunk = vec![0u8; READ_CHUNK_SIZE];
+    let mut pending = Vec::with_capacity(READ_CHUNK_SIZE + LOOKAHEAD_BYTES);
+    let mut packets_kept = 0u64;
+    let mut bytes_dropped = 0u64;
+    let mut synced = false;
+
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| AppError::Custom(format!("读取 TS 文件失败: {e}")))?;
+        let eof = n == 0;
+        if !eof {
+            pending.extend_from_slice(&chunk[..n]);
+        }
+
+        let mut pos = 0usize;
+        while pending.len().saturating_sub(pos) >= TS_PACKET_SIZE {
+            let rem = pending.len() - pos;
+            if !eof && !synced && rem < LOOKAHEAD_BYTES {
+                break;
+            }
+            let valid_packet = if synced {
+                pending[pos] == 0x47
+            } else {
+                pending[pos] == 0x47
+                    && (rem < LOOKAHEAD_BYTES || pending[pos + TS_PACKET_SIZE] == 0x47)
+            };
+            if valid_packet {
+                writer
+                    .write_all(&pending[pos..pos + TS_PACKET_SIZE])
+                    .map_err(|e| AppError::Custom(format!("写入修复后的 TS 包失败: {e}")))?;
+                packets_kept += 1;
+                pos += TS_PACKET_SIZE;
+                synced = true;
+            } else {
+                synced = false;
+                bytes_dropped += 1;
+                pos += 1;
+            }
+        }
+        if pos > 0 {
+            pending.drain(..pos);
+        }
+        if eof {
+            bytes_dropped += pending.len() as u64;
+            break;
         }
     }
-    bytes_dropped += raw.len().saturating_sub(i);
+
     if packets_kept == 0 {
         bail!(AppError::Custom("TS 文件中未找到合法的 188 字节同步包 (0x47)".into()));
     }
-    write_atomic_file(output, &cleaned, false)?;
+    writer
+        .flush()
+        .map_err(|e| AppError::Custom(format!("刷新 TS 输出缓冲失败: {e}")))?;
+    let tmp = writer
+        .into_inner()
+        .map_err(|e| AppError::Custom(format!("提交 TS 输出缓冲失败: {}", e.error())))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| AppError::Custom(format!("刷盘 TS 输出文件失败: {e}")))?;
+    tmp.persist(output).map_err(|e| {
+        AppError::Custom(format!(
+            "保存修复后的 TS 文件 {} 失败: {}",
+            output.display(),
+            e.error
+        ))
+    })?;
+
     Ok(json!({
         "engine": "pure-rust-ts-sync",
         "packets_kept": packets_kept,
@@ -2767,7 +2867,15 @@ fn locate_ffprobe() -> PathBuf {
 }
 
 async fn run_ffmpeg_args(args: &[String]) -> AppResult<()> {
-    let output = ffmpeg_command()
+    run_ffmpeg_args_in_dir(args, None).await
+}
+
+async fn run_ffmpeg_args_in_dir(args: &[String], cwd: Option<&Path>) -> AppResult<()> {
+    let mut cmd = ffmpeg_command();
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2799,9 +2907,260 @@ async fn run_ffmpeg_args(args: &[String]) -> AppResult<()> {
     Ok(())
 }
 
+/// 剥离 Windows `canonicalize()` 产生的 verbatim 前缀（`\\?\UNC\server\share` -> `\\server\share`，
+/// `\\?\C:\...` -> `C:\...`），防止 FFmpeg 无法打开路径。
+fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    PathBuf::from(strip_windows_verbatim_prefix_str(&path.to_string_lossy()))
+}
+
+fn format_ffmpeg_concat_entry(path: &Path) -> AppResult<String> {
+    let raw_str = path.to_string_lossy();
+    if raw_str.contains('\r') || raw_str.contains('\n') || raw_str.contains('\0') {
+        bail!(AppError::Custom(
+            "[INVALID_ARGUMENT] 输入路径包含换行或 NUL 字符，拒绝写入 FFmpeg concat 清单".into()
+        ));
+    }
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let cleaned = strip_windows_verbatim_prefix_str(&abs.to_string_lossy());
+    if cleaned.contains('\r') || cleaned.contains('\n') || cleaned.contains('\0') {
+        bail!(AppError::Custom(
+            "[INVALID_ARGUMENT] 规范化后的输入路径包含换行或 NUL 字符，拒绝写入 FFmpeg concat 清单"
+                .into()
+        ));
+    }
+    let escaped = cleaned.replace('\'', "'\\''");
+    Ok(format!("file '{escaped}'"))
+}
+
+fn build_split_pattern(
+    out_dir: &Path,
+    input: &Path,
+    prefix: Option<&str>,
+) -> AppResult<(String, String, PathBuf)> {
+    let stem = match prefix {
+        Some(raw) => {
+            if raw.trim().is_empty()
+                || raw.contains('/')
+                || raw.contains('\\')
+                || raw.contains("..")
+                || raw.contains('\0')
+                || raw.contains('\r')
+                || raw.contains('\n')
+            {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] --prefix `{raw}` 不能包含路径分隔符（`/`、`\\`）、`..` 或控制字符"
+                )));
+            }
+            raw.to_string()
+        }
+        None => input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("segment")
+            .to_string(),
+    };
+    let ext = file_ext_lower(input);
+    let ext = if ext.is_empty() {
+        "mp4".to_string()
+    } else {
+        ext
+    };
+    let ffmpeg_stem = stem.replace('%', "%%");
+    let pattern = out_dir.join(format!("{ffmpeg_stem}_%03d.{ext}"));
+    Ok((stem, ext, pattern))
+}
+
+fn absolutize_existing_path(path: &Path) -> AppResult<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Ok(strip_windows_verbatim_prefix(&canon));
+    }
+    if path.is_absolute() {
+        return Ok(strip_windows_verbatim_prefix(path));
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| AppError::Custom(format!("获取当前工作目录失败: {e}")))?;
+    Ok(strip_windows_verbatim_prefix(&cwd.join(path)))
+}
+
+fn absolutize_output_path(path: &Path) -> AppResult<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 无效的输出文件路径: {}",
+            path.display()
+        ))
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => absolutize_existing_path(p)?,
+        _ => strip_windows_verbatim_prefix(
+            &std::env::current_dir()
+                .map_err(|e| AppError::Custom(format!("获取当前工作目录失败: {e}")))?,
+        ),
+    };
+    Ok(parent.join(file_name))
+}
+
+/// 按 FFmpeg 滤镜选项解析器 + 滤镜图解析器两级规则安全转义路径（对齐 `processing/engine.rs`）。
 fn escape_ffmpeg_filter_path(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    s.replace(':', "\\:").replace('\'', "\\'")
+    let text = strip_windows_verbatim_prefix_str(&path.to_string_lossy()).replace('\\', "/");
+    let mut option = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '\'' | ':') {
+            option.push('\\');
+        }
+        option.push(c);
+    }
+    let mut graph = String::with_capacity(option.len());
+    for c in option.chars() {
+        if matches!(c, '\\' | '\'' | '[' | ']' | ';' | ',') {
+            graph.push('\\');
+        }
+        graph.push(c);
+    }
+    graph
+}
+
+fn same_endpoint_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64.0.0/10 & Alibaba metadata 100.100.100.200
+        || (a == 192 && b == 0 && c == 0) // IETF Protocol Assignments
+        || (a == 192 && b == 0 && c == 2) // TEST-NET-1
+        || (a == 198 && (b == 18 || b == 19)) // Benchmarking
+        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+        || a >= 240 // Reserved
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segs = ip.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_blocked_ipv4(v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
+        || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // Site-local deprecated fec0::/10
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]) // NAT64 64:ff9b::/96
+        || segs[0] == 0x2002 // 6to4
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+async fn validate_asr_endpoint_url(raw: &str, allow_private_endpoint: bool) -> AppResult<Url> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| {
+        AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 无效的语音转写接口地址 `{raw}`: {e}"
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 语音转写接口地址必须是不含内嵌凭据的 http/https URL: `{raw}`"
+        )));
+    }
+    let Some(host) = parsed.host() else {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 语音转写接口地址缺少主机名: `{raw}`"
+        )));
+    };
+    if allow_private_endpoint {
+        return Ok(parsed);
+    }
+    match host {
+        Host::Ipv4(v4) => {
+            if is_blocked_ipv4(v4) {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 拒绝向回环/私网/链路本地或云元数据 IP `{v4}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
+                )));
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_blocked_ipv6(v6) {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 拒绝向回环/私网/链路本地 IPv6 地址 `{v6}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
+                )));
+            }
+        }
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 拒绝向本机/内网域名 `{domain}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
+                )));
+            }
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<_> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| {
+                    AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 无法解析转写接口主机 `{domain}`: {e}"
+                    ))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 转写接口主机 `{domain}` 未解析到任何 IP 地址"
+                )));
+            }
+            for addr in addrs {
+                if is_blocked_ip(addr.ip()) {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 转写接口主机 `{domain}` 解析到受限内网/回环/元数据 IP `{}`（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）",
+                        addr.ip()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_ratio_f64(s: &str) -> Option<f64> {
@@ -3186,6 +3545,7 @@ mod tests {
                     base_url: None,
                     api_key: None,
                     prompt: None,
+                    allow_private_endpoint: false,
                 },
             },
             &ctx,
@@ -3193,5 +3553,235 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("auto_clip.base_url"));
+    }
+
+    #[tokio::test]
+    async fn transcribe_blocks_ssrf_and_cross_origin_api_key_leak() {
+        // SSRF blocked by default for loopback, private, and cloud metadata IPs.
+        for bad_url in [
+            "http://127.0.0.1:8000/v1",
+            "http://10.0.0.2/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:8000/v1",
+            "http://localhost:8000/v1",
+            "http://metadata.google.internal/v1",
+            "http://100.100.100.200/v1",
+        ] {
+            assert!(
+                validate_asr_endpoint_url(bad_url, false).await.is_err(),
+                "expected SSRF block for {bad_url}"
+            );
+            assert!(
+                validate_asr_endpoint_url(bad_url, true).await.is_ok(),
+                "expected --allow-private-endpoint to allow {bad_url}"
+            );
+        }
+
+        // Cross-origin --base-url must NOT reuse configured API key when --api-key is omitted.
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = dir.path().join("voice.mp3");
+        std::fs::write(&dummy, b"ID3fake").unwrap();
+        let ctx = CreatorContext::with_dirs(
+            dir.path().to_path_buf(),
+            dir.path().join("cfg"),
+            dir.path().join("cookies.json"),
+        );
+        let bridge = ctx.service_bridge().unwrap();
+        let mut cfg = bridge.get_config().await.unwrap();
+        cfg.auto_clip = Some(crate::server::auto_clip::settings::AutoClipConfig {
+            enabled: true,
+            base_url: Some("https://api.openai.com/v1".into()),
+            api_key: Some("sk-stored-secret-never-leak".into()),
+            asr_model: Some("whisper-1".into()),
+            ..Default::default()
+        });
+        bridge.save_config(&cfg).await.unwrap();
+
+        // Pointing --base-url at a different public IP (93.184.216.34) without --api-key must fail cleanly.
+        let err = run(
+            MediaArgs {
+                action: MediaAction::Transcribe {
+                    input: dummy.clone(),
+                    output: None,
+                    format: TranscriptFormat::Srt,
+                    language: None,
+                    model: None,
+                    base_url: Some("https://93.184.216.34/v1".into()),
+                    api_key: None,
+                    prompt: None,
+                    allow_private_endpoint: false,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--api-key"),
+            "unexpected error: {err}"
+        );
+
+        // With --allow-private-endpoint to a local mock server and no --api-key,
+        // the stored secret key MUST NOT be sent in Authorization header.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_srv = saw_auth.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.to_ascii_lowercase().contains("authorization:")
+                    || req.contains("sk-stored-secret-never-leak")
+                {
+                    saw_auth_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = r#"{"text":"你好世界","segments":[{"start":0.0,"end":1.5,"text":"你好世界"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (data, _) = run(
+            MediaArgs {
+                action: MediaAction::Transcribe {
+                    input: dummy,
+                    output: None,
+                    format: TranscriptFormat::Txt,
+                    language: None,
+                    model: Some("whisper-local".into()),
+                    base_url: Some(format!("http://{addr}/v1")),
+                    api_key: None,
+                    prompt: None,
+                    allow_private_endpoint: true,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["text"], "你好世界");
+        assert!(
+            !saw_auth.load(std::sync::atomic::Ordering::SeqCst),
+            "stored API key leaked to overridden local endpoint!"
+        );
+    }
+
+    #[test]
+    fn concat_split_mux_and_danmaku_filter_guards() {
+        // Windows verbatim prefix stripping
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Users\demo\a.mp4"),
+            r"C:\Users\demo\a.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\fileserver\share\a.mp4"),
+            r"\\fileserver\share\a.mp4"
+        );
+
+        // Newline / CR / NUL injection rejected in concat entries
+        assert!(format_ffmpeg_concat_entry(Path::new("good\nfile '/etc/passwd'")).is_err());
+        assert!(format_ffmpeg_concat_entry(Path::new("bad\rname.mp4")).is_err());
+        assert!(format_ffmpeg_concat_entry(Path::new("bad\0name.mp4")).is_err());
+
+        // Split prefix traversal rejected and `%` escaped to `%%`
+        let out_dir = Path::new("out");
+        let inp = Path::new("demo.mp4");
+        assert!(build_split_pattern(out_dir, inp, Some("../escape")).is_err());
+        assert!(build_split_pattern(out_dir, inp, Some("sub/clip")).is_err());
+        assert!(build_split_pattern(out_dir, inp, Some(r"sub\clip")).is_err());
+        let (stem, ext, pat) = build_split_pattern(out_dir, inp, Some("clip%100")).unwrap();
+        assert_eq!(stem, "clip%100");
+        assert_eq!(ext, "mp4");
+        assert_eq!(pat, out_dir.join("clip%%100_%03d.mp4"));
+
+        // Two-pass FFmpeg filter escaping handles quotes, colons, semicolons, commas, brackets
+        let tricky = Path::new(r"\\?\C:\O'Brien;a,b[0]\fonts");
+        let escaped = escape_ffmpeg_filter_path(tricky);
+        assert!(!escaped.contains(r"\\?\"));
+        assert!(escaped.contains(r"C\\:"));
+        assert!(escaped.contains(r"\\\'"));
+        assert!(escaped.contains(r"\;"));
+        assert!(escaped.contains(r"\,"));
+        assert!(escaped.contains(r"\[0\]"));
+    }
+
+    #[tokio::test]
+    async fn concat_and_mux_reject_in_place_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        let ctx = CreatorContext::with_dirs(
+            dir.path().to_path_buf(),
+            dir.path().join("cfg"),
+            dir.path().join("cookies.json"),
+        );
+
+        let concat_err = run(
+            MediaArgs {
+                action: MediaAction::Concat {
+                    inputs: vec![a.clone(), b.clone()],
+                    output: a.clone(),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(concat_err.to_string().contains("不能与输入文件相同"));
+
+        let mux_err = run(
+            MediaArgs {
+                action: MediaAction::Mux {
+                    video: a.clone(),
+                    audio: b.clone(),
+                    output: b.clone(),
+                    use_ffmpeg: true,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(mux_err.to_string().contains("不能与输入文件相同"));
+    }
+
+    #[test]
+    fn streaming_ts_repair_handles_multichunk_data_across_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_ts = dir.path().join("large_broken.ts");
+        let fixed_ts = dir.path().join("large_fixed.ts");
+
+        // Build >140 KiB (>2 * 64 KiB read chunks) with garbage before, mid-stream, and after.
+        let mut data = vec![0xDE, 0xAD, 0xBE]; // 3 leading garbage bytes
+        for idx in 0..400u16 {
+            let mut pkt = [0u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = (idx >> 8) as u8;
+            pkt[2] = (idx & 0xff) as u8;
+            data.extend_from_slice(&pkt);
+        }
+        data.extend_from_slice(&[0x99, 0x88, 0x77, 0x66, 0x55]); // 5 mid-stream garbage bytes across chunk boundary
+        for idx in 400..800u16 {
+            let mut pkt = [0u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = (idx >> 8) as u8;
+            pkt[2] = (idx & 0xff) as u8;
+            data.extend_from_slice(&pkt);
+        }
+        data.extend_from_slice(&[0x01, 0x02]); // 2 trailing bytes
+        std::fs::write(&bad_ts, &data).unwrap();
+
+        let stats = repair_ts_pure_rust(&bad_ts, &fixed_ts).unwrap();
+        assert_eq!(stats["packets_kept"], 800);
+        assert_eq!(stats["bytes_dropped"], 10);
+        assert_eq!(std::fs::metadata(&fixed_ts).unwrap().len(), 800 * 188);
     }
 }
