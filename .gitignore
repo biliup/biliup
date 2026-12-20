@@ -45,6 +45,7 @@ data/
 .next
 out
 downloads/
+!/app/(app)/downloads/
 target
 _internal
 .trae/
