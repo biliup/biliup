@@ -787,6 +787,7 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
         }
         "biliup_favorite_manage" => {
             let action = req_str("action")?;
+            let is_positional_title = action == "create" || action == "edit";
             let mut v = vec!["favorite".into(), action];
             if let Some(s) = opt_str("folder_id") {
                 v.push(s);
@@ -798,7 +799,11 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
                 v.push(s);
             }
             if let Some(s) = opt_str("title") {
-                v.extend(["--title".into(), s]);
+                if is_positional_title {
+                    v.push(s);
+                } else {
+                    v.extend(["--title".into(), s]);
+                }
             }
             if let Some(s) = opt_str("keyword") {
                 v.extend(["--keyword".into(), s]);

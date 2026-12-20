@@ -241,6 +241,28 @@ pub async fn download_with_cli_options(
     .await
 }
 
+/// Probes a VOD URL and returns `(structured_vod_info, human_table)` for
+/// `biliup --json download <url> --list-formats`.
+pub async fn probe_vod_formats_structured(
+    url: &str,
+    user_cookie: Option<&Path>,
+    proxy: Option<&str>,
+    page: Option<usize>,
+) -> AppResult<(Value, String)> {
+    if page == Some(0) {
+        return Err(Report::new(AppError::Custom(
+            "[INVALID_ARGUMENT] --page 必须从 1 开始".to_string(),
+        )));
+    }
+    let check_client = build_stateless_client(HeaderMap::new(), proxy)?;
+    let info = try_probe_vod(check_client.client, url, user_cookie, page.or(Some(1)))
+        .await
+        .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
+    let table = format_vod_table(&info);
+    let data = serde_json::to_value(&info).change_context(AppError::Unknown)?;
+    Ok((data, table))
+}
+
 pub async fn download_with_extended_options(
     url: &str,
     output: String,

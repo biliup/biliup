@@ -36,11 +36,11 @@ biliup --json auth export-meta
 ```
 
 ```text
-biliup auth login [--account <name>]
+biliup auth login [--name <name>] [--method qrcode|browser|web-cookies|webqr-cookies|sms|password] [--activate]
 biliup auth switch <name>
-biliup auth import <cookie_file> --account <name>
-biliup auth logout [--account <name>] --dry-run --json
-biliup auth logout [--account <name>] --yes --json
+biliup auth import <cookie_file> --name <name> [--activate]
+biliup auth logout [--name <name>] --dry-run --json
+biliup auth logout [--name <name>] --yes --json
 ```
 
 Legacy single-cookie equivalents remain available:
@@ -58,7 +58,7 @@ biliup --json context show
 ```
 
 ```text
-biliup context set <name> --url <http://host:19159>
+biliup context set <name> --kind remote --server-url <http://host:19159> [--activate]
 biliup context use <name>
 biliup context delete <name> --dry-run --json
 biliup context delete <name> --yes --json

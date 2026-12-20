@@ -136,6 +136,7 @@ pub enum VideoWriteAction {
         max_pages: Option<u32>,
     },
     /// 查询单个稿件的审核状态与退回原因
+    #[command(visible_alias = "show")]
     Status {
         /// 稿件 BV 或 av 号
         vid: Vid,

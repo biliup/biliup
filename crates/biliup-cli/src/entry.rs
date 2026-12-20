@@ -1,32 +1,140 @@
-//! Native CLI entry point: argument parsing, logging and command dispatch.
+//! Native CLI entry point: argument parsing, stdout-safe logging, unified agent
+//! execution pipeline, in-process MCP executor, and Web server startup.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use biliup::bilibili_api::WriteGate;
+use biliup::uploader::credential;
 use biliup::uploader::util::SubmitOption;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use error_stack::ResultExt;
 use futures::future::BoxFuture;
+use serde_json::{Map, Value, json};
 use time::macros::format_description;
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, reload};
+use url::Url;
 
 use crate::LogHandle;
-use crate::cli::{Cli, Commands, expand_path};
-use crate::downloader::{DownloadCliOptions, download_with_cli_options, generate_json};
+use crate::agent::{
+    self, AgentError, AgentResult, AuditLogger, ContextKind, ContextStore, DEFAULT_COOKIE_FILENAME,
+    GlobalAgentFlags, WriteActionSpec, WriteGateOutcome, check_write_gate, emit_success,
+    read_stdin_json, redact_credential_path, redact_value, resolve_config_dir, resolve_cookie_path,
+    with_timeout,
+};
+use crate::agent_domains_community::analytics_cli::{self, AnalyticsAction, SnapshotAction};
+use crate::agent_domains_community::comment_cli::{self, CommentAction, DraftAction};
+use crate::agent_domains_community::danmaku_cli::{self, DanmakuAction};
+use crate::agent_domains_community::dynamic_cli::{self, DynamicAction};
+use crate::agent_domains_community::favorite_cli::{self, FavoriteAction};
+use crate::agent_domains_community::history_cli::{self, HistoryAction};
+use crate::agent_domains_community::message_cli::{self, MessageAction};
+use crate::agent_domains_community::watchlater_cli::{self, WatchlaterAction};
+use crate::agent_domains_creator::CreatorContext;
+use crate::agent_domains_creator::config_cli::{self, ConfigAction};
+use crate::agent_domains_creator::live_cli::{self, LiveAction};
+use crate::agent_domains_creator::media_cli::{self, MediaAction};
+use crate::agent_domains_creator::record_cli::{self, RecordAction};
+use crate::agent_domains_creator::task_cli::{self, TaskAction};
+use crate::agent_domains_creator::template_cli::{self, TemplateAction};
+use crate::agent_domains_creator::video_write_cli::{self, VideoWriteAction, VideoWriteArgs};
+use crate::agent_domains_discovery::{
+    UserSubcommand, VideoArgs, execute_search, execute_trending, execute_user_bili, execute_video,
+    is_web_admin_action, load_api_client,
+};
+use crate::agent_ext::ExtRuntimeContext;
+use crate::agent_ext::assistant::{
+    self, AgentSubcommand, ApprovalsSubcommand, KbSubcommand, ProfileSubcommand,
+};
+use crate::agent_ext::events::{self, EventsSubcommand};
+use crate::agent_ext::mcp::{self, McpCommandExecutor, McpSubcommand};
+use crate::agent_ext::plugin::{self, PluginKind, PluginManager, PluginSubcommand};
+use crate::agent_ext::workflow::{self, WorkflowSubcommand};
+use crate::agent_skill_cli::{self, SkillAction};
+use crate::cli::{
+    Cli, Commands, NodeAction, ServerAction, UnifiedVideoSubcommand, UserAction, expand_path,
+};
+use crate::downloader::{
+    DownloadCliOptions, download_with_extended_options, generate_json,
+    probe_vod_formats_structured,
+};
+use crate::season_cli::{self, SeasonAction};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::fleet::FleetOptions;
 use crate::uploader::{
-    append, comments, edit, list, login, renew, reply, show, upload_by_command, upload_by_config,
+    append, comments, edit, list, login, login_by_cookies, renew, reply, show, upload_by_command,
+    upload_by_config,
 };
 
 pub const DEFAULT_LOG_FILTER: &str = "tower_http=debug,info";
+pub const QUIET_LOG_FILTER: &str = "warn";
 pub const LOG_FILE: &str = "ds_update.log";
 
 static LOG_HANDLE: OnceLock<LogHandle> = OnceLock::new();
+static LOG_TO_STDERR: AtomicBool = AtomicBool::new(false);
+
+/// Dynamic console writer that routes tracing output strictly to `stderr`
+/// whenever `--json`, `--jsonl`, `--quiet`, `mcp serve`, or `events listen` is active.
+#[derive(Clone, Copy, Default)]
+struct ConsoleLogWriter;
+
+enum ConsoleWriterGuard {
+    Stdout(std::io::Stdout),
+    Stderr(std::io::Stderr),
+}
+
+impl Write for ConsoleWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Stdout(out) => out.write(buf),
+            Self::Stderr(err) => err.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Stdout(out) => out.flush(),
+            Self::Stderr(err) => err.flush(),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for ConsoleLogWriter {
+    type Writer = ConsoleWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        if LOG_TO_STDERR.load(Ordering::Relaxed) {
+            ConsoleWriterGuard::Stderr(std::io::stderr())
+        } else {
+            ConsoleWriterGuard::Stdout(std::io::stdout())
+        }
+    }
+}
+
+/// Returns `true` if raw CLI arguments (before `--`) request `--json` or `--jsonl`.
+pub fn raw_args_request_machine_output<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    for arg in args {
+        let s = arg.as_ref().to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "--json" || s == "--jsonl" {
+            return true;
+        }
+    }
+    false
+}
 
 /// Fills in the default subcommand: no subcommand, or the legacy `start`, means `server`.
 pub fn with_default_command<I, T>(args: I) -> Vec<OsString>
@@ -61,8 +169,42 @@ pub fn log_filter_directives(cli_value: Option<&str>, env_value: Option<&str>) -
         .to_owned()
 }
 
+/// Returns `true` when console logs must be routed to `stderr` to keep `stdout` pure.
+pub fn uses_stderr_logging(cli: &Cli) -> bool {
+    cli.agent.is_machine_output()
+        || cli.agent.quiet
+        || is_mcp_serve(&cli.command)
+        || matches!(
+            cli.command,
+            Commands::Events(ref e) if matches!(e.action, EventsSubcommand::Listen { .. })
+        )
+}
+
+fn is_mcp_serve(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Mcp(m) if matches!(m.action, McpSubcommand::Serve(_))
+    )
+}
+
+/// Computes the effective log filter: explicit `--rust-log` > `RUST_LOG` >
+/// `"warn"` (when `--quiet` or `mcp serve`) > [`DEFAULT_LOG_FILTER`].
+pub fn effective_log_filter(cli: &Cli, env_value: Option<&str>) -> String {
+    if let Some(explicit) = cli.rust_log.as_deref() {
+        return explicit.to_owned();
+    }
+    if let Some(env) = env_value.filter(|value| !value.trim().is_empty()) {
+        return env.to_owned();
+    }
+    if cli.agent.quiet || is_mcp_serve(&cli.command) {
+        return QUIET_LOG_FILTER.to_owned();
+    }
+    DEFAULT_LOG_FILTER.to_owned()
+}
+
+/// Only starting the HTTP Web server (`biliup server` with no subcommand) writes `ds_update.log`.
 pub fn writes_log_file(command: &Commands) -> bool {
-    matches!(command, Commands::Server { .. })
+    matches!(command, Commands::Server { action: None, .. })
 }
 
 /// Keeps the log file writer alive; drop it only after the command has finished.
@@ -77,20 +219,24 @@ impl Logging {
     }
 }
 
-/// Initialises logging for `cli`: console output, plus `ds_update.log` in the
-/// working directory for the `server` command.
+/// Initialises logging for `cli`: console output (routed to `stderr` in machine/quiet/MCP modes),
+/// plus `ds_update.log` in the working directory when starting `biliup server`.
 pub fn init_tracing(cli: &Cli) -> Logging {
     let env = std::env::var("RUST_LOG").ok();
-    init_tracing_with(
-        &log_filter_directives(cli.rust_log.as_deref(), env.as_deref()),
-        writes_log_file(&cli.command),
-    )
+    let filter = effective_log_filter(cli, env.as_deref());
+    let to_stderr = uses_stderr_logging(cli);
+    init_tracing_inner(&filter, writes_log_file(&cli.command), to_stderr)
 }
 
 /// Installs the global subscriber on the first call. Later calls in the same
-/// process keep the existing layers and only
-/// swap the filter.
+/// process keep the existing layers and only swap the filter.
 pub fn init_tracing_with(filter: &str, log_file: bool) -> Logging {
+    init_tracing_inner(filter, log_file, false)
+}
+
+fn init_tracing_inner(filter: &str, log_file: bool, to_stderr: bool) -> Logging {
+    LOG_TO_STDERR.store(to_stderr, Ordering::Relaxed);
+
     if let Some(handle) = LOG_HANDLE.get() {
         let _ = handle.modify(|current| *current = EnvFilter::new(filter));
         return Logging {
@@ -118,7 +264,11 @@ pub fn init_tracing_with(filter: &str, log_file: bool) -> Logging {
 
     let installed = tracing_subscriber::registry()
         .with(filter_layer)
-        .with(tracing_subscriber::fmt::layer().with_timer(timer))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_timer(timer)
+                .with_writer(ConsoleLogWriter),
+        )
         .with(file_layer)
         .try_init()
         .is_ok();
@@ -131,117 +281,974 @@ pub fn init_tracing_with(filter: &str, log_file: bool) -> Logging {
     }
 }
 
-/// Initialises logging and runs the command described by `cli`.
-pub async fn run(cli: Cli) -> AppResult<()> {
+/// Initialises logging and runs the command described by `cli` with structured [`AgentError`]s.
+pub async fn run_agent(cli: Cli) -> AgentResult<()> {
     let logging = init_tracing(&cli);
-    dispatch(cli, logging.handle()).await
+    dispatch_agent(cli, logging.handle()).await
 }
 
-/// Runs the command described by `cli`. Logging must already be initialised;
-/// `log_handle` lets the Web UI change the log level at runtime.
+/// Legacy compatibility entry point returning `AppResult<()>`.
+pub async fn run(cli: Cli) -> AppResult<()> {
+    run_agent(cli).await.map_err(AgentError::into_app_report)
+}
+
+/// Legacy compatibility dispatcher returning `AppResult<()>`.
 pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
-    let user_cookie = expand_path(cli.user_cookie);
-    let proxy = cli.proxy.as_deref();
+    dispatch_agent(cli, log_handle)
+        .await
+        .map_err(AgentError::into_app_report)
+}
+
+/// Dispatches `cli` using the unified agent protocol (`--json`, `--jsonl`, `--fields`,
+/// `--timeout`, `--stdin-json`, `--quiet`, safety gates, and audit logging).
+pub async fn dispatch_agent(cli: Cli, log_handle: LogHandle) -> AgentResult<()> {
+    let format = cli.agent.output_format();
+    let fields = cli.agent.parsed_fields();
+    let quiet = cli.agent.quiet;
+    let timeout = cli.agent.timeout;
+
+    let stdin_params = if cli.agent.stdin_json && !is_mcp_serve(&cli.command) {
+        Some(read_stdin_json()?)
+    } else {
+        None
+    };
+
+    let outcome = with_timeout(
+        timeout,
+        execute_command(cli, log_handle, None, stdin_params),
+    )
+    .await?;
+
+    match outcome {
+        CommandDispatchOutcome::Structured { data, human } => {
+            emit_success(
+                &mut std::io::stdout(),
+                format,
+                data,
+                &human,
+                fields.as_deref(),
+                quiet,
+            )?;
+        }
+        CommandDispatchOutcome::AlreadyEmitted => {}
+    }
+
+    Ok(())
+}
+
+/// Result of executing a parsed CLI command in-process.
+#[derive(Debug)]
+pub enum CommandDispatchOutcome {
+    Structured { data: Value, human: String },
+    AlreadyEmitted,
+}
+
+/// In-process [`McpCommandExecutor`] that invokes the unified CLI dispatcher directly
+/// without spawning subprocesses while inheriting `account`, `context`, `user_cookie`,
+/// `proxy`, and `config_dir`.
+pub struct InProcessMcpExecutor {
+    pub account: Option<String>,
+    pub context: Option<String>,
+    pub user_cookie: PathBuf,
+    pub proxy: Option<String>,
+    pub config_dir: PathBuf,
+    pub log_handle: LogHandle,
+}
+
+#[async_trait::async_trait]
+impl McpCommandExecutor for InProcessMcpExecutor {
+    async fn run_cli_json(&self, args: Vec<String>) -> Result<Value, Value> {
+        let mut argv: Vec<String> = vec![
+            "biliup".to_string(),
+            "--json".to_string(),
+            "--no-interactive".to_string(),
+        ];
+        if let Some(ref proxy) = self.proxy
+            && !proxy.trim().is_empty()
+        {
+            argv.push("--proxy".to_string());
+            argv.push(proxy.clone());
+        }
+        if self.user_cookie != Path::new(DEFAULT_COOKIE_FILENAME)
+            && !self.user_cookie.as_os_str().is_empty()
+        {
+            argv.push("--user-cookie".to_string());
+            argv.push(self.user_cookie.to_string_lossy().into_owned());
+        }
+        if let Some(ref account) = self.account
+            && !account.trim().is_empty()
+        {
+            argv.push("--account".to_string());
+            argv.push(account.clone());
+        }
+        if let Some(ref context) = self.context
+            && !context.trim().is_empty()
+        {
+            argv.push("--context".to_string());
+            argv.push(context.clone());
+        }
+        argv.extend(args);
+
+        let sub_cli = Cli::try_parse_from(&argv).map_err(|e| {
+            let err = AgentError::invalid_argument(e.to_string());
+            serde_json::to_value(err.redacted()).unwrap_or_else(|_| {
+                json!({
+                    "code": "INVALID_ARGUMENT",
+                    "message": e.to_string(),
+                    "retryable": false,
+                })
+            })
+        })?;
+
+        if is_mcp_serve(&sub_cli.command)
+            || matches!(sub_cli.command, Commands::Server { action: None, .. })
+        {
+            let err = AgentError::invalid_argument(
+                "Long-running `server` and `mcp serve` commands cannot be invoked recursively via MCP tools",
+            );
+            return Err(serde_json::to_value(err.redacted()).unwrap_or(Value::Null));
+        }
+
+        let timeout = sub_cli.agent.timeout;
+        let fields = sub_cli.agent.parsed_fields();
+        let fut = execute_command(
+            sub_cli,
+            self.log_handle.clone(),
+            Some(self.config_dir.clone()),
+            None,
+        );
+        let outcome = with_timeout(timeout, Box::pin(fut)).await;
+        match outcome {
+            Ok(CommandDispatchOutcome::Structured { data, .. }) => {
+                let projected = match fields.as_deref() {
+                    Some(f) if !f.is_empty() => agent::project_fields(data, f),
+                    _ => data,
+                };
+                Ok(redact_value(projected))
+            }
+            Ok(CommandDispatchOutcome::AlreadyEmitted) => Ok(json!({ "ok": true })),
+            Err(agent_err) => {
+                let safe = agent_err.redacted();
+                Err(serde_json::to_value(&safe).unwrap_or_else(|_| {
+                    json!({
+                        "code": safe.code.as_str(),
+                        "message": safe.message,
+                        "retryable": safe.retryable,
+                    })
+                }))
+            }
+        }
+    }
+}
+
+/// Resolved execution context shared across all domains for one CLI invocation.
+struct ResolvedRuntime {
+    config_dir: PathBuf,
+    context_name: String,
+    work_dir: PathBuf,
+    explicit_cookie: Option<PathBuf>,
+    default_cookie: PathBuf,
+    user_cookie: PathBuf,
+    account_name: Option<String>,
+    proxy: Option<String>,
+    creator_ctx: CreatorContext,
+    ext_ctx: ExtRuntimeContext,
+    audit: AuditLogger,
+}
+
+impl ResolvedRuntime {
+    fn resolve(cli: &Cli, config_dir_override: Option<PathBuf>) -> AgentResult<Self> {
+        let config_dir = config_dir_override.unwrap_or_else(resolve_config_dir);
+        let ctx_store = ContextStore::new(&config_dir);
+        let context_entry = ctx_store.resolve(cli.agent.context.as_deref())?;
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let work_dir = match context_entry.kind {
+            ContextKind::Local => context_entry
+                .work_dir
+                .clone()
+                .map(expand_path)
+                .unwrap_or(cwd),
+            ContextKind::Remote => cwd,
+        };
+
+        let explicit_cookie = if cli.user_cookie != Path::new(DEFAULT_COOKIE_FILENAME)
+            && !cli.user_cookie.as_os_str().is_empty()
+        {
+            Some(expand_path(cli.user_cookie.clone()))
+        } else {
+            None
+        };
+        let default_cookie = work_dir.join(DEFAULT_COOKIE_FILENAME);
+        let resolved_cred = resolve_cookie_path(
+            &config_dir,
+            explicit_cookie.as_deref(),
+            cli.agent.account.as_deref(),
+            &default_cookie,
+        )?;
+
+        let (remote_url, remote_auth) = if context_entry.kind == ContextKind::Remote {
+            let raw_url = context_entry.server_url.as_deref().ok_or_else(|| {
+                AgentError::invalid_argument(format!(
+                    "Remote context '{}' is missing server_url",
+                    context_entry.name
+                ))
+            })?;
+            let parsed_url = Url::parse(raw_url).map_err(AgentError::from)?;
+            let auth = context_entry
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| {
+                    if t.starts_with("Bearer ") || t.starts_with("Basic ") {
+                        t.to_string()
+                    } else {
+                        format!("Bearer {t}")
+                    }
+                })
+                .or_else(|| {
+                    context_entry
+                        .session_cookie
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|c| format!("cookie:{c}"))
+                });
+            (Some(parsed_url), auth)
+        } else {
+            (None, None)
+        };
+
+        let account_name = resolved_cred
+            .account_name
+            .clone()
+            .or_else(|| cli.agent.account.clone());
+
+        let creator_ctx = CreatorContext {
+            user_cookie: resolved_cred.path.clone(),
+            proxy: cli.proxy.clone(),
+            work_dir: work_dir.clone(),
+            config_dir: config_dir.clone(),
+            remote_url,
+            remote_auth,
+            dry_run: cli.agent.dry_run,
+            confirmed: cli.agent.yes,
+            read_only: cli.agent.read_only,
+        };
+
+        let ext_ctx = ExtRuntimeContext {
+            config_dir: config_dir.clone(),
+            work_dir: work_dir.clone(),
+            user_cookie: resolved_cred.path.clone(),
+            account: account_name.clone(),
+            read_only: cli.agent.read_only,
+            dry_run: cli.agent.dry_run,
+            yes: cli.agent.yes,
+            no_interactive: cli.agent.no_interactive,
+            json: cli.agent.json,
+            jsonl: cli.agent.jsonl,
+            timeout_secs: cli.agent.timeout.map(|d| d.as_secs().max(1)),
+        };
+
+        let audit = AuditLogger::new(&config_dir);
+
+        Ok(Self {
+            config_dir,
+            context_name: context_entry.name,
+            work_dir,
+            explicit_cookie,
+            default_cookie,
+            user_cookie: resolved_cred.path,
+            account_name,
+            proxy: cli.proxy.clone(),
+            creator_ctx,
+            ext_ctx,
+            audit,
+        })
+    }
+
+    fn log_audit(
+        &self,
+        flags: &GlobalAgentFlags,
+        action: &str,
+        target: &str,
+        params: Option<Value>,
+        res: &AgentResult<(Value, String)>,
+        dry_run: bool,
+    ) {
+        let outcome = match res {
+            Ok((_, human)) => {
+                let first_line = human.lines().next().unwrap_or("ok").to_string();
+                Ok(first_line)
+            }
+            Err(err) => Err(err.clone()),
+        };
+        let _ = self.audit.log_write_outcome(
+            flags,
+            &self.context_name,
+            action,
+            target,
+            params,
+            &outcome,
+            dry_run,
+        );
+    }
+}
+
+/// Core command execution function shared by `dispatch_agent` and [`InProcessMcpExecutor`].
+pub async fn execute_command(
+    mut cli: Cli,
+    log_handle: LogHandle,
+    config_dir_override: Option<PathBuf>,
+    stdin_params: Option<Map<String, Value>>,
+) -> AgentResult<CommandDispatchOutcome> {
+    if let Some(ref map) = stdin_params {
+        apply_stdin_json_overrides(&mut cli.command, map);
+    }
+
+    let rt = ResolvedRuntime::resolve(&cli, config_dir_override)?;
+    let flags = cli.agent;
+    let proxy = rt.proxy.as_deref();
 
     match cli.command {
-        Commands::Login => login(user_cookie, proxy).await?,
-        Commands::Renew => renew(user_cookie, proxy).await?,
-        Commands::Upload {
-            video_path,
-            config: None,
-            line,
-            limit,
-            chunk_size,
-            studio,
-            submit,
-        } => {
-            let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
-            upload_by_command(
-                studio,
-                user_cookie,
-                video_path,
-                line,
-                limit,
-                chunk_size,
-                submit.unwrap_or(SubmitOption::App),
+        // -------------------------------------------------------------------
+        // Core Agent Architecture (auth, context, commands, schema, doctor, self)
+        // -------------------------------------------------------------------
+        Commands::Auth(cmd) => {
+            let (data, human) = agent::run_auth_cmd(
+                &cmd,
+                &flags,
+                &rt.config_dir,
+                rt.explicit_cookie.as_deref(),
+                &rt.default_cookie,
                 proxy,
             )
-            .await?
+            .await?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Upload {
-            video_path: _,
-            config: Some(config),
-            chunk_size,
-            submit,
-            ..
-        } => upload_by_config(expand_path(config), user_cookie, chunk_size, submit, proxy).await?,
-        Commands::Append {
-            video_path,
-            vid,
-            line,
-            limit,
-            chunk_size,
-            studio: _,
-            submit,
-        } => {
-            let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
-            append(
-                user_cookie,
-                vid,
-                video_path,
-                line,
-                limit,
-                chunk_size,
-                submit.unwrap_or(SubmitOption::App),
+        Commands::Context(cmd) => {
+            let (data, human) = agent::run_context_cmd(&cmd, &flags, &rt.config_dir).await?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Commands(args) => {
+            let root = Cli::command();
+            let (data, human) = agent::run_commands_list(&root, &args, &rt.config_dir)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Schema(args) => {
+            let root = Cli::command();
+            let (data, human) = agent::run_schema(&root, &args, &rt.config_dir)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Doctor(args) => {
+            let (data, human) = agent::run_doctor(
+                &args,
+                &flags,
+                &rt.config_dir,
+                rt.explicit_cookie.as_deref(),
+                &rt.default_cookie,
                 proxy,
             )
-            .await?
+            .await?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Show { vid } => show(user_cookie, vid, proxy).await?,
-        Commands::Edit {
-            vid,
-            changes,
-            to_end,
-        } => edit(user_cookie, vid, changes, to_end, proxy).await?,
-        Commands::Comments { vid, sort, pn, ps } => {
-            comments(user_cookie, vid, sort, pn, ps, proxy).await?
+        Commands::SelfCmd(cmd) => {
+            let root = Cli::command();
+            let (data, human) = agent::run_self_cmd(&cmd, &root, &flags, proxy).await?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Reply {
-            vid,
-            rpid,
-            message,
-            execute,
-        } => reply(user_cookie, vid, rpid, message, execute, proxy).await?,
-        Commands::DumpFlv { file_name } => generate_json(expand_path(file_name))?,
-        Commands::Download {
-            url,
-            output,
-            split_size,
-            split_time,
-            quality,
-            list_formats,
-            page,
-            vod,
-            live,
-        } => {
-            download_with_cli_options(
-                &url,
-                output,
-                split_size,
-                split_time,
-                Some(user_cookie.as_path()),
-                proxy,
-                DownloadCliOptions {
-                    quality,
-                    list_formats,
-                    page,
-                    force_vod: vod,
-                    force_live: live,
+
+        // -------------------------------------------------------------------
+        // Discovery Domain (search, trending, video read, user bili + web admin)
+        // -------------------------------------------------------------------
+        Commands::Search(args) => {
+            let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                .map_err(AgentError::from)?;
+            let (data, human) = execute_search(&client, args)
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Trending(args) => {
+            let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                .map_err(AgentError::from)?;
+            let (data, human) = execute_trending(&client, args)
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Video(video_args) => match video_args.action {
+            UnifiedVideoSubcommand::Read(read_action) => {
+                let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                    .map_err(AgentError::from)?;
+                let (data, human) = execute_video(&client, VideoArgs { action: read_action })
+                    .await
+                    .map_err(AgentError::from)?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+            UnifiedVideoSubcommand::Write(write_action) => {
+                let audit_meta = video_write_audit_meta(&write_action);
+                let res = video_write_cli::run(
+                    VideoWriteArgs {
+                        action: write_action,
+                    },
+                    &rt.creator_ctx,
+                )
+                .await
+                .map_err(AgentError::from);
+                if let Some((act, target)) = audit_meta {
+                    rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+                }
+                let (data, human) = res?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+        },
+        Commands::User { action } => {
+            if is_web_admin_action(&action) {
+                let audit_meta = match &action {
+                    UserAction::ResetPassword { username } => {
+                        Some(("user.reset-password", username.clone()))
+                    }
+                    _ => None,
+                };
+                let res = crate::web_user_cli::run_structured(action, &rt.work_dir, &flags).await;
+                if let Some((act, target)) = audit_meta {
+                    rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+                }
+                let (data, human) = res?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            } else {
+                let allow_guest = user_bili_allows_guest(&action);
+                let client = load_api_client(Some(&rt.user_cookie), proxy, allow_guest)
+                    .map_err(AgentError::from)?;
+                let (data, human) = execute_user_bili(&client, action)
+                    .await
+                    .map_err(AgentError::from)?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Community & Analytics Domains
+        // -------------------------------------------------------------------
+        Commands::History(args) => {
+            if let Some(spec) = history_write_spec(&args.action) {
+                match check_write_gate(&flags, &spec) {
+                    Ok(WriteGateOutcome::DryRun(preview)) => {
+                        let pair = (preview.to_value(), preview.render_human());
+                        let res = Ok(pair.clone());
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            true,
+                        );
+                        return Ok(CommandDispatchOutcome::Structured {
+                            data: pair.0,
+                            human: pair.1,
+                        });
+                    }
+                    Ok(WriteGateOutcome::Proceed) => {
+                        let res = history_cli::run(
+                            args,
+                            rt.user_cookie.clone(),
+                            proxy,
+                            WriteGate::confirmed(),
+                        )
+                        .await
+                        .map_err(AgentError::from);
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            false,
+                        );
+                        let (data, human) = res?;
+                        return Ok(CommandDispatchOutcome::Structured { data, human });
+                    }
+                    Err(err) => {
+                        let res: AgentResult<(Value, String)> = Err(err.clone());
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            false,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            let (data, human) = if matches!(args.action, HistoryAction::SearchLocal { .. }) {
+                history_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
+            } else {
+                history_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?
+            };
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Watchlater(args) => {
+            if let Some(spec) = watchlater_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    watchlater_cli::run(args, user_cookie, proxy, gate)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) =
+                watchlater_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Favorite(args) => {
+            if let Some(spec) = favorite_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    favorite_cli::run(args, user_cookie, proxy, gate)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) =
+                favorite_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Comment(args) => {
+            if let Some(spec) = comment_write_spec(&args.action) {
+                let is_local_draft = matches!(
+                    args.action,
+                    CommentAction::Draft {
+                        action: DraftAction::Create { .. } | DraftAction::Delete { .. }
+                    }
+                );
+                let config_dir = rt.config_dir.clone();
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    if is_local_draft {
+                        comment_cli::execute_draft_local(&args, &config_dir)
+                            .map_err(AgentError::from)
+                    } else {
+                        comment_cli::run(args, user_cookie, proxy, gate)
+                            .await
+                            .map_err(AgentError::from)
+                    }
+                })
+                .await;
+            }
+            let (data, human) = if matches!(
+                args.action,
+                CommentAction::Draft {
+                    action: DraftAction::List
+                }
+            ) {
+                comment_cli::execute_draft_local(&args, &rt.config_dir)
+                    .map_err(AgentError::from)?
+            } else {
+                comment_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?
+            };
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Danmaku(args) => {
+            if let Some(spec) = danmaku_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    danmaku_cli::run(args, user_cookie, proxy, gate)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) =
+                danmaku_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Dynamic(args) => {
+            if let Some(spec) = dynamic_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    dynamic_cli::run(args, user_cookie, proxy, gate)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) =
+                dynamic_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Message(args) => {
+            if let Some(spec) = message_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
+                    message_cli::run(args, user_cookie, proxy, gate)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) =
+                message_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
+                    .await
+                    .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Analytics(args) => {
+            if let Some(spec) = analytics_write_spec(&args.action) {
+                let user_cookie = rt.user_cookie.clone();
+                return run_gated_community_write(&rt, &flags, spec, |_gate| async move {
+                    analytics_cli::run(args, user_cookie, proxy)
+                        .await
+                        .map_err(AgentError::from)
+                })
+                .await;
+            }
+            let (data, human) = if matches!(
+                args.action,
+                AnalyticsAction::Snapshot {
+                    action: SnapshotAction::List | SnapshotAction::Diff { .. }
+                }
+            ) {
+                analytics_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
+            } else {
+                analytics_cli::run(args, rt.user_cookie.clone(), proxy)
+                    .await
+                    .map_err(AgentError::from)?
+            };
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+
+        // -------------------------------------------------------------------
+        // Creator / Service Bridge Domains
+        // -------------------------------------------------------------------
+        Commands::Template(args) => {
+            let audit_meta = match &args.action {
+                TemplateAction::Create { template_name, .. } => {
+                    Some(("template.create", template_name.clone()))
+                }
+                TemplateAction::Update { id_or_name, .. } => {
+                    Some(("template.update", id_or_name.clone()))
+                }
+                TemplateAction::Delete { id_or_name } => {
+                    Some(("template.delete", id_or_name.clone()))
+                }
+                TemplateAction::Export {
+                    id_or_name,
+                    output: Some(_),
+                    ..
+                } => Some(("template.export", id_or_name.clone())),
+                _ => None,
+            };
+            let res = template_cli::run(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Live(args) => {
+            let audit_meta = match &args.action {
+                LiveAction::UpdateRoom { room_id, .. } => Some((
+                    "live.update-room",
+                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+                )),
+                LiveAction::Start { room_id, .. } => Some((
+                    "live.start",
+                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+                )),
+                LiveAction::Stop { room_id, .. } => Some((
+                    "live.stop",
+                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+                )),
+                _ => None,
+            };
+            let res = live_cli::run(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Record(args) => {
+            let audit_meta = match &args.action {
+                RecordAction::Add { url, .. } => Some(("record.add", url.clone())),
+                RecordAction::Update { id_or_url, .. } => {
+                    Some(("record.update", id_or_url.clone()))
+                }
+                RecordAction::Remove { id_or_url } => Some(("record.remove", id_or_url.clone())),
+                RecordAction::Pause { id_or_url } => Some(("record.pause", id_or_url.clone())),
+                RecordAction::Resume { id_or_url } => Some(("record.resume", id_or_url.clone())),
+                RecordAction::StartOnce { url, .. } => Some(("record.start-once", url.clone())),
+                RecordAction::Cleanup { older_than, .. } => {
+                    Some(("record.cleanup", older_than.clone()))
+                }
+                _ => None,
+            };
+            let res = record_cli::run(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Media(args) => {
+            let audit_meta = media_audit_meta(&args.action);
+            let res = media_cli::run(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Task(args) => {
+            let audit_meta = match &args.action {
+                TaskAction::Cancel { id, .. } => Some(("task.cancel", id.clone())),
+                TaskAction::Retry { id, .. } => Some(("task.retry", id.clone())),
+                _ => None,
+            };
+            let res = task_cli::run(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Config(args) => {
+            let audit_meta = match &args.action {
+                ConfigAction::Set { key, .. } => Some(("config.set", key.clone())),
+                ConfigAction::Init { output, .. } => Some((
+                    "config.init",
+                    output
+                        .as_ref()
+                        .map_or_else(|| "config.toml".into(), |p| p.display().to_string()),
+                )),
+                _ => None,
+            };
+            let res = config_cli::run_config(args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+
+        // -------------------------------------------------------------------
+        // Agent Extension Subsystems (events, workflow, agent, plugin, skill, mcp)
+        // -------------------------------------------------------------------
+        Commands::Events(args) => {
+            let is_listen = matches!(args.action, EventsSubcommand::Listen { .. });
+            let audit_meta = match &args.action {
+                EventsSubcommand::Emit { event_type, .. } => {
+                    Some(("events.emit", event_type.clone()))
+                }
+                _ => None,
+            };
+            let res = events::run(args, &rt.ext_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            if is_listen {
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            } else {
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+        }
+        Commands::Workflow(args) => {
+            let audit_meta = match &args.action {
+                WorkflowSubcommand::Run { target, .. } => Some(("workflow.run", target.clone())),
+                WorkflowSubcommand::Resume { run_id } => Some(("workflow.resume", run_id.clone())),
+                WorkflowSubcommand::Init { target, .. } => Some(("workflow.init", target.clone())),
+                _ => None,
+            };
+            let res = workflow::run(args, &rt.ext_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Agent(args) => {
+            let audit_meta = match &args.action {
+                AgentSubcommand::Profile { action } => match action {
+                    ProfileSubcommand::Set { account, .. } => {
+                        Some(("agent.profile.set", account.clone()))
+                    }
+                    ProfileSubcommand::Delete { account } => {
+                        Some(("agent.profile.delete", account.clone()))
+                    }
+                    _ => None,
                 },
+                AgentSubcommand::Kb { action } => match action {
+                    KbSubcommand::Add { title, .. } => Some(("agent.kb.add", title.clone())),
+                    KbSubcommand::Remove { id } => Some(("agent.kb.remove", id.clone())),
+                    _ => None,
+                },
+                AgentSubcommand::Approvals { action } => match action {
+                    ApprovalsSubcommand::Approve { id, .. } => {
+                        Some(("agent.approvals.approve", id.clone()))
+                    }
+                    ApprovalsSubcommand::Reject { id, .. } => {
+                        Some(("agent.approvals.reject", id.clone()))
+                    }
+                    _ => None,
+                },
+                AgentSubcommand::ContextPack { .. } => None,
+            };
+            let res = assistant::run(args, &rt.ext_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Plugin(args) => {
+            let audit_meta = match &args.action {
+                PluginSubcommand::Install { source, .. } => {
+                    Some(("plugin.install", source.clone()))
+                }
+                PluginSubcommand::Upgrade { name, .. } => Some(("plugin.upgrade", name.clone())),
+                PluginSubcommand::Remove { name } => Some(("plugin.remove", name.clone())),
+                PluginSubcommand::Enable { name } => Some(("plugin.enable", name.clone())),
+                PluginSubcommand::Disable { name } => Some(("plugin.disable", name.clone())),
+                PluginSubcommand::Run { name, .. } => Some(("plugin.run", name.clone())),
+                PluginSubcommand::Init { dir, .. } => {
+                    Some(("plugin.init", dir.display().to_string()))
+                }
+                _ => None,
+            };
+            let res = plugin::run(args, &rt.ext_ctx)
+                .await
+                .map_err(AgentError::from);
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Skill(args) => {
+            let skill_spec = skill_write_spec(&args.action);
+            if let Some(ref spec) = skill_spec {
+                if flags.read_only {
+                    let err = AgentError::read_only_mode(&spec.action);
+                    let res: AgentResult<(Value, String)> = Err(err.clone());
+                    rt.log_audit(
+                        &flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params.clone()),
+                        &res,
+                        false,
+                    );
+                    return Err(err);
+                }
+                if !flags.dry_run && spec.high_risk {
+                    // Enforce non-interactive confirmation for destructive skill removals
+                    if let Err(err) = check_write_gate(&flags, spec) {
+                        let res: AgentResult<(Value, String)> = Err(err.clone());
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params.clone()),
+                            &res,
+                            false,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            let root = Cli::command();
+            let res = agent_skill_cli::execute_with_options(
+                args,
+                Some(&rt.config_dir),
+                Some(&root),
+                flags.dry_run,
             )
-            .await?
+            .map_err(AgentError::from);
+            if let Some(spec) = skill_spec {
+                rt.log_audit(
+                    &flags,
+                    &spec.action,
+                    &spec.target,
+                    Some(spec.params),
+                    &res,
+                    flags.dry_run,
+                );
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Mcp(args) => {
+            let is_serve = matches!(args.action, McpSubcommand::Serve(_));
+            let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
+                account: rt.account_name.clone(),
+                context: Some(rt.context_name.clone()),
+                user_cookie: rt.user_cookie.clone(),
+                proxy: rt.proxy.clone(),
+                config_dir: rt.config_dir.clone(),
+                log_handle,
+            });
+            let (data, human) = mcp::run_with_executor(args, &rt.ext_ctx, executor)
+                .await
+                .map_err(AgentError::from)?;
+            if is_serve {
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            } else {
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Server (start HTTP server OR `biliup server status`) & Node & Season
+        // -------------------------------------------------------------------
+        Commands::Server {
+            action: Some(ServerAction::Status(status_args)),
+            ..
+        } => {
+            let (data, human) = config_cli::run_server_status(status_args, &rt.creator_ctx)
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
         }
         Commands::Server {
+            action: None,
             bind,
             port,
             auth,
@@ -257,7 +1264,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                 auth,
                 secure_session_cookie,
                 config,
-                user_cookie,
+                user_cookie: rt.user_cookie,
                 work_dir: None,
                 log_handle,
                 listener: None,
@@ -270,11 +1277,621 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                     relay_urls: relay_url,
                 },
             })
-            .await?
+            .await
+            .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
         }
-        Commands::User { action } => crate::web_user_cli::run(action).await?,
-        Commands::Node { action } => crate::node_cli::run(action).await?,
-        Commands::Season(args) => crate::season_cli::run(args, user_cookie, proxy).await?,
+        Commands::Node { action } => {
+            let audit_meta = match &action {
+                NodeAction::Join { .. } => Some(("node.join", "data/node.json".to_string())),
+                NodeAction::Leave => Some(("node.leave", "data/node.json".to_string())),
+                NodeAction::Status => None,
+            };
+            let res = crate::node_cli::run_structured(action, &rt.work_dir, &flags).await;
+            if let Some((act, target)) = audit_meta {
+                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+            }
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Season(args) => {
+            if let Some(spec) = season_write_spec(&args.action) {
+                match check_write_gate(&flags, &spec) {
+                    Ok(WriteGateOutcome::DryRun(preview)) => {
+                        let pair = (preview.to_value(), preview.render_human());
+                        let res = Ok(pair.clone());
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            true,
+                        );
+                        return Ok(CommandDispatchOutcome::Structured {
+                            data: pair.0,
+                            human: pair.1,
+                        });
+                    }
+                    Ok(WriteGateOutcome::Proceed) => {
+                        let res = season_cli::run_structured(args, rt.user_cookie.clone(), proxy)
+                            .await
+                            .map_err(AgentError::from);
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            false,
+                        );
+                        let (data, human) = res?;
+                        return Ok(CommandDispatchOutcome::Structured { data, human });
+                    }
+                    Err(err) => {
+                        let res: AgentResult<(Value, String)> = Err(err.clone());
+                        rt.log_audit(
+                            &flags,
+                            &spec.action,
+                            &spec.target,
+                            Some(spec.params),
+                            &res,
+                            false,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            let (data, human) = season_cli::run_structured(args, rt.user_cookie.clone(), proxy)
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+
+        // -------------------------------------------------------------------
+        // Legacy Top-Level Commands (Backward Compatible + Agent Safety/JSON)
+        // -------------------------------------------------------------------
+        Commands::Login => {
+            let target = redact_credential_path(&rt.user_cookie);
+            let spec = WriteActionSpec::new("login", target.clone())
+                .with_effect(format!("Authenticates interactively and writes {target}"));
+            match check_write_gate(&flags, &spec)? {
+                WriteGateOutcome::DryRun(preview) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(&flags, "login", &target, None, &Ok(pair.clone()), true);
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                WriteGateOutcome::Proceed => {}
+            }
+            if flags.is_non_interactive() {
+                return Err(AgentError::interaction_required(
+                    "Interactive `biliup login` requires a terminal; use `biliup auth import` in non-interactive mode",
+                ));
+            }
+            let res = login(rt.user_cookie.clone(), proxy)
+                .await
+                .map(|()| {
+                    (
+                        json!({ "logged_in": true, "credential_file": target }),
+                        format!("登录成功，凭据已保存到 {target}"),
+                    )
+                })
+                .map_err(AgentError::from);
+            rt.log_audit(&flags, "login", &target, None, &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Renew => {
+            let target = redact_credential_path(&rt.user_cookie);
+            let spec = WriteActionSpec::new("renew", target.clone())
+                .with_effect(format!("Refreshes Bilibili login credentials in {target}"));
+            match check_write_gate(&flags, &spec)? {
+                WriteGateOutcome::DryRun(preview) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(&flags, "renew", &target, None, &Ok(pair.clone()), true);
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                WriteGateOutcome::Proceed => {}
+            }
+            let res = if flags.is_machine_output() {
+                credential::renew_login_info_file(&rt.user_cookie, proxy)
+                    .await
+                    .map(|_| {
+                        (
+                            json!({ "refreshed": true, "credential_file": target }),
+                            "登录凭据刷新成功".to_string(),
+                        )
+                    })
+                    .map_err(AgentError::from)
+            } else {
+                renew(rt.user_cookie.clone(), proxy)
+                    .await
+                    .map(|()| {
+                        (
+                            json!({ "refreshed": true, "credential_file": target }),
+                            "登录凭据刷新成功".to_string(),
+                        )
+                    })
+                    .map_err(AgentError::from)
+            };
+            rt.log_audit(&flags, "renew", &target, None, &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Upload {
+            video_path,
+            config,
+            line,
+            limit,
+            chunk_size,
+            studio,
+            submit,
+        } => {
+            let target = config
+                .as_ref()
+                .map(|c| c.display().to_string())
+                .unwrap_or_else(|| {
+                    video_path
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+            let spec = WriteActionSpec::new("upload", target.clone())
+                .with_params(json!({
+                    "title": studio.title,
+                    "tid": studio.tid,
+                    "config": config.as_ref().map(|p| p.display().to_string()),
+                    "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                }))
+                .with_effect("Uploads video files and submits a new Bilibili archive")
+                .high_risk(true);
+            match check_write_gate(&flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(
+                        &flags,
+                        "upload",
+                        &target,
+                        Some(spec.params),
+                        &Ok(pair.clone()),
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                Ok(WriteGateOutcome::Proceed) => {}
+                Err(err) => {
+                    rt.log_audit(
+                        &flags,
+                        "upload",
+                        &target,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+            let res = match config {
+                None => {
+                    let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
+                    upload_by_command(
+                        studio,
+                        rt.user_cookie.clone(),
+                        video_path,
+                        line,
+                        limit,
+                        chunk_size,
+                        submit.unwrap_or(SubmitOption::App),
+                        proxy,
+                    )
+                    .await
+                    .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
+                    .map_err(AgentError::from)
+                }
+                Some(cfg) => upload_by_config(
+                    expand_path(cfg),
+                    rt.user_cookie.clone(),
+                    chunk_size,
+                    submit,
+                    proxy,
+                )
+                .await
+                .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
+                .map_err(AgentError::from),
+            };
+            rt.log_audit(&flags, "upload", &target, Some(spec.params), &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Append {
+            video_path,
+            vid,
+            line,
+            limit,
+            chunk_size,
+            studio: _,
+            submit,
+        } => {
+            let target = vid.to_string();
+            let spec = WriteActionSpec::new("append", target.clone())
+                .with_params(json!({
+                    "vid": target,
+                    "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                }))
+                .with_effect(format!("Uploads and appends video parts to archive {vid}"))
+                .high_risk(true);
+            match check_write_gate(&flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(
+                        &flags,
+                        "append",
+                        &target,
+                        Some(spec.params),
+                        &Ok(pair.clone()),
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                Ok(WriteGateOutcome::Proceed) => {}
+                Err(err) => {
+                    rt.log_audit(
+                        &flags,
+                        "append",
+                        &target,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+            let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
+            let res = append(
+                rt.user_cookie.clone(),
+                vid,
+                video_path,
+                line,
+                limit,
+                chunk_size,
+                submit.unwrap_or(SubmitOption::App),
+                proxy,
+            )
+            .await
+            .map(|()| (json!({ "appended": true, "vid": target }), String::new()))
+            .map_err(AgentError::from);
+            rt.log_audit(&flags, "append", &target, Some(spec.params), &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Show { vid } => {
+            if flags.is_machine_output() {
+                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                let info = bili
+                    .video_data(&vid, proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                let data = serde_json::to_value(&info).map_err(AgentError::from)?;
+                let human = serde_json::to_string_pretty(&info).unwrap_or_default();
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            } else {
+                show(rt.user_cookie.clone(), vid, proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            }
+        }
+        Commands::Edit {
+            vid,
+            changes,
+            to_end,
+        } => {
+            let target = vid.to_string();
+            let spec = WriteActionSpec::new("edit", target.clone())
+                .with_params(json!({ "vid": target, "to_end": to_end }))
+                .with_effect(format!("Updates metadata of Bilibili archive {vid}"));
+            match check_write_gate(&flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(
+                        &flags,
+                        "edit",
+                        &target,
+                        Some(spec.params),
+                        &Ok(pair.clone()),
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                Ok(WriteGateOutcome::Proceed) => {}
+                Err(err) => {
+                    rt.log_audit(
+                        &flags,
+                        "edit",
+                        &target,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+            let res = edit(rt.user_cookie.clone(), vid, changes, to_end, proxy)
+                .await
+                .map(|()| {
+                    (
+                        json!({ "edited": true, "vid": target }),
+                        format!("已更新稿件 {target}"),
+                    )
+                })
+                .map_err(AgentError::from);
+            rt.log_audit(&flags, "edit", &target, Some(spec.params), &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Comments { vid, sort, pn, ps } => {
+            if flags.is_machine_output() {
+                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                let reply_list = bili
+                    .comments(&vid, sort, pn, ps, proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                let replies = reply_list.replies.unwrap_or_default();
+                let items: Vec<Value> = replies
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "rpid": r.rpid,
+                            "uname": r.member.uname,
+                            "message": r.content.message,
+                        })
+                    })
+                    .collect();
+                let data = json!({
+                    "vid": vid.to_string(),
+                    "sort": sort,
+                    "page": pn,
+                    "page_size": ps,
+                    "total": items.len(),
+                    "items": items,
+                });
+                Ok(CommandDispatchOutcome::Structured {
+                    data,
+                    human: String::new(),
+                })
+            } else {
+                comments(rt.user_cookie.clone(), vid, sort, pn, ps, proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            }
+        }
+        Commands::Reply {
+            vid,
+            rpid,
+            message,
+            execute,
+        } => {
+            let target = format!("{vid}#rpid={rpid}");
+            let is_dry = !execute || flags.dry_run;
+            if execute && flags.read_only {
+                let err = AgentError::read_only_mode("reply");
+                rt.log_audit(&flags, "reply", &target, None, &Err(err.clone()), false);
+                return Err(err);
+            }
+            if is_dry {
+                let preview = agent::DryRunPreview::new(
+                    "reply",
+                    target.clone(),
+                    json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }),
+                    vec![format!("Posts reply to comment {rpid} on {vid}")],
+                );
+                let human = format!(
+                    "dry-run: reply to {vid} rpid={rpid}\n{message}\nuse --execute to send"
+                );
+                let pair = (preview.to_value(), human);
+                rt.log_audit(&flags, "reply", &target, None, &Ok(pair.clone()), true);
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            let spec = WriteActionSpec::new("reply", target.clone())
+                .with_params(json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }))
+                .with_effect(format!("Posts public reply to comment {rpid} on {vid}"))
+                .high_risk(true);
+            // Legacy `--execute` already expresses explicit intent in human mode, while
+            // `--json` / `--no-interactive` still enforces `--yes` unless confirmed.
+            if flags.is_machine_output() || flags.no_interactive {
+                if let Err(err) = check_write_gate(&flags, &spec) {
+                    rt.log_audit(
+                        &flags,
+                        "reply",
+                        &target,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+            if flags.is_machine_output() {
+                let res = async {
+                    let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
+                        .await
+                        .map_err(AgentError::from)?;
+                    let ret = bili
+                        .reply_comment(&vid, rpid, &message, proxy)
+                        .await
+                        .map_err(AgentError::from)?;
+                    Ok((ret, format!("已回复 {vid} rpid={rpid}")))
+                }
+                .await;
+                rt.log_audit(&flags, "reply", &target, Some(spec.params), &res, false);
+                let (data, human) = res?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            } else {
+                let res = reply(rt.user_cookie.clone(), vid, rpid, message, true, proxy)
+                    .await
+                    .map(|()| (json!({ "replied": true }), String::new()))
+                    .map_err(AgentError::from);
+                rt.log_audit(&flags, "reply", &target, Some(spec.params), &res, false);
+                res?;
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            }
+        }
+        Commands::DumpFlv { file_name } => {
+            let expanded = expand_path(file_name);
+            let target = expanded.display().to_string();
+            let spec = WriteActionSpec::new("dump-flv", target.clone())
+                .with_effect(format!("Writes FLV metadata JSON next to {target}"));
+            match check_write_gate(&flags, &spec)? {
+                WriteGateOutcome::DryRun(preview) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(&flags, "dump-flv", &target, None, &Ok(pair.clone()), true);
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                WriteGateOutcome::Proceed => {}
+            }
+            let res = generate_json(expanded.clone())
+                .map(|()| {
+                    let out_path = expanded.with_extension("json");
+                    (
+                        json!({
+                            "input": target,
+                            "output": out_path.display().to_string(),
+                        }),
+                        format!("FLV metadata written to {}", out_path.display()),
+                    )
+                })
+                .map_err(AgentError::from);
+            rt.log_audit(&flags, "dump-flv", &target, None, &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Commands::Download {
+            url,
+            output,
+            split_size,
+            split_time,
+            quality,
+            list_formats,
+            page,
+            vod,
+            live,
+            extra,
+        } => {
+            if list_formats {
+                let (data, human) = probe_vod_formats_structured(
+                    &url,
+                    Some(rt.user_cookie.as_path()),
+                    proxy,
+                    page,
+                )
+                .await
+                .map_err(AgentError::from)?;
+                return Ok(CommandDispatchOutcome::Structured { data, human });
+            }
+
+            let spec = WriteActionSpec::new("download", url.clone())
+                .with_params(json!({
+                    "url": url,
+                    "output": output,
+                    "quality": quality,
+                    "page": page,
+                    "vod": vod,
+                    "live": live,
+                    "audio_only": extra.audio_only,
+                    "cover_only": extra.cover_only,
+                    "subtitle_only": extra.subtitle_only,
+                    "all_pages": extra.all_pages,
+                    "pages": extra.pages,
+                    "subtitle_lang": extra.subtitle_lang,
+                }))
+                .with_effect(format!("Downloads media from {url} to '{output}'"));
+
+            match check_write_gate(&flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(
+                        &flags,
+                        "download",
+                        &url,
+                        Some(spec.params),
+                        &Ok(pair.clone()),
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
+                }
+                Ok(WriteGateOutcome::Proceed) => {}
+                Err(err) => {
+                    rt.log_audit(
+                        &flags,
+                        "download",
+                        &url,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+
+            let opts = DownloadCliOptions {
+                quality,
+                list_formats: false,
+                page,
+                force_vod: vod,
+                force_live: live,
+            }
+            .with_extra(extra);
+            let res = download_with_extended_options(
+                &url,
+                output.clone(),
+                split_size,
+                split_time,
+                Some(rt.user_cookie.as_path()),
+                proxy,
+                opts,
+            )
+            .await
+            .map(|()| {
+                (
+                    json!({ "downloaded": true, "url": url, "output": output }),
+                    String::new(),
+                )
+            })
+            .map_err(AgentError::from);
+            rt.log_audit(&flags, "download", &url, Some(spec.params), &res, false);
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
         Commands::List {
             is_pubing,
             pubed,
@@ -282,19 +1899,777 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             from_page,
             max_pages,
         } => {
-            list(
-                user_cookie,
-                is_pubing,
-                pubed,
-                not_pubed,
-                proxy,
-                from_page,
-                max_pages,
-            )
-            .await?
+            if flags.is_machine_output() {
+                let status = match (is_pubing, pubed, not_pubed) {
+                    (true, false, false) => "is_pubing",
+                    (false, true, false) => "pubed",
+                    (false, false, true) => "not_pubed",
+                    _ => "is_pubing,pubed,not_pubed",
+                };
+                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
+                    .await
+                    .map_err(AgentError::from)?;
+                let archives = bili
+                    .recent_archives(status, from_page, max_pages)
+                    .await
+                    .map_err(AgentError::from)?;
+                let items: Vec<Value> = archives
+                    .iter()
+                    .map(|arc| {
+                        json!({
+                            "aid": arc.aid,
+                            "bvid": arc.bvid,
+                            "title": arc.title,
+                            "state": arc.state,
+                            "state_desc": arc.state_desc,
+                            "dtime": arc.dtime,
+                        })
+                    })
+                    .collect();
+                let data = json!({
+                    "status": status,
+                    "from_page": from_page,
+                    "total": items.len(),
+                    "items": items,
+                });
+                Ok(CommandDispatchOutcome::Structured {
+                    data,
+                    human: String::new(),
+                })
+            } else {
+                list(
+                    rt.user_cookie.clone(),
+                    is_pubing,
+                    pubed,
+                    not_pubed,
+                    proxy,
+                    from_page,
+                    max_pages,
+                )
+                .await
+                .map_err(AgentError::from)?;
+                Ok(CommandDispatchOutcome::AlreadyEmitted)
+            }
         }
-    };
-    Ok(())
+
+        // -------------------------------------------------------------------
+        // External Command Plugin Subcommand Resolution
+        // -------------------------------------------------------------------
+        Commands::External(raw_args) => {
+            let Some(first_os) = raw_args.first() else {
+                return Err(AgentError::invalid_argument("No subcommand specified"));
+            };
+            let cmd_name = first_os.to_string_lossy().into_owned();
+            let rest: Vec<String> = raw_args[1..]
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+
+            let mgr = PluginManager::new(&rt.config_dir);
+            let installed = mgr.list_installed().map_err(AgentError::from)?;
+
+            let mut matched: Option<(String, Vec<String>, bool)> = None;
+            for (manifest, state) in installed {
+                let enabled = state.as_ref().is_none_or(|s| s.enabled);
+                if !enabled || manifest.kind != PluginKind::Command {
+                    continue;
+                }
+                if manifest.name == cmd_name {
+                    let is_mutating = manifest.commands.iter().any(|c| c.mutating);
+                    matched = Some((manifest.name, rest.clone(), is_mutating));
+                    break;
+                }
+                if let Some(cmd_spec) = manifest.commands.iter().find(|c| c.name == cmd_name) {
+                    let mut forwarded = Vec::with_capacity(rest.len() + 1);
+                    forwarded.push(cmd_name.clone());
+                    forwarded.extend(rest.clone());
+                    matched = Some((manifest.name, forwarded, cmd_spec.mutating));
+                    break;
+                }
+            }
+
+            let Some((plugin_name, forwarded_args, is_mutating)) = matched else {
+                return Err(AgentError::invalid_argument(format!(
+                    "Unknown command '{cmd_name}'"
+                ))
+                .with_hint(
+                    "Run `biliup commands` or `biliup --help` to list available built-in and plugin commands.",
+                ));
+            };
+
+            if is_mutating && flags.read_only {
+                let err = AgentError::read_only_mode(format!("plugin:{plugin_name}"));
+                rt.log_audit(
+                    &flags,
+                    "plugin.external",
+                    &plugin_name,
+                    None,
+                    &Err(err.clone()),
+                    false,
+                );
+                return Err(err);
+            }
+
+            let res = mgr
+                .run_plugin(&plugin_name, &forwarded_args, &rt.ext_ctx)
+                .await
+                .map(|val| {
+                    let human = val
+                        .get("stdout")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
+                    (val, human)
+                })
+                .map_err(AgentError::from);
+            rt.log_audit(
+                &flags,
+                "plugin.external",
+                &plugin_name,
+                Some(json!({ "args": forwarded_args })),
+                &res,
+                flags.dry_run,
+            );
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+    }
+}
+
+/// Applies validated `--stdin-json` object fields to matching CLI command parameters.
+fn apply_stdin_json_overrides(command: &mut Commands, overrides: &Map<String, Value>) {
+    let get_str = |k: &str| overrides.get(k).and_then(Value::as_str).map(str::to_string);
+    match command {
+        Commands::Config(cfg) => {
+            if let ConfigAction::Set { key, value, .. } = &mut cfg.action {
+                if let Some(k) = get_str("key") {
+                    *key = k;
+                }
+                if let Some(v) = overrides.get("value") {
+                    *value = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                }
+            }
+        }
+        Commands::Comment(c) => match &mut c.action {
+            CommentAction::Add { message, .. } | CommentAction::Reply { message, .. } => {
+                if let Some(m) = get_str("message") {
+                    *message = m;
+                }
+            }
+            _ => {}
+        },
+        Commands::Dynamic(d) => match &mut d.action {
+            DynamicAction::Post { text, .. } | DynamicAction::Repost { text, .. } => {
+                if let Some(t) = get_str("text") {
+                    *text = t;
+                }
+            }
+            _ => {}
+        },
+        Commands::Message(m) => {
+            if let MessageAction::Send { text, .. } = &mut m.action
+                && let Some(t) = get_str("text")
+            {
+                *text = t;
+            }
+        }
+        Commands::Reply { message, .. } => {
+            if let Some(m) = get_str("message") {
+                *message = m;
+            }
+        }
+        Commands::Edit { changes, .. } => {
+            if let Some(t) = get_str("title") {
+                changes.title = Some(t);
+            }
+            if let Some(d) = get_str("desc") {
+                changes.desc = Some(d);
+            }
+            if let Some(tag) = get_str("tag") {
+                changes.tag = Some(tag);
+            }
+        }
+        Commands::Video(v) => {
+            if let UnifiedVideoSubcommand::Write(VideoWriteAction::Edit { changes, .. }) =
+                &mut v.action
+            {
+                if let Some(t) = get_str("title") {
+                    changes.title = Some(t);
+                }
+                if let Some(d) = get_str("desc") {
+                    changes.desc = Some(d);
+                }
+                if let Some(tag) = get_str("tag") {
+                    changes.tag = Some(tag);
+                }
+            }
+        }
+        Commands::Workflow(w) => {
+            if let WorkflowSubcommand::Run { inputs, .. } = &mut w.action
+                && let Some(Value::Object(input_map)) = overrides.get("inputs")
+            {
+                for (k, v) in input_map {
+                    let v_str = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    inputs.push(format!("{k}={v_str}"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn run_gated_community_write<F, Fut>(
+    rt: &ResolvedRuntime,
+    flags: &GlobalAgentFlags,
+    spec: WriteActionSpec,
+    exec: F,
+) -> AgentResult<CommandDispatchOutcome>
+where
+    F: FnOnce(WriteGate) -> Fut,
+    Fut: std::future::Future<Output = AgentResult<(Value, String)>>,
+{
+    match check_write_gate(flags, &spec) {
+        Ok(WriteGateOutcome::DryRun(preview)) => {
+            let pair = (preview.to_value(), preview.render_human());
+            rt.log_audit(
+                flags,
+                &spec.action,
+                &spec.target,
+                Some(spec.params),
+                &Ok(pair.clone()),
+                true,
+            );
+            Ok(CommandDispatchOutcome::Structured {
+                data: pair.0,
+                human: pair.1,
+            })
+        }
+        Ok(WriteGateOutcome::Proceed) => {
+            let res = exec(WriteGate::confirmed()).await;
+            rt.log_audit(
+                flags,
+                &spec.action,
+                &spec.target,
+                Some(spec.params),
+                &res,
+                false,
+            );
+            let (data, human) = res?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+        Err(err) => {
+            rt.log_audit(
+                flags,
+                &spec.action,
+                &spec.target,
+                Some(spec.params),
+                &Err(err.clone()),
+                false,
+            );
+            Err(err)
+        }
+    }
+}
+
+fn user_bili_allows_guest(action: &UserSubcommand) -> bool {
+    match action {
+        UserSubcommand::Me | UserSubcommand::Mutuals { .. } => false,
+        UserSubcommand::Following { uid, .. }
+        | UserSubcommand::Followers { uid, .. }
+        | UserSubcommand::Likes { uid }
+        | UserSubcommand::Coins { uid } => uid.is_some(),
+        _ => true,
+    }
+}
+
+fn video_write_audit_meta(action: &VideoWriteAction) -> Option<(&'static str, String)> {
+    match action {
+        VideoWriteAction::UploadFile { video_paths, .. } => Some((
+            "video.upload-file",
+            video_paths
+                .first()
+                .map_or_else(|| "files".into(), |p| p.display().to_string()),
+        )),
+        VideoWriteAction::UploadCover { image_path } => {
+            Some(("video.upload-cover", image_path.display().to_string()))
+        }
+        VideoWriteAction::Publish { draft, config, .. } => Some((
+            "video.publish",
+            draft
+                .clone()
+                .or_else(|| config.as_ref().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| "studio".into()),
+        )),
+        VideoWriteAction::Upload {
+            video_paths,
+            config,
+            ..
+        } => Some((
+            "video.upload",
+            config
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| video_paths.first().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| "upload".into()),
+        )),
+        VideoWriteAction::Draft(d) => match &d.action {
+            video_write_cli::DraftAction::Save { name, .. } => {
+                Some(("video.draft.save", name.clone()))
+            }
+            video_write_cli::DraftAction::Delete { name } => {
+                Some(("video.draft.delete", name.clone()))
+            }
+            video_write_cli::DraftAction::Publish { name, .. } => {
+                Some(("video.draft.publish", name.clone()))
+            }
+            _ => None,
+        },
+        VideoWriteAction::Edit { vid, .. } => Some(("video.edit", vid.to_string())),
+        VideoWriteAction::Visibility { vid, .. } => Some(("video.visibility", vid.to_string())),
+        VideoWriteAction::Append { vid, .. } => Some(("video.append", vid.to_string())),
+        VideoWriteAction::Delete { vid } => Some(("video.delete", vid.to_string())),
+        VideoWriteAction::List { .. }
+        | VideoWriteAction::Status { .. }
+        | VideoWriteAction::Precheck { .. }
+        | VideoWriteAction::Categories
+        | VideoWriteAction::RecommendTags { .. } => None,
+    }
+}
+
+fn media_audit_meta(action: &MediaAction) -> Option<(&'static str, String)> {
+    match action {
+        MediaAction::Repair { input, .. } => Some(("media.repair", input.display().to_string())),
+        MediaAction::Remux { input, .. } => Some(("media.remux", input.display().to_string())),
+        MediaAction::Clip { input, .. } => Some(("media.clip", input.display().to_string())),
+        MediaAction::Split { input, .. } => Some(("media.split", input.display().to_string())),
+        MediaAction::Concat { inputs, .. } => Some((
+            "media.concat",
+            inputs
+                .first()
+                .map_or_else(|| "inputs".into(), |p| p.display().to_string()),
+        )),
+        MediaAction::ExtractAudio { input, .. } => {
+            Some(("media.extract-audio", input.display().to_string()))
+        }
+        MediaAction::Mux { output, .. } => Some(("media.mux", output.display().to_string())),
+        MediaAction::Thumbnail { input, .. } => {
+            Some(("media.thumbnail", input.display().to_string()))
+        }
+        MediaAction::RenderDanmaku { output, .. } => {
+            Some(("media.render-danmaku", output.display().to_string()))
+        }
+        MediaAction::Transcribe {
+            input,
+            output: Some(_),
+            ..
+        } => Some(("media.transcribe", input.display().to_string())),
+        MediaAction::Info { .. }
+        | MediaAction::Keyframes { .. }
+        | MediaAction::Highlights { .. }
+        | MediaAction::Transcribe { output: None, .. } => None,
+    }
+}
+
+fn season_write_spec(action: &SeasonAction) -> Option<WriteActionSpec> {
+    match action {
+        SeasonAction::Add { section_id, vids } => Some(
+            WriteActionSpec::new("season.add", format!("section:{section_id}"))
+                .with_params(json!({
+                    "section_id": section_id,
+                    "vids": vids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                }))
+                .with_effect(format!(
+                    "Adds {} video(s) to collection section {section_id}",
+                    vids.len()
+                )),
+        ),
+        SeasonAction::Remove { episode_id } => Some(
+            WriteActionSpec::new("season.remove", format!("episode:{episode_id}"))
+                .with_params(json!({ "episode_id": episode_id }))
+                .with_effect(format!("Removes episode {episode_id} from collection"))
+                .high_risk(true),
+        ),
+        SeasonAction::Sort {
+            section_id,
+            episode_ids,
+            reverse,
+            season_id,
+        } => Some(
+            WriteActionSpec::new("season.sort", format!("section:{section_id}"))
+                .with_params(json!({
+                    "section_id": section_id,
+                    "season_id": season_id,
+                    "episode_ids": episode_ids,
+                    "reverse": reverse,
+                }))
+                .with_effect(format!("Reorders episodes in collection section {section_id}")),
+        ),
+        SeasonAction::List | SeasonAction::Sections { .. } => None,
+    }
+}
+
+fn history_write_spec(action: &HistoryAction) -> Option<WriteActionSpec> {
+    match action {
+        HistoryAction::SyncIndex { days, max_items } => Some(
+            WriteActionSpec::new("history.sync-index", "library/history.jsonl")
+                .with_params(json!({ "days": days, "max_items": max_items }))
+                .with_effect("Syncs recent watch history into local private JSONL index"),
+        ),
+        HistoryAction::Export {
+            output: Some(path),
+            days,
+            max_items,
+            format,
+        } => Some(
+            WriteActionSpec::new("history.export", path.display().to_string())
+                .with_params(json!({
+                    "days": days,
+                    "max_items": max_items,
+                    "format": format.as_str(),
+                    "output": path.display().to_string(),
+                }))
+                .with_effect(format!("Exports watch history to {}", path.display())),
+        ),
+        _ => None,
+    }
+}
+
+fn watchlater_write_spec(action: &WatchlaterAction) -> Option<WriteActionSpec> {
+    match action {
+        WatchlaterAction::Add { vid } => Some(
+            WriteActionSpec::new("watchlater.add", vid.clone())
+                .with_params(json!({ "vid": vid }))
+                .with_effect(format!("Adds {vid} to Bilibili Watch-Later queue")),
+        ),
+        WatchlaterAction::Remove { vid } => Some(
+            WriteActionSpec::new("watchlater.remove", vid.clone())
+                .with_params(json!({ "vid": vid }))
+                .with_effect(format!("Removes {vid} from Bilibili Watch-Later queue")),
+        ),
+        WatchlaterAction::ClearViewed => Some(
+            WriteActionSpec::new("watchlater.clear-viewed", "watchlater")
+                .with_effect("Clears all viewed videos from Watch-Later queue")
+                .high_risk(true),
+        ),
+        WatchlaterAction::List => None,
+    }
+}
+
+fn favorite_write_spec(action: &FavoriteAction) -> Option<WriteActionSpec> {
+    match action {
+        FavoriteAction::Create {
+            title,
+            intro,
+            private,
+        } => Some(
+            WriteActionSpec::new("favorite.create", title.clone())
+                .with_params(json!({ "title": title, "intro": intro, "private": private }))
+                .with_effect(format!("Creates Bilibili favorite folder '{title}'")),
+        ),
+        FavoriteAction::Edit {
+            media_id,
+            title,
+            intro,
+            private,
+        } => Some(
+            WriteActionSpec::new("favorite.edit", media_id.to_string())
+                .with_params(json!({
+                    "media_id": media_id,
+                    "title": title,
+                    "intro": intro,
+                    "private": private,
+                }))
+                .with_effect(format!("Edits favorite folder {media_id}")),
+        ),
+        FavoriteAction::Delete { media_id } => Some(
+            WriteActionSpec::new("favorite.delete", media_id.to_string())
+                .with_params(json!({ "media_id": media_id }))
+                .with_effect(format!("Permanently deletes favorite folder {media_id}"))
+                .high_risk(true),
+        ),
+        FavoriteAction::Add { media_id, vid } => Some(
+            WriteActionSpec::new("favorite.add", format!("{media_id}:{vid}"))
+                .with_params(json!({ "media_id": media_id, "vid": vid }))
+                .with_effect(format!("Adds {vid} to favorite folder {media_id}")),
+        ),
+        FavoriteAction::Remove { media_id, vid } => Some(
+            WriteActionSpec::new("favorite.remove", format!("{media_id}:{vid}"))
+                .with_params(json!({ "media_id": media_id, "vid": vid }))
+                .with_effect(format!("Removes {vid} from favorite folder {media_id}")),
+        ),
+        FavoriteAction::Move {
+            src_media_id,
+            tar_media_id,
+            vids,
+        } => Some(
+            WriteActionSpec::new("favorite.move", format!("{src_media_id}->{tar_media_id}"))
+                .with_params(json!({
+                    "src_media_id": src_media_id,
+                    "tar_media_id": tar_media_id,
+                    "vids": vids,
+                }))
+                .with_effect(format!(
+                    "Moves {} video(s) from folder {src_media_id} to {tar_media_id}",
+                    vids.len()
+                )),
+        ),
+        FavoriteAction::Clean { media_id } => Some(
+            WriteActionSpec::new("favorite.clean", media_id.to_string())
+                .with_params(json!({ "media_id": media_id }))
+                .with_effect(format!("Removes invalid videos from favorite folder {media_id}"))
+                .high_risk(true),
+        ),
+        FavoriteAction::List { .. } | FavoriteAction::Items { .. } => None,
+    }
+}
+
+fn comment_write_spec(action: &CommentAction) -> Option<WriteActionSpec> {
+    match action {
+        CommentAction::Add { vid, message } => Some(
+            WriteActionSpec::new("comment.add", vid.clone())
+                .with_params(json!({ "vid": vid, "message": message }))
+                .with_effect(format!("Posts public comment on {vid}"))
+                .high_risk(true),
+        ),
+        CommentAction::Reply {
+            vid,
+            rpid,
+            message,
+            root,
+        } => Some(
+            WriteActionSpec::new("comment.reply", format!("{vid}#{rpid}"))
+                .with_params(json!({
+                    "vid": vid,
+                    "rpid": rpid,
+                    "root": root,
+                    "message": message,
+                }))
+                .with_effect(format!("Posts public reply to comment {rpid} on {vid}"))
+                .high_risk(true),
+        ),
+        CommentAction::Delete { vid, rpid } => Some(
+            WriteActionSpec::new("comment.delete", format!("{vid}#{rpid}"))
+                .with_params(json!({ "vid": vid, "rpid": rpid }))
+                .with_effect(format!("Deletes comment {rpid} on {vid}"))
+                .high_risk(true),
+        ),
+        CommentAction::Top { vid, rpid, unpin } => Some(
+            WriteActionSpec::new("comment.top", format!("{vid}#{rpid}"))
+                .with_params(json!({ "vid": vid, "rpid": rpid, "unpin": unpin }))
+                .with_effect(if *unpin {
+                    format!("Unpins comment {rpid} on {vid}")
+                } else {
+                    format!("Pins comment {rpid} on {vid}")
+                })
+                .high_risk(true),
+        ),
+        CommentAction::Export {
+            vid,
+            output: Some(path),
+            ..
+        } => Some(
+            WriteActionSpec::new("comment.export", path.display().to_string())
+                .with_params(json!({ "vid": vid, "output": path.display().to_string() }))
+                .with_effect(format!("Exports comments of {vid} to {}", path.display())),
+        ),
+        CommentAction::Draft { action } => match action {
+            DraftAction::Create {
+                vid,
+                message,
+                rpid,
+                target_user,
+            } => Some(
+                WriteActionSpec::new("comment.draft.create", vid.clone())
+                    .with_params(json!({
+                        "vid": vid,
+                        "rpid": rpid,
+                        "target_user": target_user,
+                        "message": message,
+                    }))
+                    .with_effect("Saves comment reply draft locally"),
+            ),
+            DraftAction::Send { draft_id } => Some(
+                WriteActionSpec::new("comment.draft.send", draft_id.clone())
+                    .with_params(json!({ "draft_id": draft_id }))
+                    .with_effect(format!("Publishes local comment draft '{draft_id}' to Bilibili"))
+                    .high_risk(true),
+            ),
+            DraftAction::Delete { draft_id } => Some(
+                WriteActionSpec::new("comment.draft.delete", draft_id.clone())
+                    .with_params(json!({ "draft_id": draft_id }))
+                    .with_effect(format!("Deletes local comment draft '{draft_id}'"))
+                    .high_risk(true),
+            ),
+            DraftAction::List => None,
+        },
+        _ => None,
+    }
+}
+
+fn danmaku_write_spec(action: &DanmakuAction) -> Option<WriteActionSpec> {
+    match action {
+        DanmakuAction::Send {
+            vid,
+            text,
+            at,
+            page,
+            color,
+            ..
+        } => Some(
+            WriteActionSpec::new("danmaku.send", vid.clone())
+                .with_params(json!({
+                    "vid": vid,
+                    "text": text,
+                    "at": at,
+                    "page": page,
+                    "color": color,
+                }))
+                .with_effect(format!("Sends public danmaku on {vid} at {at}s"))
+                .high_risk(true),
+        ),
+        DanmakuAction::Export {
+            vid,
+            output: Some(path),
+            ..
+        } => Some(
+            WriteActionSpec::new("danmaku.export", path.display().to_string())
+                .with_params(json!({ "vid": vid, "output": path.display().to_string() }))
+                .with_effect(format!("Exports danmaku of {vid} to {}", path.display())),
+        ),
+        _ => None,
+    }
+}
+
+fn dynamic_write_spec(action: &DynamicAction) -> Option<WriteActionSpec> {
+    match action {
+        DynamicAction::Post { text, images } => Some(
+            WriteActionSpec::new("dynamic.post", "dynamic")
+                .with_params(json!({
+                    "text": text,
+                    "images": images.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                }))
+                .with_effect("Publishes a public Bilibili dynamic post")
+                .high_risk(true),
+        ),
+        DynamicAction::Repost { target, text } => Some(
+            WriteActionSpec::new("dynamic.repost", target.clone())
+                .with_params(json!({ "target": target, "text": text }))
+                .with_effect(format!("Publicly reposts '{target}'"))
+                .high_risk(true),
+        ),
+        DynamicAction::Delete { dynamic_id } => Some(
+            WriteActionSpec::new("dynamic.delete", dynamic_id.clone())
+                .with_params(json!({ "dynamic_id": dynamic_id }))
+                .with_effect(format!("Permanently deletes dynamic {dynamic_id}"))
+                .high_risk(true),
+        ),
+        _ => None,
+    }
+}
+
+fn message_write_spec(action: &MessageAction) -> Option<WriteActionSpec> {
+    match action {
+        MessageAction::Send { talker_id, text } => Some(
+            WriteActionSpec::new("message.send", talker_id.to_string())
+                .with_params(json!({ "talker_id": talker_id, "text": text }))
+                .with_effect(format!("Sends private direct message to uid {talker_id}"))
+                .high_risk(true),
+        ),
+        _ => None,
+    }
+}
+
+fn analytics_write_spec(action: &AnalyticsAction) -> Option<WriteActionSpec> {
+    match action {
+        AnalyticsAction::Snapshot {
+            action: SnapshotAction::Save { days },
+        } => Some(
+            WriteActionSpec::new("analytics.snapshot.save", "analytics/snapshots")
+                .with_params(json!({ "days": days }))
+                .with_effect("Saves creator analytics snapshot to local config directory"),
+        ),
+        AnalyticsAction::Export {
+            output: Some(path),
+            days,
+            ..
+        } => Some(
+            WriteActionSpec::new("analytics.export", path.display().to_string())
+                .with_params(json!({ "days": days, "output": path.display().to_string() }))
+                .with_effect(format!("Exports creator analytics report to {}", path.display())),
+        ),
+        _ => None,
+    }
+}
+
+fn skill_write_spec(action: &SkillAction) -> Option<WriteActionSpec> {
+    match action {
+        SkillAction::Install {
+            name,
+            all,
+            agent,
+            target_dir,
+            force,
+        } => Some(
+            WriteActionSpec::new(
+                "skill.install",
+                name.clone().unwrap_or_else(|| "all".to_string()),
+            )
+            .with_params(json!({
+                "name": name,
+                "all": all,
+                "agent": agent,
+                "target_dir": target_dir.as_ref().map(|p| p.display().to_string()),
+                "force": force,
+            }))
+            .with_effect("Installs Agent SKILL.md files to target skills directory"),
+        ),
+        SkillAction::Update {
+            name,
+            all,
+            agent,
+            target_dir,
+        } => Some(
+            WriteActionSpec::new(
+                "skill.update",
+                name.clone().unwrap_or_else(|| "all".to_string()),
+            )
+            .with_params(json!({
+                "name": name,
+                "all": all,
+                "agent": agent,
+                "target_dir": target_dir.as_ref().map(|p| p.display().to_string()),
+            }))
+            .with_effect("Updates managed Agent SKILL.md files"),
+        ),
+        SkillAction::Remove {
+            name,
+            all,
+            agent,
+            target_dir,
+            force,
+        } => Some(
+            WriteActionSpec::new(
+                "skill.remove",
+                name.clone().unwrap_or_else(|| "all".to_string()),
+            )
+            .with_params(json!({
+                "name": name,
+                "all": all,
+                "agent": agent,
+                "target_dir": target_dir.as_ref().map(|p| p.display().to_string()),
+                "force": force,
+            }))
+            .with_effect("Removes installed Agent skill directories")
+            .high_risk(true),
+        ),
+        SkillAction::List | SkillAction::Show { .. } | SkillAction::Verify => None,
+    }
 }
 
 /// Options for [`serve`]; the fields mirror `biliup server`.
@@ -381,6 +2756,8 @@ pub async fn serve_with_desktop_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::ErrorCode;
+    use crate::agent_ext::mcp::{McpPolicy, McpServer};
 
     fn normalized(args: &[&str]) -> Vec<String> {
         with_default_command(args.iter().copied())
@@ -403,15 +2780,33 @@ mod tests {
             normalized(&["biliup", "-u", "start"]),
             ["biliup", "-u", "start"]
         );
+        assert_eq!(
+            normalized(&["biliup", "--json", "doctor"]),
+            ["biliup", "--json", "doctor"]
+        );
     }
 
     #[test]
     fn parse_without_arguments_starts_server() {
         let cli = parse(["biliup"]).unwrap();
-        assert!(matches!(cli.command, Commands::Server { port: 19159, .. }));
+        assert!(matches!(
+            cli.command,
+            Commands::Server {
+                action: None,
+                port: 19159,
+                ..
+            }
+        ));
         assert!(cli.rust_log.is_none());
         let cli = parse(["biliup", "start", "--port", "0"]).unwrap();
-        assert!(matches!(cli.command, Commands::Server { port: 0, .. }));
+        assert!(matches!(
+            cli.command,
+            Commands::Server {
+                action: None,
+                port: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -444,11 +2839,253 @@ mod tests {
     #[test]
     fn log_file_is_written_only_by_the_server_command() {
         let server = parse(["biliup"]).unwrap();
+        let server_status = parse(["biliup", "server", "status"]).unwrap();
         let renew = parse(["biliup", "renew"]).unwrap();
         let list = parse(["biliup", "list"]).unwrap();
 
         assert!(writes_log_file(&server.command));
+        assert!(!writes_log_file(&server_status.command));
         assert!(!writes_log_file(&renew.command));
         assert!(!writes_log_file(&list.command));
+    }
+
+    #[test]
+    fn stderr_logging_and_quiet_filter_protect_stdout_purity() {
+        let json_doc = parse(["biliup", "--json", "doctor"]).unwrap();
+        assert!(uses_stderr_logging(&json_doc));
+
+        let jsonl_cmd = parse(["biliup", "--jsonl", "commands"]).unwrap();
+        assert!(uses_stderr_logging(&jsonl_cmd));
+
+        let quiet_cmd = parse(["biliup", "--quiet", "doctor"]).unwrap();
+        assert!(uses_stderr_logging(&quiet_cmd));
+        assert_eq!(effective_log_filter(&quiet_cmd, None), QUIET_LOG_FILTER);
+
+        let mcp_cmd = parse(["biliup", "mcp", "serve", "--read-only"]).unwrap();
+        assert!(uses_stderr_logging(&mcp_cmd));
+        assert_eq!(effective_log_filter(&mcp_cmd, None), QUIET_LOG_FILTER);
+
+        let human_cmd = parse(["biliup", "doctor"]).unwrap();
+        assert!(!uses_stderr_logging(&human_cmd));
+        assert_eq!(effective_log_filter(&human_cmd, None), DEFAULT_LOG_FILTER);
+
+        assert!(raw_args_request_machine_output([
+            "biliup", "--json", "bogus"
+        ]));
+        assert!(raw_args_request_machine_output([
+            "biliup", "doctor", "--jsonl"
+        ]));
+        assert!(!raw_args_request_machine_output([
+            "biliup", "doctor", "--", "--json"
+        ]));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_dispatch_enforces_safety_gates_audit_and_unknown_external() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logging = init_tracing_with("warn", false);
+
+        // 1. Unknown external subcommand returns INVALID_ARGUMENT (exit 2)
+        let unknown = parse(["biliup", "--json", "no-such-plugin-cmd"]).unwrap();
+        let err = execute_command(unknown, logging.handle(), Some(tmp.path().to_path_buf()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(err.exit_code(), 2);
+
+        // 2. --read-only blocks mutating community & legacy commands with READ_ONLY_MODE (exit 4)
+        let ro_cmd =
+            parse(["biliup", "--json", "--read-only", "watchlater", "add", "BV1xx411c7mD"]).unwrap();
+        let err = execute_command(ro_cmd, logging.handle(), Some(tmp.path().to_path_buf()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnlyMode);
+        assert_eq!(err.exit_code(), 4);
+
+        let ro_upload =
+            parse(["biliup", "--json", "--read-only", "upload", "demo.mp4"]).unwrap();
+        let err = execute_command(
+            ro_upload,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnlyMode);
+        assert_eq!(err.exit_code(), 4);
+
+        // 3. --dry-run on high-risk community command returns DryRunPreview without network/cookies and writes audit.jsonl
+        let dry_cmd = parse([
+            "biliup",
+            "--json",
+            "--dry-run",
+            "comment",
+            "reply",
+            "BV1xx411c7mD",
+            "999",
+            "感谢支持",
+        ])
+        .unwrap();
+        let CommandDispatchOutcome::Structured { data, .. } =
+            execute_command(dry_cmd, logging.handle(), Some(tmp.path().to_path_buf()), None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected structured dry-run output");
+        };
+        assert_eq!(data["dry_run"], true);
+        assert_eq!(data["action"], "comment.reply");
+
+        // 4. High-risk command without --yes under --json returns CONFIRMATION_REQUIRED (exit 4)
+        let unconfirmed = parse([
+            "biliup",
+            "--json",
+            "--no-interactive",
+            "comment",
+            "delete",
+            "BV1xx411c7mD",
+            "999",
+        ])
+        .unwrap();
+        let err = execute_command(
+            unconfirmed,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfirmationRequired);
+        assert_eq!(err.exit_code(), 4);
+
+        // 5. Audit log recorded all mutating attempts in <config_dir>/audit.jsonl
+        let audit_entries = AuditLogger::new(tmp.path()).read_recent(20).unwrap();
+        assert!(
+            audit_entries.len() >= 4,
+            "expected >=4 audit entries, got {}",
+            audit_entries.len()
+        );
+        assert!(
+            audit_entries
+                .iter()
+                .any(|e| e.action == "comment.reply" && e.dry_run && e.result_code == "DRY_RUN")
+        );
+        assert!(
+            audit_entries
+                .iter()
+                .any(|e| e.action == "comment.delete" && e.result_code == "CONFIRMATION_REQUIRED")
+        );
+
+        // 6. `biliup --json commands` and `biliup --json schema video publish` work end-to-end
+        let cmds_cli = parse(["biliup", "--json", "commands", "--flat"]).unwrap();
+        let CommandDispatchOutcome::Structured { data, .. } =
+            execute_command(cmds_cli, logging.handle(), Some(tmp.path().to_path_buf()), None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected structured commands output");
+        };
+        assert!(data["total"].as_u64().unwrap_or(0) >= 60);
+
+        let schema_cli = parse(["biliup", "--json", "schema", "video", "publish"]).unwrap();
+        let CommandDispatchOutcome::Structured { data, .. } = execute_command(
+            schema_cli,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected structured schema output");
+        };
+        assert_eq!(data["high_risk"], true);
+        assert_eq!(data["mutating"], true);
+
+        // 7. `biliup --json skill verify` validates all 9 embedded skills against real Cli::command()
+        let verify_cli = parse(["biliup", "--json", "skill", "verify"]).unwrap();
+        let CommandDispatchOutcome::Structured { data, .. } = execute_command(
+            verify_cli,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected structured skill verify output");
+        };
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["skills_checked"], 9);
+    }
+
+    #[tokio::test]
+    async fn in_process_mcp_executor_serves_tools_call_without_subprocess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("sample.xml");
+        std::fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?><i><d p="10.0,1,25,16777215,1700000000,0,a,1">前方高能</d><d p="12.0,1,25,16777215,1700000001,0,b,2">哈哈哈</d></i>"#,
+        )
+        .unwrap();
+
+        let logging = init_tracing_with("warn", false);
+        let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
+            account: None,
+            context: Some("local".into()),
+            user_cookie: tmp.path().join("cookies.json"),
+            proxy: None,
+            config_dir: tmp.path().to_path_buf(),
+            log_handle: logging.handle(),
+        });
+
+        let ext_ctx = ExtRuntimeContext::with_dirs(tmp.path(), tmp.path());
+        let policy = McpPolicy::new(true, false, vec![]);
+        let server = McpServer::new(policy, ext_ctx, executor);
+
+        // Call `biliup_danmaku_density` with local_xml strictly in-process
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "biliup_danmaku_density",
+                "arguments": {
+                    "local_xml": xml_path.display().to_string(),
+                    "bucket_secs": 30,
+                    "top": 5
+                }
+            }
+        });
+        let resp = server
+            .handle_json_line(&req.to_string())
+            .await
+            .expect("response");
+        assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+        assert_eq!(resp["result"]["isError"], false);
+        let content_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(content_text).unwrap();
+        assert_eq!(parsed["total_danmaku"], 2);
+
+        // Call `biliup_doctor` in-process (verifies non-empty diagnostic checks)
+        let doc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "biliup_doctor",
+                "arguments": {}
+            }
+        });
+        let doc_resp = server
+            .handle_json_line(&doc_req.to_string())
+            .await
+            .expect("doctor response");
+        assert!(doc_resp.get("error").is_none(), "unexpected error: {doc_resp}");
+        assert_eq!(doc_resp["result"]["isError"], false);
+        let doc_text = doc_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let doc_val: Value = serde_json::from_str(doc_text).unwrap();
+        assert!(doc_val["checks"].as_array().is_some_and(|c| c.len() >= 8));
     }
 }

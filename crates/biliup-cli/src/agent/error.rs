@@ -80,6 +80,31 @@ impl ErrorCode {
         }
     }
 
+    /// Parses an explicit bracketed error code prefix like `[READ_ONLY_MODE] ...`
+    /// emitted by `CreatorContext` or `AgentExtError::Display`.
+    pub fn parse_code_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "INVALID_ARGUMENT" => Some(Self::InvalidArgument),
+            "MISSING_INPUT" => Some(Self::MissingInput),
+            "INTERACTION_REQUIRED" => Some(Self::InteractionRequired),
+            "AUTH_REQUIRED" => Some(Self::AuthRequired),
+            "AUTH_EXPIRED" => Some(Self::AuthExpired),
+            "PERMISSION_DENIED" => Some(Self::PermissionDenied),
+            "READ_ONLY_MODE" => Some(Self::ReadOnlyMode),
+            "CONFIRMATION_REQUIRED" => Some(Self::ConfirmationRequired),
+            "NOT_FOUND" => Some(Self::NotFound),
+            "RATE_LIMITED" => Some(Self::RateLimited),
+            "NETWORK_ERROR" => Some(Self::NetworkError),
+            "UPSTREAM_ERROR" => Some(Self::UpstreamError),
+            "TIMEOUT" => Some(Self::Timeout),
+            "CONFLICT" => Some(Self::Conflict),
+            "DUPLICATE_SUBMISSION" => Some(Self::DuplicateSubmission),
+            "UNSUPPORTED_PLATFORM" => Some(Self::UnsupportedPlatform),
+            "INTERNAL_ERROR" => Some(Self::InternalError),
+            _ => None,
+        }
+    }
+
     /// Whether failures of this code are retryable by default.
     pub const fn default_retryable(self) -> bool {
         matches!(
@@ -270,23 +295,81 @@ impl AgentError {
         }
     }
 
-    /// Heuristic mapping from an unstructured error message.
+    /// Heuristic mapping from an unstructured error message (with first-class support
+    /// for explicit `[ERROR_CODE]` prefixes emitted by `CreatorContext` and `AgentExtError`).
     pub fn from_message(message: impl Into<String>) -> Self {
         let raw = redact_str(&message.into());
+        let trimmed = raw.trim();
+
+        // 1. Exact bracketed prefix `[ERROR_CODE] message (hint: ...)`
+        if let Some(after_open) = trimmed.strip_prefix('[')
+            && let Some((code_token, rest)) = after_open.split_once(']')
+            && let Some(code) = ErrorCode::parse_code_str(code_token)
+        {
+            let rest = rest.trim();
+            let (body, parsed_hint) = if let Some(idx) = rest.rfind(" (hint: ")
+                && rest.ends_with(')')
+            {
+                (
+                    rest[..idx].trim(),
+                    Some(rest[idx + " (hint: ".len()..rest.len() - 1].trim()),
+                )
+            } else {
+                (rest, None)
+            };
+            let mut err = Self::new(code, if body.is_empty() { trimmed } else { body });
+            if let Some(h) = parsed_hint
+                && !h.is_empty()
+            {
+                err = err.with_hint(h);
+            } else {
+                err = match code {
+                    ErrorCode::ReadOnlyMode => err.with_hint(
+                        "Remove `--read-only` to allow mutating operations, or use `--dry-run` to preview.",
+                    ),
+                    ErrorCode::ConfirmationRequired => err.with_hint(
+                        "Preview with `--dry-run`, then re-run with `--yes` to confirm execution.",
+                    ),
+                    ErrorCode::AuthRequired => err.with_hint(
+                        "Run `biliup auth login` or `biliup auth import <cookies.json>` first.",
+                    ),
+                    ErrorCode::AuthExpired => err.with_hint(
+                        "Run `biliup auth refresh` or `biliup auth login` to renew credentials.",
+                    ),
+                    ErrorCode::DuplicateSubmission => err.with_hint(
+                        "Pass `--force` only if you intentionally want to submit a duplicate archive.",
+                    ),
+                    _ => err,
+                };
+            }
+            return err;
+        }
+
         let lower = raw.to_ascii_lowercase();
-        if lower.contains("read-only") || lower.contains("read_only") {
-            return Self::new(ErrorCode::ReadOnlyMode, raw);
+        if lower.contains("read-only") || lower.contains("read_only") || raw.contains("只读模式") {
+            return Self::new(ErrorCode::ReadOnlyMode, raw).with_hint(
+                "Remove `--read-only` to allow mutating operations, or use `--dry-run` to preview.",
+            );
         }
-        if lower.contains("confirmation required") || lower.contains("confirm") && lower.contains("--yes") {
-            return Self::new(ErrorCode::ConfirmationRequired, raw);
+        if lower.contains("confirmation required")
+            || lower.contains("confirmation_required")
+            || (lower.contains("confirm") && lower.contains("--yes"))
+            || (raw.contains("确认") && lower.contains("--yes"))
+        {
+            return Self::new(ErrorCode::ConfirmationRequired, raw).with_hint(
+                "Preview with `--dry-run`, then re-run with `--yes` to confirm execution.",
+            );
         }
-        if lower.contains("timed out") || lower.contains("timeout") {
+        if lower.contains("timed out") || lower.contains("timeout") || raw.contains("超时") {
             return Self::timeout(raw);
         }
         if lower.contains("rate limit")
             || lower.contains("too many requests")
             || lower.contains("429")
             || lower.contains("-412")
+            || lower.contains("-352")
+            || lower.contains("-509")
+            || raw.contains("风控")
             || lower.contains("上传过快")
         {
             return Self::rate_limited(raw);
@@ -295,31 +378,53 @@ impl AgentError {
             || lower.contains("-111")
             || lower.contains("csrf")
             || lower.contains("refresh_token")
+            || raw.contains("登录态已失效")
         {
             return Self::auth_expired(raw);
         }
-        if lower.contains("unauthorized")
+        if lower.contains("open cookies file")
+            || lower.contains("unauthorized")
             || lower.contains("401")
             || lower.contains("-101")
             || lower.contains("not logged in")
-            || lower.contains("未登录")
+            || raw.contains("未登录")
+            || raw.contains("未找到登录凭据")
+            || raw.contains("需要登录")
             || (lower.contains("cookie") && (lower.contains("not found") || lower.contains("missing")))
         {
             return Self::auth_required(raw);
         }
-        if lower.contains("permission denied") || lower.contains("forbidden") || lower.contains("403") {
+        if lower.contains("permission denied")
+            || lower.contains("forbidden")
+            || lower.contains("403")
+            || lower.contains("-403")
+            || raw.contains("无权限")
+        {
             return Self::permission_denied(raw);
         }
-        if lower.contains("not found") || lower.contains("no such file") || lower.contains("404") {
+        if lower.contains("not found")
+            || lower.contains("no such file")
+            || lower.contains("404")
+            || lower.contains("-404")
+            || raw.contains("不存在")
+            || raw.contains("没有找到")
+        {
             return Self::not_found(raw);
         }
         if lower.contains("duplicate") || lower.contains("重复投稿") {
             return Self::duplicate_submission(raw);
         }
-        if lower.contains("already exists") || lower.contains("conflict") || lower.contains("409") {
+        if lower.contains("already exists")
+            || lower.contains("conflict")
+            || lower.contains("409")
+            || raw.contains("已存在")
+        {
             return Self::conflict(raw);
         }
-        if lower.contains("unsupported platform") || lower.contains("not supported url") {
+        if lower.contains("unsupported platform")
+            || lower.contains("not supported url")
+            || raw.contains("未启用多机")
+        {
             return Self::unsupported_platform(raw);
         }
         if lower.contains("connection refused")
@@ -329,7 +434,12 @@ impl AgentError {
         {
             return Self::network_error(raw);
         }
-        if lower.contains("invalid") || lower.contains("parse") || lower.contains("syntax") {
+        if lower.contains("invalid")
+            || lower.contains("parse")
+            || lower.contains("syntax")
+            || raw.contains("无效的")
+            || raw.contains("参数错误")
+        {
             return Self::invalid_argument(raw);
         }
         Self::internal_error(raw)
@@ -469,6 +579,49 @@ impl From<biliup::error::Kind> for AgentError {
     }
 }
 
+impl From<biliup::bilibili_api::BiliApiError> for AgentError {
+    fn from(err: biliup::bilibili_api::BiliApiError) -> Self {
+        use biliup::bilibili_api::BiliApiError;
+        match err {
+            BiliApiError::NotLoggedIn { code, message } => {
+                let detail = format!("Bilibili API error ({code}): {message}");
+                if matches!(code, -111 | -102 | 86038) {
+                    Self::auth_expired(detail)
+                } else {
+                    Self::auth_required(detail)
+                }
+            }
+            BiliApiError::NotFound { code, message } => {
+                Self::not_found(format!("Bilibili API error ({code}): {message}"))
+            }
+            BiliApiError::RiskControl { code, message } => {
+                Self::rate_limited(format!("Bilibili API error ({code}): {message}"))
+            }
+            BiliApiError::PermissionDenied { code, message } => {
+                Self::permission_denied(format!("Bilibili API error ({code}): {message}"))
+            }
+            BiliApiError::InvalidInput(msg) => Self::invalid_argument(msg),
+            BiliApiError::Api { code, message } => Self::from_bilibili_code(code, message),
+            BiliApiError::Http(req_err) => Self::from(req_err),
+            BiliApiError::Json(json_err) => Self::from(json_err),
+            BiliApiError::Io(io_err) => Self::from(io_err),
+            BiliApiError::Url(url_err) => Self::from(url_err),
+            BiliApiError::Custom(msg) => Self::from_message(msg),
+        }
+    }
+}
+
+impl From<crate::agent_ext::AgentExtError> for AgentError {
+    fn from(err: crate::agent_ext::AgentExtError) -> Self {
+        let code = ErrorCode::parse_code_str(&err.code).unwrap_or(ErrorCode::InternalError);
+        let mut out = Self::new(code, err.message).with_retryable(err.retryable);
+        if let Some(hint) = err.hint {
+            out = out.with_hint(hint);
+        }
+        out
+    }
+}
+
 impl From<AppError> for AgentError {
     fn from(err: AppError) -> Self {
         match err {
@@ -482,6 +635,43 @@ impl From<error_stack::Report<AppError>> for AgentError {
     fn from(report: error_stack::Report<AppError>) -> Self {
         if let Some(agent_err) = report.downcast_ref::<AgentError>() {
             return agent_err.redacted();
+        }
+        if let Some(ext_err) = report.downcast_ref::<crate::agent_ext::AgentExtError>() {
+            return Self::from(ext_err.clone());
+        }
+        if let Some(bili_err) = report.downcast_ref::<biliup::bilibili_api::BiliApiError>() {
+            return match bili_err {
+                biliup::bilibili_api::BiliApiError::NotLoggedIn { code, message } => {
+                    let detail = format!("Bilibili API error ({code}): {message}");
+                    if matches!(*code, -111 | -102 | 86038) {
+                        Self::auth_expired(detail)
+                    } else {
+                        Self::auth_required(detail)
+                    }
+                }
+                biliup::bilibili_api::BiliApiError::NotFound { code, message } => {
+                    Self::not_found(format!("Bilibili API error ({code}): {message}"))
+                }
+                biliup::bilibili_api::BiliApiError::RiskControl { code, message } => {
+                    Self::rate_limited(format!("Bilibili API error ({code}): {message}"))
+                }
+                biliup::bilibili_api::BiliApiError::PermissionDenied { code, message } => {
+                    Self::permission_denied(format!("Bilibili API error ({code}): {message}"))
+                }
+                biliup::bilibili_api::BiliApiError::InvalidInput(msg) => {
+                    Self::invalid_argument(msg.clone())
+                }
+                biliup::bilibili_api::BiliApiError::Api { code, message } => {
+                    Self::from_bilibili_code(*code, message.clone())
+                }
+                other => Self::from_message(other.to_string()),
+            };
+        }
+        if let Some(AppError::Custom(msg)) = report.downcast_ref::<AppError>() {
+            let trimmed = msg.trim();
+            if trimmed.starts_with('[') || trimmed.to_ascii_lowercase().contains("open cookies file") {
+                return Self::from_message(msg.clone());
+            }
         }
         if let Some(io_err) = report.downcast_ref::<std::io::Error>() {
             return Self::from(std::io::Error::new(io_err.kind(), io_err.to_string()));
@@ -599,6 +789,92 @@ mod tests {
         let round_trip = AgentError::from(app_report);
         assert_eq!(round_trip.code, ErrorCode::ReadOnlyMode);
         assert_eq!(round_trip.exit_code(), 4);
+    }
+
+    #[test]
+    fn maps_bili_api_ext_and_prefixed_creator_errors_accurately() {
+        use biliup::bilibili_api::BiliApiError;
+
+        let e_auth = AgentError::from(BiliApiError::NotLoggedIn {
+            code: -101,
+            message: "未登录".into(),
+        });
+        assert_eq!(e_auth.code, ErrorCode::AuthRequired);
+        assert_eq!(e_auth.exit_code(), 3);
+
+        let e_csrf = AgentError::from(BiliApiError::NotLoggedIn {
+            code: -111,
+            message: "csrf error".into(),
+        });
+        assert_eq!(e_csrf.code, ErrorCode::AuthExpired);
+        assert_eq!(e_csrf.exit_code(), 3);
+
+        let e_risk = AgentError::from(BiliApiError::RiskControl {
+            code: -412,
+            message: "blocked".into(),
+        });
+        assert_eq!(e_risk.code, ErrorCode::RateLimited);
+        assert!(e_risk.retryable);
+        assert_eq!(e_risk.exit_code(), 6);
+
+        let e_nf = AgentError::from(BiliApiError::NotFound {
+            code: -404,
+            message: "missing".into(),
+        });
+        assert_eq!(e_nf.code, ErrorCode::NotFound);
+        assert_eq!(e_nf.exit_code(), 5);
+
+        let e_perm = AgentError::from(BiliApiError::PermissionDenied {
+            code: -403,
+            message: "forbidden".into(),
+        });
+        assert_eq!(e_perm.code, ErrorCode::PermissionDenied);
+        assert_eq!(e_perm.exit_code(), 4);
+
+        let ext = crate::agent_ext::AgentExtError::confirmation_required(
+            "needs approval",
+            "pass --yes",
+        );
+        let mapped_ext = AgentError::from(ext);
+        assert_eq!(mapped_ext.code, ErrorCode::ConfirmationRequired);
+        assert_eq!(mapped_ext.exit_code(), 4);
+        assert_eq!(mapped_ext.hint.as_deref(), Some("pass --yes"));
+
+        let ro_report = error_stack::Report::new(AppError::Custom(
+            "[READ_ONLY_MODE] 当前处于只读模式，禁止写操作".into(),
+        ));
+        let ro_err = AgentError::from(ro_report);
+        assert_eq!(ro_err.code, ErrorCode::ReadOnlyMode);
+        assert_eq!(ro_err.exit_code(), 4);
+        assert!(!ro_err.message.starts_with("[READ_ONLY_MODE]"));
+
+        let conf_report = error_stack::Report::new(AppError::Custom(
+            "[CONFIRMATION_REQUIRED] 高风险操作需要 --yes".into(),
+        ));
+        assert_eq!(
+            AgentError::from(conf_report).code,
+            ErrorCode::ConfirmationRequired
+        );
+
+        let nf_report = error_stack::Report::new(AppError::Custom(
+            "[NOT_FOUND] 配置项 foo 不存在".into(),
+        ));
+        assert_eq!(AgentError::from(nf_report).code, ErrorCode::NotFound);
+
+        let conflict_report = error_stack::Report::new(AppError::Custom(
+            "[CONFLICT] 模板已存在".into(),
+        ));
+        let conflict_err = AgentError::from(conflict_report);
+        assert_eq!(conflict_err.code, ErrorCode::Conflict);
+        assert_eq!(conflict_err.exit_code(), 7);
+
+        let missing_cookie = error_stack::Report::new(biliup::error::Kind::IO(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no file"),
+        ))
+        .change_context(AppError::Custom("open cookies file: cookies.json".into()));
+        let cookie_err = AgentError::from(missing_cookie);
+        assert_eq!(cookie_err.code, ErrorCode::AuthRequired);
+        assert_eq!(cookie_err.exit_code(), 3);
     }
 
     #[test]

@@ -20,10 +20,6 @@ const DEFAULT_SECTION_TITLE: &str = "正片";
 
 #[derive(Args, Debug)]
 pub struct SeasonArgs {
-    /// 以 JSON 输出
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub action: SeasonAction,
 }
@@ -70,40 +66,69 @@ pub enum SeasonAction {
     },
 }
 
-pub async fn run(args: SeasonArgs, user_cookie: PathBuf, proxy: Option<&str>) -> AppResult<()> {
+pub async fn run(
+    args: SeasonArgs,
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+    json: bool,
+) -> AppResult<()> {
     let bili = login_by_cookies(user_cookie, proxy).await?;
-    execute(&bili.season_api(), args, &mut std::io::stdout()).await
+    execute(&bili.season_api(), args, json, &mut std::io::stdout()).await
 }
 
-async fn execute(api: &SeasonApi<'_>, args: SeasonArgs, out: &mut impl Write) -> AppResult<()> {
-    let json = args.json;
+pub async fn run_structured(
+    args: SeasonArgs,
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+) -> AppResult<(serde_json::Value, String)> {
+    let bili = login_by_cookies(user_cookie, proxy).await?;
+    execute_structured(&bili.season_api(), args).await
+}
+
+async fn execute(
+    api: &SeasonApi<'_>,
+    args: SeasonArgs,
+    json: bool,
+    out: &mut impl Write,
+) -> AppResult<()> {
+    let (data, human) = execute_structured(api, args).await?;
+    if json {
+        return print_json(out, &data);
+    }
+    write!(out, "{human}").map_err(io)
+}
+
+async fn execute_structured(
+    api: &SeasonApi<'_>,
+    args: SeasonArgs,
+) -> AppResult<(serde_json::Value, String)> {
+    let mut buf = Vec::new();
     match args.action {
         SeasonAction::List => {
             let seasons = all_seasons(api).await?;
-            if json {
-                return print_json(out, &seasons);
-            }
-            print_seasons(out, &seasons)
+            print_seasons(&mut buf, &seasons)?;
+            let data = serde_json::to_value(&seasons).change_context(AppError::Unknown)?;
+            Ok((data, String::from_utf8_lossy(&buf).into_owned()))
         }
         SeasonAction::Sections { season_id } => {
             let seasons = all_seasons(api).await?;
             let Some(entry) = seasons.into_iter().find(|e| e.season.id == season_id) else {
                 bail!(AppError::Custom(format!(
-                    "没有找到合集 {season_id}；用 `biliup season list` 查看自己的合集"
+                    "[NOT_FOUND] 没有找到合集 {season_id}；用 `biliup season list` 查看自己的合集"
                 )));
             };
             let mut sections = Vec::new();
             for section in &entry.sections.sections {
                 sections.push(section_detail(api, section.id).await?);
             }
-            if json {
-                return print_json(out, &json!({"season": entry.season, "sections": sections}));
-            }
-            writeln!(out, "合集 {}  {}", entry.season.id, entry.season.title).map_err(io)?;
+            writeln!(buf, "合集 {}  {}", entry.season.id, entry.season.title).map_err(io)?;
             for detail in &sections {
-                print_section(out, detail)?;
+                print_section(&mut buf, detail)?;
             }
-            Ok(())
+            Ok((
+                json!({"season": entry.season, "sections": sections}),
+                String::from_utf8_lossy(&buf).into_owned(),
+            ))
         }
         SeasonAction::Add { section_id, vids } => {
             let mut episodes = Vec::with_capacity(vids.len());
@@ -117,16 +142,14 @@ async fn execute(api: &SeasonApi<'_>, args: SeasonArgs, out: &mut impl Write) ->
             api.add_to_season(section_id, &episodes)
                 .await
                 .change_context_lazy(|| AppError::Custom(format!("加入小节 {section_id} 失败")))?;
-            if json {
-                return print_json(
-                    out,
-                    &json!({"section_id": section_id, "episodes": episodes}),
-                );
-            }
             for ep in &episodes {
-                writeln!(out, "av{}  cid {}  {}", ep.aid, ep.cid, ep.title).map_err(io)?;
+                writeln!(buf, "av{}  cid {}  {}", ep.aid, ep.cid, ep.title).map_err(io)?;
             }
-            writeln!(out, "已将 {} 个稿件加入小节 {section_id}", episodes.len()).map_err(io)
+            writeln!(buf, "已将 {} 个稿件加入小节 {section_id}", episodes.len()).map_err(io)?;
+            Ok((
+                json!({"section_id": section_id, "episodes": episodes}),
+                String::from_utf8_lossy(&buf).into_owned(),
+            ))
         }
         SeasonAction::Remove { episode_id } => {
             api.remove_from_season(episode_id)
@@ -134,10 +157,11 @@ async fn execute(api: &SeasonApi<'_>, args: SeasonArgs, out: &mut impl Write) ->
                 .change_context_lazy(|| {
                     AppError::Custom(format!("移出 episode {episode_id} 失败"))
                 })?;
-            if json {
-                return print_json(out, &json!({"episode_id": episode_id}));
-            }
-            writeln!(out, "已从合集移出 episode {episode_id}").map_err(io)
+            writeln!(buf, "已从合集移出 episode {episode_id}").map_err(io)?;
+            Ok((
+                json!({"episode_id": episode_id}),
+                String::from_utf8_lossy(&buf).into_owned(),
+            ))
         }
         SeasonAction::Sort {
             section_id,
@@ -165,18 +189,15 @@ async fn execute(api: &SeasonApi<'_>, args: SeasonArgs, out: &mut impl Write) ->
             api.sort_season_episodes(section_id, season_id, &sorts, title)
                 .await
                 .change_context_lazy(|| AppError::Custom(format!("重排小节 {section_id} 失败")))?;
-            if json {
-                return print_json(
-                    out,
-                    &json!({"section_id": section_id, "season_id": season_id, "sorts": sorts}),
-                );
-            }
-            writeln!(out, "已重排小节 {section_id}（合集 {season_id}）：").map_err(io)?;
+            writeln!(buf, "已重排小节 {section_id}（合集 {season_id}）：").map_err(io)?;
             for (index, id) in order.iter().enumerate() {
                 let episode = detail.episodes.iter().find(|e| e.id == *id);
-                print_episode(out, index + 1, episode.expect("order only holds known ids"))?;
+                print_episode(&mut buf, index + 1, episode.expect("order only holds known ids"))?;
             }
-            Ok(())
+            Ok((
+                json!({"section_id": section_id, "season_id": season_id, "sorts": sorts}),
+                String::from_utf8_lossy(&buf).into_owned(),
+            ))
         }
     }
 }
@@ -295,28 +316,29 @@ mod tests {
 
     const CSRF: &str = "test-csrf";
 
-    fn parse(args: &[&str]) -> SeasonArgs {
+    fn parse(args: &[&str]) -> (SeasonArgs, bool) {
         let cli = Cli::try_parse_from(args).unwrap();
+        let json = cli.agent.json;
         match cli.command {
-            Commands::Season(args) => args,
+            Commands::Season(args) => (args, json),
             _ => panic!("expected the season command"),
         }
     }
 
     #[test]
     fn parses_all_subcommands() {
-        let args = parse(&["biliup", "season", "list"]);
-        assert!(!args.json);
+        let (args, json) = parse(&["biliup", "season", "list"]);
+        assert!(!json);
         assert!(matches!(args.action, SeasonAction::List));
 
-        let args = parse(&["biliup", "season", "sections", "7320255", "--json"]);
-        assert!(args.json);
+        let (args, json) = parse(&["biliup", "season", "sections", "7320255", "--json"]);
+        assert!(json);
         assert!(matches!(
             args.action,
             SeasonAction::Sections { season_id: 7320255 }
         ));
 
-        let args = parse(&[
+        let (args, _) = parse(&[
             "biliup",
             "season",
             "add",
@@ -335,7 +357,7 @@ mod tests {
             [Vid::Bvid("BV1xx411c7mD".into()), Vid::Aid(12345)].to_vec()
         );
 
-        let args = parse(&["biliup", "season", "remove", "176218279"]);
+        let (args, _) = parse(&["biliup", "season", "remove", "176218279"]);
         assert!(matches!(
             args.action,
             SeasonAction::Remove {
@@ -343,7 +365,7 @@ mod tests {
             }
         ));
 
-        let args = parse(&["biliup", "season", "sort", "8081933", "3", "1"]);
+        let (args, _) = parse(&["biliup", "season", "sort", "8081933", "3", "1"]);
         let SeasonAction::Sort {
             section_id,
             episode_ids,
@@ -356,7 +378,7 @@ mod tests {
         assert_eq!((section_id, reverse, season_id), (8081933, false, None));
         assert_eq!(episode_ids, [3, 1]);
 
-        let args = parse(&[
+        let (args, json) = parse(&[
             "biliup",
             "season",
             "--json",
@@ -366,7 +388,7 @@ mod tests {
             "--season-id",
             "7320255",
         ]);
-        assert!(args.json);
+        assert!(json);
         assert!(matches!(
             args.action,
             SeasonAction::Sort {
@@ -478,7 +500,8 @@ mod tests {
             let bili = bili();
             let api = SeasonApi::with_hosts(&bili, &self.base, &self.base);
             let mut out = Vec::new();
-            execute(&api, parse(args), &mut out).await?;
+            let (parsed, json) = parse(args);
+            execute(&api, parsed, json, &mut out).await?;
             Ok(String::from_utf8(out).unwrap())
         }
     }

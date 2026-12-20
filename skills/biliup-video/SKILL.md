@@ -62,8 +62,8 @@ biliup --json video recommend-tags [--title <title>] [--tid <tid>]
 
 ```text
 biliup --json template get <name>
-biliup --json template create <name> --config <file>
-biliup --json template update <name> --config <file>
+biliup --json template create <name> [--from-file <file>] [--title <title>] [--tid <tid>]
+biliup --json template update <name> [--title <title>] [--tid <tid>]
 biliup --json template delete <name> --dry-run
 biliup --json template export <name> [--output <file>]
 biliup --json season sections <season_id>

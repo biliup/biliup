@@ -57,10 +57,6 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
 
 #[derive(Args, Debug, Clone)]
 pub struct SkillArgs {
-    /// Emit machine-readable JSON output
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub action: SkillAction,
 }
@@ -88,9 +84,6 @@ pub enum SkillAction {
         /// Explicit target directory for skill installation
         #[arg(long, value_name = "DIR")]
         target_dir: Option<PathBuf>,
-        /// Preview changes without writing files
-        #[arg(long)]
-        dry_run: bool,
         /// Overwrite an existing unmanaged SKILL.md without a version marker
         #[arg(long)]
         force: bool,
@@ -109,9 +102,6 @@ pub enum SkillAction {
         /// Explicit target directory containing installed skills
         #[arg(long, value_name = "DIR")]
         target_dir: Option<PathBuf>,
-        /// Preview updates without writing files
-        #[arg(long)]
-        dry_run: bool,
     },
     /// Safely remove installed biliup-managed skills
     Remove {
@@ -127,9 +117,6 @@ pub enum SkillAction {
         /// Explicit target directory containing installed skills
         #[arg(long, value_name = "DIR")]
         target_dir: Option<PathBuf>,
-        /// Preview removals without deleting files
-        #[arg(long)]
-        dry_run: bool,
         /// Remove even if the directory lacks a biliup skill marker file
         #[arg(long)]
         force: bool,
@@ -251,10 +238,10 @@ pub fn default_config_dir() -> Option<PathBuf> {
 }
 
 /// Standalone CLI entry point using the default config dir and `crate::cli::Cli::command()`.
-pub async fn run(args: SkillArgs) -> AppResult<()> {
-    let json = args.json;
+pub async fn run(args: SkillArgs, json: bool, dry_run: bool) -> AppResult<()> {
     let cmd = crate::cli::Cli::command();
-    let (data, text) = execute_with_options(args, default_config_dir().as_deref(), Some(&cmd))?;
+    let (data, text) =
+        execute_with_options(args, default_config_dir().as_deref(), Some(&cmd), dry_run)?;
     let mut stdout = std::io::stdout();
     if json {
         let line = serde_json::to_string_pretty(&data)
@@ -273,6 +260,7 @@ pub fn execute_with_options(
     args: SkillArgs,
     config_dir: Option<&Path>,
     root_cmd: Option<&clap::Command>,
+    dry_run: bool,
 ) -> AppResult<(serde_json::Value, String)> {
     let registry = load_all_skills(config_dir)?;
     match args.action {
@@ -333,7 +321,6 @@ pub fn execute_with_options(
             all,
             agent,
             target_dir,
-            dry_run,
             force,
         } => {
             let dest_root = resolve_target_dir(agent, target_dir)?;
@@ -353,7 +340,6 @@ pub fn execute_with_options(
             all: _,
             agent,
             target_dir,
-            dry_run,
         } => {
             let dest_root = resolve_target_dir(agent, target_dir)?;
             let items = update_skills(&registry, &dest_root, name.as_deref(), dry_run)?;
@@ -371,7 +357,6 @@ pub fn execute_with_options(
             all,
             agent,
             target_dir,
-            dry_run,
             force,
         } => {
             let dest_root = resolve_target_dir(agent, target_dir)?;
@@ -766,11 +751,12 @@ pub fn verify_skills_against_command(
     let mut examples_checked = 0usize;
     let mut valid_examples = 0usize;
     let mut invalid_examples = Vec::new();
+    let strict_root = root_cmd.clone().allow_external_subcommands(false);
     for skill in skills {
         let examples = extract_biliup_command_examples(&skill.content);
         for argv in examples {
             examples_checked += 1;
-            match root_cmd.clone().try_get_matches_from(&argv) {
+            match strict_root.clone().try_get_matches_from(&argv) {
                 Ok(_) => valid_examples += 1,
                 Err(err) => {
                     // `--help` / `--version` exit cleanly via DisplayHelp/DisplayVersion.
@@ -1729,23 +1715,19 @@ $ biliup --json skill list
 
     #[test]
     fn cli_parser_supports_all_skill_subcommands() {
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(subcommand)]
-            skill: SkillArgsWrapper,
-        }
-        #[derive(Subcommand)]
-        enum SkillArgsWrapper {
-            Skill(SkillArgs),
-        }
+        use crate::cli::{Cli, Commands};
         use clap::Parser;
 
-        let parsed = TestCli::try_parse_from(["biliup", "skill", "list", "--json"]).unwrap();
-        let SkillArgsWrapper::Skill(s) = parsed.skill;
-        assert!(s.json);
-        assert!(matches!(s.action, SkillAction::List));
+        let parsed = Cli::try_parse_from(["biliup", "skill", "list", "--json"]).unwrap();
+        assert!(parsed.agent.json);
+        assert!(matches!(
+            parsed.command,
+            Commands::Skill(SkillArgs {
+                action: SkillAction::List
+            })
+        ));
 
-        let parsed = TestCli::try_parse_from([
+        let parsed = Cli::try_parse_from([
             "biliup",
             "skill",
             "install",
@@ -1755,24 +1737,25 @@ $ biliup --json skill list
             "--dry-run",
         ])
         .unwrap();
-        let SkillArgsWrapper::Skill(s) = parsed.skill;
+        assert!(parsed.agent.dry_run);
         assert!(matches!(
-            s.action,
-            SkillAction::Install {
-                name: None,
-                all: true,
-                agent: Some(AgentTarget::Antigravity),
-                dry_run: true,
-                ..
-            }
+            parsed.command,
+            Commands::Skill(SkillArgs {
+                action: SkillAction::Install {
+                    name: None,
+                    all: true,
+                    agent: Some(AgentTarget::Antigravity),
+                    ..
+                }
+            })
         ));
 
         assert!(
-            TestCli::try_parse_from(["biliup", "skill", "install", "biliup-auth", "--all"]).is_err()
+            Cli::try_parse_from(["biliup", "skill", "install", "biliup-auth", "--all"]).is_err()
         );
-        assert!(TestCli::try_parse_from(["biliup", "skill", "install"]).is_err());
+        assert!(Cli::try_parse_from(["biliup", "skill", "install"]).is_err());
 
-        let parsed = TestCli::try_parse_from([
+        let parsed = Cli::try_parse_from([
             "biliup",
             "skill",
             "remove",
@@ -1781,12 +1764,40 @@ $ biliup --json skill list
             "custom-skills",
         ])
         .unwrap();
-        let SkillArgsWrapper::Skill(s) = parsed.skill;
-        assert!(matches!(s.action, SkillAction::Remove { .. }));
+        assert!(matches!(
+            parsed.command,
+            Commands::Skill(SkillArgs {
+                action: SkillAction::Remove { .. }
+            })
+        ));
 
-        let parsed = TestCli::try_parse_from(["biliup", "skill", "verify"]).unwrap();
-        let SkillArgsWrapper::Skill(s) = parsed.skill;
-        assert!(matches!(s.action, SkillAction::Verify));
+        let parsed = Cli::try_parse_from(["biliup", "skill", "verify"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Skill(SkillArgs {
+                action: SkillAction::Verify
+            })
+        ));
+    }
+
+    #[test]
+    fn all_embedded_skills_pass_real_cli_command_verification() {
+        let skills = load_embedded_skills_with_version(env!("CARGO_PKG_VERSION")).unwrap();
+        assert_eq!(skills.len(), 9);
+        let cmd = crate::cli::Cli::command();
+        let report = verify_skills_against_command(&skills, &cmd);
+        assert!(
+            report.ok,
+            "skill examples failed real Cli verification: {:#?}",
+            report.invalid_examples
+        );
+        assert_eq!(report.skills_checked, 9);
+        assert!(
+            report.examples_checked >= 30,
+            "expected >=30 verified concrete examples, got {}",
+            report.examples_checked
+        );
+        assert_eq!(report.valid_examples, report.examples_checked);
     }
 
     #[test]
@@ -1796,11 +1807,11 @@ $ biliup --json skill list
 
         let (list_json, list_text) = execute_with_options(
             SkillArgs {
-                json: true,
                 action: SkillAction::List,
             },
             Some(tmp.path()),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(list_json["total"], 9);
@@ -1808,31 +1819,30 @@ $ biliup --json skill list
 
         let (show_json, _) = execute_with_options(
             SkillArgs {
-                json: true,
                 action: SkillAction::Show {
                     name: "biliup-community".into(),
                 },
             },
             Some(tmp.path()),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(show_json["name"], "biliup-community");
 
         let (inst_json, _) = execute_with_options(
             SkillArgs {
-                json: true,
                 action: SkillAction::Install {
                     name: None,
                     all: true,
                     agent: None,
                     target_dir: Some(target.clone()),
-                    dry_run: false,
                     force: false,
                 },
             },
             Some(tmp.path()),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(inst_json["items"].as_array().unwrap().len(), 9);
@@ -1841,17 +1851,16 @@ $ biliup --json skill list
 
         let (upd_json, _) = execute_with_options(
             SkillArgs {
-                json: true,
                 action: SkillAction::Update {
                     name: None,
                     all: true,
                     agent: None,
                     target_dir: Some(target.clone()),
-                    dry_run: false,
                 },
             },
             Some(tmp.path()),
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -1864,18 +1873,17 @@ $ biliup --json skill list
 
         let (rm_json, _) = execute_with_options(
             SkillArgs {
-                json: true,
                 action: SkillAction::Remove {
                     name: None,
                     all: true,
                     agent: None,
                     target_dir: Some(target.clone()),
-                    dry_run: false,
                     force: false,
                 },
             },
             Some(tmp.path()),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(rm_json["items"].as_array().unwrap().len(), 9);

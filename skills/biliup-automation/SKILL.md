@@ -81,9 +81,9 @@ biliup --json agent approvals list
 
 ```text
 biliup --json agent profile get <account>
-biliup --json agent profile set <account> --config <file>
+biliup --json agent profile set <account> [--positioning <text>] [--tone <text>]
 biliup --json agent profile delete <account> --dry-run
-biliup --json agent kb add --config <file>
+biliup --json agent kb add --title <title> --content <content> [--kind faq|fact|style_example|reply_template|note]
 biliup --json agent kb search <query>
 biliup --json agent kb remove <id> --dry-run
 biliup --json agent context-pack <topic|publish|reply|report>

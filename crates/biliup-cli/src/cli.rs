@@ -1,12 +1,39 @@
 use biliup::uploader::bilibili::{ArchiveEdit, Studio, Vid};
 use biliup::uploader::util::SubmitOption;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::UploadLine;
+use crate::agent::{
+    AuthCmd, CommandsListArgs, ContextCmd, DoctorArgs, GlobalAgentFlags, SchemaArgs, SelfCmd,
+};
+use crate::agent_domains_community::{
+    AnalyticsArgs, CommentArgs, DanmakuArgs, DynamicArgs, FavoriteArgs, HistoryArgs, MessageArgs,
+    WatchlaterArgs,
+};
+use crate::agent_domains_creator::config_cli::{ConfigArgs, ServerStatusArgs};
+use crate::agent_domains_creator::live_cli::LiveArgs;
+use crate::agent_domains_creator::media_cli::MediaArgs;
+use crate::agent_domains_creator::record_cli::RecordArgs;
+use crate::agent_domains_creator::task_cli::TaskArgs;
+use crate::agent_domains_creator::template_cli::TemplateArgs;
+use crate::agent_domains_creator::video_write_cli::VideoWriteAction;
+use crate::agent_domains_discovery::{SearchArgs, TrendingArgs, UserSubcommand, VideoSubcommand};
+use crate::agent_ext::assistant::AgentArgs;
+use crate::agent_ext::events::EventsArgs;
+use crate::agent_ext::mcp::McpArgs;
+use crate::agent_ext::plugin::PluginArgs;
+use crate::agent_ext::workflow::WorkflowArgs;
+use crate::agent_skill_cli::SkillArgs;
+use crate::downloader::DownloadExtraArgs;
 use crate::season_cli::SeasonArgs;
 use crate::server::fleet::RelayListen;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use url::Url;
+
+/// Backward-compatible alias for `biliup user ...` subcommands.
+/// Preserves legacy WebUI admin subcommands (`list`, `reset-password`) alongside Bilibili user queries.
+pub type UserAction = UserSubcommand;
 
 /// 扩展路径中的 ~ 为用户主目录
 pub fn expand_path(path: PathBuf) -> PathBuf {
@@ -20,9 +47,6 @@ pub fn expand_path(path: PathBuf) -> PathBuf {
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Cli {
-    // /// Turn debugging information on
-    // #[clap(short, long, parse(from_occurrences))]
-    // debug: usize,
     #[clap(subcommand)]
     pub command: Commands,
 
@@ -37,10 +61,102 @@ pub struct Cli {
     /// 日志过滤规则，如 debug；不指定时读取环境变量 RUST_LOG，都没有则为 tower_http=debug,info
     #[arg(long)]
     pub rust_log: Option<String>,
+
+    /// 全局 Agent 协议、账号/上下文与写操作安全门控标志（仅长参数，无短标志冲突）
+    #[command(flatten)]
+    pub agent: GlobalAgentFlags,
+}
+
+/// 统一 `biliup video ...` 参数，合并视频内容理解读接口与视频投稿管理写接口。
+#[derive(Args)]
+pub struct UnifiedVideoArgs {
+    #[command(subcommand)]
+    pub action: UnifiedVideoSubcommand,
+}
+
+#[derive(Subcommand)]
+pub enum UnifiedVideoSubcommand {
+    #[command(flatten)]
+    Read(VideoSubcommand),
+    #[command(flatten)]
+    Write(VideoWriteAction),
+}
+
+/// `biliup server` 可选子命令（省略子命令时按原参数启动 Web 服务）。
+#[derive(Subcommand, Debug, Clone)]
+pub enum ServerAction {
+    /// 探测本机或远端 biliup server 运行状态、FFmpeg 能力、SQLite 与主机资源
+    Status(ServerStatusArgs),
 }
 
 #[derive(Subcommand)]
 pub enum Commands {
+    // -----------------------------------------------------------------------
+    // Agent-first & Multi-domain Unified Commands (Issue #1963)
+    // -----------------------------------------------------------------------
+    /// 多账号凭据管理（status / list / login / switch / refresh / logout / import / export-meta）
+    Auth(AuthCmd),
+    /// 本地与远程执行上下文管理（list / show / set / use / delete）
+    Context(ContextCmd),
+    /// B 站多维度搜索、热搜、联想与相似内容检索
+    Search(SearchArgs),
+    /// B 站热门、分区排行榜、每周必看与入站必刷
+    Trending(TrendingArgs),
+    /// 视频详情/字幕/文稿/章节/AI总结与分离上传/投稿/草稿/审核状态/稿件生命周期管理
+    Video(UnifiedVideoArgs),
+    /// 投稿模板管理（list / get / create / update / delete / export）
+    Template(TemplateArgs),
+    /// 观看历史查询、导出与本地全文检索索引
+    History(HistoryArgs),
+    /// 收藏夹增删改查、稿件移动与失效视频清理
+    Favorite(FavoriteArgs),
+    /// 稍后再看队列查询、增删与清理已观看
+    Watchlater(WatchlaterArgs),
+    /// 评论与楼中楼查询、增删置顶、收件箱、导出与回复草稿箱
+    Comment(CommentArgs),
+    /// 弹幕查询、历史弹幕、XML/ASS/JSON 导出、高能密度分析与发送
+    Danmaku(DanmakuArgs),
+    /// 动态时间线、空间动态、详情、发布、转发与删除
+    Dynamic(DynamicArgs),
+    /// 未读通知、回复/赞/@、私信会话与发送
+    Message(MessageArgs),
+    /// 创作者数据概览、单稿/多稿对比、本地快照趋势与报表导出
+    Analytics(AnalyticsArgs),
+    /// 直播间查询、关注开播列表、直播分区/热门/回放与本人开播管理
+    Live(LiveArgs),
+    /// 录制监控房间增删改查、暂停/恢复、单次录制、历史场次与过期文件清理
+    Record(RecordArgs),
+    /// 本地媒体工具箱（info / repair / remux / clip / split / concat / mux / danmaku / transcribe / highlights）
+    Media(MediaArgs),
+    /// 统一任务管理（VOD 下载 / 合成渲染 / 自动切片 / 投稿队列）
+    Task(TaskArgs),
+    /// 服务配置与独立配置文件查询、修改、校验与初始化（默认脱敏）
+    Config(ConfigArgs),
+    /// 本地事件总线查询、实时监听与 Webhook 推送
+    Events(EventsArgs),
+    /// YAML/TOML 多步骤自动化工作流校验、预览、执行与审批恢复
+    Workflow(WorkflowArgs),
+    /// AI 创作者与运营助手数据层（账号人设 Profile / 本地知识库 KB / 上下文包 / 人工审批队列）
+    Agent(AgentArgs),
+    /// 插件生命周期管理、安全校验与沙箱执行
+    Plugin(PluginArgs),
+    /// Agent Skills（SKILL.md）列表、查看、安装、更新、移除与 CLI 校验
+    Skill(SkillArgs),
+    /// 标准 MCP（Model Context Protocol）Stdio JSON-RPC 2.0 服务
+    Mcp(McpArgs),
+    /// 一键诊断 CLI、FFmpeg、字体、配置、登录态、SQLite、远端上下文、插件与磁盘空间
+    Doctor(DoctorArgs),
+    /// CLI 自管理（版本信息、Shell 补全脚本、更新检查）
+    #[command(name = "self")]
+    SelfCmd(SelfCmd),
+    /// 运行时动态命令发现（含已安装插件扩展命令）
+    Commands(CommandsListArgs),
+    /// 输出任意命令的自描述参数与安全治理 Schema
+    Schema(SchemaArgs),
+
+    // -----------------------------------------------------------------------
+    // Legacy Top-Level Commands (100% Backward Compatible)
+    // -----------------------------------------------------------------------
     /// 登录B站并保存登录信息
     Login,
     /// 手动验证并刷新登录信息
@@ -51,8 +167,6 @@ pub enum Commands {
         #[arg(long)]
         submit: Option<SubmitOption>,
 
-        // Optional name to operate on
-        // name: Option<String>,
         /// 需要上传的视频路径,若指定配置文件投稿不需要此参数
         #[arg()]
         video_path: Vec<PathBuf>,
@@ -75,8 +189,6 @@ pub enum Commands {
 
         #[command(flatten)]
         studio: Studio,
-        // #[arg(required = false, last = true, default_value = "client")]
-        // submit: Option<String>,
     },
     /// 是否要对某稿件追加视频
     Append {
@@ -84,8 +196,6 @@ pub enum Commands {
         #[arg(long)]
         submit: Option<SubmitOption>,
 
-        // Optional name to operate on
-        // name: Option<String>,
         /// vid为稿件 av 或 bv 号
         #[arg(short, long)]
         vid: Vid,
@@ -111,7 +221,6 @@ pub enum Commands {
     /// 打印视频详情
     Show {
         /// vid为稿件 av 或 bv 号
-        // #[clap()]
         vid: Vid,
     },
     /// 编辑已有稿件，只修改显式指定的字段
@@ -202,9 +311,17 @@ pub enum Commands {
         /// 强制使用直播流下载链路
         #[arg(long, conflicts_with = "vod")]
         live: bool,
+
+        /// 扩展下载参数（纯音频、封面、字幕、批量选集）
+        #[command(flatten)]
+        extra: DownloadExtraArgs,
     },
-    /// 启动web服务，默认端口19159
+    /// 启动web服务（默认端口19159），或通过 `biliup server status` 探测服务状态
     Server {
+        /// 可选子命令（如 `status`）；不传时启动 Web 服务
+        #[command(subcommand)]
+        action: Option<ServerAction>,
+
         /// Specify bind address
         #[arg(short, long, default_value = "127.0.0.1")]
         bind: String,
@@ -242,7 +359,7 @@ pub enum Commands {
     },
     /// 管理自己的合集：列合集、查小节、加入 / 移出稿件、排序
     Season(SeasonArgs),
-    /// 管理 Web 界面的登录用户（在 biliup 服务的工作目录下执行，直接读写 data/data.sqlite3）
+    /// B 站用户与社交关系查询（me / get / videos / following...）及 WebUI 管理账号（list / reset-password）
     User {
         #[command(subcommand)]
         action: UserAction,
@@ -274,17 +391,9 @@ pub enum Commands {
         #[arg(short, long)]
         max_pages: Option<u32>,
     },
-}
-
-#[derive(Subcommand)]
-pub enum UserAction {
-    /// 列出所有 Web 用户
-    List,
-    /// 重置某个 Web 用户的密码并让其所有会话失效；新密码从终端提示输入，或从标准输入读一行
-    ResetPassword {
-        /// 用户名（大小写不敏感）
-        username: String,
-    },
+    /// 外部命令插件扩展子命令（自动路由到已启用的 `<config_dir>/plugins/` command 插件）
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Subcommand)]
@@ -333,9 +442,95 @@ fn parse_u8(string: &[u8]) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands};
-    use clap::Parser;
+    use super::{Cli, Commands, ServerAction, UnifiedVideoSubcommand};
+    use crate::agent_domains_creator::video_write_cli::VideoWriteAction;
+    use crate::agent_domains_discovery::{UserSubcommand, VideoSubcommand};
+    use clap::{CommandFactory, Parser};
     use std::path::Path;
+
+    #[test]
+    fn full_unified_cli_command_tree_has_zero_clap_conflicts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn unified_video_user_server_download_and_external_parse_cleanly() {
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "--json",
+            "--fields",
+            "bvid,title",
+            "video",
+            "get",
+            "BV1xx411c7mD",
+        ])
+        .unwrap();
+        assert!(cli.agent.json);
+        assert_eq!(cli.agent.fields.as_deref(), Some("bvid,title"));
+        assert!(matches!(
+            cli.command,
+            Commands::Video(v) if matches!(v.action, UnifiedVideoSubcommand::Read(VideoSubcommand::Get { .. }))
+        ));
+
+        let cli = Cli::try_parse_from(["biliup", "video", "show", "BV1xx411c7mD"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Video(v) if matches!(v.action, UnifiedVideoSubcommand::Write(VideoWriteAction::Status { .. }))
+        ));
+
+        let cli = Cli::try_parse_from(["biliup", "--json", "user", "me"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::User {
+                action: UserSubcommand::Me
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "--json",
+            "server",
+            "status",
+            "--url",
+            "http://127.0.0.1:19159",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Server {
+                action: Some(ServerAction::Status(ref s)),
+                ..
+            } if s.url.as_ref().map(|u| u.as_str()) == Some("http://127.0.0.1:19159/")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "download",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "--audio-only",
+            "--all-pages",
+            "--subtitle-lang",
+            "zh-CN",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Download { ref extra, .. }
+                if extra.audio_only
+                    && extra.all_pages
+                    && extra.subtitle_lang.as_deref() == Some("zh-CN")
+        ));
+
+        let cli = Cli::try_parse_from(["biliup", "self", "version", "--json"]).unwrap();
+        assert!(cli.agent.json);
+        assert!(matches!(cli.command, Commands::SelfCmd(_)));
+
+        let cli = Cli::try_parse_from(["biliup", "my-ext-plugin", "--flag", "val"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::External(ref argv) if argv.len() == 3 && argv[0] == "my-ext-plugin"
+        ));
+    }
 
     #[test]
     fn edit_requires_changes_and_only_conflicts_on_schedule_choices() {
@@ -376,7 +571,6 @@ mod tests {
 
     #[test]
     fn download_vod_flags_parse_and_conflict_correctly() {
-        use clap::CommandFactory;
         Cli::command().debug_assert();
 
         let cli = Cli::try_parse_from([
@@ -490,6 +684,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Server {
+                action: None,
                 ref bind,
                 auth: false,
                 secure_session_cookie: false,
@@ -505,6 +700,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Server {
+                action: None,
                 controller: false,
                 relay_listen: None,
                 ref relay_url,
@@ -526,6 +722,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Server {
+                action: None,
                 controller: true,
                 relay_listen: Some(RelayListen::Off),
                 ref relay_url,

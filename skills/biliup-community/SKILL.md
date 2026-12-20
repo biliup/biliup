@@ -35,7 +35,7 @@ biliup --json watchlater remove <vid> --dry-run
 biliup --json watchlater clear-viewed --dry-run
 biliup --json favorite items <folder_id> [--keyword <kw>] [--page <p>]
 biliup --json favorite create <title> --dry-run
-biliup --json favorite edit <folder_id> [--title <title>] --dry-run
+biliup --json favorite edit <folder_id> <title> [--intro <text>] [--private] --dry-run
 biliup --json favorite delete <folder_id> --dry-run
 biliup --json favorite add <folder_id> <vid> --dry-run
 biliup --json favorite remove <folder_id> <vid> --dry-run
@@ -58,7 +58,7 @@ biliup --json comment reply <vid> <rpid> <message> --dry-run
 biliup --json comment delete <vid> <rpid> --dry-run
 biliup --json comment top <vid> <rpid> [--unpin] --dry-run
 biliup --json comment export <vid> [--max-pages <n>] [--format json|jsonl|csv] [--output <file>]
-biliup --json comment draft create --vid <vid> --rpid <rpid> --message <text>
+biliup --json comment draft create <vid> <message> [--rpid <rpid>] [--target-user <name>]
 biliup --json comment draft send <draft_id> --dry-run
 biliup --json comment draft delete <draft_id> --dry-run
 biliup --json danmaku list <vid> [--page <p>] [--from <sec>] [--to <sec>] [--keyword <kw>]
