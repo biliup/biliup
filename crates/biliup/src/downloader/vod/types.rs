@@ -313,6 +313,9 @@ impl VodDownloadOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VodDownloadResult {
+    /// Actual output file path written on disk. May differ in extension from
+    /// `VodDownloadOptions::output_path` when single-stream MPEG-TS HLS is saved
+    /// without an external remuxer (rewritten from `.mp4` to `.ts`).
     pub output_path: PathBuf,
     pub bytes_written: u64,
     pub muxed_in_process: bool,
@@ -601,7 +604,7 @@ pub fn parse_hls_master_qualities(
                 variant_counter += 1;
                 let (width, height) = map
                     .get("RESOLUTION")
-                    .and_then(|res| res.split_once('x'))
+                    .and_then(|res| res.split_once(['x', 'X']))
                     .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
                     .map(|(w, h)| (Some(w), Some(h)))
                     .unwrap_or((None, None));
@@ -890,5 +893,18 @@ mod tests {
             }
             other => panic!("unexpected kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_hls_master_handles_uppercase_resolution_separator() {
+        let manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920X1080\n1080.m3u8\n";
+        let formats = parse_hls_master_qualities(
+            "https://cdn.example.invalid/vod/master.m3u8",
+            manifest,
+            &HashMap::new(),
+        );
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].width, Some(1920));
+        assert_eq!(formats[0].height, Some(1080));
     }
 }
