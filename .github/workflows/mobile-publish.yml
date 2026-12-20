@@ -1,6 +1,9 @@
 name: Mobile (Android & iOS)
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   release:
     types: [published]
   workflow_call:
@@ -9,6 +12,11 @@ on:
         description: '要构建并上传移动安装包的 Release tag，如 v1.4.0'
         required: true
         type: string
+      upload_release:
+        description: '将构建出的安装包上传到指定 tag 的已有 Release'
+        required: false
+        type: boolean
+        default: true
   # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 时上传至对应 Release
   workflow_dispatch:
     inputs:
@@ -26,8 +34,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: mobile-publish-${{ github.event.release.tag_name || inputs.tag || github.sha }}
-  cancel-in-progress: false
+  group: mobile-publish-${{ github.event.release.tag_name || inputs.tag || github.ref_name || github.sha }}
+  # gh release create 会同时触发 push(tag) 与 release(published)；允许新事件取消刚启动的重复运行，避免双倍移动构建耗时。
+  cancel-in-progress: true
 
 env:
   ANDROID_NDK_VERSION: 27.2.12479018
@@ -53,7 +62,7 @@ jobs:
       - name: Verify package versions
         shell: bash
         env:
-          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -196,7 +205,7 @@ jobs:
       - name: Verify package versions
         shell: bash
         env:
-          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -299,7 +308,7 @@ jobs:
 
             npx tauri ios build --config src-tauri/tauri.ios.conf.json --export-method app-store-connect --ci -- --locked
             find src-tauri/gen/apple/build -type f -name '*.ipa' -exec cp {} ../dist-ios/ \;
-            if ! find ../dist-ios -maxdepth 1 -type f -name '*.ipa' | grep -q .; then
+            if ! [ -n "$(find ../dist-ios -maxdepth 1 -type f -name '*.ipa' -print -quit)" ]; then
               echo "::error::Signed iOS build succeeded but produced no .ipa artifact"
               exit 1
             fi
@@ -308,14 +317,34 @@ jobs:
             echo "Incomplete Apple signing credentials; building an unsigned IPA for local re-signing."
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_PROVISIONING_PROFILE APPLE_DEVELOPMENT_TEAM
             npx tauri ios build --config src-tauri/tauri.ios.conf.json --no-sign --ci -- --locked
+            out_dir="$(cd ../dist-ios && pwd)"
             ipa="$(find src-tauri/gen/apple/build -type f -name '*.ipa' -print -quit)"
-            if [ -z "$ipa" ]; then
-              echo "::error::No unsigned IPA produced"
-              exit 1
+            if [ -n "$ipa" ]; then
+              cp "$ipa" "$out_dir/biliup-ios-unsigned.ipa"
+              rm -rf "$RUNNER_TEMP/ios-unsigned"
+              unzip -q "$ipa" 'Payload/*' -d "$RUNNER_TEMP/ios-unsigned"
+              cp -R "$RUNNER_TEMP/ios-unsigned/Payload/"*.app "$out_dir/"
+            else
+              # Tauri v2 --no-sign 只执行 xcodebuild archive，不执行 exportArchive，需从 .xcarchive 中提取 .app 并封装为未签名 IPA
+              app_path="$(find src-tauri/gen/apple/build -type d -path '*.xcarchive/Products/Applications/*.app' -print -quit)"
+              if [ -z "$app_path" ]; then
+                app_path="$(find src-tauri/gen/apple/build -type d -name '*.app' -print -quit)"
+              fi
+              if [ -z "$app_path" ]; then
+                echo "::error::No unsigned .ipa or .app produced under src-tauri/gen/apple/build"
+                find src-tauri/gen/apple/build -maxdepth 4 || true
+                exit 1
+              fi
+              app_name="$(basename "$app_path")"
+              rm -rf "$out_dir/$app_name"
+              ditto "$app_path" "$out_dir/$app_name"
+              stage_dir="$RUNNER_TEMP/ipa-stage"
+              rm -rf "$stage_dir"
+              mkdir -p "$stage_dir/Payload"
+              ditto "$app_path" "$stage_dir/Payload/$app_name"
+              (cd "$stage_dir" && ditto -c -k --sequesterRsrc --keepParent Payload "$out_dir/biliup-ios-unsigned.ipa")
             fi
-            cp "$ipa" ../dist-ios/biliup-ios-unsigned.ipa
-            unzip -q "$ipa" 'Payload/*' -d "$RUNNER_TEMP/ios-unsigned"
-            cp -R "$RUNNER_TEMP/ios-unsigned/Payload/"*.app ../dist-ios/
+            test -s "$out_dir/biliup-ios-unsigned.ipa"
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
           ls -lh ../dist-ios
@@ -328,18 +357,20 @@ jobs:
   publish-android:
     name: Upload signed Android packages to release
     needs: build-android
+    # 注意：被 workflow_call 调用时 github.event_name 是调用方事件（如 push / workflow_dispatch），
+    # 不会等于 'workflow_call'；统一通过 inputs.tag && inputs.upload_release（workflow_call 默认 true）控制。
     if: >-
       (
         (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-        github.event_name == 'workflow_call' ||
-        (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (inputs.tag != '' && inputs.upload_release)
       ) && needs.build-android.outputs.signed == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -349,8 +380,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          candidates=(mobile-installers/*.apk mobile-installers/*.aab)
+          mapfile -d '' candidates < <(find mobile-installers -type f \( -name '*.apk' -o -name '*.aab' \) -print0 | sort -z)
           files=()
           for f in "${candidates[@]}"; do
             base="$(basename "$f")"
@@ -365,25 +395,48 @@ jobs:
           done
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::No signed Android package artifacts found in mobile-installers/"
+            find mobile-installers -maxdepth 4 -ls || true
             exit 1
+          fi
+          # 推 tag 发版时 release.yml 可能尚未创建 Release 对象，轮询等待最多 90 分钟
+          max_attempts=180
+          attempt=1
+          release_flags=""
+          last_err=""
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          while ! release_flags="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2>"$err_file")"; do
+            last_err="$(cat "$err_file" 2>/dev/null || true)"
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Timed out after 90 minutes waiting for release $TAG: $last_err"
+              exit 1
+            fi
+            echo "Waiting for release $TAG to be created (attempt ${attempt}/${max_attempts}, sleeping 30s)..."
+            sleep 30
+            attempt=$((attempt + 1))
+          done
+          read -r is_draft is_prerelease <<< "$release_flags"
+          if [ "$is_draft" = "true" ] || [ "$is_prerelease" = "true" ]; then
+            echo "Skipping upload for release $TAG (isDraft=$is_draft, isPrerelease=$is_prerelease)."
+            exit 0
           fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
 
   publish-ios:
     name: Upload iOS IPA to release
     needs: build-ios
+    # 注意：被 workflow_call 调用时 github.event_name 是调用方事件（如 push / workflow_dispatch），
+    # 不会等于 'workflow_call'；统一通过 inputs.tag && inputs.upload_release（workflow_call 默认 true）控制。
     if: >-
-      (
-        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-        github.event_name == 'workflow_call' ||
-        (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
-      )
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (inputs.tag != '' && inputs.upload_release)
     permissions:
       contents: write
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -395,9 +448,36 @@ jobs:
           SIGNED: ${{ needs.build-ios.outputs.signed }}
         run: |
           set -euo pipefail
-          if [ "$SIGNED" = true ]; then
-            files=(mobile-installers/*.ipa)
+          if [ "$SIGNED" = "true" ]; then
+            mapfile -d '' files < <(find mobile-installers -type f -name '*.ipa' -print0 | sort -z)
           else
-            files=(mobile-installers/biliup-ios-unsigned.ipa)
+            mapfile -d '' files < <(find mobile-installers -type f -name 'biliup-ios-unsigned.ipa' -print0 | sort -z)
+          fi
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No iOS IPA artifacts found in mobile-installers/ (signed=$SIGNED)"
+            find mobile-installers -maxdepth 4 -ls || true
+            exit 1
+          fi
+          # 推 tag 发版时 release.yml 可能尚未创建 Release 对象，轮询等待最多 90 分钟
+          max_attempts=180
+          attempt=1
+          release_flags=""
+          last_err=""
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          while ! release_flags="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2>"$err_file")"; do
+            last_err="$(cat "$err_file" 2>/dev/null || true)"
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Timed out after 90 minutes waiting for release $TAG: $last_err"
+              exit 1
+            fi
+            echo "Waiting for release $TAG to be created (attempt ${attempt}/${max_attempts}, sleeping 30s)..."
+            sleep 30
+            attempt=$((attempt + 1))
+          done
+          read -r is_draft is_prerelease <<< "$release_flags"
+          if [ "$is_draft" = "true" ] || [ "$is_prerelease" = "true" ]; then
+            echo "Skipping upload for release $TAG (isDraft=$is_draft, isPrerelease=$is_prerelease)."
+            exit 0
           fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

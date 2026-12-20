@@ -1,3 +1,9 @@
+pub mod agent;
+pub mod agent_domains_community;
+pub mod agent_domains_creator;
+pub mod agent_domains_discovery;
+pub mod agent_ext;
+pub mod agent_skill_cli;
 pub mod cli;
 pub mod downloader;
 pub mod entry;
