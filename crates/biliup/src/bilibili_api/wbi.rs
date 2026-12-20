@@ -37,6 +37,80 @@ pub const MIXIN_KEY_ENC_TAB: [usize; 64] = [
 
 pub type BiliApiResult<T> = Result<T, BiliApiError>;
 
+/// Deserializes explicit JSON `null` or missing fields as `T::default()`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn strip_url_query(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
+const SUBTITLE_CDN_SUFFIXES: &[&str] = &[
+    "hdslb.com",
+    "bilibili.com",
+    "bilivideo.com",
+    "biliimg.com",
+];
+
+fn validate_subtitle_cdn_url(raw: &str) -> BiliApiResult<Url> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(BiliApiError::InvalidInput("非法字幕 CDN URL".into()));
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|_| BiliApiError::InvalidInput("非法字幕 CDN URL".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BiliApiError::InvalidInput(format!(
+            "不支持的字幕 URL 协议: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BiliApiError::InvalidInput(
+            "字幕 CDN URL 不允许包含认证信息".into(),
+        ));
+    }
+    let domain = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').to_ascii_lowercase(),
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {
+            return Err(BiliApiError::InvalidInput(
+                "字幕 CDN URL 禁止使用 IP 字面量".into(),
+            ));
+        }
+        None => {
+            return Err(BiliApiError::InvalidInput(
+                "字幕 CDN URL 缺少有效域名".into(),
+            ));
+        }
+    };
+    if domain.is_empty()
+        || domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err(BiliApiError::InvalidInput(format!(
+            "字幕 CDN 域名不受信任: {domain}"
+        )));
+    }
+    let allowed = SUBTITLE_CDN_SUFFIXES
+        .iter()
+        .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")));
+    if !allowed {
+        return Err(BiliApiError::InvalidInput(format!(
+            "字幕 CDN 域名不在白名单内: {domain}"
+        )));
+    }
+    Ok(parsed)
+}
+
 #[derive(Error, Debug)]
 pub enum BiliApiError {
     #[error("未登录或登录态已失效 (code={code}): {message}")]
@@ -287,12 +361,36 @@ impl WbiSigner {
             return Ok(key.clone());
         }
 
-        let nav: NavWbiData = client
-            .get_raw_envelope_internal("/x/web-interface/nav", &BTreeMap::new(), false)
+        let nav_url = client.resolve_url(&client.api_base, "/x/web-interface/nav");
+        let value = client
+            .send_json_request(&nav_url, &BTreeMap::new(), None, false)
             .await?;
-        let img = extract_wbi_key_from_url(&nav.wbi_img.img_url)
+        let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let msg = value
+            .get("message")
+            .or_else(|| value.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        // Real Bilibili guest requests to /x/web-interface/nav return code -101
+        // while still carrying usable `data.wbi_img` keys.
+        let nav_wbi = if code == 0 || code == -101 {
+            value
+                .pointer("/data/wbi_img")
+                .and_then(|v| serde_json::from_value::<WbiImg>(v.clone()).ok())
+        } else {
+            return Err(BiliApiError::from_code(code, msg, "/x/web-interface/nav"));
+        };
+        let Some(wbi_img) = nav_wbi else {
+            if code != 0 {
+                return Err(BiliApiError::from_code(code, msg, "/x/web-interface/nav"));
+            }
+            return Err(BiliApiError::Custom(
+                "B 站 nav 响应缺少 wbi_img".into(),
+            ));
+        };
+        let img = extract_wbi_key_from_url(&wbi_img.img_url)
             .ok_or_else(|| BiliApiError::Custom("提取 B 站 WBI img_key 失败".into()))?;
-        let sub = extract_wbi_key_from_url(&nav.wbi_img.sub_url)
+        let sub = extract_wbi_key_from_url(&wbi_img.sub_url)
             .ok_or_else(|| BiliApiError::Custom("提取 B 站 WBI sub_key 失败".into()))?;
         let mixin = create_mixin_key(&img, &sub);
         guard.mixin_key = Some(mixin.clone());
@@ -314,11 +412,6 @@ impl WbiSigner {
         });
         Ok(sign_wbi_params(&params, &mixin_key, wts))
     }
-}
-
-#[derive(Deserialize)]
-struct NavWbiData {
-    wbi_img: WbiImg,
 }
 
 #[derive(Deserialize)]
@@ -515,6 +608,12 @@ impl BiliApiClient {
 
     pub fn from_cookie_file(path: impl AsRef<Path>, proxy: Option<&str>) -> BiliApiResult<Self> {
         let text = std::fs::read_to_string(path.as_ref())?;
+        if let Ok(info) = serde_json::from_str::<LoginInfo>(&text) {
+            return Self::from_login_info(&info, proxy);
+        }
+        if let Some(cookie_header) = parse_cookie_header_from_json(&text) {
+            return Self::from_cookie_header(Some(cookie_header), None, proxy);
+        }
         let info: LoginInfo = serde_json::from_str(&text)?;
         Self::from_login_info(&info, proxy)
     }
@@ -794,22 +893,23 @@ impl BiliApiClient {
         self.send_json_request(url, params, None, false).await
     }
 
-    /// Fetches text content without attaching user cookies (safe for CDN subtitle URLs).
+    /// Fetches text content without attaching user cookies or following redirects (safe for CDN subtitle URLs).
     pub async fn get_text_unauth(&self, raw_url: &str) -> BiliApiResult<String> {
         let normalized = normalize_https_url(raw_url);
-        if !self.allow_loopback_targets {
-            crate::downloader::live::validate_external_http_url(&normalized)
-                .map_err(|e| BiliApiError::InvalidInput(format!("非法外部 URL: {e}")))?;
-        }
+        let parsed = if !self.allow_loopback_targets {
+            validate_subtitle_cdn_url(&normalized)?
+        } else {
+            Url::parse(&normalized)?
+        };
         let resp = self
-            .client
-            .get(&normalized)
+            .short_link_client
+            .get(parsed)
             .headers(default_headers())
             .send()
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(status_error(status, &normalized));
+            return Err(status_error(status, strip_url_query(&normalized)));
         }
         let bytes = read_bytes_bounded(resp, MAX_RESPONSE_BYTES).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -817,6 +917,7 @@ impl BiliApiClient {
 }
 
 fn status_error(status: StatusCode, endpoint: &str) -> BiliApiError {
+    let endpoint = strip_url_query(endpoint);
     match status {
         StatusCode::PRECONDITION_FAILED => BiliApiError::RiskControl {
             code: -412,
@@ -1059,5 +1160,87 @@ mod tests {
         let _ = client.wbi_signer().get_mixin_key(&client).await.unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wbi_signer_accepts_guest_nav_code_minus_101() {
+        let nav_body = r#"{"code":-101,"message":"账号未登录","data":{"isLogin":false,"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#;
+        let (base, handle) = spawn_mock_server(nav_body).await;
+        let client = BiliApiClient::new_guest(None)
+            .unwrap()
+            .with_api_base(base)
+            .with_fetch_guest_buvid(false);
+        let mixin = client.wbi_signer().get_mixin_key(&client).await.unwrap();
+        assert_eq!(mixin, "ea1db124af3c7062474693fa704f4ff8");
+        handle.abort();
+
+        // Missing wbi_img with -101 must still fail with NotLoggedIn.
+        let (base_err, handle_err) =
+            spawn_mock_server(r#"{"code":-101,"message":"账号未登录","data":{"isLogin":false}}"#)
+                .await;
+        let client_err = BiliApiClient::new_guest(None)
+            .unwrap()
+            .with_api_base(base_err)
+            .with_fetch_guest_buvid(false);
+        let err = client_err
+            .wbi_signer()
+            .get_mixin_key(&client_err)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BiliApiError::NotLoggedIn { code: -101, .. }));
+        handle_err.abort();
+    }
+
+    #[tokio::test]
+    async fn subtitle_cdn_url_validation_and_no_redirect_ssrf_guard() {
+        assert!(validate_subtitle_cdn_url("https://aisubtitle.hdslb.com/bfs/subtitle/abc.json").is_ok());
+        assert!(validate_subtitle_cdn_url("https://i0.hdslb.com/sub.json").is_ok());
+        assert!(validate_subtitle_cdn_url("https://api.bilibili.com/sub.json").is_ok());
+        assert!(validate_subtitle_cdn_url("https://upos.bilivideo.com/sub.json").is_ok());
+        assert!(validate_subtitle_cdn_url("https://i1.biliimg.com/sub.json").is_ok());
+
+        for bad in [
+            "http://127.0.0.1:8080/sub.json",
+            "http://localhost/sub.json",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/sub.json",
+            "https://evil.com/sub.json",
+            "https://aisubtitle.hdslb.com.evil.com/sub.json",
+            "https://user:pass@aisubtitle.hdslb.com/sub.json",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_subtitle_cdn_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Even with allow_loopback_targets=true, 302 redirects must NOT be followed
+        // and query strings (auth_key) must not appear in status errors.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = BiliApiClient::new_guest(None)
+            .unwrap()
+            .with_allow_loopback_targets(true);
+        let err = client
+            .get_text_unauth(&format!("http://{addr}/sub.json?auth_key=SUPER_SECRET"))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("302"), "{msg}");
+        assert!(!msg.contains("SUPER_SECRET"), "query leaked: {msg}");
+        handle.abort();
+
+        // Without allow_loopback_targets, loopback URL is rejected before any network call.
+        let strict = BiliApiClient::new_guest(None).unwrap();
+        assert!(strict.get_text_unauth(&format!("http://{addr}/sub.json")).await.is_err());
     }
 }

@@ -1,7 +1,9 @@
 //! Video identifier resolution, video detail/stats, subtitles (BCC -> SRT/VTT/TXT),
 //! AI-ready text extraction, chapters (`view_points`), AI conclusion summary, and related videos.
 
-use crate::bilibili_api::wbi::{BiliApiClient, BiliApiError, BiliApiResult, normalize_https_url};
+use crate::bilibili_api::wbi::{
+    BiliApiClient, BiliApiError, BiliApiResult, deserialize_null_default, normalize_https_url,
+};
 use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -596,19 +598,19 @@ pub struct ChaptersReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SummaryPartItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub timestamp: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SummarySection {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub timestamp: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub part_outline: Vec<SummaryPartItem>,
 }
 
@@ -669,13 +671,13 @@ struct RawViewData {
     pubdate: i64,
     #[serde(default)]
     ctime: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     owner: VideoOwner,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     staff: Vec<StaffMember>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stat: VideoStat,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pages: Vec<VideoPage>,
     #[serde(default)]
     ugc_season: Option<UgcSeasonInfo>,
@@ -687,19 +689,19 @@ struct RawViewData {
 struct RawPlayerV2 {
     #[serde(default)]
     subtitle: Option<RawSubtitleWrapper>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     view_points: Vec<ViewPoint>,
 }
 
 #[derive(Deserialize)]
 struct RawSubtitleWrapper {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     subtitles: Vec<SubtitleTrack>,
 }
 
 #[derive(Deserialize)]
 struct RawConclusionData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     code: i64,
     #[serde(default)]
     stid: Option<String>,
@@ -709,11 +711,11 @@ struct RawConclusionData {
 
 #[derive(Deserialize, Default)]
 struct RawConclusionModel {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     result_type: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     outline: Vec<SummarySection>,
 }
 
@@ -1655,5 +1657,32 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BiliApiError::NotFound { .. }));
         handle.abort();
+    }
+
+    #[test]
+    fn deserializes_explicit_null_outline_view_points_subtitles_and_staff() {
+        let player: RawPlayerV2 =
+            serde_json::from_str(r#"{"subtitle":{"subtitles":null},"view_points":null}"#).unwrap();
+        assert!(player.view_points.is_empty());
+        assert!(player.subtitle.unwrap().subtitles.is_empty());
+
+        let concl: RawConclusionData = serde_json::from_str(
+            r#"{"code":0,"model_result":{"result_type":1,"summary":null,"outline":null}}"#,
+        )
+        .unwrap();
+        let model = concl.model_result.unwrap();
+        assert_eq!(model.summary, "");
+        assert!(model.outline.is_empty());
+
+        let section: SummarySection =
+            serde_json::from_str(r#"{"title":null,"timestamp":null,"part_outline":null}"#).unwrap();
+        assert_eq!(section.title, "");
+        assert!(section.part_outline.is_empty());
+
+        let view: RawViewData =
+            serde_json::from_str(r#"{"bvid":"BV1x","staff":null,"pages":null,"owner":null,"stat":null}"#)
+                .unwrap();
+        assert!(view.staff.is_empty());
+        assert!(view.pages.is_empty());
     }
 }

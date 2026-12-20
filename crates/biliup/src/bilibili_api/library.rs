@@ -15,6 +15,7 @@ use std::time::Duration;
 
 pub const DEFAULT_API_HOST: &str = "https://api.bilibili.com";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HISTORY_PAGES: usize = 50;
 
 /// 写操作安全门控：区分预览（`dry_run`）、未确认拦截、以及已确认执行。
@@ -110,39 +111,124 @@ impl<T: Serialize> WriteOutcome<T> {
     }
 }
 
-/// 执行 B 站 JSON API 请求并校验 `{ code, message, data }`。
+/// Reads a reqwest response body up to `max_bytes`, stripping URLs from any network error.
+pub(crate) async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(Kind::Custom(format!(
+            "response body too large ({len} bytes > {max_bytes} bytes)"
+        )));
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(256 * 1024)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Kind::Reqwest(e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Kind::Custom(format!(
+                "response body exceeded maximum size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Maps a non-2xx HTTP status into a semantic `[CODE]` error without leaking the request URL.
+pub(crate) fn http_status_error(status: reqwest::StatusCode, action: &str) -> Kind {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => {
+            Kind::Custom(format!("[AUTH_REQUIRED] {action} failed: HTTP 401 unauthorized"))
+        }
+        reqwest::StatusCode::FORBIDDEN => {
+            Kind::Custom(format!("[PERMISSION_DENIED] {action} failed: HTTP 403 forbidden"))
+        }
+        reqwest::StatusCode::NOT_FOUND => {
+            Kind::Custom(format!("[NOT_FOUND] {action} failed: HTTP 404 not found"))
+        }
+        reqwest::StatusCode::PRECONDITION_FAILED => Kind::Custom(format!(
+            "[RATE_LIMITED] {action} failed: HTTP 412 risk control triggered"
+        )),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Kind::Custom(format!(
+            "[RATE_LIMITED] {action} failed: HTTP 429 rate limit exceeded"
+        )),
+        other => Kind::Custom(format!(
+            "[UPSTREAM_ERROR] {action} failed: HTTP {}",
+            other.as_u16()
+        )),
+    }
+}
+
+/// 执行 B 站 JSON API 请求并校验 `{ code, message|msg, data }`（有界读取、防 URL/CSRF 泄漏、保留 HTTP 412/429 JSON 错误体）。
 pub(crate) async fn call_bili(
     request: RequestBuilder,
     timeout: Duration,
     action: &str,
 ) -> Result<Value> {
-    let mut body: Value = request
+    let resp = request
         .timeout(timeout)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    check_bili_envelope(&mut body, action)
+        .await
+        .map_err(|e| Kind::Reqwest(e.without_url()))?;
+    let status = resp.status();
+    let bytes = read_response_bytes_bounded(resp, MAX_API_RESPONSE_BYTES).await?;
+    if let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) {
+        if body.get("code").and_then(Value::as_i64).is_some() {
+            return check_bili_envelope(&mut body, action);
+        }
+        if !status.is_success() {
+            return Err(http_status_error(status, action));
+        }
+        return Err(Kind::Custom(format!(
+            "{action} failed: response missing numeric code"
+        )));
+    }
+    if !status.is_success() {
+        return Err(http_status_error(status, action));
+    }
+    let _value: Value = serde_json::from_slice(&bytes)?;
+    Err(Kind::Custom(format!(
+        "{action} failed: response missing numeric code"
+    )))
 }
 
 /// 校验 B 站响应信封，成功时取出 `data`。
 pub(crate) fn check_bili_envelope(body: &mut Value, action: &str) -> Result<Value> {
+    let msg = body
+        .get("message")
+        .or_else(|| body.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     match body.get("code").and_then(Value::as_i64) {
         Some(0) => Ok(body.get_mut("data").map(Value::take).unwrap_or(Value::Null)),
         Some(-101) => Err(Kind::Custom(format!(
-            "{action} failed: code -101 (account not logged in or session expired)"
+            "[AUTH_REQUIRED] {action} failed: code -101 (account not logged in or session expired)"
         ))),
-        Some(-404) => Err(Kind::Custom(format!(
-            "{action} failed: code -404 (resource not found)"
+        Some(-111) => Err(Kind::Custom(format!(
+            "[AUTH_EXPIRED] {action} failed: code -111 (csrf/session expired: {msg})"
         ))),
-        Some(code @ (-412 | -352)) => Err(Kind::Custom(format!(
-            "{action} failed: code {code} (risk control / rate limit triggered: {})",
-            body.get("message").and_then(Value::as_str).unwrap_or("")
+        Some(-403) => Err(Kind::Custom(format!(
+            "[PERMISSION_DENIED] {action} failed: code -403 (permission denied: {msg})"
+        ))),
+        Some(code @ (-404 | 62002)) => Err(Kind::Custom(format!(
+            "[NOT_FOUND] {action} failed: code {code} (resource not found)"
+        ))),
+        Some(code @ (-412 | -352 | -509)) => Err(Kind::Custom(format!(
+            "[RATE_LIMITED] {action} failed: code {code} (risk control / rate limit triggered: {msg})"
         ))),
         Some(code) => Err(Kind::Custom(format!(
-            "{action} failed: code {code}, message {}",
-            body.get("message").and_then(Value::as_str).unwrap_or("")
+            "{action} failed: code {code}, message {msg}"
         ))),
         None => Err(Kind::Custom(format!(
             "{action} failed: response missing numeric code"
@@ -207,9 +293,15 @@ pub(crate) async fn fetch_view(bili: &BiliBili, api_base: &str, vid: &Vid) -> Re
     .await
 }
 
+fn resolve_write_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// 原子写入文本文件（Unix 下设为 `0600`）。
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = resolve_write_parent(path);
     std::fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".tmp-{}-{:016x}",
@@ -254,7 +346,7 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
             }
             return Ok(());
         }
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let parent = resolve_write_parent(dst);
         let backup = parent.join(format!(
             ".bak-{}-{:016x}",
             std::process::id(),
@@ -457,18 +549,17 @@ impl<'a> HistoryApi<'a> {
         business: &str,
         ps: u32,
     ) -> Result<HistoryCursorPage> {
-        let type_param = if !business.is_empty() {
-            business
-        } else {
-            kind.business_param()
-        };
         let mut query = vec![
             ("max", max.to_string()),
             ("view_at", view_at.to_string()),
             ("ps", ps.clamp(1, 30).to_string()),
         ];
+        let type_param = kind.business_param();
         if !type_param.is_empty() {
-            query.push(("business", type_param.to_string()));
+            query.push(("type", type_param.to_string()));
+        }
+        if !business.is_empty() {
+            query.push(("business", business.to_string()));
         }
         let data = call_bili(
             self.bili
@@ -517,7 +608,7 @@ impl<'a> HistoryApi<'a> {
         let mut results = Vec::new();
         let mut max = 0u64;
         let mut view_at = 0u64;
-        let mut business = kind.business_param().to_string();
+        let mut business = String::new();
 
         for _ in 0..MAX_HISTORY_PAGES {
             if results.len() >= max_items {
@@ -1453,11 +1544,96 @@ mod tests {
     #[test]
     fn check_bili_envelope_maps_error_codes() {
         let mut v = json!({"code": -101, "message": "账号未登录"});
-        assert!(check_bili_envelope(&mut v, "op").unwrap_err().to_string().contains("-101"));
+        let e101 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e101.starts_with("[AUTH_REQUIRED]"), "{e101}");
+        assert!(e101.contains("-101"));
+        let mut v = json!({"code": -111, "msg": "csrf expired"});
+        let e111 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e111.starts_with("[AUTH_EXPIRED]"), "{e111}");
+        let mut v = json!({"code": -403, "msg": "denied"});
+        let e403 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e403.starts_with("[PERMISSION_DENIED]"), "{e403}");
         let mut v = json!({"code": -412, "message": "risk"});
-        assert!(check_bili_envelope(&mut v, "op").unwrap_err().to_string().contains("risk control"));
+        let e412 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e412.starts_with("[RATE_LIMITED]"), "{e412}");
+        assert!(e412.contains("risk control"));
+        let mut v = json!({"code": -509, "msg": "too fast"});
+        let e509 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e509.starts_with("[RATE_LIMITED]"), "{e509}");
         let mut v = json!({"code": -404, "message": "missing"});
-        assert!(check_bili_envelope(&mut v, "op").unwrap_err().to_string().contains("not found"));
+        let e404 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e404.starts_with("[NOT_FOUND]"), "{e404}");
+        assert!(e404.contains("not found"));
+        let mut v = json!({"code": 62002, "msg": "invisible"});
+        let e62002 = check_bili_envelope(&mut v, "op").unwrap_err().to_string();
+        assert!(e62002.starts_with("[NOT_FOUND]"), "{e62002}");
+    }
+
+    #[test]
+    fn resolve_write_parent_handles_bare_filenames() {
+        assert_eq!(resolve_write_parent(Path::new("out.json")), Path::new("."));
+        assert_eq!(resolve_write_parent(Path::new("./out.json")), Path::new("."));
+        assert_eq!(
+            resolve_write_parent(Path::new("nested/dir/out.json")),
+            Path::new("nested/dir")
+        );
+        // Also ensure write_private_file works directly on a subdir file and nested file.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("plain.json");
+        write_private_file(&target, b"{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn call_bili_preserves_http_412_json_body_and_never_leaks_csrf_query() {
+        async fn h() -> (axum::http::StatusCode, axum::Json<Value>) {
+            (
+                axum::http::StatusCode::PRECONDITION_FAILED,
+                axum::Json(json!({"code": -412, "message": "request was banned"})),
+            )
+        }
+        let app = Router::new().fallback(h);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let err = call_bili(
+            client
+                .post(format!("{base}/x/dynamic/feed/create/dyn"))
+                .query(&[("csrf", "SUPER_SECRET_JCT_TOKEN")]),
+            DEFAULT_TIMEOUT,
+            "post dynamic",
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.starts_with("[RATE_LIMITED]"), "{msg}");
+        assert!(msg.contains("-412"), "{msg}");
+        assert!(msg.contains("request was banned"), "{msg}");
+        assert!(!msg.contains("SUPER_SECRET_JCT_TOKEN"), "CSRF leaked: {msg}");
+
+        // Plain non-JSON 429 must still map to [RATE_LIMITED] without leaking URL query.
+        async fn h429() -> (axum::http::StatusCode, &'static str) {
+            (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down")
+        }
+        let app2 = Router::new().fallback(h429);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}", listener2.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener2, app2).await.unwrap() });
+        let err2 = call_bili(
+            client
+                .post(format!("{base2}/x/dynamic/feed/operate/remove"))
+                .query(&[("csrf", "ANOTHER_SECRET_JCT")]),
+            DEFAULT_TIMEOUT,
+            "delete dynamic",
+        )
+        .await
+        .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(msg2.starts_with("[RATE_LIMITED]"), "{msg2}");
+        assert!(msg2.contains("429"), "{msg2}");
+        assert!(!msg2.contains("ANOTHER_SECRET_JCT"), "CSRF leaked: {msg2}");
     }
 
     #[tokio::test]

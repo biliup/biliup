@@ -37,6 +37,7 @@ m3u8-rs = "6"
 nom = "8"
 chrono = { workspace = true }
 byteorder = "1.5.0"
+flate2 = "1.0"
 regex = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true, features = ["charset", "http2", "brotli", "gzip", "json", "stream"] }

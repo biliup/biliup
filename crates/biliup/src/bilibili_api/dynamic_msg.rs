@@ -1,14 +1,19 @@
 //! 动态与消息管理（二.7 Dynamic & Message）。
 
 use super::library::{
-    DEFAULT_API_HOST, DEFAULT_TIMEOUT, WriteGate, WriteOutcome, call_bili, current_uid,
-    now_unix_secs, require_csrf, resolve_aid,
+    DEFAULT_API_HOST, DEFAULT_TIMEOUT, MAX_API_RESPONSE_BYTES, WriteGate, WriteOutcome, call_bili,
+    current_uid, http_status_error, now_unix_secs, read_response_bytes_bounded, require_csrf,
+    resolve_aid,
+};
+use super::wbi::{
+    build_wbi_query_string, create_mixin_key, extract_wbi_key_from_url, sign_wbi_params,
 };
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 pub const DEFAULT_VC_HOST: &str = "https://api.vc.bilibili.com";
@@ -170,6 +175,64 @@ fn guess_image_mime(filename: &str) -> &'static str {
     }
 }
 
+async fn fetch_wbi_mixin_key_raw(client: &reqwest::Client, api_base: &str) -> Result<String> {
+    let resp = client
+        .get(format!("{}/x/web-interface/nav", api_base.trim_end_matches('/')))
+        .timeout(DEFAULT_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Kind::Reqwest(e.without_url()))?;
+    let status = resp.status();
+    let bytes = read_response_bytes_bounded(resp, MAX_API_RESPONSE_BYTES).await?;
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            if !status.is_success() {
+                return Err(http_status_error(status, "fetch wbi nav keys"));
+            }
+            return Err(Kind::SerdeJson(err));
+        }
+    };
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code == 0 || code == -101 {
+        if let Some(wbi_img) = value.pointer("/data/wbi_img")
+            && let Some(img_url) = wbi_img.get("img_url").and_then(Value::as_str)
+            && let Some(sub_url) = wbi_img.get("sub_url").and_then(Value::as_str)
+            && let (Some(img), Some(sub)) = (
+                extract_wbi_key_from_url(img_url),
+                extract_wbi_key_from_url(sub_url),
+            )
+        {
+            return Ok(create_mixin_key(&img, &sub));
+        }
+    }
+    if code != 0 {
+        return super::library::check_bili_envelope(&mut value, "fetch wbi nav keys")
+            .map(|_| String::new());
+    }
+    Err(Kind::Custom("nav response missing wbi_img keys".into()))
+}
+
+fn parse_vid_case_insensitive(raw: &str) -> Option<Vid> {
+    let trimmed = raw.trim();
+    if let Some(prefix) = trimmed.get(..2) {
+        if prefix.eq_ignore_ascii_case("bv") {
+            let rest = trimmed.get(2..)?;
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(Vid::Bvid(format!("BV{rest}")));
+            }
+        } else if prefix.eq_ignore_ascii_case("av") {
+            let rest = trimmed.get(2..)?;
+            if let Ok(aid) = rest.parse::<u64>()
+                && aid > 0
+            {
+                return Some(Vid::Aid(aid));
+            }
+        }
+    }
+    None
+}
+
 /// 动态 API 客户端。
 pub struct DynamicApi<'a> {
     bili: &'a BiliBili,
@@ -235,15 +298,20 @@ impl<'a> DynamicApi<'a> {
     }
 
     pub async fn space(&self, host_mid: u64, offset: Option<&str>) -> Result<DynamicPage> {
-        let mut query = vec![("host_mid", host_mid.to_string())];
+        let mut params = BTreeMap::new();
+        params.insert("host_mid".to_string(), host_mid.to_string());
         if let Some(off) = offset.filter(|s| !s.is_empty()) {
-            query.push(("offset", off.to_string()));
+            params.insert("offset".to_string(), off.to_string());
         }
+        let mixin_key = fetch_wbi_mixin_key_raw(&self.bili.client, self.api).await?;
+        let signed = sign_wbi_params(&params, &mixin_key, now_unix_secs());
+        let signed_query = build_wbi_query_string(&signed);
+        let url = format!(
+            "{}/x/polymer/web-dynamic/v1/feed/space?{signed_query}",
+            self.api
+        );
         let data = call_bili(
-            self.bili
-                .client
-                .get(format!("{}/x/polymer/web-dynamic/v1/feed/space", self.api))
-                .query(&query),
+            self.bili.client.get(url),
             DEFAULT_TIMEOUT,
             "fetch space dynamics",
         )
@@ -375,11 +443,14 @@ impl<'a> DynamicApi<'a> {
         if trimmed.is_empty() {
             return Err(Kind::Custom("repost target must not be empty".into()));
         }
-        let vid_target = if trimmed.starts_with("BV") || trimmed.starts_with("av") {
-            Vid::from_str(trimmed).ok()
-        } else {
-            None
-        };
+        let vid_target = parse_vid_case_insensitive(trimmed)
+            .or_else(|| {
+                if trimmed.starts_with("BV") || trimmed.starts_with("av") {
+                    Vid::from_str(trimmed).ok()
+                } else {
+                    None
+                }
+            });
         if let Some(preview) = gate.check(
             "dynamic.repost",
             trimmed,
@@ -531,18 +602,36 @@ impl<'a> MessageApi<'a> {
     }
 
     pub async fn replies(&self, id: Option<u64>, time: Option<u64>) -> Result<Value> {
-        self.msgfeed_endpoint("/x/msgfeed/reply", id, time, "fetch message replies")
-            .await
+        self.msgfeed_endpoint(
+            "/x/msgfeed/reply",
+            id,
+            time,
+            "reply_time",
+            "fetch message replies",
+        )
+        .await
     }
 
     pub async fn likes(&self, id: Option<u64>, time: Option<u64>) -> Result<Value> {
-        self.msgfeed_endpoint("/x/msgfeed/like", id, time, "fetch message likes")
-            .await
+        self.msgfeed_endpoint(
+            "/x/msgfeed/like",
+            id,
+            time,
+            "like_time",
+            "fetch message likes",
+        )
+        .await
     }
 
     pub async fn mentions(&self, id: Option<u64>, time: Option<u64>) -> Result<Value> {
-        self.msgfeed_endpoint("/x/msgfeed/at", id, time, "fetch message mentions")
-            .await
+        self.msgfeed_endpoint(
+            "/x/msgfeed/at",
+            id,
+            time,
+            "at_time",
+            "fetch message mentions",
+        )
+        .await
     }
 
     async fn msgfeed_endpoint(
@@ -550,6 +639,7 @@ impl<'a> MessageApi<'a> {
         path: &str,
         id: Option<u64>,
         time: Option<u64>,
+        time_param: &str,
         action: &str,
     ) -> Result<Value> {
         let mut query = Vec::new();
@@ -557,7 +647,7 @@ impl<'a> MessageApi<'a> {
             query.push(("id", i.to_string()));
         }
         if let Some(t) = time {
-            query.push(("reply_time", t.to_string()));
+            query.push((time_param, t.to_string()));
         }
         call_bili(
             self.bili
@@ -658,6 +748,45 @@ impl<'a> MessageApi<'a> {
                 ]),
             DEFAULT_TIMEOUT,
             "send private message",
+        )
+        .await?;
+        Ok(WriteOutcome::Executed(data))
+    }
+
+    /// 标记私信会话已读至指定序列号（`update_ack`，受 `WriteGate` 保护）。
+    pub async fn update_ack(
+        &self,
+        talker_id: u64,
+        ack_seqno: u64,
+        gate: WriteGate,
+    ) -> Result<WriteOutcome<Value>> {
+        if talker_id == 0 {
+            return Err(Kind::Custom("talker_id must be greater than 0".into()));
+        }
+        if let Some(preview) = gate.check(
+            "message.ack",
+            format!("uid={talker_id}"),
+            json!({ "talker_id": talker_id, "ack_seqno": ack_seqno }),
+            vec!["Marks private message session as read up to the given sequence number".to_string()],
+        )? {
+            return Ok(WriteOutcome::Preview(preview));
+        }
+        let csrf = require_csrf(self.bili)?;
+        let data = call_bili(
+            self.bili
+                .client
+                .post(format!("{}/session_svr/v1/session_svr/update_ack", self.vc))
+                .form(&[
+                    ("talker_id", talker_id.to_string()),
+                    ("session_type", "1".to_string()),
+                    ("ack_seqno", ack_seqno.to_string()),
+                    ("build", "0".to_string()),
+                    ("mobi_app", "web".to_string()),
+                    ("csrf", csrf.clone()),
+                    ("csrf_token", csrf),
+                ]),
+            DEFAULT_TIMEOUT,
+            "acknowledge private messages",
         )
         .await?;
         Ok(WriteOutcome::Executed(data))
@@ -838,5 +967,99 @@ mod tests {
         let hist = msg_api.session_history(88, 10).await.unwrap();
         assert_eq!(hist["messages"].as_array().unwrap().len(), 1);
         assert!(msg_api.mentions(None, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dynamic_space_wbi_repost_case_insensitive_msg_cursors_and_ack() {
+        let (base, reqs) = mock(vec![
+            (
+                "/x/web-interface/nav",
+                json!({
+                    "code": -101,
+                    "data": {
+                        "isLogin": false,
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                        }
+                    }
+                }),
+            ),
+            (
+                "/x/polymer/web-dynamic/v1/feed/space",
+                json!({"code": 0, "data": {"has_more": false, "offset": "", "items": []}}),
+            ),
+            (
+                "/x/web-interface/view",
+                json!({"code": 0, "data": {"aid": 321, "bvid": "BV321"}}),
+            ),
+            (
+                "/x/dynamic/feed/create/dyn",
+                json!({"code": 0, "data": {"dyn_id_str": "888"}}),
+            ),
+            ("/x/msgfeed/like", json!({"code": 0, "data": {"total": {"items": []}}})),
+            ("/x/msgfeed/at", json!({"code": 0, "data": {"items": []}})),
+            ("/session_svr/v1/session_svr/update_ack", json!({"code": 0, "data": {}})),
+        ])
+        .await;
+        let bili = test_bili();
+        let dyn_api = DynamicApi::with_host(&bili, &base);
+
+        let page = dyn_api.space(42, Some("off1")).await.unwrap();
+        assert!(!page.has_more);
+        let space_req = reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.1 == "/x/polymer/web-dynamic/v1/feed/space")
+            .unwrap()
+            .clone();
+        assert!(space_req.2.contains("w_rid="), "space must be WBI-signed: {}", space_req.2);
+        assert!(space_req.2.contains("wts="), "space must include wts: {}", space_req.2);
+
+        dyn_api
+            .repost("bv321", "小写BV", WriteGate::confirmed())
+            .await
+            .unwrap();
+        let r_bv = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(r_bv.3.contains("\"scene\":5"), "{}", r_bv.3);
+
+        dyn_api
+            .repost("AV321", "大写AV", WriteGate::confirmed())
+            .await
+            .unwrap();
+        let r_av = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(r_av.3.contains("\"scene\":5"), "{}", r_av.3);
+        assert!(r_av.3.contains("\"oid_str\":\"321\""), "{}", r_av.3);
+
+        let msg_api = MessageApi::with_hosts(&bili, &base, &base);
+        msg_api.likes(Some(1), Some(12345)).await.unwrap();
+        let like_req = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(like_req.2.contains("like_time=12345"), "{}", like_req.2);
+
+        msg_api.mentions(Some(2), Some(67890)).await.unwrap();
+        let at_req = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(at_req.2.contains("at_time=67890"), "{}", at_req.2);
+
+        let before = reqs.lock().unwrap().len();
+        assert!(msg_api.update_ack(88, 55, WriteGate::unconfirmed()).await.is_err());
+        assert!(
+            msg_api
+                .update_ack(88, 55, WriteGate::preview_only())
+                .await
+                .unwrap()
+                .is_preview()
+        );
+        assert_eq!(reqs.lock().unwrap().len(), before);
+
+        msg_api
+            .update_ack(88, 55, WriteGate::confirmed())
+            .await
+            .unwrap();
+        let ack_req = reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(ack_req.1, "/session_svr/v1/session_svr/update_ack");
+        assert!(ack_req.3.contains("talker_id=88"), "{}", ack_req.3);
+        assert!(ack_req.3.contains("ack_seqno=55"), "{}", ack_req.3);
+        assert!(ack_req.3.contains("csrf=dyn-csrf"), "{}", ack_req.3);
     }
 }

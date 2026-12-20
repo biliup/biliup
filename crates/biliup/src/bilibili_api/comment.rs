@@ -129,7 +129,7 @@ impl<'a> CommentApi<'a> {
                     ("oid", oid.to_string()),
                     ("sort", sort.api_sort().to_string()),
                     ("pn", pn.max(1).to_string()),
-                    ("ps", ps.clamp(1, 50).to_string()),
+                    ("ps", ps.clamp(1, 49).to_string()),
                 ]),
             DEFAULT_TIMEOUT,
             "list comments",
@@ -161,7 +161,7 @@ impl<'a> CommentApi<'a> {
                     ("oid", oid.to_string()),
                     ("root", root_rpid.to_string()),
                     ("pn", pn.max(1).to_string()),
-                    ("ps", ps.clamp(1, 50).to_string()),
+                    ("ps", ps.clamp(1, 49).to_string()),
                 ]),
             DEFAULT_TIMEOUT,
             "list comment replies",
@@ -407,7 +407,7 @@ impl<'a> CommentApi<'a> {
     ) -> Result<Vec<CommentItem>> {
         let mut all = Vec::new();
         for pn in 1..=max_pages.max(1) {
-            let page = self.list(vid, sort, pn, 50).await?;
+            let page = self.list(vid, sort, pn, 20).await?;
             if page.replies.is_empty() {
                 break;
             }
@@ -416,7 +416,7 @@ impl<'a> CommentApi<'a> {
             if page.total > 0 && all.len() as u64 >= page.total {
                 break;
             }
-            if fetched < 50 && page.total == 0 {
+            if fetched < 20 && page.total == 0 {
                 break;
             }
         }
@@ -721,6 +721,11 @@ mod tests {
 
         let exported = api.export(&Vid::Aid(1), 3, CommentSort::Time).await.unwrap();
         assert_eq!(exported.len(), 1);
+        let export_req = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(export_req.2.contains("ps=20"), "expected ps=20 in {}", export_req.2);
+        let _ = api.list(&Vid::Aid(1), CommentSort::Time, 1, 100).await.unwrap();
+        let clamped_req = reqs.lock().unwrap().last().unwrap().clone();
+        assert!(clamped_req.2.contains("ps=49"), "expected ps=49 in {}", clamped_req.2);
         let jsonl = format_comments_export(&exported, "jsonl").unwrap();
         assert_eq!(jsonl.lines().count(), 1);
         assert!(format_comments_export(&exported, "xml").is_err());

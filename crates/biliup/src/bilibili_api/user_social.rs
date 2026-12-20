@@ -520,9 +520,10 @@ pub async fn get_user_masterpieces(
     }
     let mut params = BTreeMap::new();
     params.insert("vmid".to_string(), uid.to_string());
-    let arr: Vec<Value> = client
+    let raw: Value = client
         .get_envelope("/x/space/masterpiece", &params)
         .await?;
+    let arr = raw.as_array().cloned().unwrap_or_default();
     Ok(arr
         .into_iter()
         .map(|it| {
@@ -1112,6 +1113,25 @@ mod tests {
         assert!(!live.has_room);
         assert!(!live.is_live);
         assert!(live.room_id.is_none());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn masterpieces_handles_explicit_null_data() {
+        let (base, handle) = spawn_router_server(|path| {
+            if path.starts_with("/x/space/masterpiece") {
+                (200, r#"{"code":0,"data":null}"#.into())
+            } else {
+                (404, r#"{"code":-404,"message":"missing"}"#.into())
+            }
+        })
+        .await;
+        let client = BiliApiClient::new_guest(None)
+            .unwrap()
+            .with_api_base(base)
+            .with_fetch_guest_buvid(false);
+        let items = get_user_masterpieces(&client, 42).await.unwrap();
+        assert!(items.is_empty());
         handle.abort();
     }
 }

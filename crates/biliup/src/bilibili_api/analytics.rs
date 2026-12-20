@@ -4,7 +4,7 @@ use super::library::{
     DEFAULT_API_HOST, DEFAULT_TIMEOUT, call_bili, current_uid, fetch_view, now_unix_secs, to_csv,
     write_private_file,
 };
-use crate::error::Result;
+use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -371,6 +371,17 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<AnalyticsSnapshot>> {
     Ok(snapshots)
 }
 
+fn is_auth_or_risk_error(err: &Kind) -> bool {
+    let msg = err.to_string();
+    msg.contains("[AUTH_REQUIRED]")
+        || msg.contains("[AUTH_EXPIRED]")
+        || msg.contains("[RATE_LIMITED]")
+        || msg.contains("code -101")
+        || msg.contains("code -111")
+        || msg.contains("code -412")
+        || msg.contains("code -352")
+}
+
 /// 创作者数据中心 API 客户端。
 pub struct AnalyticsApi<'a> {
     bili: &'a BiliBili,
@@ -410,6 +421,12 @@ impl<'a> AnalyticsApi<'a> {
         let now = now_unix_secs();
         let cutoff = now.saturating_sub(u64::from(days.max(1)) * 86_400);
         let mut warnings = Vec::new();
+        let mut first_fatal: Option<Kind> = None;
+        let mut record_fatal = |err: &Kind| {
+            if first_fatal.is_none() && is_auth_or_risk_error(err) {
+                first_fatal = Some(Kind::Custom(err.to_string()));
+            }
+        };
         let mid = match current_uid(self.bili) {
             Some(m) => m,
             None => match call_bili(
@@ -423,6 +440,7 @@ impl<'a> AnalyticsApi<'a> {
             {
                 Ok(nav) => nav.get("mid").and_then(Value::as_u64).unwrap_or(0),
                 Err(err) => {
+                    record_fatal(&err);
                     warnings.push(format!("could not resolve mid from nav: {err}"));
                     0
                 }
@@ -430,6 +448,7 @@ impl<'a> AnalyticsApi<'a> {
         };
 
         let mut follower = 0u64;
+        let mut relation_ok = false;
         if mid > 0 {
             match call_bili(
                 self.bili
@@ -441,13 +460,20 @@ impl<'a> AnalyticsApi<'a> {
             )
             .await
             {
-                Ok(rel) => follower = rel.get("follower").and_then(Value::as_u64).unwrap_or(0),
-                Err(err) => warnings.push(format!("relation stat unavailable: {err}")),
+                Ok(rel) => {
+                    follower = rel.get("follower").and_then(Value::as_u64).unwrap_or(0);
+                    relation_ok = true;
+                }
+                Err(err) => {
+                    record_fatal(&err);
+                    warnings.push(format!("relation stat unavailable: {err}"));
+                }
             }
         }
 
         // 获取已发布稿件列表
         let mut recent_videos = Vec::new();
+        let mut archives_ok = false;
         match call_bili(
             self.bili
                 .client
@@ -459,6 +485,7 @@ impl<'a> AnalyticsApi<'a> {
         .await
         {
             Ok(arc_data) => {
+                archives_ok = true;
                 if let Some(audits) = arc_data.get("arc_audits").and_then(Value::as_array) {
                     for entry in audits {
                         let arc = entry.get("Archive").unwrap_or(&Value::Null);
@@ -474,7 +501,10 @@ impl<'a> AnalyticsApi<'a> {
                     }
                 }
             }
-            Err(err) => warnings.push(format!("archive list unavailable: {err}")),
+            Err(err) => {
+                record_fatal(&err);
+                warnings.push(format!("archive list unavailable: {err}"));
+            }
         }
 
         let sum_view: u64 = recent_videos.iter().map(|v| v.view).sum();
@@ -515,13 +545,15 @@ impl<'a> AnalyticsApi<'a> {
                 })
             }
             Err(err) => {
+                record_fatal(&err);
                 warnings.push(format!(
                     "creator center stat unavailable, fell back to archive aggregation: {err}"
                 ));
                 let mut total_view = sum_view;
                 let mut total_like = sum_like;
-                if mid > 0
-                    && let Ok(up) = call_bili(
+                let mut upstat_ok = false;
+                if mid > 0 {
+                    match call_bili(
                         self.bili
                             .client
                             .get(format!("{}/x/space/upstat", self.api))
@@ -530,13 +562,24 @@ impl<'a> AnalyticsApi<'a> {
                         "fetch space upstat",
                     )
                     .await
-                {
-                    if let Some(v) = up.pointer("/archive/view").and_then(Value::as_u64) {
-                        total_view = total_view.max(v);
+                    {
+                        Ok(up) => {
+                            upstat_ok = true;
+                            if let Some(v) = up.pointer("/archive/view").and_then(Value::as_u64) {
+                                total_view = total_view.max(v);
+                            }
+                            if let Some(l) = up.get("likes").and_then(Value::as_u64) {
+                                total_like = total_like.max(l);
+                            }
+                        }
+                        Err(up_err) => {
+                            record_fatal(&up_err);
+                            warnings.push(format!("space upstat unavailable: {up_err}"));
+                        }
                     }
-                    if let Some(l) = up.get("likes").and_then(Value::as_u64) {
-                        total_like = total_like.max(l);
-                    }
+                }
+                if !archives_ok && !upstat_ok && (first_fatal.is_some() || !relation_ok) {
+                    return Err(first_fatal.unwrap_or(err));
                 }
                 Ok(CreatorOverview {
                     mid,
@@ -762,5 +805,53 @@ mod tests {
         assert_eq!(ov.follower, 500);
         assert_eq!(ov.total_view, 20000);
         assert_eq!(ov.total_coin, 300);
+    }
+
+    #[tokio::test]
+    async fn overview_returns_err_when_auth_or_risk_control_fails_all_core_apis() {
+        async fn h101() -> axum::Json<Value> {
+            axum::Json(json!({"code": -101, "message": "not login"}))
+        }
+        let app1 = Router::new().fallback(h101);
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b1 = format!("http://{}", l1.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l1, app1).await.unwrap() });
+        let bili = test_bili();
+        let err1 = AnalyticsApi::with_hosts(&bili, &b1, &b1)
+            .overview(30)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("[AUTH_REQUIRED]"), "{err1}");
+
+        async fn h412() -> axum::Json<Value> {
+            axum::Json(json!({"code": -412, "message": "blocked"}))
+        }
+        let app2 = Router::new().fallback(h412);
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = format!("http://{}", l2.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l2, app2).await.unwrap() });
+        let err2 = AnalyticsApi::with_hosts(&bili, &b2, &b2)
+            .overview(30)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("[RATE_LIMITED]"), "{err2}");
+
+        // Even if public relation/stat succeeds, auth/risk failure of both archives & index/stat & upstat must fail.
+        async fn h_partial(u: Uri) -> axum::Json<Value> {
+            if u.path() == "/x/relation/stat" {
+                axum::Json(json!({"code": 0, "data": {"follower": 100}}))
+            } else {
+                axum::Json(json!({"code": -111, "msg": "csrf expired"}))
+            }
+        }
+        let app3 = Router::new().fallback(h_partial);
+        let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b3 = format!("http://{}", l3.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l3, app3).await.unwrap() });
+        let err3 = AnalyticsApi::with_hosts(&bili, &b3, &b3)
+            .overview(30)
+            .await
+            .unwrap_err();
+        assert!(err3.to_string().contains("[AUTH_EXPIRED]"), "{err3}");
     }
 }

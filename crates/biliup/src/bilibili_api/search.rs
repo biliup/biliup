@@ -2,7 +2,9 @@
 //! hot search, suggestions, popular, ranking/v2, weekly series, precious, similar).
 
 use crate::bilibili_api::video_info::{get_related_videos, get_video_detail};
-use crate::bilibili_api::wbi::{BiliApiClient, BiliApiError, BiliApiResult, normalize_https_url};
+use crate::bilibili_api::wbi::{
+    BiliApiClient, BiliApiError, BiliApiResult, deserialize_null_default, normalize_https_url,
+};
 use chrono::{Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,7 +30,7 @@ impl SearchType {
             Self::User => "bili_user",
             Self::Live => "live",
             Self::Article => "article",
-            Self::Dynamic => "dynamic",
+            Self::Dynamic => "article",
             Self::Bangumi => "media_bangumi",
             Self::Media => "media_ft",
             Self::All => "all",
@@ -533,7 +535,7 @@ fn parse_search_item(kind: &str, raw: &Value) -> SearchItem {
                 id: format!("cv{id}"),
                 title: as_str_clean(raw.get("title")),
                 description: as_str_clean(raw.get("desc")),
-                author: as_str_clean(raw.get("category_name")),
+                author: as_str_clean(raw.get("author").or_else(|| raw.get("uname"))),
                 uid: as_u64_flex(raw.get("mid")),
                 url: format!("https://www.bilibili.com/read/cv{id}"),
                 cover: raw
@@ -790,7 +792,7 @@ pub async fn search_hot(client: &BiliApiClient, limit: usize) -> BiliApiResult<V
         .enumerate()
         .map(|(idx, item)| HotSearchItem {
             position: as_u64_flex(item.get("position"))
-                .map(|p| p as usize)
+                .and_then(|p| usize::try_from(p).ok())
                 .unwrap_or(idx + 1),
             keyword: item
                 .get("keyword")
@@ -851,25 +853,25 @@ pub async fn search_suggest(client: &BiliApiClient, term: &str) -> BiliApiResult
 
 #[derive(Deserialize)]
 struct RawTrendingVideo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bvid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     aid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     desc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pic: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     duration: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pubdate: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     owner: RawOwner,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stat: RawStat,
     #[serde(default)]
     rcmd_reason: Option<RawRcmdReason>,
@@ -879,33 +881,33 @@ struct RawTrendingVideo {
 
 #[derive(Deserialize, Default)]
 struct RawOwner {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     mid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
 }
 
 #[derive(Deserialize, Default)]
 struct RawStat {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     view: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     danmaku: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     reply: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     favorite: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     coin: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     share: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     like: u64,
 }
 
 #[derive(Deserialize)]
 struct RawRcmdReason {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     content: String,
 }
 
@@ -946,43 +948,55 @@ impl From<RawTrendingVideo> for TrendingVideo {
 
 #[derive(Deserialize)]
 struct RawPopularPage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<RawTrendingVideo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    no_more: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct RawPreciousPage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawTrendingVideo>,
+    #[serde(default = "default_true")]
     no_more: bool,
 }
 
 #[derive(Deserialize)]
 struct RawRankData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<RawTrendingVideo>,
 }
 
 #[derive(Deserialize)]
 struct RawSeriesListData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<WeeklySeriesMeta>,
 }
 
 #[derive(Deserialize)]
 struct RawSeriesOneData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     config: RawSeriesConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     reminder: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<RawTrendingVideo>,
 }
 
 #[derive(Deserialize, Default)]
 struct RawSeriesConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     subject: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     label: String,
 }
 
@@ -1030,7 +1044,7 @@ pub async fn trending_rank(
     };
     params.insert("type".to_string(), rt.to_string());
     let raw: RawRankData = client
-        .get_envelope("/x/web-interface/ranking/v2", &params)
+        .get_wbi_envelope("/x/web-interface/ranking/v2", params)
         .await?;
     Ok(raw.list.into_iter().map(TrendingVideo::from).collect())
 }
@@ -1085,7 +1099,7 @@ pub async fn trending_precious(
     let ps = page_size.clamp(1, 100);
     params.insert("page".to_string(), pn.to_string());
     params.insert("page_size".to_string(), ps.to_string());
-    let raw: RawPopularPage = client
+    let raw: RawPreciousPage = client
         .get_envelope("/x/web-interface/popular/precious", &params)
         .await?;
     Ok(TrendingPage {
@@ -1301,6 +1315,7 @@ mod tests {
                 )
             } else if path.starts_with("/x/web-interface/ranking/v2") {
                 assert!(path.contains("rid=188"));
+                assert!(path.contains("w_rid="), "ranking/v2 must be WBI-signed: {path}");
                 (
                     200,
                     r#"{"code":0,"data":{"list":[{"bvid":"BV1rank12345","aid":9,"title":"科技榜第一","owner":{"mid":1,"name":"大佬"},"stat":{"view":50000,"like":4000}}]}}"#.into(),
@@ -1431,5 +1446,29 @@ mod tests {
         assert!(captured.contains("pubtime_end_s=1700086400"), "{captured}");
         assert!(captured.contains("w_rid="), "{captured}");
         handle.abort();
+    }
+
+    #[test]
+    fn search_dynamic_maps_to_article_and_null_fields_deserialize() {
+        assert_eq!(SearchType::Dynamic.api_value(), "article");
+        let parsed: RawRankData = serde_json::from_str(
+            r#"{"list":[{"bvid":"BV1null","aid":1,"title":null,"desc":null,"owner":null,"stat":null,"rcmd_reason":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.list.len(), 1);
+        assert_eq!(parsed.list[0].title, "");
+        let null_list: RawRankData = serde_json::from_str(r#"{"list":null}"#).unwrap();
+        assert!(null_list.list.is_empty());
+
+        let article_item = parse_search_item(
+            "article",
+            &serde_json::json!({"id": 123, "title": "Rust", "category_name": "科技", "mid": 42}),
+        );
+        assert_eq!(article_item.author, "");
+        let article_with_author = parse_search_item(
+            "article",
+            &serde_json::json!({"id": 124, "title": "Rust", "author": "Alice", "category_name": "科技", "mid": 42}),
+        );
+        assert_eq!(article_with_author.author, "Alice");
     }
 }

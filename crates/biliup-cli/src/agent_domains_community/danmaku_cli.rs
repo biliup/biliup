@@ -2,7 +2,10 @@
 //!
 //! ASS 导出直接调用仓库内置原生 Rust 排版引擎 `danmaku_factory`，无需外部程序或临时文件。
 
-use super::{outcome_to_pair, parse_vid, to_app_err, write_output};
+use super::{
+    load_bili_readonly, load_bili_readonly_or_guest, outcome_to_pair, parse_vid, to_app_err,
+    write_output,
+};
 use crate::server::errors::{AppError, AppResult};
 use crate::uploader::login_by_cookies;
 use biliup::bilibili_api::danmaku_vod::{
@@ -149,19 +152,34 @@ pub async fn run(
     proxy: Option<&str>,
     gate: WriteGate,
 ) -> AppResult<(Value, String)> {
-    if let DanmakuAction::Density {
-        local_xml: Some(ref path),
-        bucket_secs,
-        top,
-        ..
-    } = args.action
-    {
-        return run_local_density(path, bucket_secs, top);
+    match &args.action {
+        DanmakuAction::Density {
+            local_xml: Some(path),
+            bucket_secs,
+            top,
+            ..
+        } => return run_local_density(path, *bucket_secs, *top),
+        DanmakuAction::List { .. }
+        | DanmakuAction::Density { .. }
+        | DanmakuAction::Export { .. } => {
+            let bili = load_bili_readonly_or_guest(user_cookie, proxy)?;
+            execute(&DanmakuApi::new(&bili), args, gate).await
+        }
+        DanmakuAction::History { .. } => {
+            let bili = load_bili_readonly(user_cookie, proxy)?;
+            execute(&DanmakuApi::new(&bili), args, gate).await
+        }
+        DanmakuAction::Send { .. } => {
+            let bili = if gate.dry_run {
+                load_bili_readonly_or_guest(user_cookie, proxy)?
+            } else {
+                login_by_cookies(user_cookie, proxy)
+                    .await
+                    .map_err(|e| Report::new(AppError::Custom(e.to_string())))?
+            };
+            execute(&DanmakuApi::new(&bili), args, gate).await
+        }
     }
-    let bili = login_by_cookies(user_cookie, proxy)
-        .await
-        .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
-    execute(&DanmakuApi::new(&bili), args, gate).await
 }
 
 pub fn run_local_density(
@@ -218,8 +236,7 @@ pub async fn execute(
         } => {
             let parsed = parse_vid(&vid)?;
             let (_, _, cid) = api.resolve_cid(&parsed, page).await.map_err(to_app_err)?;
-            let xml = api.fetch_history_xml(cid, &date).await.map_err(to_app_err)?;
-            let all = parse_danmaku_xml(&xml).map_err(to_app_err)?;
+            let all = api.fetch_history(cid, &date).await.map_err(to_app_err)?;
             let items = filter_danmaku(&all, from, to, keyword.as_deref());
             let mut lines = vec![format!(
                 "历史弹幕（cid={cid}，日期={date}，{} 条）：",
@@ -240,6 +257,21 @@ pub async fn execute(
             output,
         } => {
             let parsed = parse_vid(&vid)?;
+            if let Some(ref path) = output
+                && gate.dry_run
+            {
+                let preview = json!({
+                    "dry_run": true,
+                    "action": "danmaku.export",
+                    "target": path.display().to_string(),
+                    "params": { "vid": vid, "page": page, "format": format.as_str() },
+                    "effects": ["Writes exported danmaku file to local disk"]
+                });
+                return Ok((
+                    preview,
+                    format!("[dry-run] 将导出 {vid} 弹幕（{}）至 {}", format.as_str(), path.display()),
+                ));
+            }
             let (_, _, cid) = api.resolve_cid(&parsed, page).await.map_err(to_app_err)?;
             let xml = api.fetch_xml_by_cid(cid).await.map_err(to_app_err)?;
             let (content, meta) = match format {
