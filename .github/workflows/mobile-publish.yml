@@ -9,7 +9,7 @@ on:
         description: '要构建并上传移动安装包的 Release tag，如 v1.4.0'
         required: true
         type: string
-  # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 且安装包已正式签名时上传至对应 Release
+  # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 时上传至对应 Release
   workflow_dispatch:
     inputs:
       tag:
@@ -17,7 +17,7 @@ on:
         required: false
         type: string
       upload_release:
-        description: '将已正式签名的安装包上传到指定 tag 的已有 Release'
+        description: '上传正式签名的 Android 包和 iOS IPA（可能未签名）到指定 Release'
         required: false
         type: boolean
         default: false
@@ -249,6 +249,8 @@ jobs:
         env:
           APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
         run: |
+          # Tauri rejects an empty team ID but accepts an unset variable.
+          if [ -z "$APPLE_DEVELOPMENT_TEAM" ]; then unset APPLE_DEVELOPMENT_TEAM; fi
           npx tauri ios init --ci --skip-targets-install
           node src-tauri/mobile/ios/apply-ios-overlays.mjs
       - name: Build iOS package (signed IPA if secrets exist, otherwise unsigned .ipa/.app)
@@ -303,48 +305,17 @@ jobs:
             fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No complete Apple signing secrets configured; building unsigned iOS .app and .ipa (workflow artifact only, skipped from GitHub Releases)."
-            xcode_proj="$(find src-tauri/gen/apple -maxdepth 2 -name '*.xcodeproj' | head -n 1)"
-            if [ -z "$xcode_proj" ]; then
-              echo "::error::Failed to locate generated Xcode project under src-tauri/gen/apple"
+            echo "Incomplete Apple signing credentials; building an unsigned IPA for local re-signing."
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_PROVISIONING_PROFILE APPLE_DEVELOPMENT_TEAM
+            npx tauri ios build --config src-tauri/tauri.ios.conf.json --no-sign --ci -- --locked
+            ipa="$(find src-tauri/gen/apple/build -type f -name '*.ipa' -print -quit)"
+            if [ -z "$ipa" ]; then
+              echo "::error::No unsigned IPA produced"
               exit 1
             fi
-            scheme="$(xcodebuild -list -json -project "$xcode_proj" | node -e '
-              const fs = require("node:fs");
-              const data = JSON.parse(fs.readFileSync(0, "utf8"));
-              const schemes = data.project?.schemes || [];
-              const ios = schemes.find((s) => /_iOS$/i.test(s)) || schemes.find((s) => /ios/i.test(s)) || schemes[0];
-              if (!ios) process.exit(1);
-              process.stdout.write(ios);
-            ')"
-            if [ -z "$scheme" ]; then
-              echo "::error::Failed to resolve iOS Xcode scheme from $xcode_proj"
-              exit 1
-            fi
-            echo "Building unsigned iOS scheme: $scheme ($xcode_proj)"
-            derived="$RUNNER_TEMP/ios-unsigned"
-            xcodebuild \
-              -project "$xcode_proj" \
-              -scheme "$scheme" \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath "$derived" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              DEVELOPMENT_TEAM="" \
-              build
-            app_path="$(find "$derived/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
-            if [ -z "$app_path" ]; then
-              echo "::error::Failed to locate built unsigned .app bundle"
-              exit 1
-            fi
-            cp -R "$app_path" ../dist-ios/
-            payload_dir="$RUNNER_TEMP/ipa-payload/Payload"
-            mkdir -p "$payload_dir"
-            cp -R "$app_path" "$payload_dir/"
-            (cd "$RUNNER_TEMP/ipa-payload" && zip -r "$OLDPWD/../dist-ios/biliup-ios-unsigned.ipa" Payload)
+            cp "$ipa" ../dist-ios/biliup-ios-unsigned.ipa
+            unzip -q "$ipa" 'Payload/*' -d "$RUNNER_TEMP/ios-unsigned"
+            cp -R "$RUNNER_TEMP/ios-unsigned/Payload/"*.app ../dist-ios/
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
           ls -lh ../dist-ios
@@ -354,16 +325,15 @@ jobs:
           if-no-files-found: error
           path: dist-ios/*
 
-  publish:
-    name: Upload signed mobile installers to release
-    needs: [build-android, build-ios]
+  publish-android:
+    name: Upload signed Android packages to release
+    needs: build-android
     if: >-
       (
         (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
         github.event_name == 'workflow_call' ||
         (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
-      ) &&
-      (needs.build-android.outputs.signed == 'true' || needs.build-ios.outputs.signed == 'true')
+      ) && needs.build-android.outputs.signed == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -371,24 +341,16 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - name: Download signed Android artifacts
-        if: needs.build-android.outputs.signed == 'true'
-        uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7
         with:
           name: biliup-mobile-android
           path: mobile-installers
-      - name: Download signed iOS artifacts
-        if: needs.build-ios.outputs.signed == 'true'
-        uses: actions/download-artifact@v7
-        with:
-          name: biliup-mobile-ios
-          path: mobile-installers
-      - name: Upload signed mobile packages to release
+      - name: Upload signed Android packages to release
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          candidates=(mobile-installers/*.apk mobile-installers/*.aab mobile-installers/*.ipa)
+          candidates=(mobile-installers/*.apk mobile-installers/*.aab)
           files=()
           for f in "${candidates[@]}"; do
             base="$(basename "$f")"
@@ -402,7 +364,40 @@ jobs:
             esac
           done
           if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::No signed release mobile package artifacts found in mobile-installers/"
+            echo "::error::No signed Android package artifacts found in mobile-installers/"
             exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-ios:
+    name: Upload iOS IPA to release
+    needs: build-ios
+    if: >-
+      (
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+        github.event_name == 'workflow_call' ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
+      )
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: biliup-mobile-ios
+          path: mobile-installers
+      - name: Upload iOS IPA to release
+        shell: bash
+        env:
+          SIGNED: ${{ needs.build-ios.outputs.signed }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNED" = true ]; then
+            files=(mobile-installers/*.ipa)
+          else
+            files=(mobile-installers/biliup-ios-unsigned.ipa)
           fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
