@@ -1,13 +1,11 @@
 ---
 name: biliup
-description: Use the biliup command-line tool to start the WebUI server, run recording tasks from config files, inspect help, and operate common upload/download commands.
+description: Use the biliup CLI to discover commands, authenticate accounts/contexts, search and analyze Bilibili content, upload and manage videos, record live streams, download media from 12 platforms, manage community interactions, and automate workflows via MCP, plugins, events, and skills.
 ---
 
 # biliup
 
-Use this skill when the user wants to install or operate the `biliup` command-line tool.
-
-`biliup` can start the WebUI server, run recording tasks from config files, log in, upload videos, append videos, inspect video information, download videos, list uploaded videos, and manage the user's collections (合集).
+`biliup` is a Bilibili creator, live-recording, media-processing, and AI-agent-friendly CLI toolkit. This root skill is the **entry router**: keep it lightweight, preserve the install flow below, discover capabilities dynamically at runtime, and load only the domain skill under `skills/` needed for the user's task.
 
 ## Install flow
 
@@ -130,37 +128,110 @@ Then verify:
 biliup --help
 ```
 
-## Operation flow
+## Self-Discovery & Diagnostics
 
-When the user asks to start the WebUI server with authentication, use:
+Before assuming exact flags or subcommand availability in the user's installed version, run:
+
+```bash
+biliup --json commands
+biliup --json schema video upload
+biliup doctor
+biliup skill list
+```
+
+- `biliup --json commands`: lists the full runtime command tree (including installed plugins).
+- `biliup --json schema <command_path>`: returns parameter types, defaults, enum values, conflicts, mutating/high-risk flags, output schema, and error codes.
+- `biliup doctor`: checks binary version, FFmpeg/ffprobe, render fonts, config syntax, login cookies, SQLite DB, remote context, plugins, and disk space.
+- `biliup skill list` / `biliup skill show <name>`: inspects built-in and plugin-bundled skills offline.
+
+## Global Machine-Readable & Safety Flags
+
+All global agent flags use **long options only** (no single-letter aliases that conflict with subcommands such as `-u`, `-p`, `-q`, `-l`, `-c`):
+
+| Flag | Purpose |
+| --- | --- |
+| `--json` | Emit structured JSON envelope (`{"success":true,"data":...}` / `{"success":false,"error":{...}}`) with automatic secret redaction |
+| `--jsonl` | Emit JSON Lines records to stdout for streaming/batch commands |
+| `--fields <a,b,c>` | Project only specified fields in `data` or `data.items[]` |
+| `--stdin-json` | Read JSON parameters from stdin (invalid/empty JSON yields `INVALID_ARGUMENT`) |
+| `--dry-run` | Preview a write operation without executing side effects |
+| `--yes` | Confirm high-risk or mutating actions after explicit user approval |
+| `--no-interactive` | Disable interactive prompts; fail with `INTERACTION_REQUIRED` / `CONFIRMATION_REQUIRED` when input or approval is missing |
+| `--read-only` | Block all mutating commands (`READ_ONLY_MODE`) |
+| `--quiet` | Suppress non-essential human progress output |
+| `--timeout <duration>` | Abort command with retryable `TIMEOUT` error if exceeded |
+| `--account <name>` | Select a named account from `accounts/<name>.json` (legacy `-u/--user-cookie` still takes precedence when explicitly passed) |
+| `--context <name>` | Select a `local` or `remote` server context for this invocation |
+
+### Stable Exit Codes
+
+| Exit Code | Meaning | Typical Error Codes |
+| --- | --- | --- |
+| `0` | Success | — |
+| `1` | Internal error | `INTERNAL_ERROR`, `UPSTREAM_ERROR` |
+| `2` | Invalid args / missing input | `INVALID_ARGUMENT`, `MISSING_INPUT`, `INTERACTION_REQUIRED`, `UNSUPPORTED_PLATFORM` |
+| `3` | Authentication error | `AUTH_REQUIRED`, `AUTH_EXPIRED` |
+| `4` | Permission / safety gate | `PERMISSION_DENIED`, `READ_ONLY_MODE`, `CONFIRMATION_REQUIRED` |
+| `5` | Resource not found | `NOT_FOUND` |
+| `6` | Retryable transient error | `RATE_LIMITED`, `NETWORK_ERROR`, `TIMEOUT` |
+| `7` | Conflict / duplicate | `CONFLICT`, `DUPLICATE_SUBMISSION` |
+
+## Domain Skill Routing (Load On Demand)
+
+Load **only** the modular skill matching the user's intent via `skills/<name>/SKILL.md` (or `biliup skill show <name>`):
+
+| User Intent | Skill | Path | Core Commands |
+| --- | --- | --- | --- |
+| 登录、多账号切换、刷新凭证、本地/远程上下文 | `biliup-auth` | [skills/biliup-auth/SKILL.md](skills/biliup-auth/SKILL.md) | `auth`, `context`, `login`, `renew` |
+| 搜索视频/UP主/直播、热搜、联想、排行榜、每周必看、UP主社交关系 | `biliup-search` | [skills/biliup-search/SKILL.md](skills/biliup-search/SKILL.md) | `search`, `trending`, `user` |
+| 视频详情、字幕/逐字稿、章节与 AI 总结、分离上传、投稿、草稿、审核状态、合集与模板 | `biliup-video` | [skills/biliup-video/SKILL.md](skills/biliup-video/SKILL.md) | `video`, `template`, `season`, `upload`, `append`, `edit`, `show`, `list` |
+| 直播间状态、关注开播列表、本人开播管理、录制任务增删改启停、历史场次与清理、Web 服务 | `biliup-live-record` | [skills/biliup-live-record/SKILL.md](skills/biliup-live-record/SKILL.md) | `live`, `record`, `server`, `node` |
+| 12 平台视频/音频/封面/分P下载、FLV 元数据、修复/裁剪/合并/弹幕压制/转写/高光提取 | `biliup-download-media` | [skills/biliup-download-media/SKILL.md](skills/biliup-download-media/SKILL.md) | `download`, `dump-flv`, `media` |
+| 观看历史、稍后再看、收藏夹、评论与回复草稿、弹幕导出与高能密度、动态与消息/私信 | `biliup-community` | [skills/biliup-community/SKILL.md](skills/biliup-community/SKILL.md) | `history`, `watchlater`, `favorite`, `comment`, `danmaku`, `dynamic`, `message`, `comments`, `reply` |
+| 创作者数据概览、单稿分析、多稿对比、快照趋势、周报/月报与 CSV/JSON 导出 | `biliup-analytics` | [skills/biliup-analytics/SKILL.md](skills/biliup-analytics/SKILL.md) | `analytics` |
+| MCP Server、插件管理、事件监听、工作流编排、AI 运营助手上下文/审批、统一任务/配置/诊断/Skill 管理 | `biliup-automation` | [skills/biliup-automation/SKILL.md](skills/biliup-automation/SKILL.md) | `mcp`, `plugin`, `events`, `workflow`, `agent`, `task`, `config`, `doctor`, `self`, `skill` |
+
+## Write Safety & Error Recovery
+
+1. **Always preview mutating/high-risk commands first** using `--dry-run --json` (and `--no-interactive`).
+2. **Never pass `--yes` without explicit user confirmation** for publishing, deleting, replying, reposting, sending DMs/danmaku, starting/stopping live rooms, or removing records/files.
+3. **Always redact credentials**: never echo raw `SESSDATA`, `bili_jct`, `access_token`, `refresh_token`, or cookie file contents.
+4. **Recover deterministically from structured errors**:
+   - `AUTH_REQUIRED` / `AUTH_EXPIRED`: load `biliup-auth`, run `biliup auth refresh` or guide the user through `biliup auth login`.
+   - `CONFIRMATION_REQUIRED`: inspect the dry-run preview, show target and side effects to the user, then re-run with `--yes` only after approval.
+   - `READ_ONLY_MODE`: inform the user that the session or MCP server is read-only; do not bypass.
+   - `DUPLICATE_SUBMISSION`: show the existing `bvid` returned by the idempotency ledger; ask before using `--force`.
+   - `RATE_LIMITED` / `NETWORK_ERROR` / `TIMEOUT`: retry with backoff (`retryable: true`) and reduce page size / concurrency.
+
+## Quick Operation Flow
+
+Start the WebUI server with authentication:
 
 ```bash
 biliup server --auth
 ```
 
-When the user provides an address or port, include them explicitly:
+Bind a custom address and port (non-loopback binds require `--auth`):
 
 ```bash
 biliup server --bind 0.0.0.0 --port 19159 --auth
 ```
 
-When the user asks to run from a biliup 1.0.7 style config file, use:
+Run from a biliup 1.0.7 style config file:
 
 ```bash
 biliup server --config config.toml
 ```
 
-Replace `config.toml` with the user's config file path.
-
-When the user wants to run the server in the background on Linux or macOS, use:
+Run the server in the background on Linux or macOS:
 
 ```bash
 nohup biliup server --auth &
 ```
 
-When the user asks to manage their collections (合集), use the `season` subcommands. They read the login from the cookie file (`-u/--user-cookie`, default `cookies.json`), so run `biliup login` first if it does not exist. Add `--json` for machine-readable output.
+Manage collections (合集) with `season` (reads `-u/--user-cookie`, default `cookies.json`, or `--account`):
 
-```bash
+```text
 biliup season list
 biliup season sections <season_id>
 biliup season add <section_id> --vid <BV or av>
@@ -168,48 +239,13 @@ biliup season remove <episode_id>
 biliup season sort <section_id> <episode_id>...
 ```
 
-`list` shows season and section IDs; `sections` shows each episode's `episode_id` (not the aid), which `remove` and `sort` take. `add` looks up the cid and title automatically and accepts `--vid` more than once. `sort` moves the listed episodes to the front in the given order and keeps the rest in their current order; `--reverse` reverses the whole section instead.
-
-## Help flow
-
-When the user asks what commands are available, show:
-
-```bash
-biliup --help
-```
-
-When the user asks about server options, show:
-
-```bash
-biliup server --help
-```
-
-When the user asks about a specific command, use:
-
-```bash
-biliup <command> --help
-```
-
-Replace `<command>` with the requested subcommand.
-
-## Commands
-
-The CLI includes these subcommands:
+## Help Flow
 
 ```text
-login
-renew
-upload
-append
-show
-comments
-reply
-dump-flv
-download
-server
-season
-user
-list
+biliup --help
+biliup <command> --help
+biliup --json commands
+biliup --json schema <command>
 ```
 
-When generating a command, include the concrete paths required by that command, such as cookie files, config files, and video file paths.
+When generating a command, include the concrete paths required by that command (cookie files, config files, input/output media paths) and prefer `--json --no-interactive` for automated agent runs.
