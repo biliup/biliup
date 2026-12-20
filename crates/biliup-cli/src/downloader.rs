@@ -53,6 +53,144 @@ pub struct DownloadCliOptions {
     pub force_live: bool,
 }
 
+/// 扩展下载参数（供 Wave 2 直接 `#[command(flatten)]` 挂载至 `biliup download`）。
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct DownloadExtraArgs {
+    /// 仅下载音频（优先纯音频轨；仅有合流且存在 FFmpeg 时自动分离音频）
+    #[arg(long)]
+    pub audio_only: bool,
+    /// 仅下载视频封面图
+    #[arg(long)]
+    pub cover_only: bool,
+    /// 仅下载视频字幕（输出为 SRT）
+    #[arg(long)]
+    pub subtitle_only: bool,
+    /// 下载多P视频的全部选集
+    #[arg(long)]
+    pub all_pages: bool,
+    /// 批量下载多P视频的指定分P范围（如 `1-5`、`1,3,5-8`）
+    #[arg(long)]
+    pub pages: Option<String>,
+    /// 指定 `--subtitle-only` 优先选择的字幕语言代码（如 `zh-CN`、`ai-zh`、`en`）
+    #[arg(long)]
+    pub subtitle_lang: Option<String>,
+}
+
+/// 完整下载选项（向后兼容 `DownloadCliOptions` 结构体字面量构造）。
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedDownloadOptions {
+    pub quality: Option<String>,
+    pub list_formats: bool,
+    pub page: Option<usize>,
+    pub force_vod: bool,
+    pub force_live: bool,
+    pub audio_only: bool,
+    pub cover_only: bool,
+    pub subtitle_only: bool,
+    pub all_pages: bool,
+    pub pages: Option<String>,
+    pub subtitle_lang: Option<String>,
+}
+
+impl From<DownloadCliOptions> for ExtendedDownloadOptions {
+    fn from(base: DownloadCliOptions) -> Self {
+        Self {
+            quality: base.quality,
+            list_formats: base.list_formats,
+            page: base.page,
+            force_vod: base.force_vod,
+            force_live: base.force_live,
+            ..Default::default()
+        }
+    }
+}
+
+impl DownloadCliOptions {
+    pub fn with_extra(self, extra: DownloadExtraArgs) -> ExtendedDownloadOptions {
+        ExtendedDownloadOptions {
+            quality: self.quality,
+            list_formats: self.list_formats,
+            page: self.page,
+            force_vod: self.force_vod,
+            force_live: self.force_live,
+            audio_only: extra.audio_only,
+            cover_only: extra.cover_only,
+            subtitle_only: extra.subtitle_only,
+            all_pages: extra.all_pages,
+            pages: extra.pages,
+            subtitle_lang: extra.subtitle_lang,
+        }
+    }
+}
+
+impl ExtendedDownloadOptions {
+    fn has_vod_only_mode(&self) -> bool {
+        self.list_formats
+            || self.force_vod
+            || self.audio_only
+            || self.cover_only
+            || self.subtitle_only
+            || self.all_pages
+            || self.pages.is_some()
+    }
+}
+
+/// 解析多P分P范围字符串（支持 `all`、`1-5`、`1,3,5-8`），校验 `1..=total_pages` 并去重保序。
+pub fn parse_page_spec(spec: &str, total_pages: usize) -> AppResult<Vec<usize>> {
+    if total_pages == 0 {
+        return Err(Report::new(AppError::Custom("视频不包含有效分P".into())));
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(Report::new(AppError::Custom("--pages 不能为空".into())));
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok((1..=total_pages).collect());
+    }
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in trimmed.split([',', '，']) {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((lhs, rhs)) = token.split_once('-') {
+            let start: usize = lhs.trim().parse().map_err(|_| {
+                Report::new(AppError::Custom(format!("无效的分P起始编号: `{token}`")))
+            })?;
+            let end: usize = rhs.trim().parse().map_err(|_| {
+                Report::new(AppError::Custom(format!("无效的分P结束编号: `{token}`")))
+            })?;
+            if start == 0 || end == 0 || start > end || end > total_pages {
+                return Err(Report::new(AppError::Custom(format!(
+                    "分P范围 `{token}` 越界（有效范围 1..={total_pages}）"
+                ))));
+            }
+            for p in start..=end {
+                if seen.insert(p) {
+                    selected.push(p);
+                }
+            }
+        } else {
+            let p: usize = token.parse().map_err(|_| {
+                Report::new(AppError::Custom(format!("无效的分P编号: `{token}`")))
+            })?;
+            if p == 0 || p > total_pages {
+                return Err(Report::new(AppError::Custom(format!(
+                    "分P编号 {p} 越界（有效范围 1..={total_pages}）"
+                ))));
+            }
+            if seen.insert(p) {
+                selected.push(p);
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Err(Report::new(AppError::Custom("未解析到任何有效分P编号".into())));
+    }
+    Ok(selected)
+}
+
 pub async fn download(
     url: &str,
     output: String,
@@ -91,6 +229,27 @@ pub async fn download_with_cli_options(
     proxy: Option<&str>,
     cli_opts: DownloadCliOptions,
 ) -> AppResult<()> {
+    download_with_extended_options(
+        url,
+        output,
+        split_size,
+        split_time,
+        user_cookie,
+        proxy,
+        cli_opts.into(),
+    )
+    .await
+}
+
+pub async fn download_with_extended_options(
+    url: &str,
+    output: String,
+    split_size: Option<u64>,
+    split_time: Option<humantime::Duration>,
+    user_cookie: Option<&Path>,
+    proxy: Option<&str>,
+    cli_opts: ExtendedDownloadOptions,
+) -> AppResult<()> {
     if cli_opts.page == Some(0) {
         return Err(Report::new(AppError::Custom(
             "--page 必须从 1 开始".to_string(),
@@ -102,27 +261,48 @@ pub async fn download_with_cli_options(
         )));
     }
     if cli_opts.force_live
-        && (cli_opts.list_formats || cli_opts.quality.is_some() || cli_opts.page.is_some())
+        && (cli_opts.list_formats
+            || cli_opts.quality.is_some()
+            || cli_opts.page.is_some()
+            || cli_opts.audio_only
+            || cli_opts.cover_only
+            || cli_opts.subtitle_only
+            || cli_opts.all_pages
+            || cli_opts.pages.is_some())
     {
         return Err(Report::new(AppError::Custom(
-            "--live 不能与 -l/--list-formats、-q/--quality 或 -p/--page 同时指定".to_string(),
+            "--live 不能与 VOD 专属参数（--list-formats/--quality/--page/--audio-only/--cover-only/--subtitle-only/--all-pages/--pages）同时指定"
+                .to_string(),
+        )));
+    }
+    let special_count =
+        usize::from(cli_opts.audio_only) + usize::from(cli_opts.cover_only) + usize::from(cli_opts.subtitle_only);
+    if special_count > 1 {
+        return Err(Report::new(AppError::Custom(
+            "--audio-only、--cover-only 与 --subtitle-only 不能同时指定".to_string(),
+        )));
+    }
+    if cli_opts.page.is_some() && (cli_opts.all_pages || cli_opts.pages.is_some()) {
+        return Err(Report::new(AppError::Custom(
+            "--page 不能与 --all-pages 或 --pages 同时指定".to_string(),
         )));
     }
 
     let check_client = build_stateless_client(HeaderMap::new(), proxy)?;
 
-    if cli_opts.list_formats || cli_opts.force_vod {
+    if cli_opts.has_vod_only_mode() {
         return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts).await;
     }
 
     if !cli_opts.force_live && matches_specific_vod_url(url) {
         match try_probe_vod(check_client.client.clone(), url, user_cookie, cli_opts.page).await {
             Ok(info) => {
-                return download_probed_vod(
+                return download_probed_vod_with_opts(
                     check_client.client,
                     info,
                     &output,
-                    cli_opts.quality.as_deref(),
+                    user_cookie,
+                    &cli_opts,
                 )
                 .await;
             }
@@ -358,16 +538,431 @@ async fn run_vod_download(
     url: &str,
     output: &str,
     user_cookie: Option<&Path>,
-    cli_opts: &DownloadCliOptions,
+    cli_opts: &ExtendedDownloadOptions,
 ) -> AppResult<()> {
-    let info = try_probe_vod(client.clone(), url, user_cookie, cli_opts.page)
+    let first_page = cli_opts.page.or(Some(1));
+    let info = try_probe_vod(client.clone(), url, user_cookie, first_page)
         .await
         .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
     if cli_opts.list_formats {
         println!("{}", format_vod_table(&info));
         return Ok(());
     }
+
+    let total_pages = info.pages.len().max(1);
+    let target_pages: Option<Vec<usize>> = if let Some(ref spec) = cli_opts.pages {
+        Some(parse_page_spec(spec, total_pages)?)
+    } else if cli_opts.all_pages {
+        Some((1..=total_pages).collect())
+    } else {
+        None
+    };
+
+    if let Some(pages) = target_pages {
+        if pages.len() == 1 && pages[0] == info.current_page.unwrap_or(1) {
+            return download_probed_vod_with_opts(client, info, output, user_cookie, cli_opts)
+                .await;
+        }
+        let multi = pages.len() > 1;
+        for (idx, page_num) in pages.iter().copied().enumerate() {
+            info!(
+                page = page_num,
+                progress = format!("{}/{}", idx + 1, pages.len()),
+                "开始批量下载多P分P"
+            );
+            let page_info = if page_num == info.current_page.unwrap_or(1) {
+                info.clone()
+            } else {
+                try_probe_vod(client.clone(), url, user_cookie, Some(page_num))
+                    .await
+                    .map_err(|err| Report::new(AppError::Custom(err.to_string())))?
+            };
+            let page_output = if multi {
+                make_page_output_template(output, page_num)
+            } else {
+                output.to_string()
+            };
+            download_probed_vod_with_opts(
+                client.clone(),
+                page_info,
+                &page_output,
+                user_cookie,
+                cli_opts,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    download_probed_vod_with_opts(client, info, output, user_cookie, cli_opts).await
+}
+
+fn make_page_output_template(output: &str, page_num: usize) -> String {
+    if output.contains("{page}") {
+        return output.replace("{page}", &format!("P{page_num:02}"));
+    }
+    if output == "{title}" {
+        return format!("{{title}}_P{page_num:02}");
+    }
+    let path = Path::new(output);
+    match (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|e| e.to_str()),
+    ) {
+        (Some(stem), Some(ext)) => {
+            let file_name = format!("{stem}_P{page_num:02}.{ext}");
+            path.with_file_name(file_name)
+                .to_string_lossy()
+                .into_owned()
+        }
+        _ => format!("{output}_P{page_num:02}"),
+    }
+}
+
+async fn download_probed_vod_with_opts(
+    client: reqwest::Client,
+    info: VodInfo,
+    output: &str,
+    user_cookie: Option<&Path>,
+    cli_opts: &ExtendedDownloadOptions,
+) -> AppResult<()> {
+    if cli_opts.cover_only {
+        return download_vod_cover(&client, &info, output).await;
+    }
+    if cli_opts.subtitle_only {
+        return download_vod_subtitle(
+            &client,
+            &info,
+            output,
+            user_cookie,
+            cli_opts.subtitle_lang.as_deref(),
+        )
+        .await;
+    }
+    if cli_opts.audio_only {
+        return download_vod_audio_only(client, info, output).await;
+    }
     download_probed_vod(client, info, output, cli_opts.quality.as_deref()).await
+}
+
+async fn download_vod_cover(
+    client: &reqwest::Client,
+    info: &VodInfo,
+    output: &str,
+) -> AppResult<()> {
+    const MAX_COVER_BYTES: usize = 32 * 1024 * 1024;
+    let cover_url = info
+        .cover_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Custom("该视频未提供封面链接".to_string()))?;
+    let resp = client
+        .get(cover_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .send()
+        .await
+        .map_err(|e| AppError::Custom(format!("下载封面失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(Report::new(AppError::Custom(format!(
+            "下载封面返回 HTTP {}",
+            resp.status()
+        ))));
+    }
+    let ext = guess_image_ext(
+        cover_url,
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::Custom(format!("读取封面响应体失败: {e}")))?;
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return Err(Report::new(AppError::Custom(format!(
+            "封面文件大小异常 ({} bytes)",
+            bytes.len()
+        ))));
+    }
+    let out_path = resolve_asset_output_path(output, &info.title, ext);
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .change_context_lazy(|| AppError::Custom(format!("无法创建输出目录: {}", parent.display())))?;
+    }
+    tokio::fs::write(&out_path, &bytes)
+        .await
+        .change_context_lazy(|| AppError::Custom(format!("写入封面失败: {}", out_path.display())))?;
+    info!(output = %out_path.display(), bytes = bytes.len(), "封面下载完成");
+    Ok(())
+}
+
+async fn download_vod_audio_only(
+    client: reqwest::Client,
+    info: VodInfo,
+    output: &str,
+) -> AppResult<()> {
+    // 1. 优先选择纯音频流（如 DASH 独立音轨）
+    if select_format(&info.formats, Some("audio")).is_ok() {
+        return download_probed_vod(client, info, output, Some("audio")).await;
+    }
+    // 2. 若源只有音视频合流且本机存在 FFmpeg，先下合流到临时文件再提取音频
+    if !crate::tools::ffmpeg_status().await.available {
+        return Err(Report::new(AppError::Custom(
+            "该视频没有独立纯音频轨，且当前环境未找到 FFmpeg，无法从合流中提取音频".into(),
+        )));
+    }
+    let final_audio_path = resolve_vod_output_path(output, &info.title, "m4a");
+    let temp_dir = tempfile::tempdir()
+        .map_err(|e| AppError::Custom(format!("创建临时目录失败: {e}")))?;
+    let tmp_video_template = temp_dir.path().join("source_video").to_string_lossy().into_owned();
+    let best = select_format(&info.formats, Some("best"))
+        .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
+    let tmp_video_path = resolve_vod_output_path(&tmp_video_template, &info.title, &best.ext);
+    download_probed_vod(
+        client,
+        info,
+        &tmp_video_path.to_string_lossy(),
+        Some("best"),
+    )
+    .await?;
+
+    if let Some(parent) = final_audio_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .change_context_lazy(|| AppError::Custom(format!("无法创建输出目录: {}", parent.display())))?;
+    }
+    // 优先无损流拷贝音频；容器不兼容时回退 AAC 重编码
+    for codec in ["copy", "aac"] {
+        let res = crate::tools::ffmpeg_command()
+            .args(["-y", "-i"])
+            .arg(safe_ffmpeg_path_arg(&tmp_video_path))
+            .args(["-vn", "-c:a", codec])
+            .arg(safe_ffmpeg_path_arg(&final_audio_path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| AppError::Custom(format!("启动 FFmpeg 提取音频失败: {e}")))?;
+        if res.status.success() {
+            info!(output = %final_audio_path.display(), codec, "已从合流视频提取纯音频");
+            return Ok(());
+        }
+    }
+    Err(Report::new(AppError::Custom(
+        "FFmpeg 从合流视频中提取音频失败".into(),
+    )))
+}
+
+async fn download_vod_subtitle(
+    client: &reqwest::Client,
+    info: &VodInfo,
+    output: &str,
+    user_cookie: Option<&Path>,
+    lang: Option<&str>,
+) -> AppResult<()> {
+    if !info.platform.eq_ignore_ascii_case("bilibili") {
+        return Err(Report::new(AppError::Custom(format!(
+            "当前 `--subtitle-only` 仅内置支持 B 站字幕提取（当前平台: {}）",
+            info.platform
+        ))));
+    }
+    let loaded = load_user_cookie(user_cookie, &info.webpage_url);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        ),
+    );
+    headers.insert(
+        reqwest::header::REFERER,
+        HeaderValue::from_static("https://www.bilibili.com/"),
+    );
+    if let Some(cookie) = loaded.as_ref()
+        && let Ok(hv) = HeaderValue::from_str(&cookie.header_value)
+    {
+        headers.insert(reqwest::header::COOKIE, hv);
+    }
+
+    // 1. 查 view 获取 aid 和对应分P的 cid
+    let view_query = if info.id.starts_with("BV") {
+        ("bvid", info.id.clone())
+    } else {
+        ("aid", info.id.trim_start_matches("av").to_string())
+    };
+    let view: Value = client
+        .get("https://api.bilibili.com/x/web-interface/view")
+        .headers(headers.clone())
+        .query(&[view_query])
+        .send()
+        .await
+        .map_err(|e| AppError::Custom(format!("获取视频详情失败: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::Custom(format!("解析视频详情失败: {e}")))?;
+    let aid = view
+        .pointer("/data/aid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AppError::Custom("无法解析视频 aid".into()))?;
+    let page_idx = info.current_page.unwrap_or(1).saturating_sub(1);
+    let cid = view
+        .pointer("/data/pages")
+        .and_then(Value::as_array)
+        .and_then(|pages| pages.get(page_idx))
+        .and_then(|p| p.get("cid"))
+        .and_then(Value::as_u64)
+        .or_else(|| view.pointer("/data/cid").and_then(Value::as_u64))
+        .ok_or_else(|| AppError::Custom("无法解析视频 cid".into()))?;
+
+    // 2. 查 player/v2 获取字幕轨列表
+    let player: Value = client
+        .get("https://api.bilibili.com/x/player/v2")
+        .headers(headers.clone())
+        .query(&[("aid", aid.to_string()), ("cid", cid.to_string())])
+        .send()
+        .await
+        .map_err(|e| AppError::Custom(format!("获取字幕列表失败: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::Custom(format!("解析字幕列表失败: {e}")))?;
+    let tracks = player
+        .pointer("/data/subtitle/subtitles")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if tracks.is_empty() {
+        return Err(Report::new(AppError::Custom(
+            "该视频没有可用字幕轨（部分 AI 字幕需要携带有效登录 Cookie）".into(),
+        )));
+    }
+    let chosen = lang
+        .and_then(|wanted| {
+            tracks.iter().find(|t| {
+                t.get("lan")
+                    .and_then(Value::as_str)
+                    .is_some_and(|l| l.eq_ignore_ascii_case(wanted))
+            })
+        })
+        .unwrap_or(&tracks[0]);
+    let raw_sub_url = chosen
+        .get("subtitle_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Custom("字幕轨缺少 subtitle_url".into()))?;
+    let sub_url = if raw_sub_url.starts_with("//") {
+        format!("https:{raw_sub_url}")
+    } else {
+        raw_sub_url.to_string()
+    };
+    let bcc: Value = client
+        .get(&sub_url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| AppError::Custom(format!("下载字幕内容失败: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::Custom(format!("解析 BCC 字幕 JSON 失败: {e}")))?;
+    let srt = bcc_json_to_srt(&bcc)?;
+    let out_path = resolve_asset_output_path(output, &info.title, "srt");
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .change_context_lazy(|| AppError::Custom(format!("无法创建输出目录: {}", parent.display())))?;
+    }
+    tokio::fs::write(&out_path, srt.as_bytes())
+        .await
+        .change_context_lazy(|| AppError::Custom(format!("写入字幕文件失败: {}", out_path.display())))?;
+    info!(output = %out_path.display(), "字幕下载完成");
+    Ok(())
+}
+
+/// 纯 Rust 将 B 站 BCC 字幕 JSON 转换为标准 SRT 文本。
+pub fn bcc_json_to_srt(bcc: &Value) -> AppResult<String> {
+    let body = bcc
+        .get("body")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::Custom("BCC 字幕 JSON 缺少 body 数组".into()))?;
+    let mut out = String::new();
+    for (idx, item) in body.iter().enumerate() {
+        let from = item.get("from").and_then(Value::as_f64).unwrap_or(0.0);
+        let to = item.get("to").and_then(Value::as_f64).unwrap_or(from);
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_time(from),
+            format_srt_time(to),
+            content
+        ));
+    }
+    Ok(out)
+}
+
+fn format_srt_time(secs: f64) -> String {
+    let clamped = if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+fn guess_image_ext(url: &str, content_type: Option<&str>) -> &'static str {
+    if let Some(ct) = content_type.map(str::to_ascii_lowercase) {
+        if ct.contains("png") {
+            return "png";
+        }
+        if ct.contains("webp") {
+            return "webp";
+        }
+    }
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if clean.ends_with(".png") {
+        "png"
+    } else if clean.ends_with(".webp") {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
+fn resolve_asset_output_path(output: &str, title: &str, ext: &str) -> PathBuf {
+    let expanded = expand_download_output(output, title);
+    let formatted = biliup::downloader::util::format_filename(&expanded);
+    let path = PathBuf::from(&formatted);
+    let has_target_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if has_target_ext {
+        path
+    } else {
+        PathBuf::from(format!("{}.{ext}", formatted.trim_end_matches('.')))
+    }
 }
 
 async fn download_probed_vod(
@@ -1756,5 +2351,83 @@ mod tests {
         .expect("direct .mp4 URL should auto-route to DirectVod without --vod");
 
         assert_eq!(std::fs::read(&out_file).unwrap(), mp4_payload);
+    }
+
+    #[test]
+    fn parse_page_spec_and_bcc_to_srt_handle_valid_and_invalid_inputs() {
+        assert_eq!(parse_page_spec("all", 4).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(parse_page_spec("1-3,5,2", 5).unwrap(), vec![1, 2, 3, 5]);
+        assert!(parse_page_spec("0-2", 5).is_err());
+        assert!(parse_page_spec("4-2", 5).is_err());
+        assert!(parse_page_spec("1-6", 5).is_err());
+        assert!(parse_page_spec("", 5).is_err());
+
+        let bcc = serde_json::json!({
+            "body": [
+                {"from": 1.25, "to": 3.5, "content": "大家好"},
+                {"from": 65.0, "to": 70.125, "content": "欢迎收看"}
+            ]
+        });
+        let srt = bcc_json_to_srt(&bcc).unwrap();
+        assert!(srt.contains("00:00:01,250 --> 00:00:03,500\n大家好"));
+        assert!(srt.contains("00:01:05,000 --> 00:01:10,125\n欢迎收看"));
+    }
+
+    #[tokio::test]
+    async fn extended_download_rejects_conflicting_modes_and_downloads_cover() {
+        // Conflicting special flags
+        let err = download_with_extended_options(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "{title}".into(),
+            None,
+            None,
+            None,
+            None,
+            ExtendedDownloadOptions {
+                audio_only: true,
+                cover_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--audio-only"));
+
+        // Cover-only download via local mock server
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0fakejpeg".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = jpeg_bytes.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_base = dir.path().join("my_cover").to_string_lossy().into_owned();
+        let info = VodInfo {
+            platform: "bilibili".into(),
+            id: "BV1test".into(),
+            title: "CoverTest".into(),
+            uploader: None,
+            duration_secs: None,
+            cover_url: Some(format!("http://{addr}/cover.jpg")),
+            webpage_url: "https://www.bilibili.com/video/BV1test".into(),
+            description: None,
+            current_page: Some(1),
+            pages: vec![],
+            formats: vec![],
+        };
+        let client = reqwest::Client::new();
+        download_vod_cover(&client, &info, &out_base).await.unwrap();
+        assert_eq!(std::fs::read(dir.path().join("my_cover.jpg")).unwrap(), jpeg_bytes);
     }
 }

@@ -1,3 +1,4 @@
+pub mod agent_domains_creator;
 pub mod cli;
 pub mod downloader;
 pub mod entry;
