@@ -8,24 +8,31 @@
 //! 一直是空的，两处调用只读一次 `OnceLock`，不分配、不记日志、不改任何状态。启用之后与节点相同：
 //! 本进程里所有房间（含控制面自己的主播）的事件都记在「本机」名下。
 
+#[cfg(feature = "fleet-net")]
 use super::now_ms;
+#[cfg(feature = "fleet-net")]
 use super::protocol::{EVENT_RECORDING_ERROR, EVENT_UPLOAD_FAILED, Event, RoomEvent};
 use crate::server::core::downloader::DownloadStatus;
 use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::context::Context;
 use std::borrow::Cow;
+#[cfg(feature = "fleet-net")]
 use std::sync::OnceLock;
+#[cfg(feature = "fleet-net")]
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// 断线期间最多攒多少条
+#[cfg(feature = "fleet-net")]
 pub const CAPACITY: usize = 64;
 /// 错误信息最多带多少个字符
 pub const MAX_ERROR_CHARS: usize = 500;
 
+#[cfg(feature = "fleet-net")]
 static SINK: OnceLock<broadcast::Sender<Event>> = OnceLock::new();
 
 /// 节点代理启动时调用；之后录制与投稿流程里的事件才会被收下
+#[cfg(feature = "fleet-net")]
 pub fn subscribe() -> broadcast::Receiver<Event> {
     SINK.get_or_init(|| broadcast::channel(CAPACITY).0)
         .subscribe()
@@ -33,25 +40,27 @@ pub fn subscribe() -> broadcast::Receiver<Event> {
 
 /// 通道是整个测试进程共用的，正在跑的节点代理会把别的测试发的事件也转给自己的控制面。
 /// 往通道里发事件的测试与数告警条数的测试都先拿这把锁，互不串扰
-#[cfg(test)]
+#[cfg(all(test, feature = "fleet-net"))]
 pub(crate) async fn test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOCK.lock().await
 }
 
 /// 测试里绕过录制与投稿流程直接发一条
-#[cfg(test)]
+#[cfg(all(test, feature = "fleet-net"))]
 pub(crate) fn inject(event: Event) {
     if let Some(sink) = SINK.get() {
         let _ = sink.send(event);
     }
 }
 
+#[cfg(feature = "fleet-net")]
 fn emit(kind: &str, ctx: &Context, error: String) {
     let streamer = ctx.live_streamer();
     emit_room(kind, &streamer.url, &streamer.remark, &error);
 }
 
+#[cfg(feature = "fleet-net")]
 fn emit_room(kind: &str, url: &str, remark: &str, error: &str) {
     let Some(sink) = SINK.get() else {
         return;
@@ -69,6 +78,7 @@ fn emit_room(kind: &str, url: &str, remark: &str, error: &str) {
 }
 
 /// 一次拉流结束（`common/download.rs`）：出错才上报；用户停止、迁移等取消不算
+#[cfg(feature = "fleet-net")]
 pub fn recording_finished(
     ctx: &Context,
     result: &AppResult<DownloadStatus>,
@@ -85,7 +95,16 @@ pub fn recording_finished(
     emit(EVENT_RECORDING_ERROR, ctx, error);
 }
 
+#[cfg(not(feature = "fleet-net"))]
+pub fn recording_finished(
+    _ctx: &Context,
+    _result: &AppResult<DownloadStatus>,
+    _token: &CancellationToken,
+) {
+}
+
 /// 一场投稿流程失败（`common/upload.rs`）。没有上传模板或用 `Noop` 上传器时失败的只会是后处理，不算投稿失败
+#[cfg(feature = "fleet-net")]
 pub fn upload_failed(ctx: &Context, report: &error_stack::Report<AppError>) {
     if SINK.get().is_none() {
         return;
@@ -98,7 +117,11 @@ pub fn upload_failed(ctx: &Context, report: &error_stack::Report<AppError>) {
     }
 }
 
+#[cfg(not(feature = "fleet-net"))]
+pub fn upload_failed(_ctx: &Context, _report: &error_stack::Report<AppError>) {}
+
 /// 一主一备里要人看一眼的场次（待人工处理、备机自己投稿失败）：备机的投稿不经过投稿流程，按投稿失败上报
+#[cfg(feature = "fleet-net")]
 pub fn ha_attention(url: &str, remark: &str, message: &str) {
     emit_room(EVENT_UPLOAD_FAILED, url, remark, message);
 }
@@ -166,7 +189,7 @@ fn shorten_path(word: &str) -> Cow<'_, str> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fleet-net"))]
 mod tests {
     use super::*;
     use crate::server::config::Config;

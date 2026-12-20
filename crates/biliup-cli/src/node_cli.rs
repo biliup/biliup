@@ -2,10 +2,13 @@
 
 use crate::cli::NodeAction;
 use crate::server::errors::{AppError, AppResult};
+#[cfg(feature = "fleet-net")]
 use crate::server::fleet::{FLEET_DB, NODE_FILE, node};
 use error_stack::bail;
+#[cfg(feature = "fleet-net")]
 use std::path::Path;
 
+#[cfg(feature = "fleet-net")]
 pub async fn run(action: NodeAction) -> AppResult<()> {
     let node_file = Path::new(NODE_FILE);
     match action {
@@ -57,4 +60,11 @@ pub async fn run(action: NodeAction) -> AppResult<()> {
             Ok(())
         }
     }
+}
+
+#[cfg(not(feature = "fleet-net"))]
+pub async fn run(_action: NodeAction) -> AppResult<()> {
+    bail!(AppError::Custom(
+        "当前构建未启用多机 Fleet 网络功能（fleet-net）".into()
+    ))
 }
