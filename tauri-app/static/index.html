@@ -2,32 +2,305 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light dark" />
     <title>biliup</title>
     <style>
-      :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-      body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
-      main { max-width: 42rem; padding: 2rem; text-align: center; }
-      pre { text-align: left; white-space: pre-wrap; word-break: break-all; font-size: 0.85rem; }
-      .error h1 { color: #d9363e; }
+      :root {
+        color-scheme: light dark;
+        --bg: #f5f5f7;
+        --surface: rgba(255, 255, 255, 0.86);
+        --border: rgba(0, 0, 0, 0.08);
+        --text-primary: #1d1d1f;
+        --text-secondary: #6e6e73;
+        --accent: #0071e3;
+        --accent-hover: #0077ed;
+        --spinner-track: rgba(0, 0, 0, 0.1);
+        --danger: #d70015;
+        --danger-bg: rgba(215, 0, 21, 0.07);
+        --danger-border: rgba(215, 0, 21, 0.18);
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+          "SF Pro Display", "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei", system-ui, sans-serif;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f0f12;
+          --surface: rgba(28, 28, 32, 0.86);
+          --border: rgba(255, 255, 255, 0.1);
+          --text-primary: #f5f5f7;
+          --text-secondary: #a1a1a6;
+          --accent: #0a84ff;
+          --accent-hover: #409cff;
+          --spinner-track: rgba(255, 255, 255, 0.14);
+          --danger: #ff453a;
+          --danger-bg: rgba(255, 69, 58, 0.1);
+          --danger-border: rgba(255, 69, 58, 0.28);
+          --shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+        }
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+        background: var(--bg);
+        color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+
+      body {
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: calc(24px + env(safe-area-inset-top))
+          calc(20px + env(safe-area-inset-right))
+          calc(24px + env(safe-area-inset-bottom))
+          calc(20px + env(safe-area-inset-left));
+      }
+
+      .card {
+        width: min(100%, 460px);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 22px;
+        padding: 36px 28px 32px;
+        box-shadow: var(--shadow);
+        backdrop-filter: blur(20px);
+        -webkit-backdrop-filter: blur(20px);
+        text-align: center;
+      }
+
+      .brand-mark {
+        width: 56px;
+        height: 56px;
+        margin: 0 auto 18px;
+        border-radius: 16px;
+        display: grid;
+        place-items: center;
+        font-size: 1.5rem;
+        font-weight: 700;
+        letter-spacing: -0.04em;
+        color: #fff;
+        background: linear-gradient(145deg, #0a84ff, #005ecb);
+        box-shadow: 0 8px 20px rgba(0, 113, 227, 0.28);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        line-height: 1.3;
+      }
+
+      .subtitle {
+        margin: 8px 0 0;
+        font-size: 0.92rem;
+        color: var(--text-secondary);
+        line-height: 1.5;
+      }
+
+      .spinner {
+        width: 24px;
+        height: 24px;
+        margin: 22px auto 0;
+        border-radius: 999px;
+        border: 2.5px solid var(--spinner-track);
+        border-top-color: var(--accent);
+        animation: spin 0.85s linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .spinner {
+          animation: none;
+          border-top-color: var(--accent);
+          border-right-color: var(--accent);
+        }
+      }
+
+      .error-box {
+        display: none;
+        margin-top: 20px;
+        padding: 14px 16px;
+        border-radius: 14px;
+        background: var(--danger-bg);
+        border: 1px solid var(--danger-border);
+        text-align: left;
+      }
+
+      pre {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+        font-size: 0.82rem;
+        line-height: 1.55;
+        color: var(--text-primary);
+      }
+
+      .actions {
+        display: none;
+        margin-top: 20px;
+        justify-content: center;
+      }
+
+      button {
+        appearance: none;
+        border: none;
+        border-radius: 999px;
+        padding: 10px 22px;
+        font-size: 0.92rem;
+        font-weight: 500;
+        color: #fff;
+        background: var(--accent);
+        cursor: pointer;
+        transition: background-color 0.16s ease, transform 0.12s ease;
+      }
+
+      button:hover {
+        background: var(--accent-hover);
+      }
+
+      button:active {
+        transform: scale(0.97);
+      }
+
+      .error .brand-mark {
+        background: linear-gradient(145deg, #ff5e57, #d70015);
+        box-shadow: 0 8px 20px rgba(215, 0, 21, 0.25);
+      }
+
+      .error h1 {
+        color: var(--danger);
+      }
+
+      .error .spinner {
+        display: none;
+      }
+
+      .error .error-box {
+        display: block;
+      }
+
+      .error .actions {
+        display: flex;
+      }
     </style>
   </head>
   <body>
-    <main id="main">
+    <main id="main" class="card" role="status" aria-live="polite">
+      <div class="brand-mark" aria-hidden="true">B</div>
       <h1 id="title">biliup 正在启动…</h1>
-      <pre id="detail"></pre>
+      <p id="subtitle" class="subtitle">正在初始化本地服务，请稍候</p>
+      <div class="spinner" aria-hidden="true"></div>
+      <div class="error-box">
+        <pre id="detail"></pre>
+      </div>
+      <div class="actions">
+        <button id="retry-btn" type="button">重新加载</button>
+      </div>
     </main>
     <script>
-      // The desktop shell reports startup failures as `#error=<message>`.
+      // The shell reports startup failures as `#error=<message>`.
       function render() {
+        var main = document.getElementById("main");
+        var title = document.getElementById("title");
+        var subtitle = document.getElementById("subtitle");
+        var detail = document.getElementById("detail");
         var prefix = "#error=";
-        if (location.hash.indexOf(prefix) !== 0) return;
-        document.getElementById("main").className = "error";
-        document.getElementById("title").textContent = "biliup 启动失败";
-        document.getElementById("detail").textContent = decodeURIComponent(
-          location.hash.slice(prefix.length),
-        );
+        if (location.hash.indexOf(prefix) !== 0) {
+          main.className = "card";
+          title.textContent = "biliup 正在启动…";
+          subtitle.textContent = "正在初始化本地服务，请稍候";
+          detail.textContent = "";
+          return;
+        }
+        var raw = location.hash.slice(prefix.length);
+        var message = raw;
+        try {
+          message = decodeURIComponent(raw);
+        } catch (_) {
+          // Keep raw message if percent-decoding fails.
+        }
+        main.className = "card error";
+        title.textContent = "biliup 启动失败";
+        subtitle.textContent = "本地服务未能正常就绪，请检查以下详情";
+        detail.textContent = message;
       }
+
+      function invokeTauri(cmd, args) {
+        if (
+          window.__TAURI_INTERNALS__ &&
+          typeof window.__TAURI_INTERNALS__.invoke === "function"
+        ) {
+          return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+        }
+        if (
+          window.__TAURI__ &&
+          window.__TAURI__.core &&
+          typeof window.__TAURI__.core.invoke === "function"
+        ) {
+          return window.__TAURI__.core.invoke(cmd, args || {});
+        }
+        return null;
+      }
+
+      function showErrorMessage(message) {
+        location.hash = "error=" + encodeURIComponent(String(message || "未知错误"));
+      }
+
+      var retrying = false;
+      document.getElementById("retry-btn").addEventListener("click", function () {
+        if (retrying) return;
+        retrying = true;
+        var main = document.getElementById("main");
+        var title = document.getElementById("title");
+        var subtitle = document.getElementById("subtitle");
+        var detail = document.getElementById("detail");
+        if (location.hash.indexOf("#error=") === 0) {
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+        main.className = "card";
+        title.textContent = "正在重试启动…";
+        subtitle.textContent = "正在重新初始化本地服务，请稍候";
+        detail.textContent = "";
+
+        var promise = invokeTauri("retry_startup");
+        if (!promise) {
+          retrying = false;
+          showErrorMessage("无法通过应用内通道重试启动，请完全关闭并重新打开 biliup 应用。");
+          return;
+        }
+        promise
+          .then(function () {
+            retrying = false;
+          })
+          .catch(function (err) {
+            retrying = false;
+            showErrorMessage(err || "重试启动本地服务失败，请重新打开应用。");
+          });
+      });
+
       window.addEventListener("hashchange", render);
       render();
     </script>

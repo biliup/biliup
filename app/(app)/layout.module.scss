@@ -409,6 +409,10 @@
   left: 0;
   top: 0;
   height: 100dvh;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
   transform: translateX(-105%);
   visibility: hidden;
   box-shadow: none;
@@ -424,8 +428,8 @@
 
 .burger {
   position: fixed;
-  top: 12px;
-  left: 12px;
+  top: calc(12px + env(safe-area-inset-top));
+  left: calc(12px + env(safe-area-inset-left));
   /* 低于 Semi 弹层（Modal / SideSheet 的遮罩是 1000）：弹窗、抽屉打开时菜单按钮在遮罩下面，不压标题 */
   z-index: 990;
   width: 36px;
@@ -446,14 +450,25 @@
     border-color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 
+.burger::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
 .burger:hover {
   background: var(--biliup-bg-surface);
   border-color: var(--biliup-border-strong);
 }
 
+.burger:active {
+  background: var(--biliup-bg-active);
+  border-color: var(--biliup-border-strong);
+}
+
 .burgerOpen {
   left: auto;
-  right: 12px;
+  right: calc(12px + env(safe-area-inset-right));
   z-index: 1001;
 }
 
@@ -467,6 +482,25 @@
   inset: 0;
   background: var(--biliup-scrim);
   z-index: 999;
+}
+
+@media (max-width: 640px) {
+  .main {
+    padding-bottom: calc(64px + env(safe-area-inset-bottom));
+    scroll-padding-bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+
+  .siderMobile .item {
+    min-height: 44px;
+    box-sizing: border-box;
+  }
+
+  .siderMobile .subnavItem {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    box-sizing: border-box;
+  }
 }
 
 /* ===== 无障碍 ===== */

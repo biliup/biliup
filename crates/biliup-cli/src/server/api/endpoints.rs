@@ -1197,9 +1197,30 @@ pub async fn get_videos(
     Ok(Json(file_list))
 }
 
-/// 外部工具是否可用（目前只有 ffmpeg），前端据此决定依赖 ffmpeg 的功能能否使用。
+fn runtime_platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// 外部工具是否可用（目前只有 ffmpeg）与运行时平台信息，前端据此决定依赖工具与内建封装能力。
 pub async fn get_tools() -> Json<serde_json::Value> {
-    Json(json!({ "ffmpeg": crate::tools::ffmpeg_status().await }))
+    let platform = runtime_platform();
+    let is_mobile = matches!(platform, "android" | "ios");
+    Json(json!({
+        "ffmpeg": crate::tools::ffmpeg_status().await,
+        "platform": platform,
+        "is_mobile": is_mobile,
+        "builtin_muxer": true,
+    }))
 }
 
 // #[axum::debug_handler(state = ServiceRegister)]

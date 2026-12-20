@@ -246,6 +246,16 @@ mod tests {
         ("GET", "/v1/status"),
         ("GET", "/v1/tools"),
         ("POST", "/v1/uploads"),
+        ("GET", "/v1/vod/platforms"),
+        ("POST", "/v1/vod/probe"),
+        ("GET", "/v1/vod/tasks"),
+        ("POST", "/v1/vod/tasks"),
+        ("GET", "/v1/vod/tasks/1"),
+        ("DELETE", "/v1/vod/tasks/1"),
+        ("POST", "/v1/vod/tasks/1/cancel"),
+        ("POST", "/v1/vod/tasks/1/retry"),
+        ("GET", "/v1/vod/tasks/1/file"),
+        ("POST", "/v1/vod/tasks/1/upload"),
         ("GET", "/static/ds_update.log"),
         ("GET", "/static/a.flv"),
         ("GET", "/v1/ws/logs"),
@@ -294,6 +304,10 @@ mod tests {
             | ("GET", "/v1/videos")
             | ("GET", "/v1/status")
             | ("GET", "/v1/tools")
+            | ("GET", "/v1/vod/platforms")
+            | ("GET", "/v1/vod/tasks")
+            | ("GET", "/v1/vod/tasks/1")
+            | ("GET", "/v1/vod/tasks/1/file")
             | ("GET", "/static/ds_update.log")
             | ("GET", "/static/a.flv")
             | ("GET", "/v1/ws/logs") => view,
@@ -313,6 +327,12 @@ mod tests {
             | ("GET", "/v1/users/1")
             | ("GET", "/bili/archive/pre")
             | ("POST", "/v1/uploads")
+            | ("POST", "/v1/vod/probe")
+            | ("POST", "/v1/vod/tasks")
+            | ("DELETE", "/v1/vod/tasks/1")
+            | ("POST", "/v1/vod/tasks/1/cancel")
+            | ("POST", "/v1/vod/tasks/1/retry")
+            | ("POST", "/v1/vod/tasks/1/upload")
             | ("POST", "/v1/sessions/1/markers")
             | ("PATCH", "/v1/sessions/1/markers/1")
             | ("DELETE", "/v1/sessions/1/markers/1")
@@ -408,6 +428,29 @@ mod tests {
             .route("/v1/status", ok())
             .route("/v1/tools", ok())
             .route("/v1/uploads", post(|| async { StatusCode::OK }))
+            .route("/v1/vod/platforms", ok())
+            .route("/v1/vod/probe", post(|| async { StatusCode::OK }))
+            .route(
+                "/v1/vod/tasks",
+                get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v1/vod/tasks/{id}",
+                get(|| async { StatusCode::OK }).delete(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v1/vod/tasks/{id}/cancel",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v1/vod/tasks/{id}/retry",
+                post(|| async { StatusCode::OK }),
+            )
+            .route("/v1/vod/tasks/{id}/file", ok())
+            .route(
+                "/v1/vod/tasks/{id}/upload",
+                post(|| async { StatusCode::OK }),
+            )
             .route("/static/{path}", ok())
             .route("/v1/ws/logs", ok())
             .route("/v1/web-users", any())

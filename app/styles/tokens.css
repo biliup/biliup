@@ -90,7 +90,7 @@ html[theme-mode="light"] body[theme-mode="light"] {
   --biliup-status-recording: #d70015;
   --biliup-status-recording-rgb: 215, 0, 21;
   --biliup-status-recording-bg: rgba(215, 0, 21, 0.10);
-  --biliup-status-ok: #1e7e34;
+  --biliup-status-ok: #1b7630;
   --biliup-status-ok-rgb: 30, 126, 52;
   --biliup-status-ok-bg: rgba(30, 126, 52, 0.10);
   --biliup-status-warn: #9a5b00;
@@ -102,7 +102,7 @@ html[theme-mode="light"] body[theme-mode="light"] {
   --biliup-status-info: #0066cc;
   --biliup-status-info-rgb: 0, 102, 204;
   --biliup-status-info-bg: rgba(0, 102, 204, 0.10);
-  --biliup-status-idle: #6e6e73;
+  --biliup-status-idle: #636368;
   --biliup-status-idle-bg: rgba(110, 110, 115, 0.12);
 
   /* 阴影与遮罩（始终真实黑色通道，严禁使用 Semi 反转灰阶色板） */
@@ -388,6 +388,11 @@ body .semi-pagination {
 
 body .semi-banner {
   border-radius: var(--biliup-radius-md);
+}
+
+/* 顶部安全区避让（viewport-fit=cover 下避免 Toast 被 Dynamic Island / 刘海遮挡） */
+body .semi-toast-wrapper {
+  top: env(safe-area-inset-top);
 }
 
 /* 移动端输入防 iOS Safari 聚焦自动放大（webui-design.md §4.2） */

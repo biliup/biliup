@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+#[cfg(not(target_os = "android"))]
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -18,7 +19,9 @@ use tokio::time::{Instant, interval, interval_at, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+#[cfg(not(target_os = "android"))]
+use tokio_tungstenite::Connector;
+use tokio_tungstenite::connect_async_tls_with_config;
 use tracing::{debug, error, info, warn};
 
 use crate::error::{DanmakuError, Result};
@@ -1180,6 +1183,7 @@ async fn run_with_control<T>(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn platform_tls_connector() -> Result<Connector> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.into())
@@ -1216,9 +1220,20 @@ async fn connect_websocket(
             request.headers_mut().insert(key.clone(), value.clone());
         }
 
+        #[cfg(not(target_os = "android"))]
         let connector = if ws_url.starts_with("wss://") {
             Some(platform_tls_connector()?)
         } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let connector = {
+            if ws_url.starts_with("wss://") {
+                // Belt-and-suspenders on Android: let tokio-tungstenite use its
+                // bundled `rustls-tls-webpki-roots` verifier and ensure the
+                // aws-lc-rs CryptoProvider is installed as default.
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            }
             None
         };
 

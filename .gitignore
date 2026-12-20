@@ -35,6 +35,7 @@ archive.txt
 watch_process.pid
 biliup/**/public
 *.xml
+!tauri-app/src-tauri/mobile/**/*.xml
 !package-lock.json
 qrcode.png
 *.log
@@ -45,6 +46,7 @@ data/
 .next
 out
 downloads/
+!/app/(app)/downloads/
 target
 _internal
 .trae/

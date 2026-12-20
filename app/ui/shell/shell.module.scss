@@ -37,8 +37,27 @@
   overflow-y: auto;
 }
 
+.dialogFull :global(.semi-modal-content) {
+  border-radius: 0;
+  border: none;
+  padding-left: calc(24px + env(safe-area-inset-left));
+  padding-right: calc(24px + env(safe-area-inset-right));
+}
+
+.dialogFull :global(.semi-modal-header) {
+  padding-top: env(safe-area-inset-top);
+}
+
 .dialogFull :global(.semi-modal-body) {
   max-height: none;
+}
+
+.dialogFull :global(.semi-modal-body:last-child) {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.dialogFull :global(.semi-modal-footer) {
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 .dialog :global(.semi-modal-footer) {
@@ -92,14 +111,42 @@
   overflow: hidden;
 }
 
+/* 移动端全屏沉浸式弹窗：顶栏与底栏完整避让 Dynamic Island / 刘海 / Home Indicator */
+.dialogFull.immersive :global(.semi-modal-content) {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.dialogFull.immersive :global(.semi-modal-header) {
+  min-height: calc(48px + env(safe-area-inset-top));
+  height: auto;
+  padding: env(safe-area-inset-top) calc(8px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left));
+}
+
+.dialogFull.immersive :global(.semi-modal-close) {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.dialogFull.immersive :global(.semi-modal-body) {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
 /* ===== 抽屉 ===== */
 .sheet :global(.semi-sidesheet-header) {
-  padding: 16px 16px 16px 24px;
+  padding: calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 16px 24px;
   border-bottom: 1px solid var(--biliup-border-subtle);
 }
 
 .sheet :global(.semi-sidesheet-body) {
-  padding: 16px 24px 24px;
+  padding: 16px calc(24px + env(safe-area-inset-right)) 24px 24px;
+}
+
+.sheet :global(.semi-sidesheet-body:last-child) {
+  padding-bottom: calc(24px + env(safe-area-inset-bottom));
 }
 
 /* fill：正文本身不滚，内容占满剩余高度（配置表单的 Tab 面板各自滚动） */
@@ -108,7 +155,7 @@
   flex-direction: column;
   gap: 12px;
   overflow: hidden;
-  padding: 12px 24px 0;
+  padding: 12px calc(24px + env(safe-area-inset-right)) 0 24px;
 }
 
 .sheetFlush :global(.semi-sidesheet-body) {
@@ -120,7 +167,7 @@
 
 .sheetFooterBar {
   flex-shrink: 0;
-  padding: 12px 24px;
+  padding: 12px calc(24px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) 24px;
   border-top: 1px solid var(--biliup-border-subtle);
 }
 
@@ -134,7 +181,7 @@
 }
 
 .sheet :global(.semi-sidesheet-footer) {
-  padding: 12px 24px;
+  padding: 12px calc(24px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) 24px;
   border-top: 1px solid var(--biliup-border-subtle);
 }
 
@@ -220,6 +267,20 @@
 }
 
 @media (max-width: 640px) {
+  .sheet :global(.semi-sidesheet-header) {
+    padding: calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 16px calc(24px + env(safe-area-inset-left));
+  }
+  .sheet :global(.semi-sidesheet-body) {
+    padding-left: calc(24px + env(safe-area-inset-left));
+    padding-right: calc(24px + env(safe-area-inset-right));
+  }
+  .sheetFlush :global(.semi-sidesheet-body) {
+    padding: 0;
+  }
+  .sheetFooterBar,
+  .sheet :global(.semi-sidesheet-footer) {
+    padding: 12px calc(24px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
+  }
   .pageBody {
     padding: 16px 16px 36px;
   }

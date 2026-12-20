@@ -19,6 +19,7 @@ import { SLOW_REFRESH_MS } from '../lib/use-dashboard'
 import { useIsMobile } from '../lib/useIsMobile'
 import styles from './layout.module.scss'
 import WorkbenchNavigation from '../ui/WorkbenchNavigation'
+import MobileTabBar from '../ui/MobileTabBar'
 
 /* ============ 导航信息架构:5 组 10 项,按当前角色的权限点过滤 ============ */
 
@@ -68,6 +69,12 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         perm: 'streamer.view',
         label: '直播管理',
         icon: <Ic d="M3 6h13v12H3zM16 9.5l5-2.5v10l-5-2.5" />,
+      },
+      {
+        href: '/downloads',
+        perm: 'file.view',
+        label: '视频下载',
+        icon: <Ic d="M12 3v12m0 0l-4-4m4 4l4-4" extra="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" />,
       },
       {
         href: '/sessions',
@@ -228,6 +235,8 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const asideRef = useRef<HTMLElement>(null)
   const burgerRef = useRef<HTMLButtonElement>(null)
+  const moreTabBtnRef = useRef<HTMLButtonElement>(null)
+  const mobileNavTriggerRef = useRef<'burger' | 'more'>('burger')
   const wasMobileNavOpen = useRef(false)
   const previousMobileBreakpoint = useRef<boolean | null>(null)
   const accountMenuEscapeHandled = useRef(false)
@@ -270,7 +279,11 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
       const initialFocusTarget = firstNavItem ?? asideRef.current
       initialFocusTarget?.focus()
     } else if (!mobileNavOpen && wasMobileNavOpen.current && !passwordOpen) {
-      burgerRef.current?.focus()
+      if (mobileNavTriggerRef.current === 'more' && moreTabBtnRef.current) {
+        moreTabBtnRef.current.focus()
+      } else {
+        burgerRef.current?.focus()
+      }
     }
     wasMobileNavOpen.current = mobileNavOpen
   }, [isMobile, mobileNavOpen, passwordOpen])
@@ -429,7 +442,10 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
           ref={burgerRef}
           type="button"
           className={`${styles.burger} ${mobileNavOpen ? styles.burgerOpen : ''}`}
-          onClick={() => setMobileNavOpen((open) => !open)}
+          onClick={() => {
+            if (!mobileNavOpen) mobileNavTriggerRef.current = 'burger'
+            setMobileNavOpen((open) => !open)
+          }}
           aria-label={mobileNavOpen ? '关闭导航' : '打开导航'}
           aria-expanded={mobileNavOpen}
           aria-controls="app-mobile-navigation"
@@ -605,6 +621,19 @@ function AppLayout({ children, area, permission }: { children: ReactNode; area?:
           children
         )}
       </main>
+      {isMobile && (
+        <MobileTabBar
+          onOpenMore={() => {
+            mobileNavTriggerRef.current = 'more'
+            setMobileNavOpen(true)
+          }}
+          fleetMode={!!me?.fleet_mode}
+          moreOpen={mobileNavOpen}
+          moreButtonRef={moreTabBtnRef}
+          inert={mobileNavOpen}
+          ariaHidden={mobileNavOpen}
+        />
+      )}
       {showUser && (
         <ChangePasswordModal
           visible={passwordOpen}

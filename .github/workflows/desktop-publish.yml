@@ -121,7 +121,32 @@ jobs:
         echo "${FFMPEG_WIN64_SHA256}  ffmpeg.zip" | sha256sum -c -
         dest=tauri-app/src-tauri/ffmpeg
         mkdir -p "$dest"
-        unzip -j -o ffmpeg.zip "${asset}/bin/ffmpeg.exe" "${asset}/LICENSE.txt" -d "$dest"
+        # windows-latest 的新版 Git Bash 不再预装 unzip；优先用 unzip，缺失时退回 Windows 内置 .NET ZipFile 解压
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -j -o ffmpeg.zip "${asset}/bin/ffmpeg.exe" "${asset}/LICENSE.txt" -d "$dest"
+        else
+          cat > extract-ffmpeg.ps1 <<'PS1'
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipPath = Join-Path $PWD.Path 'ffmpeg.zip'
+        $destDir = Join-Path $PWD.Path $env:FFMPEG_DEST
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+        try {
+          foreach ($rel in @("$($env:FFMPEG_ASSET)/bin/ffmpeg.exe", "$($env:FFMPEG_ASSET)/LICENSE.txt")) {
+            $entry = $zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $rel } | Select-Object -First 1
+            if (-not $entry) { throw "Missing archive entry: $rel" }
+            $outPath = Join-Path $destDir ([System.IO.Path]::GetFileName($rel))
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+          }
+        } finally {
+          $zip.Dispose()
+        }
+        PS1
+          FFMPEG_ASSET="$asset" FFMPEG_DEST="$dest" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File extract-ffmpeg.ps1
+          rm -f extract-ffmpeg.ps1
+        fi
+        test -s "$dest/ffmpeg.exe"
+        test -s "$dest/LICENSE.txt"
         cat > "$dest/README.txt" <<EOF
         FFmpeg ${FFMPEG_VERSION} (win64, GPL, static), built by BtbN/FFmpeg-Builds ${FFMPEG_TAG}.
         The biliup Docker image uses the linux64 / linuxarm64 builds of the same tag.

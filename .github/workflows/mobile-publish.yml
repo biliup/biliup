@@ -1,0 +1,408 @@
+name: Mobile (Android & iOS)
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: '要构建并上传移动安装包的 Release tag，如 v1.4.0'
+        required: true
+        type: string
+  # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 且安装包已正式签名时上传至对应 Release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：要对齐校验（或上传）的 Release tag，如 v1.4.0'
+        required: false
+        type: string
+      upload_release:
+        description: '将已正式签名的安装包上传到指定 tag 的已有 Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-publish-${{ github.event.release.tag_name || inputs.tag || github.sha }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_NDK_VERSION: 27.2.12479018
+  ANDROID_BUILD_TOOLS_VERSION: 36.0.0
+  ANDROID_PLATFORM_VERSION: android-36
+
+jobs:
+  build-android:
+    name: Build Android (APK & AAB)
+    if: github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.android-signing.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: Verify package versions
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+            const workspaceToml = fs.readFileSync("Cargo.toml", "utf8");
+            const wsVer = workspaceToml.split(/^\[workspace\.package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopToml = fs.readFileSync("tauri-app/src-tauri/Cargo.toml", "utf8");
+            const desktopCargoVer = desktopToml.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopPkgVer = readJson("tauri-app/package.json").version;
+            const tauriConfVer = readJson("tauri-app/src-tauri/tauri.conf.json").version;
+            const rootWebPkgVer = readJson("package.json").version;
+            const npmPkg = readJson("npm/biliup/package.json");
+            if (!wsVer || wsVer !== desktopCargoVer || wsVer !== desktopPkgVer || wsVer !== tauriConfVer) {
+              throw new Error(`Version mismatch: Cargo.toml=${wsVer}, tauri-app/src-tauri/Cargo.toml=${desktopCargoVer}, tauri-app/package.json=${desktopPkgVer}, tauri.conf.json=${tauriConfVer}`);
+            }
+            if (!/^\d+\.\d+\.\d+/.test(rootWebPkgVer || "")) {
+              throw new Error(`Invalid version in package.json: ${rootWebPkgVer}`);
+            }
+            const npmAllowed = new Set(["0.0.0", wsVer]);
+            if (!npmAllowed.has(npmPkg.version)) {
+              throw new Error(`npm/biliup/package.json version (${npmPkg.version}) must be 0.0.0 template or match Cargo.toml (${wsVer})`);
+            }
+            for (const [dep, ver] of Object.entries(npmPkg.optionalDependencies || {})) {
+              if (ver !== npmPkg.version) {
+                throw new Error(`npm/biliup/package.json optionalDependencies[${dep}]=${ver} does not match ${npmPkg.version}`);
+              }
+            }
+            const expectedTag = process.env.EXPECTED_TAG;
+            if (expectedTag && `v${wsVer}` !== expectedTag) {
+              throw new Error(`Release tag ${expectedTag} does not match Cargo.toml version ${wsVer}`);
+            }
+            console.log(`Verified aligned version ${wsVer}${expectedTag ? ` for tag ${expectedTag}` : ""}`);
+          '
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+      - name: Install Android NDK and build tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;${ANDROID_PLATFORM_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+      - name: Install Rust stable & Android targets
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tauri-app/src-tauri -> target
+      - name: Install Tauri CLI
+        working-directory: tauri-app
+        run: npm ci
+      - name: Initialize Android project & apply overlays
+        working-directory: tauri-app
+        run: |
+          npx tauri android init --ci --skip-targets-install
+          node src-tauri/mobile/android/apply-android-overlays.mjs
+      - name: Configure optional Android release signing
+        id: android-signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            keystore_path="$RUNNER_TEMP/biliup-release.keystore"
+            effective_key_password="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            cat > tauri-app/src-tauri/gen/android/keystore.properties <<EOF
+          storePassword=${KEYSTORE_PASSWORD}
+          keyPassword=${effective_key_password}
+          keyAlias=${KEY_ALIAS}
+          storeFile=${keystore_path}
+          EOF
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Configured Android release signing keystore."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No Android signing secrets configured; building debug artifacts (workflow artifact only, skipped from GitHub Releases)."
+          fi
+      - name: Build Android APK & AAB
+        working-directory: tauri-app
+        shell: bash
+        run: |
+          if [ "${{ steps.android-signing.outputs.signed }}" = "true" ]; then
+            npx tauri android build --config src-tauri/tauri.android.conf.json --target aarch64 --target armv7 --target x86_64 --apk --aab -- --locked
+          else
+            npx tauri android build --config src-tauri/tauri.android.conf.json --target aarch64 --target armv7 --target x86_64 --apk --aab --debug -- --locked
+          fi
+      - name: Collect Android artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-android
+          find tauri-app/src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -exec cp {} dist-android/ \;
+          ls -lh dist-android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: biliup-mobile-android
+          if-no-files-found: error
+          path: dist-android/*
+
+  build-ios:
+    name: Build iOS (IPA / App)
+    if: github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    outputs:
+      signed: ${{ steps.ios-build.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+      - name: Fetch render fonts
+        shell: bash
+        run: |
+          dir=crates/biliup-cli/assets/render-tools/fonts
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/NotoSansSC-Regular.otf" 'https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
+          echo "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b  $dir/NotoSansSC-Regular.otf" | shasum -a 256 -c -
+          curl -fsSL --retry 3 -o "$dir/NotoEmoji.ttf" 'https://raw.githubusercontent.com/google/fonts/47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf'
+          echo "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551  $dir/NotoEmoji.ttf" | shasum -a 256 -c -
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: Verify package versions
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+            const workspaceToml = fs.readFileSync("Cargo.toml", "utf8");
+            const wsVer = workspaceToml.split(/^\[workspace\.package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopToml = fs.readFileSync("tauri-app/src-tauri/Cargo.toml", "utf8");
+            const desktopCargoVer = desktopToml.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const desktopPkgVer = readJson("tauri-app/package.json").version;
+            const tauriConfVer = readJson("tauri-app/src-tauri/tauri.conf.json").version;
+            const rootWebPkgVer = readJson("package.json").version;
+            const npmPkg = readJson("npm/biliup/package.json");
+            if (!wsVer || wsVer !== desktopCargoVer || wsVer !== desktopPkgVer || wsVer !== tauriConfVer) {
+              throw new Error(`Version mismatch: Cargo.toml=${wsVer}, tauri-app/src-tauri/Cargo.toml=${desktopCargoVer}, tauri-app/package.json=${desktopPkgVer}, tauri.conf.json=${tauriConfVer}`);
+            }
+            if (!/^\d+\.\d+\.\d+/.test(rootWebPkgVer || "")) {
+              throw new Error(`Invalid version in package.json: ${rootWebPkgVer}`);
+            }
+            const npmAllowed = new Set(["0.0.0", wsVer]);
+            if (!npmAllowed.has(npmPkg.version)) {
+              throw new Error(`npm/biliup/package.json version (${npmPkg.version}) must be 0.0.0 template or match Cargo.toml (${wsVer})`);
+            }
+            for (const [dep, ver] of Object.entries(npmPkg.optionalDependencies || {})) {
+              if (ver !== npmPkg.version) {
+                throw new Error(`npm/biliup/package.json optionalDependencies[${dep}]=${ver} does not match ${npmPkg.version}`);
+              }
+            }
+            const expectedTag = process.env.EXPECTED_TAG;
+            if (expectedTag && `v${wsVer}` !== expectedTag) {
+              throw new Error(`Release tag ${expectedTag} does not match Cargo.toml version ${wsVer}`);
+            }
+            console.log(`Verified aligned version ${wsVer}${expectedTag ? ` for tag ${expectedTag}` : ""}`);
+          '
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install Rust stable & iOS targets
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tauri-app/src-tauri -> target
+      - name: Install Tauri CLI
+        working-directory: tauri-app
+        run: npm ci
+      - name: Initialize iOS project & apply overlays
+        working-directory: tauri-app
+        env:
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+        run: |
+          npx tauri ios init --ci --skip-targets-install
+          node src-tauri/mobile/ios/apply-ios-overlays.mjs
+      - name: Build iOS package (signed IPA if secrets exist, otherwise unsigned .ipa/.app)
+        id: ios-build
+        working-directory: tauri-app
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist-ios
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_PROVISIONING_PROFILE" ] && [ -n "$APPLE_DEVELOPMENT_TEAM" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+            PROFILE_TMP="$RUNNER_TEMP/profile.mobileprovision"
+            cleanup() {
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+              rm -f "$CERT_PATH" "$PROFILE_TMP"
+            }
+            trap cleanup EXIT
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security default-keychain -s "$KEYCHAIN_PATH"
+
+            printf '%s' "$APPLE_PROVISIONING_PROFILE" | base64 --decode > "$PROFILE_TMP"
+            profile_uuid="$(security cms -D -i "$PROFILE_TMP" | plutil -extract UUID raw -)"
+            if [ -z "$profile_uuid" ]; then
+              echo "::error::Failed to extract UUID from APPLE_PROVISIONING_PROFILE"
+              exit 1
+            fi
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+            cp "$PROFILE_TMP" "$HOME/Library/MobileDevice/Provisioning Profiles/${profile_uuid}.mobileprovision"
+            cp "$PROFILE_TMP" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${profile_uuid}.mobileprovision"
+
+            npx tauri ios build --config src-tauri/tauri.ios.conf.json --export-method app-store-connect --ci -- --locked
+            find src-tauri/gen/apple/build -type f -name '*.ipa' -exec cp {} ../dist-ios/ \;
+            if ! find ../dist-ios -maxdepth 1 -type f -name '*.ipa' | grep -q .; then
+              echo "::error::Signed iOS build succeeded but produced no .ipa artifact"
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No complete Apple signing secrets configured; building unsigned iOS .app and .ipa (workflow artifact only, skipped from GitHub Releases)."
+            xcode_proj="$(find src-tauri/gen/apple -maxdepth 2 -name '*.xcodeproj' | head -n 1)"
+            if [ -z "$xcode_proj" ]; then
+              echo "::error::Failed to locate generated Xcode project under src-tauri/gen/apple"
+              exit 1
+            fi
+            scheme="$(xcodebuild -list -json -project "$xcode_proj" | node -e '
+              const fs = require("node:fs");
+              const data = JSON.parse(fs.readFileSync(0, "utf8"));
+              const schemes = data.project?.schemes || [];
+              const ios = schemes.find((s) => /_iOS$/i.test(s)) || schemes.find((s) => /ios/i.test(s)) || schemes[0];
+              if (!ios) process.exit(1);
+              process.stdout.write(ios);
+            ')"
+            if [ -z "$scheme" ]; then
+              echo "::error::Failed to resolve iOS Xcode scheme from $xcode_proj"
+              exit 1
+            fi
+            echo "Building unsigned iOS scheme: $scheme ($xcode_proj)"
+            derived="$RUNNER_TEMP/ios-unsigned"
+            xcodebuild \
+              -project "$xcode_proj" \
+              -scheme "$scheme" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$derived" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              build
+            app_path="$(find "$derived/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
+            if [ -z "$app_path" ]; then
+              echo "::error::Failed to locate built unsigned .app bundle"
+              exit 1
+            fi
+            cp -R "$app_path" ../dist-ios/
+            payload_dir="$RUNNER_TEMP/ipa-payload/Payload"
+            mkdir -p "$payload_dir"
+            cp -R "$app_path" "$payload_dir/"
+            (cd "$RUNNER_TEMP/ipa-payload" && zip -r "$OLDPWD/../dist-ios/biliup-ios-unsigned.ipa" Payload)
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh ../dist-ios
+      - uses: actions/upload-artifact@v7
+        with:
+          name: biliup-mobile-ios
+          if-no-files-found: error
+          path: dist-ios/*
+
+  publish:
+    name: Upload signed mobile installers to release
+    needs: [build-android, build-ios]
+    if: >-
+      (
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+        github.event_name == 'workflow_call' ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
+      ) &&
+      (needs.build-android.outputs.signed == 'true' || needs.build-ios.outputs.signed == 'true')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Download signed Android artifacts
+        if: needs.build-android.outputs.signed == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: biliup-mobile-android
+          path: mobile-installers
+      - name: Download signed iOS artifacts
+        if: needs.build-ios.outputs.signed == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: biliup-mobile-ios
+          path: mobile-installers
+      - name: Upload signed mobile packages to release
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          candidates=(mobile-installers/*.apk mobile-installers/*.aab mobile-installers/*.ipa)
+          files=()
+          for f in "${candidates[@]}"; do
+            base="$(basename "$f")"
+            case "$base" in
+              *-debug*|*-unsigned*)
+                echo "::warning::Skipping non-release mobile artifact: $base"
+                ;;
+              *)
+                files+=("$f")
+                ;;
+            esac
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No signed release mobile package artifacts found in mobile-installers/"
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

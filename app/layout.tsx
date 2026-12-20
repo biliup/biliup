@@ -10,6 +10,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="zh-Hans" suppressHydrationWarning>
       <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         {/* 首屏前置设置主题，避免水合期从默认主题闪到已保存主题 */}
         <script
           dangerouslySetInnerHTML={{

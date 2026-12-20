@@ -13,36 +13,107 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+#[cfg(desktop)]
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewWindow};
+#[cfg(desktop)]
+use tauri::WebviewWindow;
+use tauri::{AppHandle, Manager};
+#[cfg(desktop)]
 use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
 
+#[cfg(desktop)]
 const SETTINGS_FILE: &str = "desktop.json";
+#[cfg(desktop)]
 const DIALOG_TITLE: &str = "选择 biliup 数据目录";
+#[cfg(desktop)]
 const USE_DEFAULT: &str = "使用默认目录";
+#[cfg(desktop)]
 const USE_INSTALL_DIR: &str = "使用安装目录";
+#[cfg(desktop)]
 const PICK_OTHER: &str = "选择其他目录…";
 
+#[cfg(desktop)]
 #[derive(Default, Serialize, Deserialize)]
 struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data_dir: Option<PathBuf>,
 }
 
+#[cfg(desktop)]
 #[derive(Debug, PartialEq)]
 enum Plan {
     Use(PathBuf),
     Ask,
 }
 
+#[cfg(desktop)]
 #[derive(Debug, PartialEq)]
 pub enum InitialDataDir {
     Ready(PathBuf),
     NeedsPrompt,
 }
 
+pub fn downloads_dir_for(data_dir: &Path) -> PathBuf {
+    data_dir.join("downloads")
+}
+
+/// Resolves mobile `(data_dir, downloads_dir)`.
+///
+/// Always keeps private application state (`cookies.json`, `data/data.sqlite3`,
+/// logs) in `app_data_dir` (`Library/Application Support` on iOS, app files dir
+/// on Android) so credentials and session databases are never exposed through
+/// Apple Files or USB File Sharing. On iOS, only user-facing `downloads_dir`
+/// maps to `document_dir` (falling back to `<data_dir>/downloads`).
+#[cfg(any(mobile, test))]
+pub(crate) fn select_mobile_dirs(
+    is_ios: bool,
+    document_dir: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let data_dir = app_data_dir.ok_or_else(|| "无法确定应用数据目录".to_string())?;
+    let downloads_dir = if is_ios {
+        document_dir.unwrap_or_else(|| downloads_dir_for(&data_dir))
+    } else {
+        downloads_dir_for(&data_dir)
+    };
+    Ok((data_dir, downloads_dir))
+}
+
+#[cfg(mobile)]
+pub fn resolve_mobile_data_dir(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let is_ios = cfg!(target_os = "ios");
+    let document_dir = if is_ios {
+        app.path().document_dir().ok()
+    } else {
+        None
+    };
+    let app_data_dir = app.path().app_data_dir().ok();
+    let (data_dir, downloads_dir) = select_mobile_dirs(is_ios, document_dir, app_data_dir)?;
+    fs::create_dir_all(&data_dir)
+        .map_err(|err| format!("无法创建应用数据目录 {}：{err}", data_dir.display()))?;
+    fs::create_dir_all(&downloads_dir)
+        .map_err(|err| format!("无法创建下载目录 {}：{err}", downloads_dir.display()))?;
+    Ok((data_dir, downloads_dir))
+}
+
+#[cfg(mobile)]
+pub fn legacy_roots(_install_dir: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(mobile)]
+pub fn find_legacy_root(_roots: &[PathBuf]) -> Option<&Path> {
+    None
+}
+
+#[cfg(mobile)]
+pub fn migrate_legacy_data(_legacy_root: &Path, _data_root: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(desktop)]
 fn plan(
     drive_rules: bool,
     install_on_system_drive: bool,
@@ -67,6 +138,7 @@ fn plan(
     Plan::Use(app_data_dir.to_path_buf())
 }
 
+#[cfg(desktop)]
 fn resolve_initial_dir(
     drive_rules: bool,
     system_drive: Option<&str>,
@@ -112,6 +184,7 @@ fn resolve_initial_dir(
 /// runtime or WebView threads, so `std::env::set_current_dir` can run while
 /// the process is still single-threaded. Returns `None` when standard OS path
 /// environment variables are unavailable and `AppHandle::path()` is needed.
+#[cfg(desktop)]
 pub fn resolve_before_runtime(
     identifier: &str,
     install_dir: &Path,
@@ -130,6 +203,7 @@ pub fn resolve_before_runtime(
 
 /// Resolves non-interactive data directories via `AppHandle::path()` on the
 /// main setup thread before any WebView or background worker is spawned.
+#[cfg(desktop)]
 pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDataDir, String> {
     let app_data_dir = app
         .path()
@@ -152,6 +226,7 @@ pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDa
 
 /// Prompts the user to pick a writable data directory and persists the choice.
 /// `Ok(None)` means the dialog was closed without a choice.
+#[cfg(desktop)]
 pub fn prompt(
     app: &AppHandle,
     window: Option<&WebviewWindow>,
@@ -194,6 +269,7 @@ pub fn prompt(
     Ok(Some(dir))
 }
 
+#[cfg(desktop)]
 fn ask(
     app: &AppHandle,
     window: Option<&WebviewWindow>,
@@ -281,6 +357,7 @@ fn ask(
     }
 }
 
+#[cfg(desktop)]
 fn default_app_dirs(identifier: &str) -> Option<(PathBuf, PathBuf)> {
     fn abs_env(key: &str) -> Option<PathBuf> {
         let path = PathBuf::from(std::env::var_os(key)?);
@@ -314,6 +391,7 @@ fn default_app_dirs(identifier: &str) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+#[cfg(desktop)]
 fn load_settings(path: &Path) -> Settings {
     fs::read(path)
         .ok()
@@ -321,6 +399,7 @@ fn load_settings(path: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+#[cfg(desktop)]
 fn save_settings(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -328,6 +407,7 @@ fn save_settings(path: &Path, settings: &Settings) -> io::Result<()> {
     fs::write(path, serde_json::to_vec_pretty(settings)?)
 }
 
+#[cfg(desktop)]
 fn ensure_writable(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let probe = dir.join(format!(".biliup-write-test-{}", std::process::id()));
@@ -336,11 +416,13 @@ fn ensure_writable(dir: &Path) -> io::Result<()> {
 }
 
 /// `system_drive` is `%SystemDrive%` (`C:` when unset).
+#[cfg(desktop)]
 fn on_system_drive(dir: &Path, system_drive: Option<&str>) -> bool {
     let system = system_drive.and_then(drive_letter).unwrap_or('C');
     dir.to_str().and_then(drive_letter) == Some(system)
 }
 
+#[cfg(desktop)]
 fn drive_letter(path: &str) -> Option<char> {
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     let mut chars = path.chars();
@@ -356,12 +438,14 @@ fn drive_letter(path: &str) -> Option<char> {
 /// first: the current install directory, then where the old `bbup-app`
 /// installers put the app (a different directory now that the product name
 /// changed).
+#[cfg(desktop)]
 pub fn legacy_roots(install_dir: &Path) -> Vec<PathBuf> {
     std::iter::once(install_dir.to_path_buf())
         .chain(bbup_app_install_dirs())
         .collect()
 }
 
+#[cfg(desktop)]
 pub fn find_legacy_root(roots: &[PathBuf]) -> Option<&Path> {
     roots
         .iter()
@@ -392,7 +476,7 @@ fn bbup_app_install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(not(windows))]
+#[cfg(all(desktop, not(windows)))]
 fn bbup_app_install_dirs() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -400,6 +484,7 @@ fn bbup_app_install_dirs() -> Vec<PathBuf> {
 /// Copies `legacy_root/data` to `data_root/data` once, when the former exists
 /// and the latter does not. The original is left in place. Returns whether a
 /// copy was made.
+#[cfg(desktop)]
 pub fn migrate_legacy_data(legacy_root: &Path, data_root: &Path) -> io::Result<bool> {
     let from = legacy_root.join("data");
     let to = data_root.join("data");
@@ -420,10 +505,12 @@ pub fn migrate_legacy_data(legacy_root: &Path, data_root: &Path) -> io::Result<b
     Ok(true)
 }
 
+#[cfg(desktop)]
 fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+#[cfg(desktop)]
 fn is_directory_reparse_point(entry: &fs::DirEntry) -> bool {
     #[cfg(windows)]
     {
@@ -442,6 +529,7 @@ fn is_directory_reparse_point(entry: &fs::DirEntry) -> bool {
     }
 }
 
+#[cfg(desktop)]
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -469,7 +557,7 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
 

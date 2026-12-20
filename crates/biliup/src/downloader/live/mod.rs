@@ -25,7 +25,7 @@ mod picarto;
 mod ttinglive;
 mod twitcasting;
 mod twitch;
-mod wbi;
+pub(crate) mod wbi;
 mod youtube;
 mod yy;
 

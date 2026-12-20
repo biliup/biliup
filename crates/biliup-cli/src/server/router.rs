@@ -375,6 +375,33 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         .route("/v1/status", get(get_status))
         .route("/v1/tools", get(get_tools)) // ffmpeg 是否可用、版本与许可
         .route("/v1/uploads", post(post_uploads))
+        // 多平台通用视频 (VOD) 下载路由
+        .route("/v1/vod/platforms", get(crate::server::api::vod::get_platforms))
+        .route("/v1/vod/probe", post(crate::server::api::vod::probe))
+        .route(
+            "/v1/vod/tasks",
+            get(crate::server::api::vod::list_tasks).post(crate::server::api::vod::create_task),
+        )
+        .route(
+            "/v1/vod/tasks/{id}",
+            get(crate::server::api::vod::get_task).delete(crate::server::api::vod::delete_task),
+        )
+        .route(
+            "/v1/vod/tasks/{id}/cancel",
+            post(crate::server::api::vod::cancel_task),
+        )
+        .route(
+            "/v1/vod/tasks/{id}/retry",
+            post(crate::server::api::vod::retry_task),
+        )
+        .route(
+            "/v1/vod/tasks/{id}/file",
+            get(crate::server::api::vod::serve_task_file),
+        )
+        .route(
+            "/v1/vod/tasks/{id}/upload",
+            post(crate::server::api::vod::upload_task),
+        )
         .route("/static/{path}", get(using_serve_file_from_a_route))
         // 斗鱼Cookie验证
         .merge(crate::server::api::douyu_validation::router())
