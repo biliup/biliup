@@ -1,4 +1,4 @@
-/* 全局自定义背景：当 body 带 app-has-bg 时生效 */
+/* 全局自定义背景：当 body 带 app-has-bg 时生效（webui-design.md §3.1） */
 
 /* 两个背景层用 position: fixed + inset: 0 铺满视口。页面滚动由应用壳的主内容区承担
    （layout.module.scss .app / .main），文档本身不滚，这里不需要再给 html / body 设 overflow */
@@ -19,10 +19,16 @@ body.app-has-bg::after {
   content: '';
   position: fixed;
   inset: 0;
-  background: var(--semi-color-bg-0);
+  background: var(--biliup-bg-canvas);
   opacity: var(--app-bg-mask-opacity, 0.35);
   z-index: -1;
   pointer-events: none;
+}
+
+/* 自定义壁纸开启时：内容卡片保持高不透明度实感表面（0.88），避免文字与壁纸撞色 */
+body.app-has-bg {
+  --biliup-bg-surface: var(--biliup-bg-card-wallpaper);
+  --semi-color-bg-1: var(--biliup-bg-card-wallpaper);
 }
 
 /* 让 Semi 顶层容器透出 body 背景(兼容旧布局) */

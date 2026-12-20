@@ -6,7 +6,7 @@
   isolation: isolate;
   width: 100%;
   aspect-ratio: 16 / 9;
-  background: #000;
+  background: #0d0d0f;
   overflow: hidden;
 }
 
@@ -19,12 +19,13 @@
 .overlay {
   position: absolute;
   inset: 0;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  padding: 16px;
+  gap: 8px;
+  padding: 12px;
   text-align: center;
   color: rgba(255, 255, 255, 0.88);
   background: rgba(0, 0, 0, 0.55);
@@ -53,7 +54,7 @@
 }
 
 .overlayText {
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   line-height: 1.5;
   max-width: 90%;
   word-break: break-word;
@@ -68,26 +69,27 @@
   z-index: 120;
   max-width: calc(100% - 16px);
   padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 12px;
+  border-radius: var(--biliup-radius-pill);
+  font-size: var(--biliup-type-caption);
+  font-weight: 500;
   line-height: 18px;
   color: #fff;
-  background: rgba(0, 0, 0, 0.55);
+  background: rgba(18, 18, 20, 0.72);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: auto;
 }
 .badge[data-tone='direct'] {
-  background: rgba(22, 163, 74, 0.75);
+  background: color-mix(in srgb, var(--biliup-status-ok) 58%, rgba(15, 15, 18, 0.92));
 }
 .badge[data-tone='fallback'] {
-  background: rgba(217, 119, 6, 0.8);
+  background: color-mix(in srgb, var(--biliup-status-warn) 52%, rgba(15, 15, 18, 0.92));
 }
 .badge[data-compact] {
   top: 4px;
   left: 4px;
-  font-size: 11px;
+  font-size: var(--biliup-type-micro);
   line-height: 16px;
   padding: 1px 6px;
 }

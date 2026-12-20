@@ -1,4 +1,4 @@
-/* 共享页面容器与数据卡片 —— 所有页面统一使用,保证视觉一致 */
+/* 共享页面容器与数据卡片 —— 所有控制台页面统一使用（webui-design.md §3.3 / §5.1） */
 
 .content {
   padding: 24px 28px 48px;
@@ -8,46 +8,52 @@
   margin: 0 auto;
 }
 
-/* 数据展示卡片(表格 / JSON 树 / 日志等内容的容器) */
+/* 标准内容卡片 */
 .card {
-  background: var(--semi-color-bg-1);
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
-  box-shadow: 0 1px 2px rgba(var(--semi-grey-9), 0.04), 0 2px 6px rgba(var(--semi-grey-9), 0.03);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  box-shadow: var(--biliup-shadow-sm);
   overflow: hidden;
 }
 
-/* KPI 概览条(与主页 overview 同款) */
+/* KPI 概览条 */
 .kpiStrip {
   display: flex;
   flex-wrap: wrap;
-  gap: 26px;
+  gap: 24px;
   align-items: center;
-  padding: 13px 20px;
+  padding: 12px 20px;
   margin-bottom: 24px;
-  background: var(--semi-color-bg-1);
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
-  box-shadow: 0 1px 2px rgba(var(--semi-grey-9), 0.04), 0 2px 6px rgba(var(--semi-grey-9), 0.03);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  box-shadow: var(--biliup-shadow-sm);
 }
 
 .kpiItem {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: var(--semi-color-text-2);
+  gap: 8px;
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-text-tertiary);
 }
 
 .kpiItem b {
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--semi-color-text-0);
+  font-size: var(--biliup-type-card-title);
+  font-weight: 600;
+  color: var(--biliup-text-primary);
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 880px) {
+@media (max-width: 960px) {
   .content {
-    padding: 18px 16px 36px;
+    padding: 20px 20px 40px;
+  }
+}
+
+@media (max-width: 640px) {
+  .content {
+    padding: 16px 16px 36px;
   }
 }

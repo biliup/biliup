@@ -10,15 +10,16 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: var(--semi-border-radius-medium);
-  background: var(--semi-color-primary-light-default);
-  color: var(--semi-color-primary);
+  border-radius: var(--biliup-radius-sm);
+  background: var(--biliup-accent-soft);
+  color: var(--biliup-accent);
   flex-shrink: 0;
 }
 
 .title {
-  font-size: 15px;
+  font-size: var(--biliup-type-section);
   font-weight: 600;
-  color: var(--semi-color-text-0);
+  letter-spacing: -0.01em;
+  color: var(--biliup-text-primary);
   vertical-align: bottom;
 }

@@ -17,15 +17,15 @@
   display: inline-flex;
   align-items: baseline;
   gap: 12px;
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .summary b {
   font-weight: 600;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
 }
 .summary[data-state='empty'] {
-  color: var(--semi-color-text-3);
+  color: var(--biliup-text-disabled);
 }

@@ -1,70 +1,102 @@
-/** {*/
-/*    box-sizing: border-box;*/
-/*    padding: 0;*/
-/*    margin: 0;*/
-/*}*/
+@import './styles/tokens.css';
 
 html,
 body {
-    padding: 0;
-    margin: 0;
-    /*max-width: 100vw;*/
-    /*overflow-x: hidden;*/
-    color: var(--semi-color-text-0);
-    background-color: var(--semi-color-bg-0);
+  padding: 0;
+  margin: 0;
+  font-family: var(--biliup-font-sans);
+  color: var(--biliup-text-primary);
+  background-color: var(--biliup-bg-canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
-.semi-light-scrollbar::-webkit-scrollbar, .semi-light-scrollbar ::-webkit-scrollbar, ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px
+code,
+pre,
+kbd {
+  font-family: var(--biliup-font-mono);
 }
 
-.semi-light-scrollbar::-webkit-scrollbar-track, .semi-light-scrollbar ::-webkit-scrollbar-track, ::-webkit-scrollbar-track {
-    background: transparent
+a {
+  color: var(--biliup-accent);
 }
 
-.semi-light-scrollbar::-webkit-scrollbar-corner, .semi-light-scrollbar ::-webkit-scrollbar-corner, ::-webkit-scrollbar-corner {
-    background-color: transparent
+a:hover {
+  color: var(--biliup-accent-hover);
 }
 
-.semi-light-scrollbar::-webkit-scrollbar-thumb, .semi-light-scrollbar ::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb {
-    border-radius: 6px;
-    background: transparent;
-    -webkit-transition: all 1s;
-    transition: all 1s
+:focus-visible {
+  outline: 2px solid var(--biliup-accent);
+  outline-offset: 2px;
 }
 
-.semi-light-scrollbar:hover::-webkit-scrollbar-thumb, .semi-light-scrollbar :hover::-webkit-scrollbar-thumb, :hover::-webkit-scrollbar-thumb {
-    background: var(--semi-color-fill-2)
+.semi-light-scrollbar::-webkit-scrollbar,
+.semi-light-scrollbar ::-webkit-scrollbar,
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
 
-.semi-light-scrollbar::-webkit-scrollbar-thumb:hover, .semi-light-scrollbar ::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:hover {
-    background: var(--semi-color-fill-1)
+.semi-light-scrollbar::-webkit-scrollbar-track,
+.semi-light-scrollbar ::-webkit-scrollbar-track,
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-body::-webkit-scrollbar, html::-webkit-scrollbar {
-    width: 8px;
-    height: 8px
+.semi-light-scrollbar::-webkit-scrollbar-corner,
+.semi-light-scrollbar ::-webkit-scrollbar-corner,
+::-webkit-scrollbar-corner {
+  background-color: transparent;
 }
 
-body::-webkit-scrollbar-track, html::-webkit-scrollbar-track {
-    background: transparent
+.semi-light-scrollbar::-webkit-scrollbar-thumb,
+.semi-light-scrollbar ::-webkit-scrollbar-thumb,
+::-webkit-scrollbar-thumb {
+  border-radius: var(--biliup-radius-sm);
+  background: transparent;
+  transition: background-color var(--biliup-duration-base) var(--biliup-ease-standard);
 }
 
-body::-webkit-scrollbar-corner, html::-webkit-scrollbar-corner {
-    background-color: transparent
+.semi-light-scrollbar:hover::-webkit-scrollbar-thumb,
+.semi-light-scrollbar :hover::-webkit-scrollbar-thumb,
+:hover::-webkit-scrollbar-thumb {
+  background: var(--biliup-border-strong);
 }
 
-body::-webkit-scrollbar-thumb, html::-webkit-scrollbar-thumb {
-    border-radius: 6px;
-    background: var(--semi-color-fill-2)
+.semi-light-scrollbar::-webkit-scrollbar-thumb:hover,
+.semi-light-scrollbar ::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:hover {
+  background: var(--biliup-text-tertiary);
 }
 
-body::-webkit-scrollbar-thumb:hover, html::-webkit-scrollbar-thumb:hover {
-    background: var(--semi-color-fill-1)
+body::-webkit-scrollbar,
+html::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
 
+body::-webkit-scrollbar-track,
+html::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+body::-webkit-scrollbar-corner,
+html::-webkit-scrollbar-corner {
+  background-color: transparent;
+}
+
+body::-webkit-scrollbar-thumb,
+html::-webkit-scrollbar-thumb {
+  border-radius: var(--biliup-radius-sm);
+  background: var(--biliup-border-strong);
+}
+
+body::-webkit-scrollbar-thumb:hover,
+html::-webkit-scrollbar-thumb:hover {
+  background: var(--biliup-text-tertiary);
+}
 
 .semi-navigation-header-logo {
-    width: fit-content !important;
+  width: fit-content !important;
 }

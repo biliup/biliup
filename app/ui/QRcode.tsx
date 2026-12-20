@@ -151,7 +151,18 @@ const Qrcode: React.FC<QrcodeProps> = ({ onSuccess }) => {
           textAlign: 'center',
         }}
       >
-        <QRCodeSVG value={url} />
+        <div
+          style={{
+            background: '#ffffff',
+            padding: 12,
+            borderRadius: 12,
+            display: 'inline-block',
+            lineHeight: 0,
+            boxShadow: 'var(--biliup-shadow-sm)',
+          }}
+        >
+          <QRCodeSVG value={url} />
+        </div>
         <div style={{ marginTop: 8 }}>
           <Button size="small" theme="borderless" icon={<IconRefresh />} onClick={handleRefresh}>
             刷新二维码

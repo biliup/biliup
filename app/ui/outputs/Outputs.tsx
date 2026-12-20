@@ -15,7 +15,6 @@ import {formatSpan} from '@/app/lib/sessions'
 import {AutomaticProcessing} from './AutomaticProcessing'
 import {useMe} from '@/app/lib/use-me'
 import {editorText as t,useEditorLanguage} from '@/app/lib/editor/i18n'
-import workspace from '@/app/ui/editor/workspace.module.css'
 import styles from './outputs.module.css'
 
 export function isOutputEntryActive(entry: Entry): boolean {
@@ -66,11 +65,11 @@ export default function Outputs(){
   if(clip.updated_at!==expected.updated_at||clip.file_name!==expected.file_name){await mutate();throw new Error(t('This output changed. Review it before publishing.'))}
   if(current())setPublishing({clips:[clip],batch:false})
  })
- if(permissionLoading||permissionError||!can('file.view'))return <div className={`${workspace.workspace} ${styles.root}`}><main className={styles.content}>
+ if(permissionLoading||permissionError||!can('file.view'))return <div className={styles.root}><main className={styles.content}>
   <header className={styles.header}><h1>{t('Processing tasks')}</h1></header>
   <p role={permissionError?'alert':'status'}>{permissionLoading?t('Loading…'):permissionError?String(permissionError):t('You do not have permission to view outputs.')}</p>
  </main></div>
- return <div className={`${workspace.workspace} ${styles.root}`}><main className={styles.content}>
+ return <div className={styles.root}><main className={styles.content}>
   <header className={styles.header}><h1>{t('Processing tasks')}</h1>{focus||processingTask?<Link className="btn" href={base} onClick={()=>{setState('');setPage(0)}}>{t('Show all')}</Link>:<select className="input" aria-label={t('Status')} value={state} onChange={e=>{setState(e.target.value);setPage(0)}}><option value="">{t('All')}</option>{Object.entries({...labels,running:'Processing…',interrupted:'Interrupted'}).map(([value,label])=><option key={value} value={value}>{t(label)}</option>)}</select>}</header>
   {!focus&&<AutomaticProcessing state={processingTask?'':state} taskId={processingTask}/>}
   {error&&<p className={styles.error} role="alert">{error}</p>}

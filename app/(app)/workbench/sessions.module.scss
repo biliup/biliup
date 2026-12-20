@@ -1,10 +1,12 @@
 /* 媒体库的列表视图、录制分段与场次管理操作。 */
 .replayLink {
-  color: var(--semi-color-link);
+  color: var(--biliup-accent);
   text-decoration: none;
   white-space: nowrap;
+  transition: color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .replayLink:hover {
+  color: var(--biliup-accent-hover);
   text-decoration: underline;
 }
 
@@ -35,7 +37,7 @@
 }
 .mergeToolbar {
   padding: 12px 16px;
-  border-bottom: 1px solid var(--semi-color-border);
+  border-bottom: 1px solid var(--biliup-border-subtle);
 }
 .candidates {
   padding: 0 16px;
@@ -46,7 +48,7 @@
   flex-wrap: wrap;
   gap: 10px;
   padding: 12px 0;
-  border-bottom: 1px solid var(--semi-color-border);
+  border-bottom: 1px solid var(--biliup-border-subtle);
 }
 .candidate:last-child {
   border-bottom: 0;
@@ -60,7 +62,7 @@
   overflow-wrap: anywhere;
 }
 .mergeDescription {
-  color: var(--semi-color-text-1);
+  color: var(--biliup-text-secondary);
   line-height: 1.6;
 }
 .mergeLoading {
@@ -76,8 +78,8 @@
 }
 .mergeSources li {
   padding: 10px 12px;
-  background: var(--semi-color-fill-0);
-  border-radius: 6px;
+  background: var(--biliup-bg-subtle);
+  border-radius: var(--biliup-radius-sm);
   margin-top: 8px;
 }
 .mergeSourceHead strong {
@@ -86,14 +88,14 @@
 }
 .mergeGap,
 .mergeMeta {
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
   line-height: 1.6;
   font-variant-numeric: tabular-nums;
   margin-top: 4px;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
 }
 .mergeGap {
-  color: var(--semi-color-warning);
+  color: var(--biliup-status-warn);
   margin: 0 0 8px;
 }
 .members {
@@ -108,40 +110,157 @@
   flex-wrap: wrap;
 }
 .legacyHistory {
-  border: 1px solid var(--semi-color-border);
-  border-radius: 8px;
-  background: var(--semi-color-bg-1);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-md);
+  background: var(--biliup-bg-surface);
 }
 .legacyHistory summary {
   padding: 12px 16px;
   cursor: pointer;
-  font-size: 13px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-text-tertiary);
 }
 .legacyTable {
   padding: 0 16px 12px;
 }
 .legacyFiles {
   padding: 6px 12px;
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   overflow-wrap: anywhere;
 }
 
-.recordingFiles {width:100%;box-sizing:border-box;padding:4px 0;color:var(--semi-color-text-1);font-size:13px;}
-.sessionPage :global(.semi-table-row-expand>.semi-table-row-cell) {background:var(--semi-color-fill-0);}
-.recordingFile {display:flex;align-items:center;gap:14px;padding:14px 16px;background:var(--semi-color-bg-1);border:1px solid var(--semi-color-border);border-radius:8px;}
-.recordingFile+.recordingFile {margin-top:8px;}
-.fileIcon {display:flex;align-items:center;justify-content:center;flex-shrink:0;width:40px;height:44px;border-radius:7px;background:var(--semi-color-primary-light-default);color:var(--semi-color-primary);}
-.fileInfo {flex:1;min-width:0;}
-.fileInfo strong {display:block;font-weight:500;color:var(--semi-color-text-0);overflow-wrap:anywhere;line-height:1.5;}
-.fileMeta {display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:5px;font-size:12px;color:var(--semi-color-text-2);font-variant-numeric:tabular-nums;}
-.fileFormat {font-size:10px;letter-spacing:.04em;border:1px solid var(--semi-color-border);border-radius:3px;padding:1px 4px;}
-.fileRecording {color:var(--semi-color-success);}
-.fileUnavailable {color:var(--semi-color-warning);}
-.fileActions {display:flex;align-items:center;gap:8px;flex-shrink:0;}
-.danmakuPreview {display:block;width:100%;height:65vh;border:0;}
-.fileAction {display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 10px;border:1px solid var(--semi-color-border);border-radius:6px;background:var(--semi-color-bg-1);color:var(--semi-color-text-0);cursor:pointer;text-decoration:none;font:inherit;white-space:nowrap;}
-.fileAction:hover {color:var(--semi-color-primary);background:var(--semi-color-primary-light-default);border-color:var(--semi-color-primary-light-active);}
-.fileAction:focus-visible {outline:2px solid var(--semi-color-primary);outline-offset:2px;}
-.fileListStatus {padding:20px;text-align:center;color:var(--semi-color-text-2);}
-@media(max-width:640px){.recordingFile{flex-wrap:wrap;gap:10px;padding:12px;}.fileActions{margin-left:50px;}.fileInfo{min-width:calc(100% - 50px);}}
+.recordingFiles {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 0;
+  color: var(--biliup-text-secondary);
+  font-size: var(--biliup-type-ui);
+}
+.sessionPage :global(.semi-table-row-expand>.semi-table-row-cell) {
+  background: var(--biliup-bg-canvas);
+}
+.recordingFile {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-md);
+}
+.recordingFile + .recordingFile {
+  margin-top: 8px;
+}
+.fileIcon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 44px;
+  border-radius: var(--biliup-radius-sm);
+  background: var(--biliup-accent-soft);
+  color: var(--biliup-accent);
+}
+.fileInfo {
+  flex: 1;
+  min-width: 0;
+}
+.fileInfo strong {
+  display: block;
+  font-weight: 500;
+  color: var(--biliup-text-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.fileMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 5px;
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.fileFormat {
+  font-size: var(--biliup-type-micro);
+  letter-spacing: 0.04em;
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-xs);
+  background: var(--biliup-bg-subtle);
+  color: var(--biliup-text-secondary);
+  padding: 1px 5px;
+}
+.fileRecording {
+  color: var(--biliup-status-recording);
+  background: var(--biliup-status-recording-bg);
+  padding: 1px 6px;
+  border-radius: var(--biliup-radius-pill);
+  font-weight: 500;
+}
+.fileUnavailable {
+  color: var(--biliup-status-warn);
+  background: var(--biliup-status-warn-bg);
+  padding: 1px 6px;
+  border-radius: var(--biliup-radius-pill);
+  font-weight: 500;
+}
+.fileActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.danmakuPreview {
+  display: block;
+  width: 100%;
+  height: 65vh;
+  border: 0;
+}
+.fileAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-sm);
+  background: var(--biliup-bg-surface);
+  color: var(--biliup-text-primary);
+  cursor: pointer;
+  text-decoration: none;
+  font: inherit;
+  white-space: nowrap;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+.fileAction:hover {
+  color: var(--biliup-accent);
+  background: var(--biliup-accent-soft);
+  border-color: var(--biliup-accent);
+}
+.fileAction:focus-visible {
+  outline: 2px solid var(--biliup-accent);
+  outline-offset: 2px;
+}
+.fileListStatus {
+  padding: 20px;
+  text-align: center;
+  color: var(--biliup-text-tertiary);
+}
+@media (max-width: 640px) {
+  .recordingFile {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px;
+  }
+  .fileActions {
+    margin-left: 50px;
+  }
+  .fileInfo {
+    min-width: calc(100% - 50px);
+  }
+}

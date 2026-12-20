@@ -137,12 +137,14 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
         minHeight: 320,
         overflow: 'auto',
         padding: 14,
-        backgroundColor: 'var(--semi-color-fill-0)',
-        borderRadius: 8,
+        backgroundColor: 'var(--biliup-bg-canvas)',
+        border: '1px solid var(--biliup-border-subtle)',
+        borderRadius: 'var(--biliup-radius-md)',
         whiteSpace: 'pre-wrap',
         wordBreak: 'break-all',
-        fontFamily: 'ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace',
-        fontSize: 12.5,
+        fontFamily: 'var(--biliup-font-mono)',
+        fontSize: 'var(--biliup-type-caption)',
+        fontVariantNumeric: 'tabular-nums',
         lineHeight: 1.7,
       }}
     >

@@ -7,7 +7,7 @@
   flex-wrap: wrap;
   gap: 8px 12px;
   padding: 10px 24px;
-  border-bottom: 1px solid var(--semi-color-border);
+  border-bottom: 1px solid var(--biliup-border-subtle);
 }
 
 .markBtn {
@@ -25,8 +25,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 13px;
-  color: var(--semi-color-text-1);
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-text-secondary);
   white-space: nowrap;
 }
 
@@ -34,9 +34,9 @@
   margin-left: 8px;
   padding: 0 5px;
   border: 1px solid rgba(255, 255, 255, 0.55);
-  border-radius: 4px;
-  font-family: inherit;
-  font-size: 11px;
+  border-radius: var(--biliup-radius-xs);
+  font-family: var(--biliup-font-mono);
+  font-size: var(--biliup-type-micro);
   line-height: 16px;
   opacity: 0.9;
 }
@@ -51,8 +51,9 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  font-size: 12.5px;
-  color: var(--semi-color-warning);
+  font-size: var(--biliup-type-caption);
+  font-variant-numeric: tabular-nums;
+  color: var(--biliup-status-warn);
   white-space: nowrap;
 }
 
@@ -115,7 +116,7 @@
   line-height: 24px;
 }
 .toastLabel {
-  color: var(--semi-color-text-1);
+  color: var(--biliup-text-secondary);
   word-break: break-all;
 }
 .toastActions {
@@ -127,8 +128,8 @@
 }
 .toastNote {
   margin-top: 4px;
-  font-size: 12px;
-  color: var(--semi-color-danger);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-status-danger);
 }
 
 /* ===== 卡片 / 监视器小窗上的本场标记数 ===== */
@@ -138,16 +139,17 @@
   gap: 3px;
   flex-shrink: 0;
   padding: 0 6px;
-  border-radius: 999px;
-  font-size: 12px;
+  border-radius: var(--biliup-radius-pill);
+  font-size: var(--biliup-type-caption);
   line-height: 20px;
   font-weight: 600;
-  color: var(--semi-color-warning);
-  background: var(--semi-color-warning-light-default);
+  font-variant-numeric: tabular-nums;
+  color: var(--biliup-status-warn);
+  background: var(--biliup-status-warn-bg);
   white-space: nowrap;
 }
 .count[data-compact] {
-  font-size: 11px;
+  font-size: var(--biliup-type-micro);
   line-height: 18px;
   padding: 0 5px;
 }

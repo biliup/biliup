@@ -1,0 +1,414 @@
+/* ==========================================================================
+ * biliup WebUI 统一设计 Token 与 Semi Design 视觉映射（Apple HIG × Apple Web）
+ * 规范单一真源：webui-design.md
+ * ========================================================================== */
+
+:root {
+  /* 排版字体栈（单一无衬线 + 单一等宽） */
+  --biliup-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --biliup-font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+
+  /* 8 档整数像素字阶 */
+  --biliup-type-display: 28px;
+  --biliup-type-page-title: 20px;
+  --biliup-type-section: 16px;
+  --biliup-type-card-title: 15px;
+  --biliup-type-body: 14px;
+  --biliup-type-ui: 13px;
+  --biliup-type-caption: 12px;
+  --biliup-type-micro: 11px;
+
+  /* 6 档唯一圆角阶梯 */
+  --biliup-radius-xs: 4px;
+  --biliup-radius-sm: 6px;
+  --biliup-radius-md: 8px;
+  --biliup-radius-lg: 12px;
+  --biliup-radius-xl: 16px;
+  --biliup-radius-pill: 999px;
+
+  /* 4px 间距基元 */
+  --biliup-space-1: 4px;
+  --biliup-space-2: 8px;
+  --biliup-space-3: 12px;
+  --biliup-space-4: 16px;
+  --biliup-space-5: 20px;
+  --biliup-space-6: 24px;
+  --biliup-space-8: 32px;
+  --biliup-space-12: 48px;
+
+  /* Apple 风格克制动效 */
+  --biliup-ease-standard: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --biliup-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --biliup-duration-fast: 120ms;
+  --biliup-duration-base: 180ms;
+  --biliup-duration-slow: 240ms;
+}
+
+/* ===== 1. 浅色模式（默认 & 显式 light，高明度浅灰画布 + 纯白浮起面）===== */
+:root,
+body,
+html[theme-mode="light"],
+html[theme-mode="light"] body,
+html[theme-mode="light"] body[theme-mode="light"] {
+  color-scheme: light;
+
+  /* 表面层级 */
+  --biliup-bg-canvas: #f5f5f7;
+  --biliup-bg-surface: #ffffff;
+  --biliup-bg-elevated: #ffffff;
+  --biliup-bg-sidebar: #fbfbfd;
+  --biliup-bg-subtle: #ebebf0;
+  --biliup-bg-hover: rgba(0, 0, 0, 0.04);
+  --biliup-bg-active: rgba(0, 0, 0, 0.08);
+  --biliup-bg-card-wallpaper: rgba(255, 255, 255, 0.88);
+
+  /* 文字层级（均通过 WCAG AA） */
+  --biliup-text-primary: #1d1d1f;
+  --biliup-text-secondary: #515154;
+  --biliup-text-tertiary: #6e6e73;
+  --biliup-text-disabled: #aeaeb2;
+
+  /* 1px 极细发丝线 */
+  --biliup-border-subtle: rgba(0, 0, 0, 0.08);
+  --biliup-border-strong: rgba(0, 0, 0, 0.16);
+
+  /* 品牌强调色（Apple Blue，白字对比度 4.7:1 ≥ AA） */
+  --biliup-accent: #0071e3;
+  --biliup-accent-rgb: 0, 113, 227;
+  --biliup-accent-hover: #0077ed;
+  --biliup-accent-active: #0064cc;
+  --biliup-accent-soft: rgba(0, 113, 227, 0.10);
+  --biliup-accent-soft-hover: rgba(0, 113, 227, 0.16);
+  --biliup-accent-fg: #ffffff;
+  --biliup-accent-solid-bg: #0071e3;
+  --biliup-accent-solid-hover: #0077ed;
+  --biliup-accent-solid-active: #0064cc;
+
+  /* 「一色一义」全站状态色（前景色均 ≥ 4.5:1） */
+  --biliup-status-recording: #d70015;
+  --biliup-status-recording-rgb: 215, 0, 21;
+  --biliup-status-recording-bg: rgba(215, 0, 21, 0.10);
+  --biliup-status-ok: #1e7e34;
+  --biliup-status-ok-rgb: 30, 126, 52;
+  --biliup-status-ok-bg: rgba(30, 126, 52, 0.10);
+  --biliup-status-warn: #9a5b00;
+  --biliup-status-warn-rgb: 154, 91, 0;
+  --biliup-status-warn-bg: rgba(180, 110, 0, 0.12);
+  --biliup-status-danger: #c41d1d;
+  --biliup-status-danger-rgb: 196, 29, 29;
+  --biliup-status-danger-bg: rgba(196, 29, 29, 0.10);
+  --biliup-status-info: #0066cc;
+  --biliup-status-info-rgb: 0, 102, 204;
+  --biliup-status-info-bg: rgba(0, 102, 204, 0.10);
+  --biliup-status-idle: #6e6e73;
+  --biliup-status-idle-bg: rgba(110, 110, 115, 0.12);
+
+  /* 阴影与遮罩（始终真实黑色通道，严禁使用 Semi 反转灰阶色板） */
+  --biliup-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04), 0 2px 6px rgba(0, 0, 0, 0.04);
+  --biliup-shadow-md: 0 4px 16px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.04);
+  --biliup-shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --biliup-scrim: rgba(0, 0, 0, 0.38);
+
+  /* 毛玻璃功能层（仅用于吸顶 Header、壁纸态侧栏与浮动媒体控制条） */
+  --biliup-glass-regular-bg: rgba(251, 251, 253, 0.78);
+  --biliup-glass-sidebar-bg: rgba(251, 251, 253, 0.72);
+  --biliup-glass-regular-border: rgba(0, 0, 0, 0.08);
+  --biliup-glass-blur: blur(20px) saturate(180%);
+
+  /* 同步映射至 Semi Design 核心变量 */
+  --semi-primary-5: var(--biliup-accent-rgb);
+  --semi-color-primary: var(--biliup-accent);
+  --semi-color-primary-hover: var(--biliup-accent-hover);
+  --semi-color-primary-active: var(--biliup-accent-active);
+  --semi-color-primary-light-default: var(--biliup-accent-soft);
+  --semi-color-primary-light-hover: var(--biliup-accent-soft-hover);
+  --semi-color-primary-light-active: rgba(0, 113, 227, 0.22);
+  --semi-color-link: var(--biliup-accent);
+  --semi-color-link-hover: var(--biliup-accent-hover);
+  --semi-color-link-active: var(--biliup-accent-active);
+  --semi-color-focus-border: var(--biliup-accent);
+  --semi-color-bg-0: var(--biliup-bg-canvas);
+  --semi-color-bg-1: var(--biliup-bg-surface);
+  --semi-color-bg-2: var(--biliup-bg-elevated);
+  --semi-color-bg-3: var(--biliup-bg-elevated);
+  --semi-color-bg-4: var(--biliup-bg-elevated);
+  --semi-color-text-0: var(--biliup-text-primary);
+  --semi-color-text-1: var(--biliup-text-secondary);
+  --semi-color-text-2: var(--biliup-text-tertiary);
+  --semi-color-text-3: var(--biliup-text-disabled);
+  --semi-color-border: var(--biliup-border-subtle);
+  --semi-shadow-elevated: var(--biliup-shadow-md);
+  --semi-border-radius-small: var(--biliup-radius-sm);
+  --semi-border-radius-medium: var(--biliup-radius-md);
+  --semi-border-radius-large: var(--biliup-radius-lg);
+  --semi-font-family-regular: var(--biliup-font-sans);
+}
+
+/* ===== 2. 深色模式（Apple HIG Base → Surface → Elevated 递增亮度层级）===== */
+html[theme-mode="dark"],
+html[theme-mode="dark"] body,
+html[theme-mode="dark"] body[theme-mode="dark"] {
+  color-scheme: dark;
+
+  --biliup-bg-canvas: #0f0f12;
+  --biliup-bg-surface: #1c1c1e;
+  --biliup-bg-elevated: #2c2c2e;
+  --biliup-bg-sidebar: #161618;
+  --biliup-bg-subtle: #252528;
+  --biliup-bg-hover: rgba(255, 255, 255, 0.06);
+  --biliup-bg-active: rgba(255, 255, 255, 0.11);
+  --biliup-bg-card-wallpaper: rgba(28, 28, 30, 0.88);
+
+  --biliup-text-primary: #f5f5f7;
+  --biliup-text-secondary: #b0b0b6;
+  --biliup-text-tertiary: #8e8e93;
+  --biliup-text-disabled: #5c5c61;
+
+  --biliup-border-subtle: rgba(255, 255, 255, 0.10);
+  --biliup-border-strong: rgba(255, 255, 255, 0.18);
+
+  --biliup-accent: #2997ff;
+  --biliup-accent-rgb: 41, 151, 255;
+  --biliup-accent-hover: #47a6ff;
+  --biliup-accent-active: #147ce5;
+  --biliup-accent-soft: rgba(41, 151, 255, 0.16);
+  --biliup-accent-soft-hover: rgba(41, 151, 255, 0.24);
+  --biliup-accent-fg: #ffffff;
+  --biliup-accent-solid-bg: #0071e3;
+  --biliup-accent-solid-hover: #0077ed;
+  --biliup-accent-solid-active: #0064cc;
+
+  --biliup-status-recording: #ff453a;
+  --biliup-status-recording-rgb: 255, 69, 58;
+  --biliup-status-recording-bg: rgba(255, 69, 58, 0.16);
+  --biliup-status-ok: #30d158;
+  --biliup-status-ok-rgb: 48, 209, 88;
+  --biliup-status-ok-bg: rgba(48, 209, 88, 0.15);
+  --biliup-status-warn: #ffd60a;
+  --biliup-status-warn-rgb: 255, 214, 10;
+  --biliup-status-warn-bg: rgba(255, 214, 10, 0.15);
+  --biliup-status-danger: #ff6961;
+  --biliup-status-danger-rgb: 255, 105, 97;
+  --biliup-status-danger-bg: rgba(255, 69, 58, 0.16);
+  --biliup-status-info: #64d2ff;
+  --biliup-status-info-rgb: 100, 210, 255;
+  --biliup-status-info-bg: rgba(100, 210, 255, 0.15);
+  --biliup-status-idle: #98989d;
+  --biliup-status-idle-bg: rgba(152, 152, 157, 0.16);
+
+  --biliup-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --biliup-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --biliup-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.65);
+  --biliup-scrim: rgba(0, 0, 0, 0.62);
+
+  --biliup-glass-regular-bg: rgba(22, 22, 24, 0.78);
+  --biliup-glass-sidebar-bg: rgba(22, 22, 24, 0.74);
+  --biliup-glass-regular-border: rgba(255, 255, 255, 0.10);
+
+  --semi-primary-5: var(--biliup-accent-rgb);
+  --semi-color-primary: var(--biliup-accent);
+  --semi-color-primary-hover: var(--biliup-accent-hover);
+  --semi-color-primary-active: var(--biliup-accent-active);
+  --semi-color-primary-light-default: var(--biliup-accent-soft);
+  --semi-color-primary-light-hover: var(--biliup-accent-soft-hover);
+  --semi-color-primary-light-active: rgba(41, 151, 255, 0.30);
+  --semi-color-link: var(--biliup-accent);
+  --semi-color-link-hover: var(--biliup-accent-hover);
+  --semi-color-link-active: var(--biliup-accent-active);
+  --semi-color-focus-border: var(--biliup-accent);
+  --semi-color-bg-0: var(--biliup-bg-canvas);
+  --semi-color-bg-1: var(--biliup-bg-surface);
+  --semi-color-bg-2: var(--biliup-bg-elevated);
+  --semi-color-bg-3: var(--biliup-bg-elevated);
+  --semi-color-bg-4: var(--biliup-bg-elevated);
+  --semi-color-text-0: var(--biliup-text-primary);
+  --semi-color-text-1: var(--biliup-text-secondary);
+  --semi-color-text-2: var(--biliup-text-tertiary);
+  --semi-color-text-3: var(--biliup-text-disabled);
+  --semi-color-border: var(--biliup-border-subtle);
+  --semi-shadow-elevated: var(--biliup-shadow-md);
+  --semi-border-radius-small: var(--biliup-radius-sm);
+  --semi-border-radius-medium: var(--biliup-radius-md);
+  --semi-border-radius-large: var(--biliup-radius-lg);
+  --semi-font-family-regular: var(--biliup-font-sans);
+}
+
+/* ===== 3. 高对比度偏好（accessibility.md › Color and contrast）===== */
+@media (prefers-contrast: more) {
+  html[theme-mode="light"],
+  html[theme-mode="light"] body {
+    --biliup-border-subtle: rgba(0, 0, 0, 0.28);
+    --biliup-border-strong: rgba(0, 0, 0, 0.50);
+    --biliup-text-secondary: #1d1d1f;
+    --biliup-text-tertiary: #3a3a3c;
+    --biliup-glass-regular-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-sidebar-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-blur: none;
+  }
+
+  html[theme-mode="dark"],
+  html[theme-mode="dark"] body {
+    --biliup-border-subtle: rgba(255, 255, 255, 0.30);
+    --biliup-border-strong: rgba(255, 255, 255, 0.55);
+    --biliup-text-secondary: #f5f5f7;
+    --biliup-text-tertiary: #d1d1d6;
+    --biliup-glass-regular-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-sidebar-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-blur: none;
+  }
+}
+
+/* ===== 4. 降低透明度降级（liquid-glass.md › Tauri and Electron）===== */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  html[theme-mode="light"],
+  html[theme-mode="light"] body,
+  html[theme-mode="dark"],
+  html[theme-mode="dark"] body {
+    --biliup-glass-regular-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-sidebar-bg: var(--biliup-bg-sidebar);
+    --biliup-glass-blur: none;
+    --biliup-bg-card-wallpaper: var(--biliup-bg-surface);
+  }
+}
+
+html[data-reduce-transparency="true"],
+html[data-reduce-transparency="true"] body {
+  --biliup-glass-regular-bg: var(--biliup-bg-sidebar);
+  --biliup-glass-sidebar-bg: var(--biliup-bg-sidebar);
+  --biliup-glass-blur: none;
+  --biliup-bg-card-wallpaper: var(--biliup-bg-surface);
+}
+
+/* ===== 5. Semi Design Apple-Web 精致视觉对齐（不改布局与控件行为）===== */
+
+/* 确保全站字体栈优先级压过 Semi 内置 body 规则（webui-design.md §4.1） */
+html[theme-mode="light"] body,
+html[theme-mode="dark"] body {
+  font-family: var(--biliup-font-sans);
+}
+
+/* 浅色模式下 warning 幽灵文字按钮满足 WCAG AA（5.4:1，替代默认 #fc8800 2.42:1） */
+html[theme-mode="light"] body .semi-button-warning.semi-button-borderless:not(.semi-button-disabled) {
+  color: var(--biliup-status-warn);
+}
+
+/* 深色模式下实心主按钮使用 #0071E3 + 纯白字，保证 ≥ 4.7:1 WCAG AA 对比度 */
+html[theme-mode="dark"] body .semi-button-primary.semi-button-solid:not(.semi-button-disabled) {
+  background-color: var(--biliup-accent-solid-bg);
+  color: var(--biliup-accent-fg);
+}
+html[theme-mode="dark"] body .semi-button-primary.semi-button-solid:not(.semi-button-disabled):hover {
+  background-color: var(--biliup-accent-solid-hover);
+}
+html[theme-mode="dark"] body .semi-button-primary.semi-button-solid:not(.semi-button-disabled):active {
+  background-color: var(--biliup-accent-solid-active);
+}
+
+/* 按钮与输入控件：圆角与 Apple 顺滑过渡 */
+body .semi-button {
+  border-radius: var(--biliup-radius-md);
+  font-weight: 500;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    box-shadow var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+
+body .semi-button-size-small {
+  border-radius: var(--biliup-radius-sm);
+}
+
+body .semi-input-wrapper,
+body .semi-select,
+body .semi-input-textarea-wrapper,
+body .semi-datepicker .semi-input-wrapper {
+  border-radius: var(--biliup-radius-md);
+  transition:
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    box-shadow var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+
+/* 表单字段说明统一 12px（webui-design.md §6.3，覆盖存量内联 14px 包裹） */
+body .semi-form-field-extra,
+body .semi-form-field-extra > div {
+  font-size: var(--biliup-type-caption) !important;
+  line-height: 1.45;
+  color: var(--biliup-text-tertiary);
+}
+
+/* 卡片、浮层与菜单统一精致边框与真实黑色通道阴影 */
+body .semi-card {
+  background-color: var(--biliup-bg-surface);
+  border-color: var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  box-shadow: var(--biliup-shadow-sm);
+}
+
+body .semi-modal-content {
+  background-color: var(--biliup-bg-elevated);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-xl);
+  box-shadow: var(--biliup-shadow-lg);
+}
+
+body .semi-modal-mask,
+body .semi-sidesheet-mask {
+  background-color: var(--biliup-scrim);
+}
+
+body .semi-sidesheet-inner {
+  background-color: var(--biliup-bg-elevated);
+  border-left: 1px solid var(--biliup-border-subtle);
+  box-shadow: var(--biliup-shadow-lg);
+}
+
+body .semi-popover-content,
+body .semi-dropdown-menu,
+body .semi-select-option-list {
+  border-radius: var(--biliup-radius-lg);
+}
+
+body .semi-popover {
+  border: 1px solid var(--biliup-border-subtle);
+  box-shadow: var(--biliup-shadow-md);
+}
+
+body .semi-table-wrapper {
+  font-variant-numeric: tabular-nums;
+}
+
+body .semi-pagination {
+  font-variant-numeric: tabular-nums;
+}
+
+body .semi-banner {
+  border-radius: var(--biliup-radius-md);
+}
+
+/* 移动端输入防 iOS Safari 聚焦自动放大（webui-design.md §4.2） */
+@media (max-width: 640px) {
+  body .semi-input,
+  body .semi-input-textarea,
+  body input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  body textarea,
+  body select {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* ===== 6. 减少动态偏好（motion.md › Best practices）===== */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -26,8 +26,9 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 10px;
-  font-size: 12.5px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 
 .keys {
@@ -57,9 +58,10 @@
   flex-direction: column;
   gap: 4px;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--semi-color-fill-0);
-  font-size: 13px;
+  border-radius: var(--biliup-radius-md);
+  background: var(--biliup-bg-subtle);
+  border: 1px solid var(--biliup-border-subtle);
+  font-size: var(--biliup-type-ui);
 }
 
 .versionHead {
@@ -80,11 +82,12 @@
   align-items: center;
   gap: 4px 6px;
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .statusLabel {
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
   margin-right: 2px;
 }
 
@@ -94,6 +97,6 @@
 
 .statusError {
   flex-basis: 100%;
-  color: var(--semi-color-danger);
+  color: var(--biliup-status-danger);
   overflow-wrap: anywhere;
 }

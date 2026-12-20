@@ -238,7 +238,7 @@ export default function LiveMonitor() {
                   {platformName(s.url)}
                 </Tag>
                 {previewFormatLabel(s.preview?.format) ? (
-                  <Tag size="small" color="green">
+                  <Tag size="small" color="grey">
                     {previewFormatLabel(s.preview?.format)}
                   </Tag>
                 ) : null}

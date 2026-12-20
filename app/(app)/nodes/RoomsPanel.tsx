@@ -54,7 +54,7 @@ const STATUS: Record<RoomStatus, { label: string; color: React.ComponentProps<ty
   },
   syncing: { label: '下发中', color: 'blue', hint: '已下发，节点还没确认' },
   failed: { label: '落地失败', color: 'red', hint: '节点没能按分派录这个房间' },
-  monitoring: { label: '监控中', color: 'green', hint: '节点在监控，未开播' },
+  monitoring: { label: '监控中', color: 'grey', hint: '节点在监控，未开播' },
   recording: { label: '录制中', color: 'red', hint: '节点正在录' },
   paused: { label: '已暂停', color: 'amber', hint: '已暂停监控' },
 }
@@ -289,7 +289,7 @@ export default function RoomsPanel({
   const unseen = nodes.filter(n => !n.local && !n.summary).map(n => `「${n.name}」`).join('、')
   const sourceNode = (r: RoomIntake) => r.source === 0 ? (data?.controller_name ?? '控制面') : (nodeById.get(r.source)?.name ?? `节点 ${r.source}`)
   const sourceStatus = (r: RoomIntake) => (
-    <Tag size="small" color={r.online === false ? 'grey' : r.status === 'Working' ? 'red' : r.status === 'Pause' ? 'amber' : 'blue'}>
+    <Tag size="small" color={r.online === false ? 'grey' : r.status === 'Working' ? 'red' : r.status === 'Pause' ? 'amber' : 'grey'}>
       {r.online === false ? '节点离线' : monitorLabel(r.status)}
     </Tag>
   )

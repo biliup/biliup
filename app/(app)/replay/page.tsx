@@ -17,7 +17,7 @@ function Watch() {
     output = /^(render|clip|editor)-([1-9]\d*)$/.exec(q.get('output') ?? '')
   const live = q.has('streamer') || q.get('view') === 'live'
   return (
-    <div data-member-player={share ? undefined : true} className={s.cinema} theme-mode="dark">
+    <div data-member-player={share ? undefined : true} className={`${s.cinema} semi-always-dark`} theme-mode="dark">
       <div className={live ? s.wrap : undefined}>
         {q.has('share') ? (
           share ? (

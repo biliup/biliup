@@ -3,6 +3,12 @@
   min-height: calc(100vh - 69px);
 }
 
+@media (max-width: 640px) {
+  .content {
+    padding: 16px;
+  }
+}
+
 .center {
   display: flex;
   align-items: center;
@@ -20,9 +26,10 @@
 }
 
 .card {
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
-  background: var(--semi-color-bg-1);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  background: var(--biliup-bg-surface);
+  box-shadow: var(--biliup-shadow-sm);
 }
 
 .cardHeader {
@@ -41,8 +48,9 @@
 
 .versionTitle {
   margin: 0 !important;
-  color: var(--semi-color-text-0);
-  font-family: var(--semi-font-regular);
+  color: var(--biliup-text-primary);
+  font-family: var(--biliup-font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 .ul {
@@ -52,47 +60,49 @@
 
 .li {
   margin: 4px 0;
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   line-height: 1.7;
-  color: var(--semi-color-text-1);
+  color: var(--biliup-text-secondary);
 }
 
 .subhead {
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   font-weight: 600;
   margin: 14px 0 4px;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
 }
 
 .subheadMuted {
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
   font-weight: 600;
   margin: 16px 0 4px;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
   text-transform: uppercase;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.03em;
 }
 
 .subheadMuted + .ul .li {
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
 }
 
 .para {
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   margin: 6px 0;
-  color: var(--semi-color-text-1);
+  color: var(--biliup-text-secondary);
 }
 
 .link {
-  color: rgb(var(--semi-blue-4));
+  color: var(--biliup-accent);
   text-decoration: none;
+  transition: color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 
 .link:hover {
+  color: var(--biliup-accent-hover);
   text-decoration: underline;
 }
 
 /* 第一个（最新）版本卡片轻微强调 */
 .feed > .card:first-child {
-  border-color: var(--semi-color-primary);
+  border-color: var(--biliup-accent);
 }

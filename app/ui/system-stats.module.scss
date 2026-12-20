@@ -12,25 +12,25 @@
   margin: 0 0 12px;
 }
 .label {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-ui);
+  font-weight: 600;
+  color: var(--biliup-text-tertiary);
   text-transform: uppercase;
   letter-spacing: 0.6px;
 }
 .note {
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 .notice {
   margin-bottom: 12px;
   padding: 10px 14px;
-  border-radius: 10px;
-  background: rgba(var(--semi-orange-4), 0.12);
-  color: rgb(var(--semi-orange-5));
-  font-size: 13px;
-  border: 1px solid rgba(var(--semi-orange-4), 0.32);
+  border-radius: var(--biliup-radius-md);
+  background: var(--biliup-status-warn-bg);
+  color: var(--biliup-status-warn);
+  font-size: var(--biliup-type-ui);
+  border: 1px solid rgba(var(--biliup-status-warn-rgb), 0.28);
   overflow-wrap: anywhere;
 }
 
@@ -46,10 +46,10 @@
   gap: 6px;
   min-width: 0;
   padding: 14px 16px 12px;
-  background: var(--semi-color-bg-1);
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
-  box-shadow: 0 1px 2px rgba(var(--semi-grey-9), 0.04), 0 2px 6px rgba(var(--semi-grey-9), 0.03);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  box-shadow: var(--biliup-shadow-sm);
 }
 .tileHead {
   display: flex;
@@ -59,15 +59,15 @@
   min-width: 0;
 }
 .tileTitle {
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--semi-color-text-1);
+  font-size: var(--biliup-type-ui);
+  font-weight: 600;
+  color: var(--biliup-text-secondary);
   flex-shrink: 0;
 }
 .tileMeta {
   min-width: 0;
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
   display: inline-flex;
   justify-content: flex-end;
@@ -82,9 +82,9 @@
 }
 .tileValue {
   font-size: 22px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 28px;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -97,8 +97,8 @@
   min-width: 0;
 }
 .tileFoot {
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -108,7 +108,7 @@
   width: 100%;
 }
 .placeholder {
-  color: var(--semi-color-text-3);
+  color: var(--biliup-text-disabled);
   user-select: none;
 }
 .net {
@@ -126,24 +126,25 @@
   flex-wrap: wrap;
 
   small {
-    font-size: 11px;
+    font-size: var(--biliup-type-micro);
     font-weight: 400;
-    color: var(--semi-color-text-2);
+    color: var(--biliup-text-tertiary);
   }
 }
 .diskRates {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  font-size: 11px;
+  font-size: var(--biliup-type-micro);
   line-height: 16px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 .rx {
-  color: rgb(var(--semi-cyan-5));
+  color: var(--biliup-status-info);
 }
 .tx {
-  color: rgb(var(--semi-violet-5));
+  color: var(--biliup-status-ok);
 }
 
 @container (max-width: 760px) {
