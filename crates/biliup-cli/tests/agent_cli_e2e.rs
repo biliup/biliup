@@ -387,3 +387,104 @@ fn external_command_plugin_is_dispatched_and_respects_dry_run() {
     assert_eq!(run_json["data"]["plugin"], "demo-ext");
     assert_eq!(run_json["data"]["args"], json!(["hello"]));
 }
+
+#[test]
+fn subtitle_output_read_only_workflow_failure_exit_nonzero_and_mcp_read_only_split_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    // 1. `video subtitle --output` under `--read-only` MUST exit 4 with READ_ONLY_MODE
+    let sub_ro = run_biliup(
+        &cfg,
+        &work,
+        &[
+            "--json",
+            "--read-only",
+            "video",
+            "subtitle",
+            "BV1xx411c7mD",
+            "--output",
+            "out.srt",
+        ],
+        None,
+    );
+    assert_eq!(sub_ro.status.code(), Some(4));
+    let sub_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&sub_ro.stdout).trim()).unwrap();
+    assert_eq!(sub_json["success"], false);
+    assert_eq!(sub_json["error"]["code"], "READ_ONLY_MODE");
+
+    // 2. Failing workflow MUST return non-zero exit code and `success: false`
+    let wf_path = work.join("fail-e2e.yaml");
+    std::fs::write(
+        &wf_path,
+        r#"
+name: fail-e2e
+steps:
+  - id: bad_cmd
+    command: ["biliup", "schema", "definitely-nonexistent-command"]
+"#,
+    )
+    .unwrap();
+    let wf_out = run_biliup(
+        &cfg,
+        &work,
+        &["--json", "workflow", "run", wf_path.to_str().unwrap()],
+        None,
+    );
+    assert_ne!(
+        wf_out.status.code(),
+        Some(0),
+        "failed workflow must exit non-zero; stdout={} stderr={}",
+        String::from_utf8_lossy(&wf_out.stdout),
+        String::from_utf8_lossy(&wf_out.stderr)
+    );
+    let wf_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&wf_out.stdout).trim()).unwrap();
+    assert_eq!(wf_json["success"], false);
+
+    // 3. `mcp serve --read-only` exposes split read-only tools and blocks flag/subcommand injection
+    let session = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "biliup_trending",
+                "arguments": { "kind": "hot --yes" }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = run_biliup(&cfg, &work, &["mcp", "serve", "--read-only"], Some(&session));
+    assert_eq!(mcp_out.status.code(), Some(0));
+    let responses: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let tools = responses
+        .iter()
+        .find(|r| r["id"] == 1)
+        .unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "biliup_favorite_get"));
+    assert!(tools.iter().any(|t| t["name"] == "biliup_record_get"));
+    assert!(tools.iter().any(|t| t["name"] == "biliup_task_get"));
+
+    let inj = responses.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(inj["error"]["data"]["code"], "INVALID_ARGUMENT");
+}

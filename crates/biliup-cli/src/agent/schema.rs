@@ -317,12 +317,27 @@ fn infer_arg_type(arg: &Arg, possible_values: &[String], value_names: &[String])
 }
 
 /// Discovers extension commands declared by installed plugins under
-/// `<config_dir>/plugins/*/plugin.json`.
+/// `<config_dir>/plugins/*/plugin.json`, respecting `<config_dir>/plugins/state.json`.
 pub fn discover_plugin_commands(config_dir: &Path) -> Vec<CommandSchema> {
     let plugins_dir = config_dir.join("plugins");
     let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
         return Vec::new();
     };
+
+    // Load `state.json` written by `PluginManager` (`plugin disable` / `plugin enable`)
+    let state_enabled: std::collections::HashMap<String, bool> =
+        std::fs::read_to_string(plugins_dir.join("state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.get("plugins").and_then(Value::as_object).cloned())
+            .map(|map| {
+                map.into_iter()
+                    .filter_map(|(k, v)| {
+                        v.get("enabled").and_then(Value::as_bool).map(|en| (k, en))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
     let mut discovered = Vec::new();
     let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -354,6 +369,9 @@ pub fn discover_plugin_commands(config_dir: &Path) -> Vec<CommandSchema> {
                     .map(ToOwned::to_owned)
             })
             .unwrap_or_else(|| "unknown".to_string());
+        if state_enabled.get(&plugin_name) == Some(&false) {
+            continue;
+        }
         let source = format!("plugin:{plugin_name}");
         let plugin_desc = manifest
             .get("description")
@@ -444,45 +462,7 @@ pub fn discover_plugin_commands(config_dir: &Path) -> Vec<CommandSchema> {
                     let args: Vec<ArgSchema> = obj
                         .get("args")
                         .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|a| {
-                                    let a_name = a.get("name")?.as_str()?;
-                                    Some(ArgSchema {
-                                        id: a_name.to_string(),
-                                        name: a
-                                            .get("long")
-                                            .and_then(Value::as_str)
-                                            .map(|l| format!("--{l}"))
-                                            .unwrap_or_else(|| a_name.to_string()),
-                                        long: a.get("long").and_then(Value::as_str).map(ToOwned::to_owned),
-                                        short: None,
-                                        positional: a.get("long").is_none(),
-                                        positional_index: None,
-                                        required: a
-                                            .get("required")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(false),
-                                        global: false,
-                                        multiple: false,
-                                        value_type: a
-                                            .get("type")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("string")
-                                            .to_string(),
-                                        value_names: Vec::new(),
-                                        default_values: Vec::new(),
-                                        possible_values: Vec::new(),
-                                        conflicts_with: Vec::new(),
-                                        help: a
-                                            .get("help")
-                                            .or_else(|| a.get("description"))
-                                            .and_then(Value::as_str)
-                                            .map(ToOwned::to_owned),
-                                    })
-                                })
-                                .collect()
-                        })
+                        .map(|arr| arr.iter().filter_map(parse_plugin_arg_schema).collect())
                         .unwrap_or_default();
 
                     CommandSchema {
@@ -520,6 +500,144 @@ pub fn discover_plugin_commands(config_dir: &Path) -> Vec<CommandSchema> {
     }
 
     discovered
+}
+
+fn parse_plugin_arg_schema(val: &Value) -> Option<ArgSchema> {
+    match val {
+        Value::Object(a) => {
+            let a_name = a.get("name")?.as_str()?.trim();
+            if a_name.is_empty() {
+                return None;
+            }
+            let long = a
+                .get("long")
+                .and_then(Value::as_str)
+                .map(|l| l.trim_start_matches('-').to_string())
+                .filter(|l| !l.is_empty());
+            let short = a
+                .get("short")
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim_start_matches('-').chars().next());
+            Some(ArgSchema {
+                id: a_name.to_string(),
+                name: long
+                    .as_ref()
+                    .map(|l| format!("--{l}"))
+                    .unwrap_or_else(|| a_name.to_string()),
+                positional: long.is_none() && short.is_none(),
+                long,
+                short,
+                positional_index: None,
+                required: a.get("required").and_then(Value::as_bool).unwrap_or(false),
+                global: false,
+                multiple: a.get("multiple").and_then(Value::as_bool).unwrap_or(false),
+                value_type: a
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("string")
+                    .to_string(),
+                value_names: Vec::new(),
+                default_values: Vec::new(),
+                possible_values: Vec::new(),
+                conflicts_with: Vec::new(),
+                help: a
+                    .get("help")
+                    .or_else(|| a.get("description"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            })
+        }
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let first = parts.next()?;
+            if let Some(rest_flag) = first.strip_prefix("--") {
+                let (long_raw, inline_val) = match rest_flag.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (rest_flag, None),
+                };
+                if long_raw.is_empty() {
+                    return None;
+                }
+                let val_hint = inline_val.or_else(|| parts.next());
+                let (value_type, value_names) = match val_hint {
+                    Some(v) => {
+                        let clean_v = v.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'));
+                        let upper = clean_v.to_ascii_uppercase();
+                        let vtype = if upper.contains("FILE")
+                            || upper.contains("DIR")
+                            || upper.contains("PATH")
+                        {
+                            "path"
+                        } else if upper.contains("URL") {
+                            "url"
+                        } else if upper.contains("INT")
+                            || upper.contains("NUM")
+                            || upper.contains("COUNT")
+                            || upper.contains("PORT")
+                        {
+                            "integer"
+                        } else {
+                            "string"
+                        };
+                        (
+                            vtype.to_string(),
+                            if clean_v.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![clean_v.to_string()]
+                            },
+                        )
+                    }
+                    None => ("boolean".to_string(), Vec::new()),
+                };
+                Some(ArgSchema {
+                    id: long_raw.replace('-', "_"),
+                    name: format!("--{long_raw}"),
+                    long: Some(long_raw.to_string()),
+                    short: None,
+                    positional: false,
+                    positional_index: None,
+                    required: false,
+                    global: false,
+                    multiple: false,
+                    value_type,
+                    value_names,
+                    default_values: Vec::new(),
+                    possible_values: Vec::new(),
+                    conflicts_with: Vec::new(),
+                    help: None,
+                })
+            } else {
+                let required = !first.starts_with('[');
+                let clean = first.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'));
+                if clean.is_empty() {
+                    return None;
+                }
+                Some(ArgSchema {
+                    id: clean.replace('-', "_"),
+                    name: clean.to_string(),
+                    long: None,
+                    short: None,
+                    positional: true,
+                    positional_index: None,
+                    required,
+                    global: false,
+                    multiple: false,
+                    value_type: "string".to_string(),
+                    value_names: vec![clean.to_string()],
+                    default_values: Vec::new(),
+                    possible_values: Vec::new(),
+                    conflicts_with: Vec::new(),
+                    help: None,
+                })
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Runs `biliup commands` and returns structured `(json_data, human_table)`.
@@ -945,13 +1063,167 @@ pub fn builtin_descriptors() -> BTreeMap<&'static str, CommandDescriptor> {
         desc(
             "self update",
             false,
+            "write",
+            true,
+            false,
+            &["Checks GitHub Releases API and provides/applies CLI upgrade unless --check is set"],
+            &["biliup --json self update --check"],
+            json!({"type": "object", "properties": {"update_available": {"type": "boolean"}}}),
+            &[ErrorCode::NetworkError, ErrorCode::Timeout, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "events emit",
+            false,
+            "write",
+            true,
+            false,
+            &["Appends a structured event record to local <config_dir>/events.jsonl"],
+            &["biliup --json events emit comment.created --payload '{\"vid\":\"BV1xx\"}'"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "plugin init",
+            false,
+            "write",
+            true,
+            false,
+            &["Scaffolds a new plugin directory with plugin.json, entrypoint, SKILL.md, and README.md"],
+            &["biliup --json plugin init ./my-plugin --kind command"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "plugin run",
+            false,
+            "write",
+            true,
+            false,
+            &["Executes an installed plugin entrypoint subprocess in a permission-sandboxed environment"],
+            &["biliup --json plugin run my-plugin -- --hello"],
+            json!({"type": "object"}),
+            &[ErrorCode::NotFound, ErrorCode::PermissionDenied, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "workflow init",
+            false,
+            "write",
+            true,
+            false,
+            &["Creates a sample YAML or TOML workflow definition file"],
+            &["biliup --json workflow init demo --format yaml"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "config init",
+            false,
+            "write",
+            true,
+            false,
+            &["Generates a starter biliup configuration file on disk"],
+            &["biliup --json --dry-run config init --output config.toml"],
+            json!({"type": "object"}),
+            &[ErrorCode::Conflict, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "history sync-index",
+            true,
+            "write",
+            true,
+            false,
+            &["Syncs recent Bilibili watch history into local private JSONL search index"],
+            &["biliup --json --dry-run history sync-index --days 30"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "season sort",
+            true,
+            "write",
+            true,
+            false,
+            &["Reorders episodes in a Bilibili collection section"],
+            &["biliup --json --dry-run season sort 12345 --reverse"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "media extract-audio",
+            false,
+            "write",
+            true,
+            false,
+            &["Extracts audio track from a local media file and writes output file to disk"],
+            &["biliup --json --dry-run media extract-audio input.mp4 --output audio.m4a"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "media thumbnail",
+            false,
+            "write",
+            true,
+            false,
+            &["Extracts a frame thumbnail image from a local video file to disk"],
+            &["biliup --json --dry-run media thumbnail input.mp4 --at 00:00:05 --output thumb.jpg"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "record start-once",
+            false,
+            "write",
+            true,
+            false,
+            &["Immediately records a live stream to local disk without saving to monitored rooms"],
+            &["biliup --json --dry-run record start-once https://live.bilibili.com/1"],
+            json!({"type": "object"}),
+            &[ErrorCode::InvalidArgument, ErrorCode::NetworkError, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "live update-room",
+            true,
+            "write",
+            true,
+            false,
+            &["Updates your Bilibili live room title, area, or announcement"],
+            &["biliup --json --dry-run live update-room --title \"Coding Rust\""],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "dump-flv",
+            false,
+            "write",
+            true,
+            false,
+            &["Parses a local FLV file and writes metadata JSON alongside it"],
+            &["biliup --json --dry-run dump-flv recording.flv"],
+            json!({"type": "object"}),
+            &[ErrorCode::NotFound, ErrorCode::ReadOnlyMode],
+        ),
+        desc(
+            "video list",
+            true,
             "read",
             false,
             false,
-            &["Queries GitHub Releases API for latest version"],
-            &["biliup --json self update --check"],
-            json!({"type": "object", "properties": {"update_available": {"type": "boolean"}}}),
-            &[ErrorCode::NetworkError, ErrorCode::Timeout],
+            &[],
+            &["biliup --json video list --pubed"],
+            json!({"type": "object", "properties": {"items": {"type": "array"}, "total": {"type": "integer"}}}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired],
+        ),
+        desc(
+            "video status",
+            true,
+            "read",
+            false,
+            false,
+            &[],
+            &["biliup --json video status BV1xx411c7mD"],
+            json!({"type": "object"}),
+            &[ErrorCode::AuthRequired, ErrorCode::AuthExpired, ErrorCode::NotFound],
         ),
         desc(
             "upload",
@@ -1650,6 +1922,16 @@ fn resolve_descriptor(path_str: &str) -> CommandDescriptor {
                 | "concat"
                 | "mux"
                 | "render-danmaku"
+                | "emit"
+                | "init"
+                | "sync-index"
+                | "sort"
+                | "extract-audio"
+                | "thumbnail"
+                | "start-once"
+                | "update-room"
+                | "dump-flv"
+                | "ack"
         );
 
     let auth_required = matches!(
@@ -1665,7 +1947,7 @@ fn resolve_descriptor(path_str: &str) -> CommandDescriptor {
             | "edit"
             | "list"
             | "reply"
-    ) || (domain == "video" && mutating)
+    ) || (domain == "video" && (mutating || matches!(verb, "list" | "status")))
         || (domain == "comment" && (mutating || verb == "inbox"))
         || (domain == "dynamic" && (mutating || verb == "feed"))
         || (domain == "live" && (mutating || verb == "following" || verb == "my-room"))
@@ -1915,5 +2197,96 @@ mod tests {
         let items = mutating_only["items"].as_array().unwrap();
         assert!(!items.is_empty());
         assert!(items.iter().all(|i| i["mutating"] == json!(true)));
+    }
+
+    #[test]
+    fn plugin_discovery_respects_state_json_and_string_args_and_builtin_flags_are_accurate() {
+        let dir = tempfile::tempdir().unwrap();
+        let enabled_dir = dir.path().join("plugins").join("active-plug");
+        let disabled_dir = dir.path().join("plugins").join("muted-plug");
+        std::fs::create_dir_all(&enabled_dir).unwrap();
+        std::fs::create_dir_all(&disabled_dir).unwrap();
+
+        std::fs::write(
+            enabled_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "active-plug",
+                "version": "0.1.0",
+                "description": "Active plugin with string args",
+                "kind": "command",
+                "entrypoint": "run.sh",
+                "commands": [
+                    {
+                        "name": "greet",
+                        "description": "Say hello",
+                        "args": ["--message <text>", "<target>"],
+                        "mutating": false
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            disabled_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "muted-plug",
+                "version": "0.1.0",
+                "description": "Disabled plugin",
+                "kind": "command",
+                "entrypoint": "run.sh",
+                "commands": [
+                    { "name": "hidden-cmd", "description": "Should be filtered" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("plugins").join("state.json"),
+            serde_json::to_vec_pretty(&json!({
+                "plugins": {
+                    "active-plug": { "name": "active-plug", "enabled": true },
+                    "muted-plug": { "name": "muted-plug", "enabled": false }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let discovered = discover_plugin_commands(dir.path());
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "greet");
+        assert_eq!(discovered[0].args.len(), 2);
+        assert_eq!(discovered[0].args[0].long.as_deref(), Some("message"));
+        assert_eq!(discovered[0].args[0].value_type, "string");
+        assert_eq!(discovered[0].args[1].id, "target");
+        assert!(discovered[0].args[1].positional);
+        assert!(discovered[0].args[1].required);
+
+        // Verify corrected builtin descriptors
+        for mutating_cmd in [
+            "events emit",
+            "plugin init",
+            "plugin run",
+            "workflow init",
+            "config init",
+            "history sync-index",
+            "season sort",
+            "media extract-audio",
+            "media thumbnail",
+            "record start-once",
+            "live update-room",
+            "dump-flv",
+            "self update",
+        ] {
+            let d = resolve_descriptor(mutating_cmd);
+            assert!(d.mutating, "expected '{mutating_cmd}' to be mutating=true");
+        }
+        for auth_cmd in ["video list", "video status"] {
+            let d = resolve_descriptor(auth_cmd);
+            assert!(d.auth_required, "expected '{auth_cmd}' to be auth_required=true");
+            assert!(!d.mutating, "expected '{auth_cmd}' to be mutating=false");
+        }
     }
 }

@@ -41,13 +41,16 @@ biliup plugin run my-plugin -- --hello world
     {
       "name": "hello",
       "description": "Print a structured JSON greeting",
+      "args": ["--message <text>"],
       "mutating": false,
-      "examples": ["biliup plugin run my-plugin -- --hello world"]
+      "examples": ["biliup plugin run my-plugin -- --message world"]
     }
   ],
   "skills": ["SKILL.md"]
 }
 ```
+
+> **Note on `commands[].args`**: `biliup commands` and `biliup schema` support both compact CLI shorthand strings (e.g. `"--message <text>"`, `"<input>"`) and structured argument objects (e.g. `{"name": "input", "type": "path", "required": true}`). Plugins disabled via `biliup plugin disable <name>` (persisted in `<config_dir>/plugins/state.json`) are automatically hidden from command discovery and blocked from execution.
 
 ### Supported `kind` Values
 

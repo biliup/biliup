@@ -46,8 +46,8 @@ use crate::agent_domains_creator::task_cli::{self, TaskAction};
 use crate::agent_domains_creator::template_cli::{self, TemplateAction};
 use crate::agent_domains_creator::video_write_cli::{self, VideoWriteAction, VideoWriteArgs};
 use crate::agent_domains_discovery::{
-    UserSubcommand, VideoArgs, execute_search, execute_trending, execute_user_bili, execute_video,
-    is_web_admin_action, load_api_client,
+    UserSubcommand, VideoArgs, VideoSubcommand, execute_search, execute_trending, execute_user_bili,
+    execute_video, is_web_admin_action, load_api_client,
 };
 use crate::agent_ext::ExtRuntimeContext;
 use crate::agent_ext::assistant::{
@@ -137,17 +137,112 @@ where
 }
 
 /// Fills in the default subcommand: no subcommand, or the legacy `start`, means `server`.
+///
+/// Skips leading known global/top-level flags (and their values) to locate the first
+/// positional subcommand token:
+/// - If that token is `"start"`, rewrites it in-place to `"server"`.
+/// - If no positional token is present and either no arguments were given or only known
+///   global agent flags (`--account`, `--context`, `--json`, etc.) were supplied, appends `"server"`.
+/// - Preserves legacy `["biliup", "-u", "start"]` semantics unchanged (does not rewrite `-u`'s value).
 pub fn with_default_command<I, T>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
     let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    match args.len() {
-        0 => args.extend(["biliup".into(), "server".into()]),
-        1 => args.push("server".into()),
-        _ if args[1] == "start" => args[1] = "server".into(),
-        _ => {}
+    if args.is_empty() {
+        args.extend(["biliup".into(), "server".into()]);
+        return args;
+    }
+    if args.len() == 1 {
+        args.push("server".into());
+        return args;
+    }
+
+    let mut i = 1usize;
+    let mut saw_agent_global = false;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            // Non-UTF8 positional token: stop scanning.
+            return args;
+        };
+
+        if s == "--" {
+            return args;
+        }
+        if matches!(s, "-h" | "--help" | "-V" | "--version") {
+            return args;
+        }
+
+        // Known GlobalAgentFlags (boolean)
+        if matches!(
+            s,
+            "--json"
+                | "--jsonl"
+                | "--dry-run"
+                | "--yes"
+                | "--no-interactive"
+                | "--quiet"
+                | "--read-only"
+                | "--stdin-json"
+        ) {
+            saw_agent_global = true;
+            i += 1;
+            continue;
+        }
+
+        // Known GlobalAgentFlags (value-taking, `--flag value` or `--flag=value`)
+        if matches!(s, "--account" | "--context" | "--timeout" | "--fields") {
+            saw_agent_global = true;
+            if i + 1 >= args.len() {
+                return args;
+            }
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--account=")
+            || s.starts_with("--context=")
+            || s.starts_with("--timeout=")
+            || s.starts_with("--fields=")
+        {
+            saw_agent_global = true;
+            i += 1;
+            continue;
+        }
+
+        // Known legacy top-level `Cli` value-taking flags
+        if matches!(s, "-p" | "--proxy" | "-u" | "--user-cookie" | "--rust-log") {
+            if i + 1 >= args.len() {
+                return args;
+            }
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--proxy=")
+            || s.starts_with("--user-cookie=")
+            || s.starts_with("--rust-log=")
+            || (s.starts_with("-p") && s.len() > 2)
+            || (s.starts_with("-u") && s.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+
+        // Unknown flag: let Clap report the parse error as-is.
+        if s.starts_with('-') {
+            return args;
+        }
+
+        // First positional subcommand token located!
+        if s == "start" {
+            args[i] = "server".into();
+        }
+        return args;
+    }
+
+    // Reached end of argv with no positional subcommand.
+    if saw_agent_global {
+        args.push("server".into());
     }
     args
 }
@@ -344,12 +439,12 @@ pub enum CommandDispatchOutcome {
 }
 
 /// In-process [`McpCommandExecutor`] that invokes the unified CLI dispatcher directly
-/// without spawning subprocesses while inheriting `account`, `context`, `user_cookie`,
+/// without spawning subprocesses while inheriting `account`, `context`, explicit `user_cookie`,
 /// `proxy`, and `config_dir`.
 pub struct InProcessMcpExecutor {
     pub account: Option<String>,
     pub context: Option<String>,
-    pub user_cookie: PathBuf,
+    pub explicit_cookie: Option<PathBuf>,
     pub proxy: Option<String>,
     pub config_dir: PathBuf,
     pub log_handle: LogHandle,
@@ -369,11 +464,11 @@ impl McpCommandExecutor for InProcessMcpExecutor {
             argv.push("--proxy".to_string());
             argv.push(proxy.clone());
         }
-        if self.user_cookie != Path::new(DEFAULT_COOKIE_FILENAME)
-            && !self.user_cookie.as_os_str().is_empty()
+        if let Some(ref cookie) = self.explicit_cookie
+            && !cookie.as_os_str().is_empty()
         {
             argv.push("--user-cookie".to_string());
-            argv.push(self.user_cookie.to_string_lossy().into_owned());
+            argv.push(cookie.to_string_lossy().into_owned());
         }
         if let Some(ref account) = self.account
             && !account.trim().is_empty()
@@ -445,6 +540,7 @@ impl McpCommandExecutor for InProcessMcpExecutor {
 struct ResolvedRuntime {
     config_dir: PathBuf,
     context_name: String,
+    configured_work_dir: Option<PathBuf>,
     work_dir: PathBuf,
     explicit_cookie: Option<PathBuf>,
     default_cookie: PathBuf,
@@ -463,14 +559,11 @@ impl ResolvedRuntime {
         let context_entry = ctx_store.resolve(cli.agent.context.as_deref())?;
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let work_dir = match context_entry.kind {
-            ContextKind::Local => context_entry
-                .work_dir
-                .clone()
-                .map(expand_path)
-                .unwrap_or(cwd),
-            ContextKind::Remote => cwd,
+        let configured_work_dir = match context_entry.kind {
+            ContextKind::Local => context_entry.work_dir.clone().map(expand_path),
+            ContextKind::Remote => None,
         };
+        let work_dir = configured_work_dir.clone().unwrap_or(cwd);
 
         let explicit_cookie = if cli.user_cookie != Path::new(DEFAULT_COOKIE_FILENAME)
             && !cli.user_cookie.as_os_str().is_empty()
@@ -541,7 +634,10 @@ impl ResolvedRuntime {
             config_dir: config_dir.clone(),
             work_dir: work_dir.clone(),
             user_cookie: resolved_cred.path.clone(),
+            explicit_cookie: explicit_cookie.clone(),
             account: account_name.clone(),
+            context: Some(context_entry.name.clone()),
+            proxy: cli.proxy.clone(),
             read_only: cli.agent.read_only,
             dry_run: cli.agent.dry_run,
             yes: cli.agent.yes,
@@ -556,6 +652,7 @@ impl ResolvedRuntime {
         Ok(Self {
             config_dir,
             context_name: context_entry.name,
+            configured_work_dir,
             work_dir,
             explicit_cookie,
             default_cookie,
@@ -584,8 +681,12 @@ impl ResolvedRuntime {
             }
             Err(err) => Err(err.clone()),
         };
-        let _ = self.audit.log_write_outcome(
-            flags,
+        let effective_account = self
+            .account_name
+            .as_deref()
+            .or(flags.account.as_deref());
+        let _ = self.audit.log_write_outcome_with_account(
+            effective_account,
             &self.context_name,
             action,
             target,
@@ -641,7 +742,10 @@ pub async fn execute_command(
             let (data, human) = agent::run_schema(&root, &args, &rt.config_dir)?;
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Doctor(args) => {
+        Commands::Doctor(mut args) => {
+            if args.work_dir.is_none() {
+                args.work_dir = Some(rt.work_dir.clone());
+            }
             let (data, human) = agent::run_doctor(
                 &args,
                 &flags,
@@ -680,6 +784,75 @@ pub async fn execute_command(
         }
         Commands::Video(video_args) => match video_args.action {
             UnifiedVideoSubcommand::Read(read_action) => {
+                if let VideoSubcommand::Subtitle {
+                    ref target,
+                    ref lang,
+                    page,
+                    list: false,
+                    output: Some(ref path),
+                    ..
+                } = read_action
+                {
+                    let spec = WriteActionSpec::new("video.subtitle", path.display().to_string())
+                        .with_params(json!({
+                            "target": target,
+                            "lang": lang,
+                            "page": page,
+                            "output": path.display().to_string(),
+                        }))
+                        .with_effect(format!(
+                            "Writes extracted video subtitle to {}",
+                            path.display()
+                        ));
+                    match check_write_gate(&flags, &spec) {
+                        Ok(WriteGateOutcome::DryRun(preview)) => {
+                            let pair = (preview.to_value(), preview.render_human());
+                            rt.log_audit(
+                                &flags,
+                                &spec.action,
+                                &spec.target,
+                                Some(spec.params),
+                                &Ok(pair.clone()),
+                                true,
+                            );
+                            return Ok(CommandDispatchOutcome::Structured {
+                                data: pair.0,
+                                human: pair.1,
+                            });
+                        }
+                        Ok(WriteGateOutcome::Proceed) => {
+                            let res = async {
+                                let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                                    .map_err(AgentError::from)?;
+                                execute_video(&client, VideoArgs { action: read_action })
+                                    .await
+                                    .map_err(AgentError::from)
+                            }
+                            .await;
+                            rt.log_audit(
+                                &flags,
+                                &spec.action,
+                                &spec.target,
+                                Some(spec.params),
+                                &res,
+                                false,
+                            );
+                            let (data, human) = res?;
+                            return Ok(CommandDispatchOutcome::Structured { data, human });
+                        }
+                        Err(err) => {
+                            rt.log_audit(
+                                &flags,
+                                &spec.action,
+                                &spec.target,
+                                Some(spec.params),
+                                &Err(err.clone()),
+                                false,
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
                 let client = load_api_client(Some(&rt.user_cookie), proxy, true)
                     .map_err(AgentError::from)?;
                 let (data, human) = execute_video(&client, VideoArgs { action: read_action })
@@ -1220,7 +1393,7 @@ pub async fn execute_command(
             let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
                 account: rt.account_name.clone(),
                 context: Some(rt.context_name.clone()),
-                user_cookie: rt.user_cookie.clone(),
+                explicit_cookie: rt.explicit_cookie.clone(),
                 proxy: rt.proxy.clone(),
                 config_dir: rt.config_dir.clone(),
                 log_handle,
@@ -1265,7 +1438,7 @@ pub async fn execute_command(
                 secure_session_cookie,
                 config,
                 user_cookie: rt.user_cookie,
-                work_dir: None,
+                work_dir: rt.configured_work_dir,
                 log_handle,
                 listener: None,
                 shutdown: None,
@@ -2781,6 +2954,22 @@ mod tests {
             ["biliup", "-u", "start"]
         );
         assert_eq!(
+            normalized(&["biliup", "--user-cookie", "foo.json", "start"]),
+            ["biliup", "--user-cookie", "foo.json", "server"]
+        );
+        assert_eq!(
+            normalized(&["biliup", "--user-cookie=foo.json", "start", "--port", "8080"]),
+            ["biliup", "--user-cookie=foo.json", "server", "--port", "8080"]
+        );
+        assert_eq!(
+            normalized(&["biliup", "--account", "work"]),
+            ["biliup", "--account", "work", "server"]
+        );
+        assert_eq!(
+            normalized(&["biliup", "--context", "local", "--json"]),
+            ["biliup", "--context", "local", "--json", "server"]
+        );
+        assert_eq!(
             normalized(&["biliup", "--json", "doctor"]),
             ["biliup", "--json", "doctor"]
         );
@@ -3034,7 +3223,7 @@ mod tests {
         let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
             account: None,
             context: Some("local".into()),
-            user_cookie: tmp.path().join("cookies.json"),
+            explicit_cookie: None,
             proxy: None,
             config_dir: tmp.path().to_path_buf(),
             log_handle: logging.handle(),
@@ -3087,5 +3276,124 @@ mod tests {
         let doc_text = doc_resp["result"]["content"][0]["text"].as_str().unwrap();
         let doc_val: Value = serde_json::from_str(doc_text).unwrap();
         assert!(doc_val["checks"].as_array().is_some_and(|c| c.len() >= 8));
+    }
+
+    #[tokio::test]
+    async fn video_subtitle_output_is_gated_by_read_only_and_dry_run_and_audit_logs_active_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logging = init_tracing_with("warn", false);
+
+        // Configure a default active account in `<config_dir>` so we can verify AuditLogger
+        // records `rt.account_name` even when `--account` is omitted.
+        let store = crate::agent::AccountStore::new(tmp.path());
+        let raw_cookie = serde_json::to_vec(&json!({
+            "cookie_info": {
+                "cookies": [
+                    {"name": "SESSDATA", "value": "secret_active_sess"},
+                    {"name": "bili_jct", "value": "secret_jct"},
+                    {"name": "DedeUserID", "value": "12345"}
+                ]
+            },
+            "sso": ["https://passport.bilibili.com"],
+            "token_info": { "mid": 12345, "access_token": "tok_active", "refresh_token": "ref", "expires_in": 86400 },
+            "platform": "BiliTV"
+        }))
+        .unwrap();
+        store
+            .save_account_bytes("active-acct", &raw_cookie, Some("Tester".to_string()), true)
+            .unwrap();
+
+        // 1. `video subtitle --output` under `--read-only` MUST fail with READ_ONLY_MODE
+        let ro_sub = parse([
+            "biliup",
+            "--json",
+            "--read-only",
+            "video",
+            "subtitle",
+            "BV1xx411c7mD",
+            "--output",
+            "sub.srt",
+        ])
+        .unwrap();
+        let err = execute_command(
+            ro_sub,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnlyMode);
+        assert_eq!(err.exit_code(), 4);
+
+        // 2. `video subtitle --output` under `--dry-run` MUST return DryRunPreview without network
+        let dry_sub = parse([
+            "biliup",
+            "--json",
+            "--dry-run",
+            "video",
+            "subtitle",
+            "BV1xx411c7mD",
+            "--output",
+            "sub.srt",
+        ])
+        .unwrap();
+        let CommandDispatchOutcome::Structured { data, .. } = execute_command(
+            dry_sub,
+            logging.handle(),
+            Some(tmp.path().to_path_buf()),
+            None,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected structured dry-run output");
+        };
+        assert_eq!(data["dry_run"], true);
+        assert_eq!(data["action"], "video.subtitle");
+
+        // 3. Audit log MUST record effective `rt.account_name` ("active-acct") even without `--account`!
+        let records = AuditLogger::new(tmp.path()).read_recent(10).unwrap();
+        let sub_dry = records
+            .iter()
+            .find(|r| r.action == "video.subtitle" && r.dry_run)
+            .expect("video.subtitle dry-run audit record");
+        assert_eq!(sub_dry.account.as_deref(), Some("active-acct"));
+        assert!(
+            records
+                .iter()
+                .any(|r| r.action == "video.subtitle" && r.result_code == "READ_ONLY_MODE")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_allow_write_executes_high_risk_tool_in_process_without_confirmation_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logging = init_tracing_with("warn", false);
+        let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
+            account: None,
+            context: Some("local".into()),
+            explicit_cookie: None,
+            proxy: None,
+            config_dir: tmp.path().to_path_buf(),
+            log_handle: logging.handle(),
+        });
+        let ext_ctx = ExtRuntimeContext::with_dirs(tmp.path(), tmp.path());
+        // allow_write = true -> calling high-risk `biliup_comment_reply` without `confirm: true`
+        // auto-injects `--yes`, so downstream write gate proceeds past CONFIRMATION_REQUIRED
+        // (failing at AUTH_REQUIRED because no cookie file exists in tmp, NOT CONFIRMATION_REQUIRED!).
+        let server = McpServer::new(McpPolicy::new(false, true, vec![]), ext_ctx, executor);
+        let resp = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"biliup_comment_reply","arguments":{"vid":"BV1xx411c7mD","rpid":10,"message":"hello"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let code = resp["result"]["structuredContent"]["code"].as_str().unwrap_or("");
+        assert_ne!(
+            code, "CONFIRMATION_REQUIRED",
+            "allow_write=true must pass --yes and not fail with CONFIRMATION_REQUIRED: {resp}"
+        );
     }
 }

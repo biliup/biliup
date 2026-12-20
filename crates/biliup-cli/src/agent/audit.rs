@@ -129,10 +129,33 @@ impl AuditLogger {
         Ok(())
     }
 
-    /// Convenience helper recording the outcome of a write operation.
+    /// Convenience helper recording the outcome of a write operation using `flags.account`.
     pub fn log_write_outcome(
         &self,
         flags: &GlobalAgentFlags,
+        context_name: &str,
+        action: &str,
+        target: &str,
+        params: Option<Value>,
+        outcome: &Result<String, AgentError>,
+        dry_run: bool,
+    ) -> AgentResult<()> {
+        self.log_write_outcome_with_account(
+            flags.account.as_deref(),
+            context_name,
+            action,
+            target,
+            params,
+            outcome,
+            dry_run,
+        )
+    }
+
+    /// Records the outcome of a write operation with the effective resolved account name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_write_outcome_with_account(
+        &self,
+        account: Option<&str>,
         context_name: &str,
         action: &str,
         target: &str,
@@ -153,7 +176,7 @@ impl AuditLogger {
             ),
         };
         let mut record = AuditRecord::new(
-            flags.account.clone(),
+            account.map(ToOwned::to_owned),
             context_name,
             action,
             target,

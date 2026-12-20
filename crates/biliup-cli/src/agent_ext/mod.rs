@@ -17,7 +17,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::IsTerminal;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use url::Url;
 
@@ -146,7 +147,10 @@ pub struct ExtRuntimeContext {
     pub config_dir: PathBuf,
     pub work_dir: PathBuf,
     pub user_cookie: PathBuf,
+    pub explicit_cookie: Option<PathBuf>,
     pub account: Option<String>,
+    pub context: Option<String>,
+    pub proxy: Option<String>,
     pub read_only: bool,
     pub dry_run: bool,
     pub yes: bool,
@@ -162,8 +166,11 @@ impl ExtRuntimeContext {
         Self {
             config_dir: resolve_config_dir(),
             user_cookie: work_dir.join("cookies.json"),
+            explicit_cookie: None,
             work_dir,
             account: None,
+            context: None,
+            proxy: None,
             read_only: false,
             dry_run: false,
             yes: false,
@@ -179,8 +186,11 @@ impl ExtRuntimeContext {
         Self {
             config_dir: config_dir.into(),
             user_cookie: work_dir.join("cookies.json"),
+            explicit_cookie: None,
             work_dir,
             account: None,
+            context: None,
+            proxy: None,
             read_only: false,
             dry_run: false,
             yes: false,
@@ -200,6 +210,50 @@ impl ExtRuntimeContext {
             return Err(AgentExtError::read_only(format!(
                 "refusing mutating operation '{action}' while --read-only is active"
             )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when high-risk operations must fail with `CONFIRMATION_REQUIRED`
+    /// unless `--yes` is explicitly supplied (aligned with `agent::safety::check_write_gate`).
+    pub fn requires_explicit_yes(&self) -> bool {
+        self.requires_explicit_yes_with_tty(std::io::stdin().is_terminal())
+    }
+
+    /// Testable variant of [`Self::requires_explicit_yes`] accepting an explicit TTY indicator.
+    pub fn requires_explicit_yes_with_tty(&self, stdin_is_tty: bool) -> bool {
+        self.no_interactive || self.json || self.jsonl || !stdin_is_tty
+    }
+
+    /// Enforces high-risk confirmation consistently across `agent_ext` destructive operations.
+    pub fn check_high_risk_confirmation(&self, action: &str, target: &str) -> ExtResult<()> {
+        if self.yes || self.dry_run {
+            return Ok(());
+        }
+        if self.requires_explicit_yes() {
+            return Err(AgentExtError::confirmation_required(
+                format!(
+                    "high-risk operation '{action}' on '{}' requires explicit confirmation",
+                    redact_inline_secrets(target)
+                ),
+                "Preview with --dry-run, then re-run with --yes to confirm.",
+            ));
+        }
+        let prompt = format!(
+            "Confirm high-risk action '{}' on '{}'?",
+            redact_inline_secrets(action),
+            redact_inline_secrets(target)
+        );
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt(prompt)
+            .default(false)
+            .interact()
+            .unwrap_or(false);
+        if !confirmed {
+            return Err(AgentExtError::confirmation_required(
+                format!("high-risk operation '{action}' was cancelled"),
+                "Re-run with --yes to confirm.",
+            ));
         }
         Ok(())
     }
@@ -450,78 +504,19 @@ pub fn validate_safe_relative_path(raw: &str, label: &str) -> ExtResult<PathBuf>
     Ok(clean)
 }
 
-/// Sensitive key substrings that must be masked before writing logs/audit payloads.
-const SENSITIVE_KEY_PATTERNS: &[&str] = &[
-    "sessdata",
-    "bili_jct",
-    "dedeuserid__ckmd5",
-    "access_token",
-    "refresh_token",
-    "cookie",
-    "password",
-    "secret",
-    "authorization",
-    "api_key",
-    "apikey",
-    "private_key",
-];
-
 /// Returns true if a key or environment variable name looks like a credential or secret.
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEY_PATTERNS.iter().any(|pat| lower.contains(pat))
+    crate::agent::protocol::is_sensitive_key(key)
 }
 
-/// Recursively redacts sensitive fields from a JSON value.
+/// Recursively redacts sensitive fields from a JSON value using the unified agent protocol redactor.
 pub fn redact_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_sensitive_key(k) {
-                    out.insert(k.clone(), Value::String("***REDACTED***".to_string()));
-                } else {
-                    out.insert(k.clone(), redact_json(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
-        Value::String(s) => Value::String(redact_inline_secrets(s)),
-        other => other.clone(),
-    }
+    crate::agent::protocol::redact_value(value.clone())
 }
 
-/// Redacts inline `SESSDATA=...`, `bili_jct=...`, `Bearer ...` tokens in plain strings.
+/// Redacts inline credentials, headers, and URL userinfo using the unified agent protocol redactor.
 pub fn redact_inline_secrets(input: &str) -> String {
-    let mut result = input.to_string();
-    for marker in [
-        "SESSDATA=",
-        "bili_jct=",
-        "DedeUserID__ckMd5=",
-        "access_token=",
-        "refresh_token=",
-        "api_key=",
-        "Bearer ",
-    ] {
-        while let Some(pos) = result.find(marker) {
-            let value_start = pos + marker.len();
-            if result[value_start..].starts_with("***REDACTED***") {
-                break;
-            }
-            let end_offset = result[value_start..]
-                .find(|c: char| {
-                    c.is_whitespace() || c == ';' || c == '&' || c == '"' || c == '\'' || c == ','
-                })
-                .unwrap_or(result.len() - value_start);
-            let value_end = value_start + end_offset;
-            if value_end == value_start {
-                break;
-            }
-            result.replace_range(value_start..value_end, "***REDACTED***");
-        }
-    }
-    result
+    crate::agent::protocol::redact_str(input)
 }
 
 /// Returns true if an IP address is loopback, private, link-local, unspecified, CGNAT, or multicast.
@@ -556,6 +551,18 @@ fn is_private_or_special_ipv6(ip: Ipv6Addr) -> bool {
         return is_private_or_special_ipv4(mapped);
     }
     let segs = ip.segments();
+    // Deprecated IPv4-compatible IPv6 ::a.b.c.d
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if is_private_or_special_ipv4(embedded) {
+            return true;
+        }
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -567,6 +574,12 @@ fn is_private_or_special_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfec0
         // Documentation 2001:db8::/32
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        // NAT64 well-known prefix 64:ff9b::/96 & local-use 64:ff9b:1::/48
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]))
+        // 6to4 2002::/16 (can tunnel arbitrary private IPv4)
+        || segs[0] == 0x2002
+        // Teredo 2001::/32 (can tunnel arbitrary private IPv4)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
 }
 
 /// Validates an outbound HTTP(S) URL statically for SSRF protection.
@@ -615,40 +628,76 @@ pub fn validate_outbound_url_static(raw_url: &str, allow_private: bool) -> ExtRe
     Ok(url)
 }
 
-/// Validates an outbound HTTP(S) URL including DNS resolution checks to block DNS-rebinding SSRF.
-pub async fn validate_outbound_url(raw_url: &str, allow_private: bool) -> ExtResult<Url> {
+/// Validates an outbound HTTP(S) URL including DNS resolution checks and returns
+/// `(validated_url, validated_socket_addrs)` so callers can pin the exact resolved IPs
+/// via [`build_safe_http_client_for_url`] and prevent DNS-rebinding TOCTOU SSRF.
+pub async fn validate_outbound_url(
+    raw_url: &str,
+    allow_private: bool,
+) -> ExtResult<(Url, Vec<SocketAddr>)> {
     let url = validate_outbound_url_static(raw_url, allow_private)?;
-    if allow_private {
-        return Ok(url);
-    }
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(80);
-    // If host is not an IP literal, resolve it and reject if any resolved IP is private/special.
     let trimmed_ip = host.trim_start_matches('[').trim_end_matches(']');
-    if trimmed_ip.parse::<IpAddr>().is_err() {
-        let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-            AgentExtError::network(format!("failed to resolve host '{host}': {e}"))
-        })?;
-        let mut saw_any = false;
-        for addr in addrs {
-            saw_any = true;
-            if is_private_or_special_ip(addr.ip()) {
-                return Err(AgentExtError::permission_denied(format!(
-                    "host '{host}' resolved to private/special IP '{}' (SSRF protection)",
-                    addr.ip()
-                ))
-                .with_hint(
-                    "Pass --allow-private-webhook (or explicit private override) if intentional.",
-                ));
-            }
+    if let Ok(ip) = trimmed_ip.parse::<IpAddr>() {
+        if !allow_private && is_private_or_special_ip(ip) {
+            return Err(AgentExtError::permission_denied(format!(
+                "refusing private or special IP address '{ip}' (SSRF protection)"
+            ))
+            .with_hint(
+                "Pass --allow-private-webhook (or explicit private override) if intentional.",
+            ));
         }
-        if !saw_any {
-            return Err(AgentExtError::network(format!(
-                "host '{host}' resolved to no addresses"
-            )));
+        return Ok((url, vec![SocketAddr::new(ip, port)]));
+    }
+    if allow_private {
+        return Ok((url, Vec::new()));
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| AgentExtError::network(format!("failed to resolve host '{host}': {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(AgentExtError::network(format!(
+            "host '{host}' resolved to no addresses"
+        )));
+    }
+    for addr in &resolved {
+        if is_private_or_special_ip(addr.ip()) {
+            return Err(AgentExtError::permission_denied(format!(
+                "host '{host}' resolved to private/special IP '{}' (SSRF protection)",
+                addr.ip()
+            ))
+            .with_hint(
+                "Pass --allow-private-webhook (or explicit private override) if intentional.",
+            ));
         }
     }
-    Ok(url)
+    Ok((url, resolved))
+}
+
+/// Builds a `reqwest::Client` pinned to the pre-validated `resolved_addrs` (eliminating
+/// DNS-rebinding TOCTOU) with automatic redirects disabled and a bounded timeout.
+pub fn build_safe_http_client_for_url(
+    url: &Url,
+    resolved_addrs: &[SocketAddr],
+    timeout: std::time::Duration,
+) -> ExtResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("biliup/{}", env!("CARGO_PKG_VERSION")));
+    if !resolved_addrs.is_empty()
+        && let Some(host) = url.host_str()
+    {
+        let trimmed_ip = host.trim_start_matches('[').trim_end_matches(']');
+        if trimmed_ip.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host, resolved_addrs);
+        }
+    }
+    builder.build().map_err(|e| {
+        AgentExtError::internal(format!("failed to build HTTP client: {}", e.without_url()))
+    })
 }
 
 /// Builds a `reqwest::Client` that disables automatic redirects (preventing redirect SSRF)
@@ -659,7 +708,9 @@ pub fn build_safe_http_client(timeout: std::time::Duration) -> ExtResult<reqwest
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("biliup/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| AgentExtError::internal(format!("failed to build HTTP client: {e}")))
+        .map_err(|e| {
+            AgentExtError::internal(format!("failed to build HTTP client: {}", e.without_url()))
+        })
 }
 
 /// Simple wildcard glob matcher supporting `*` and `?` (case-sensitive).
@@ -825,6 +876,10 @@ mod tests {
             "http://[::ffff:127.0.0.1]/hook",
             "http://[fc00::1]/hook",
             "http://[fe80::1]/hook",
+            "http://[64:ff9b::127.0.0.1]/hook",
+            "http://[64:ff9b:1::1]/hook",
+            "http://[2002:7f00:0001::1]/hook",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook",
             "file:///etc/passwd",
         ] {
             assert!(
@@ -834,6 +889,7 @@ mod tests {
         }
 
         assert!(validate_outbound_url_static("https://hooks.example.com/biliup", false).is_ok());
+        assert!(validate_outbound_url_static("http://[2606:4700:4700::1111]/hook", false).is_ok());
         assert!(validate_outbound_url_static("http://127.0.0.1:8080/hook", true).is_ok());
         // Even with allow_private=true, non-http(s) schemes are still rejected.
         assert!(validate_outbound_url_static("file:///etc/passwd", true).is_err());
@@ -844,18 +900,59 @@ mod tests {
         let val = serde_json::json!({
             "bvid": "BV1xx",
             "SESSDATA": "very-secret",
+            "cookies": [
+                {"name": "SESSDATA", "value": "cookie-obj-secret"},
+                {"name": "DedeUserID", "value": "12345"}
+            ],
             "nested": {
                 "api_key": "sk-1234",
-                "note": "Cookie: SESSDATA=abc123; bili_jct=csrf999; ok=1"
+                "note": "Cookie: SESSDATA=abc123; SESSDATA=def456; sessdata=; SESSDATA=real789; bili_jct=csrf999; Bearer t1; bearer t2; https://u:p@example.com/x; ok=1"
             }
         });
         let redacted = redact_json(&val);
         assert_eq!(redacted["bvid"], "BV1xx");
-        assert_eq!(redacted["SESSDATA"], "***REDACTED***");
-        assert_eq!(redacted["nested"]["api_key"], "***REDACTED***");
+        assert_eq!(redacted["SESSDATA"], crate::agent::protocol::REDACTED_VALUE);
+        assert_eq!(
+            redacted["nested"]["api_key"],
+            crate::agent::protocol::REDACTED_VALUE
+        );
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        for secret in [
+            "very-secret",
+            "cookie-obj-secret",
+            "sk-1234",
+            "abc123",
+            "def456",
+            "real789",
+            "csrf999",
+            "t1",
+            "t2",
+            "u:p@",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "leaked '{secret}' in {serialized}"
+            );
+        }
         let note = redacted["nested"]["note"].as_str().unwrap();
-        assert!(!note.contains("abc123"));
-        assert!(!note.contains("csrf999"));
         assert!(note.contains("ok=1"));
+    }
+
+    #[test]
+    fn ext_runtime_context_requires_explicit_yes_for_json_jsonl_or_non_tty() {
+        let mut ctx = ExtRuntimeContext::with_dirs(".", ".");
+        assert!(!ctx.requires_explicit_yes_with_tty(true));
+        assert!(ctx.requires_explicit_yes_with_tty(false));
+
+        ctx.json = true;
+        assert!(ctx.requires_explicit_yes_with_tty(true));
+        ctx.json = false;
+
+        ctx.jsonl = true;
+        assert!(ctx.requires_explicit_yes_with_tty(true));
+        ctx.jsonl = false;
+
+        ctx.no_interactive = true;
+        assert!(ctx.requires_explicit_yes_with_tty(true));
     }
 }

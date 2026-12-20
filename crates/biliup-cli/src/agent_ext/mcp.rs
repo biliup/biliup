@@ -107,7 +107,7 @@ impl McpCommandExecutor for SubprocessMcpExecutor {
     async fn run_cli_json(&self, args: Vec<String>) -> Result<Value, Value> {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("biliup"));
         let mut cmd = Command::new(exe);
-        cmd.arg("--json").arg("--no-interactive");
+        cmd.arg("--json").arg("--no-interactive").kill_on_drop(true);
         if let Some(ref acct) = self.account {
             cmd.arg("--account").arg(acct);
         }
@@ -222,7 +222,7 @@ impl McpToolSpec {
     }
 }
 
-/// Builds the complete standard MCP tool catalog (22 CLI tools + 3 async task tools).
+/// Builds the complete standard MCP tool catalog (25 CLI tools + 3 async task tools).
 pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
     vec![
         // --- Search domain ---
@@ -361,6 +361,24 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            name: "biliup_favorite_get",
+            domain: "library",
+            description: "Inspect Bilibili favorite folders or list items inside a favorite folder (read-only).",
+            mutating: false,
+            destructive: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "items"], "default": "list" },
+                    "uid": { "type": "string", "description": "Optional target Bilibili UID (for action=list)" },
+                    "folder_id": { "type": "string", "description": "Favorite folder media_id (required for action=items)" },
+                    "keyword": { "type": "string" },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "page_size": { "type": "integer", "minimum": 1, "maximum": 20 }
+                }
+            }),
+        },
+        McpToolSpec {
             name: "biliup_favorite_manage",
             domain: "library",
             description: "Manage Bilibili favorite folders and items (list, items, create, edit, delete, add, remove, move, clean).",
@@ -371,11 +389,16 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "items", "create", "edit", "delete", "add", "remove", "move", "clean"] },
+                    "uid": { "type": "string", "description": "Optional target Bilibili UID (for action=list)" },
                     "folder_id": { "type": "string" },
                     "target_folder_id": { "type": "string" },
                     "vid": { "type": "string" },
                     "title": { "type": "string" },
+                    "intro": { "type": "string" },
+                    "private": { "type": "boolean" },
                     "keyword": { "type": "string" },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "page_size": { "type": "integer", "minimum": 1, "maximum": 20 },
                     "dry_run": { "type": "boolean" },
                     "confirm": { "type": "boolean" }
                 }
@@ -496,6 +519,22 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
         },
         // --- Record domain ---
         McpToolSpec {
+            name: "biliup_record_get",
+            domain: "record",
+            description: "Inspect livestream recording rooms, history sessions, and local recorded files (read-only).",
+            mutating: false,
+            destructive: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "get", "history", "files"], "default": "list" },
+                    "id": { "type": "string", "description": "Room ID/URL/remark (for get) or streamer filter (for history)" },
+                    "dir": { "type": "string", "description": "Optional directory path (for files)" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        },
+        McpToolSpec {
             name: "biliup_record_manage",
             domain: "record",
             description: "Manage livestream recording tasks (list, get, add, update, remove, pause, resume, history, files, cleanup).",
@@ -510,8 +549,9 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
                     "url": { "type": "string" },
                     "remark": { "type": "string" },
                     "template": { "type": "string" },
+                    "dir": { "type": "string" },
                     "older_than": { "type": "string" },
-                    "limit": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1 },
                     "dry_run": { "type": "boolean" },
                     "confirm": { "type": "boolean" }
                 }
@@ -574,6 +614,24 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
         },
         // --- Task domain ---
         McpToolSpec {
+            name: "biliup_task_get",
+            domain: "task",
+            description: "Inspect biliup background VOD, render, auto-clip, and upload tasks or task logs (read-only).",
+            mutating: false,
+            destructive: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "get", "logs"], "default": "list" },
+                    "task_id": { "type": "string", "description": "Task ID (required for get and logs)" },
+                    "kind": { "type": "string", "enum": ["vod", "render", "autoclip", "upload"] },
+                    "status": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "lines": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        },
+        McpToolSpec {
             name: "biliup_task_manage",
             domain: "task",
             description: "Inspect or control biliup background VOD, render, auto-clip, and upload tasks.",
@@ -585,6 +643,10 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "get", "cancel", "retry", "logs"] },
                     "task_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["vod", "render", "autoclip", "upload"] },
+                    "status": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "lines": { "type": "integer", "minimum": 1 },
                     "dry_run": { "type": "boolean" },
                     "confirm": { "type": "boolean" }
                 }
@@ -650,6 +712,116 @@ pub fn standard_tool_catalog() -> Vec<McpToolSpec> {
     ]
 }
 
+/// Returns whether a concrete MCP tool invocation is mutating (distinguishing read-only
+/// actions inside composite `*_manage` tools).
+fn is_tool_call_mutating(spec: &McpToolSpec, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    match spec.name {
+        "biliup_favorite_manage" => !matches!(action, Some("list" | "items")),
+        "biliup_record_manage" => !matches!(action, Some("list" | "get" | "history" | "files")),
+        "biliup_task_manage" => !matches!(action, Some("list" | "get" | "logs")),
+        _ => spec.mutating,
+    }
+}
+
+fn is_tool_call_destructive(spec: &McpToolSpec, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    match spec.name {
+        "biliup_favorite_manage" => matches!(action, Some("delete" | "clean")),
+        "biliup_record_manage" => matches!(action, Some("remove" | "cleanup")),
+        "biliup_task_manage" => false,
+        _ => spec.destructive,
+    }
+}
+
+/// Inserts a boolean CLI flag (e.g. `--yes`, `--dry-run`) before any `--` separator
+/// without duplicating it if already present before `--`.
+fn ensure_cli_flag(cli: &mut Vec<String>, flag: &str) {
+    let dd_pos = cli.iter().position(|a| a == "--");
+    let check_slice = match dd_pos {
+        Some(idx) => &cli[..idx],
+        None => cli.as_slice(),
+    };
+    if check_slice.iter().any(|a| a == flag) {
+        return;
+    }
+    match dd_pos {
+        Some(idx) => cli.insert(idx, flag.to_string()),
+        None => cli.push(flag.to_string()),
+    }
+}
+
+fn push_opt_flag_value(cli: &mut Vec<String>, flag: &str, value: String) {
+    if value.starts_with('-') {
+        cli.push(format!("{flag}={value}"));
+    } else {
+        cli.push(flag.to_string());
+        cli.push(value);
+    }
+}
+
+fn validate_no_nul(val: &str, field: &str, tool_name: &str) -> ExtResult<()> {
+    if val.contains('\0') {
+        return Err(AgentExtError::invalid_argument(format!(
+            "argument '{field}' for tool '{tool_name}' must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_no_leading_dash(val: &str, field: &str, tool_name: &str) -> ExtResult<()> {
+    validate_no_nul(val, field, tool_name)?;
+    if val.starts_with('-') {
+        return Err(AgentExtError::invalid_argument(format!(
+            "argument '{field}' for tool '{tool_name}' must not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str, tool_name: &str) -> ExtResult<Option<String>> {
+    let Some(raw_val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = raw_val.as_u64() {
+        return Ok(Some(n.to_string()));
+    }
+    if let Some(s) = raw_val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        validate_no_leading_dash(trimmed, key, tool_name)?;
+        if trimmed.parse::<u64>().is_ok() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Err(AgentExtError::invalid_argument(format!(
+        "argument '{key}' for tool '{tool_name}' must be an unsigned integer"
+    )))
+}
+
+fn validate_task_kind(raw: &str, tool_name: &str) -> ExtResult<&'static str> {
+    match raw {
+        "vod" => Ok("vod"),
+        "render" => Ok("render"),
+        "autoclip" => Ok("autoclip"),
+        "upload" => Ok("upload"),
+        other => Err(AgentExtError::invalid_argument(format!(
+            "invalid 'kind' '{other}' for tool '{tool_name}': expected one of vod, render, autoclip, upload"
+        ))),
+    }
+}
+
 /// Translates an MCP tool invocation `(tool_name, arguments)` into canonical `biliup` CLI argv.
 pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<String>> {
     let obj = args
@@ -657,7 +829,8 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
         .ok_or_else(|| AgentExtError::invalid_argument("tool arguments must be a JSON object"))?;
 
     let req_str = |key: &str| -> ExtResult<String> {
-        obj.get(key)
+        let s = obj
+            .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -666,31 +839,69 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
                 AgentExtError::invalid_argument(format!(
                     "missing required string argument '{key}' for tool '{tool_name}'"
                 ))
-            })
+            })?;
+        validate_no_nul(&s, key, tool_name)?;
+        Ok(s)
     };
-    let opt_str = |key: &str| -> Option<String> {
-        obj.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+    let opt_str = |key: &str| -> ExtResult<Option<String>> {
+        match obj.get(key).and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => {
+                validate_no_nul(s, key, tool_name)?;
+                Ok(Some(s.to_string()))
+            }
+            _ => Ok(None),
+        }
+    };
+    let req_safe_str = |key: &str| -> ExtResult<String> {
+        let s = req_str(key)?;
+        validate_no_leading_dash(&s, key, tool_name)?;
+        Ok(s)
+    };
+    let opt_safe_str = |key: &str| -> ExtResult<Option<String>> {
+        match opt_str(key)? {
+            Some(s) => {
+                validate_no_leading_dash(&s, key, tool_name)?;
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    };
+    let req_u64_id = |key: &str| -> ExtResult<String> {
+        parse_u64_field(obj, key, tool_name)?.ok_or_else(|| {
+            AgentExtError::invalid_argument(format!(
+                "missing required integer argument '{key}' for tool '{tool_name}'"
+            ))
+        })
     };
     let opt_u64 = |key: &str| -> Option<u64> { obj.get(key).and_then(Value::as_u64) };
     let opt_bool = |key: &str| -> bool { obj.get(key).and_then(Value::as_bool).unwrap_or(false) };
 
     let mut cli: Vec<String> = match tool_name {
         "biliup_search_video" => {
-            let mut v = vec!["search".into(), "video".into(), req_str("keyword")?];
-            if let Some(s) = opt_str("order") {
-                v.extend(["--order".into(), s]);
+            let keyword = req_str("keyword")?;
+            let mut v = vec!["search".into(), "video".into()];
+            if let Some(s) = opt_str("order")? {
+                let valid = match s.as_str() {
+                    "totalrank" => "totalrank",
+                    "plays" => "plays",
+                    "pubdate" => "pubdate",
+                    "dm" => "dm",
+                    "stow" => "stow",
+                    other => {
+                        return Err(AgentExtError::invalid_argument(format!(
+                            "invalid 'order' '{other}' for tool '{tool_name}': expected one of totalrank, plays, pubdate, dm, stow"
+                        )));
+                    }
+                };
+                v.extend(["--order".into(), valid.into()]);
             }
             if let Some(n) = opt_u64("days") {
                 v.extend(["--days".into(), n.to_string()]);
             }
-            if let Some(s) = opt_str("duration") {
+            if let Some(s) = opt_safe_str("duration")? {
                 v.extend(["--duration".into(), s]);
             }
-            if let Some(s) = opt_str("category") {
+            if let Some(s) = opt_safe_str("category")? {
                 v.extend(["--category".into(), s]);
             }
             if let Some(n) = opt_u64("page") {
@@ -699,22 +910,39 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             if let Some(n) = opt_u64("page_size") {
                 v.extend(["--page-size".into(), n.to_string()]);
             }
+            v.push("--".into());
+            v.push(keyword);
             v
         }
         "biliup_trending" => {
-            let kind = opt_str("kind").unwrap_or_else(|| "hot".to_string());
-            let mut v = vec!["trending".into(), kind];
-            if let Some(s) = opt_str("category") {
-                v.extend(["--category".into(), s]);
+            let kind = opt_str("kind")?.unwrap_or_else(|| "hot".to_string());
+            match kind.as_str() {
+                "hot" => vec!["trending".into(), "hot".into()],
+                "rank" => {
+                    let mut v = vec!["trending".into(), "rank".into()];
+                    if let Some(s) = opt_safe_str("category")? {
+                        v.extend(["--category".into(), s]);
+                    }
+                    v
+                }
+                "weekly" => {
+                    let mut v = vec!["trending".into(), "weekly".into()];
+                    if let Some(n) = opt_u64("number") {
+                        v.extend(["--number".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "precious" => vec!["trending".into(), "precious".into()],
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'kind' '{other}' for tool '{tool_name}': expected one of hot, rank, weekly, precious"
+                    )));
+                }
             }
-            if let Some(n) = opt_u64("number") {
-                v.extend(["--number".into(), n.to_string()]);
-            }
-            v
         }
-        "biliup_video_get" => vec!["video".into(), "get".into(), req_str("target")?],
+        "biliup_video_get" => vec!["video".into(), "get".into(), req_safe_str("target")?],
         "biliup_video_text" => {
-            let mut v = vec!["video".into(), "text".into(), req_str("target")?];
+            let mut v = vec!["video".into(), "text".into(), req_safe_str("target")?];
             if let Some(n) = opt_u64("page") {
                 v.extend(["--page".into(), n.to_string()]);
             }
@@ -733,87 +961,213 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
                         "biliup_video_upload requires non-empty 'files' array",
                     )
                 })?;
-            let mut v = vec!["video".into(), "upload".into()];
+            let mut validated_files = Vec::with_capacity(files.len());
             for f in files {
-                let s = f.as_str().ok_or_else(|| {
-                    AgentExtError::invalid_argument("each entry in 'files' must be a string path")
-                })?;
-                v.push(s.to_string());
+                let s = f
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AgentExtError::invalid_argument(
+                            "each entry in 'files' must be a non-empty string path",
+                        )
+                    })?;
+                validate_no_nul(s, "files", tool_name)?;
+                validated_files.push(s.to_string());
             }
-            if let Some(s) = opt_str("title") {
-                v.extend(["--title".into(), s]);
+            let mut v = vec!["video".into(), "upload".into()];
+            if let Some(s) = opt_str("title")? {
+                push_opt_flag_value(&mut v, "--title", s);
             }
-            if let Some(s) = opt_str("desc") {
-                v.extend(["--desc".into(), s]);
+            if let Some(s) = opt_str("desc")? {
+                push_opt_flag_value(&mut v, "--desc", s);
             }
             if let Some(n) = opt_u64("tid") {
                 v.extend(["--tid".into(), n.to_string()]);
             }
             if let Some(tags) = obj.get("tags").and_then(Value::as_array) {
-                let joined: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
+                let mut joined = Vec::with_capacity(tags.len());
+                for t in tags {
+                    let ts = t.as_str().ok_or_else(|| {
+                        AgentExtError::invalid_argument("each entry in 'tags' must be a string")
+                    })?;
+                    validate_no_nul(ts, "tags", tool_name)?;
+                    if !ts.trim().is_empty() {
+                        joined.push(ts.trim());
+                    }
+                }
                 if !joined.is_empty() {
-                    v.extend(["--tag".into(), joined.join(",")]);
+                    push_opt_flag_value(&mut v, "--tag", joined.join(","));
                 }
             }
-            if let Some(s) = opt_str("cover") {
+            if let Some(s) = opt_safe_str("cover")? {
                 v.extend(["--cover".into(), s]);
             }
-            if let Some(s) = opt_str("template") {
+            if let Some(s) = opt_safe_str("template")? {
                 v.extend(["--template".into(), s]);
             }
             if let Some(n) = opt_u64("dtime") {
                 v.extend(["--dtime".into(), n.to_string()]);
             }
+            // Place `--` before positional file paths so filenames can NEVER inject CLI flags!
+            v.push("--".into());
+            v.extend(validated_files);
             v
         }
-        "biliup_video_status" => vec!["video".into(), "status".into(), req_str("vid")?],
-        "biliup_user_info" => match opt_str("uid") {
+        "biliup_video_status" => vec!["video".into(), "status".into(), req_safe_str("vid")?],
+        "biliup_user_info" => match parse_u64_field(obj, "uid", tool_name)? {
             Some(uid) => vec!["user".into(), "get".into(), uid],
             None => vec!["user".into(), "me".into()],
         },
         "biliup_history_list" => {
-            let kind = opt_str("kind").unwrap_or_else(|| "all".to_string());
-            let mut v = vec!["history".into(), kind];
+            let kind = opt_str("kind")?.unwrap_or_else(|| "all".to_string());
+            let valid_kind = match kind.as_str() {
+                "all" => "all",
+                "video" => "video",
+                "live" => "live",
+                "article" => "article",
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'kind' '{other}' for tool '{tool_name}': expected one of all, video, live, article"
+                    )));
+                }
+            };
+            let mut v = vec!["history".into(), valid_kind.into()];
             if let Some(n) = opt_u64("days") {
                 v.extend(["--days".into(), n.to_string()]);
             }
-            if let Some(s) = opt_str("keyword") {
-                v.extend(["--keyword".into(), s]);
+            if let Some(s) = opt_str("keyword")? {
+                push_opt_flag_value(&mut v, "--keyword", s);
             }
             if let Some(n) = opt_u64("max_items") {
                 v.extend(["--max-items".into(), n.to_string()]);
             }
             v
         }
-        "biliup_favorite_manage" => {
-            let action = req_str("action")?;
-            let is_positional_title = action == "create" || action == "edit";
-            let mut v = vec!["favorite".into(), action];
-            if let Some(s) = opt_str("folder_id") {
-                v.push(s);
-            }
-            if let Some(s) = opt_str("target_folder_id") {
-                v.push(s);
-            }
-            if let Some(s) = opt_str("vid") {
-                v.push(s);
-            }
-            if let Some(s) = opt_str("title") {
-                if is_positional_title {
-                    v.push(s);
-                } else {
-                    v.extend(["--title".into(), s]);
+        "biliup_favorite_get" => {
+            let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
+            match action.as_str() {
+                "list" => {
+                    let mut v = vec!["favorite".into(), "list".into()];
+                    if let Some(uid) = parse_u64_field(obj, "uid", tool_name)? {
+                        v.extend(["--uid".into(), uid]);
+                    }
+                    v
+                }
+                "items" => {
+                    let folder_id = req_u64_id("folder_id")?;
+                    let mut v = vec!["favorite".into(), "items".into(), folder_id];
+                    if let Some(s) = opt_str("keyword")? {
+                        push_opt_flag_value(&mut v, "--keyword", s);
+                    }
+                    if let Some(n) = opt_u64("page") {
+                        v.extend(["--page".into(), n.to_string()]);
+                    }
+                    if let Some(n) = opt_u64("page_size") {
+                        v.extend(["--page-size".into(), n.to_string()]);
+                    }
+                    v
+                }
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected list or items"
+                    )));
                 }
             }
-            if let Some(s) = opt_str("keyword") {
-                v.extend(["--keyword".into(), s]);
+        }
+        "biliup_favorite_manage" => {
+            let action = req_str("action")?;
+            match action.as_str() {
+                "list" => {
+                    let mut v = vec!["favorite".into(), "list".into()];
+                    if let Some(uid) = parse_u64_field(obj, "uid", tool_name)? {
+                        v.extend(["--uid".into(), uid]);
+                    }
+                    v
+                }
+                "items" => {
+                    let folder_id = req_u64_id("folder_id")?;
+                    let mut v = vec!["favorite".into(), "items".into(), folder_id];
+                    if let Some(s) = opt_str("keyword")? {
+                        push_opt_flag_value(&mut v, "--keyword", s);
+                    }
+                    if let Some(n) = opt_u64("page") {
+                        v.extend(["--page".into(), n.to_string()]);
+                    }
+                    if let Some(n) = opt_u64("page_size") {
+                        v.extend(["--page-size".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "create" => {
+                    let title = req_str("title")?;
+                    let mut v = vec!["favorite".into(), "create".into()];
+                    if let Some(intro) = opt_str("intro")? {
+                        push_opt_flag_value(&mut v, "--intro", intro);
+                    }
+                    if opt_bool("private") {
+                        v.push("--private".into());
+                    }
+                    v.push("--".into());
+                    v.push(title);
+                    v
+                }
+                "edit" => {
+                    let folder_id = req_u64_id("folder_id")?;
+                    let title = req_str("title")?;
+                    let mut v = vec!["favorite".into(), "edit".into()];
+                    if let Some(intro) = opt_str("intro")? {
+                        push_opt_flag_value(&mut v, "--intro", intro);
+                    }
+                    if opt_bool("private") {
+                        v.push("--private".into());
+                    }
+                    v.push("--".into());
+                    v.push(folder_id);
+                    v.push(title);
+                    v
+                }
+                "delete" => vec!["favorite".into(), "delete".into(), req_u64_id("folder_id")?],
+                "add" => vec![
+                    "favorite".into(),
+                    "add".into(),
+                    req_u64_id("folder_id")?,
+                    req_safe_str("vid")?,
+                ],
+                "remove" => vec![
+                    "favorite".into(),
+                    "remove".into(),
+                    req_u64_id("folder_id")?,
+                    req_safe_str("vid")?,
+                ],
+                "move" => vec![
+                    "favorite".into(),
+                    "move".into(),
+                    req_u64_id("folder_id")?,
+                    req_u64_id("target_folder_id")?,
+                    req_safe_str("vid")?,
+                ],
+                "clean" => vec!["favorite".into(), "clean".into(), req_u64_id("folder_id")?],
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, items, create, edit, delete, add, remove, move, clean"
+                    )));
+                }
             }
-            v
         }
         "biliup_comment_list" => {
-            let mut v = vec!["comment".into(), "list".into(), req_str("vid")?];
-            if let Some(s) = opt_str("sort") {
-                v.extend(["--sort".into(), s]);
+            let mut v = vec!["comment".into(), "list".into(), req_safe_str("vid")?];
+            if let Some(s) = opt_str("sort")? {
+                let valid = match s.as_str() {
+                    "hot" => "hot",
+                    "time" => "time",
+                    other => {
+                        return Err(AgentExtError::invalid_argument(format!(
+                            "invalid 'sort' '{other}' for tool '{tool_name}': expected hot or time"
+                        )));
+                    }
+                };
+                v.extend(["--sort".into(), valid.into()]);
             }
             if let Some(n) = opt_u64("page") {
                 v.extend(["--page".into(), n.to_string()]);
@@ -824,7 +1178,7 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             v
         }
         "biliup_comment_reply" => {
-            let vid = req_str("vid")?;
+            let vid = req_safe_str("vid")?;
             let rpid = opt_u64("rpid").ok_or_else(|| {
                 AgentExtError::invalid_argument("biliup_comment_reply requires integer 'rpid'")
             })?;
@@ -832,29 +1186,47 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             vec![
                 "comment".into(),
                 "reply".into(),
+                "--".into(),
                 vid,
                 rpid.to_string(),
                 message,
             ]
         }
         "biliup_danmaku_export" => {
-            let mut v = vec!["danmaku".into(), "export".into(), req_str("vid")?];
-            let fmt = opt_str("format").unwrap_or_else(|| "json".to_string());
-            v.extend(["--format".into(), fmt]);
+            let mut v = vec!["danmaku".into(), "export".into(), req_safe_str("vid")?];
+            let fmt = opt_str("format")?.unwrap_or_else(|| "json".to_string());
+            let valid_fmt = match fmt.as_str() {
+                "json" => "json",
+                "xml" => "xml",
+                "ass" => "ass",
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'format' '{other}' for tool '{tool_name}': expected json, xml, or ass"
+                    )));
+                }
+            };
+            v.extend(["--format".into(), valid_fmt.into()]);
             if let Some(n) = opt_u64("page") {
                 v.extend(["--page".into(), n.to_string()]);
             }
-            if let Some(s) = opt_str("output") {
+            if let Some(s) = opt_safe_str("output")? {
                 v.extend(["--output".into(), s]);
             }
             v
         }
         "biliup_danmaku_density" => {
+            let vid = opt_safe_str("vid")?;
+            let xml = opt_safe_str("local_xml")?;
+            if vid.is_none() && xml.is_none() {
+                return Err(AgentExtError::invalid_argument(
+                    "biliup_danmaku_density requires either 'vid' or 'local_xml'",
+                ));
+            }
             let mut v = vec!["danmaku".into(), "density".into()];
-            if let Some(vid) = opt_str("vid") {
+            if let Some(vid) = vid {
                 v.push(vid);
             }
-            if let Some(xml) = opt_str("local_xml") {
+            if let Some(xml) = xml {
                 v.extend(["--local-xml".into(), xml]);
             }
             if let Some(n) = opt_u64("bucket_secs") {
@@ -865,12 +1237,23 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             }
             v
         }
-        "biliup_dynamic_list" => match opt_str("uid") {
+        "biliup_dynamic_list" => match parse_u64_field(obj, "uid", tool_name)? {
             Some(uid) => vec!["dynamic".into(), "list".into(), uid],
             None => {
                 let mut v = vec!["dynamic".into(), "feed".into()];
-                if let Some(t) = opt_str("type") {
-                    v.extend(["--type".into(), t]);
+                if let Some(t) = opt_str("type")? {
+                    let valid = match t.as_str() {
+                        "all" => "all",
+                        "video" => "video",
+                        "article" => "article",
+                        "draw" => "draw",
+                        other => {
+                            return Err(AgentExtError::invalid_argument(format!(
+                                "invalid 'type' '{other}' for tool '{tool_name}': expected all, video, article, or draw"
+                            )));
+                        }
+                    };
+                    v.extend(["--type".into(), valid.into()]);
                 }
                 v
             }
@@ -889,35 +1272,113 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             }
             v
         }
+        "biliup_record_get" => {
+            let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
+            match action.as_str() {
+                "list" => vec!["record".into(), "list".into()],
+                "get" => vec!["record".into(), "get".into(), req_safe_str("id")?],
+                "history" => {
+                    let mut v = vec!["record".into(), "history".into()];
+                    if let Some(s) = opt_str("id")? {
+                        push_opt_flag_value(&mut v, "--streamer", s);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "files" => {
+                    let mut v = vec!["record".into(), "files".into()];
+                    if let Some(d) = opt_safe_str("dir")? {
+                        v.extend(["--dir".into(), d]);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, history, files"
+                    )));
+                }
+            }
+        }
         "biliup_record_manage" => {
             let action = req_str("action")?;
-            let mut v = vec!["record".into(), action];
-            if let Some(s) = opt_str("id") {
-                v.push(s);
+            match action.as_str() {
+                "list" => vec!["record".into(), "list".into()],
+                "get" => vec!["record".into(), "get".into(), req_safe_str("id")?],
+                "add" => {
+                    let url = req_safe_str("url")?;
+                    let remark = req_str("remark")?;
+                    let mut v = vec!["record".into(), "add".into(), url];
+                    push_opt_flag_value(&mut v, "--remark", remark);
+                    if let Some(s) = opt_safe_str("template")? {
+                        v.extend(["--template".into(), s]);
+                    }
+                    v
+                }
+                "update" => {
+                    let id = req_safe_str("id")?;
+                    let mut v = vec!["record".into(), "update".into(), id];
+                    if let Some(url) = opt_safe_str("url")? {
+                        v.extend(["--url".into(), url]);
+                    }
+                    if let Some(remark) = opt_str("remark")? {
+                        push_opt_flag_value(&mut v, "--remark", remark);
+                    }
+                    if let Some(s) = opt_safe_str("template")? {
+                        v.extend(["--template".into(), s]);
+                    }
+                    v
+                }
+                "remove" => vec!["record".into(), "remove".into(), req_safe_str("id")?],
+                "pause" => vec!["record".into(), "pause".into(), req_safe_str("id")?],
+                "resume" => vec!["record".into(), "resume".into(), req_safe_str("id")?],
+                "history" => {
+                    let mut v = vec!["record".into(), "history".into()];
+                    if let Some(s) = opt_str("id")? {
+                        push_opt_flag_value(&mut v, "--streamer", s);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "files" => {
+                    let mut v = vec!["record".into(), "files".into()];
+                    if let Some(d) = opt_safe_str("dir")? {
+                        v.extend(["--dir".into(), d]);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "cleanup" => {
+                    let mut v = vec!["record".into(), "cleanup".into()];
+                    if let Some(d) = opt_safe_str("dir")? {
+                        v.extend(["--dir".into(), d]);
+                    }
+                    if let Some(s) = opt_safe_str("older_than")? {
+                        v.extend(["--older-than".into(), s]);
+                    }
+                    v
+                }
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, add, update, remove, pause, resume, history, files, cleanup"
+                    )));
+                }
             }
-            if let Some(s) = opt_str("url") {
-                v.push(s);
-            }
-            if let Some(s) = opt_str("remark") {
-                v.extend(["--remark".into(), s]);
-            }
-            if let Some(s) = opt_str("template") {
-                v.extend(["--template".into(), s]);
-            }
-            if let Some(s) = opt_str("older_than") {
-                v.extend(["--older-than".into(), s]);
-            }
-            if let Some(n) = opt_u64("limit") {
-                v.extend(["--limit".into(), n.to_string()]);
-            }
-            v
         }
         "biliup_download" => {
-            let mut v = vec!["download".into(), req_str("url")?];
-            if let Some(s) = opt_str("output") {
+            let mut v = vec!["download".into(), req_safe_str("url")?];
+            if let Some(s) = opt_safe_str("output")? {
                 v.extend(["--output".into(), s]);
             }
-            if let Some(s) = opt_str("quality") {
+            if let Some(s) = opt_safe_str("quality")? {
                 v.extend(["--quality".into(), s]);
             }
             if let Some(n) = opt_u64("page") {
@@ -937,10 +1398,10 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             }
             v
         }
-        "biliup_media_info" => vec!["media".into(), "info".into(), req_str("file")?],
+        "biliup_media_info" => vec!["media".into(), "info".into(), req_safe_str("file")?],
         "biliup_media_highlights" => {
-            let mut v = vec!["media".into(), "highlights".into(), req_str("target")?];
-            if let Some(s) = opt_str("subtitle") {
+            let mut v = vec!["media".into(), "highlights".into(), req_safe_str("target")?];
+            if let Some(s) = opt_safe_str("subtitle")? {
                 v.extend(["--subtitle".into(), s]);
             }
             if let Some(n) = opt_u64("top") {
@@ -948,13 +1409,99 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             }
             v
         }
+        "biliup_task_get" => {
+            let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
+            match action.as_str() {
+                "list" => {
+                    let mut v = vec!["task".into(), "list".into()];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    if let Some(s) = opt_safe_str("status")? {
+                        v.extend(["--status".into(), s]);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "get" => {
+                    let mut v = vec!["task".into(), "get".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    v
+                }
+                "logs" => {
+                    let mut v = vec!["task".into(), "logs".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    if let Some(n) = opt_u64("lines") {
+                        v.extend(["--lines".into(), n.to_string()]);
+                    }
+                    v
+                }
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, logs"
+                    )));
+                }
+            }
+        }
         "biliup_task_manage" => {
             let action = req_str("action")?;
-            let mut v = vec!["task".into(), action];
-            if let Some(s) = opt_str("task_id") {
-                v.push(s);
+            match action.as_str() {
+                "list" => {
+                    let mut v = vec!["task".into(), "list".into()];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    if let Some(s) = opt_safe_str("status")? {
+                        v.extend(["--status".into(), s]);
+                    }
+                    if let Some(n) = opt_u64("limit") {
+                        v.extend(["--limit".into(), n.to_string()]);
+                    }
+                    v
+                }
+                "get" => {
+                    let mut v = vec!["task".into(), "get".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    v
+                }
+                "cancel" => {
+                    let mut v = vec!["task".into(), "cancel".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    v
+                }
+                "retry" => {
+                    let mut v = vec!["task".into(), "retry".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    v
+                }
+                "logs" => {
+                    let mut v = vec!["task".into(), "logs".into(), req_safe_str("task_id")?];
+                    if let Some(k) = opt_str("kind")? {
+                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                    }
+                    if let Some(n) = opt_u64("lines") {
+                        v.extend(["--lines".into(), n.to_string()]);
+                    }
+                    v
+                }
+                other => {
+                    return Err(AgentExtError::invalid_argument(format!(
+                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, cancel, retry, logs"
+                    )));
+                }
             }
-            v
         }
         "biliup_doctor" => vec!["doctor".into()],
         other => {
@@ -965,10 +1512,10 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
     };
 
     if opt_bool("dry_run") {
-        cli.push("--dry-run".into());
+        ensure_cli_flag(&mut cli, "--dry-run");
     }
     if opt_bool("confirm") {
-        cli.push("--yes".into());
+        ensure_cli_flag(&mut cli, "--yes");
     }
     Ok(cli)
 }
@@ -1302,13 +1849,15 @@ impl McpServer {
         }
 
         // Special guard for danmaku_export writing a file while --read-only is active.
+        let effective_mutating = is_tool_call_mutating(spec, arguments);
+        let effective_destructive = is_tool_call_destructive(spec, arguments);
         let writes_file_output = spec.name == "biliup_danmaku_export"
             && arguments
                 .get("output")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
-        if self.policy.read_only && (spec.mutating || writes_file_output) {
+        if self.policy.read_only && (effective_mutating || writes_file_output) {
             return Err(jsonrpc_error(
                 id.clone(),
                 ERR_PERMISSION,
@@ -1333,14 +1882,14 @@ impl McpServer {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        if spec.mutating && !self.policy.allow_write && !dry_run && !confirmed {
+        if effective_mutating && !self.policy.allow_write && !dry_run && !confirmed {
             let preview = json!({
                 "status": "confirmation_required",
                 "code": error_codes::CONFIRMATION_REQUIRED,
                 "requires_confirmation": true,
                 "tool": spec.name,
                 "domain": spec.domain,
-                "destructive": spec.destructive,
+                "destructive": effective_destructive,
                 "cli_args": cli_args_preview,
                 "arguments": redact_json(arguments),
                 "message": format!(
@@ -1382,15 +1931,16 @@ impl McpServer {
         }
 
         // First enforce domain/read-only policy before mapping args.
+        let effective_mutating = is_tool_call_mutating(spec, &arguments);
         if !self.policy.is_domain_allowed(spec.domain)
-            || (self.policy.read_only && spec.mutating)
+            || (self.policy.read_only && effective_mutating)
         {
             if let Err(err_resp) = self.check_tool_policy(&id, spec, &arguments, None) {
                 return err_resp;
             }
         }
 
-        let cli_args = match map_tool_to_cli_args(name, &arguments) {
+        let mut cli_args = match map_tool_to_cli_args(name, &arguments) {
             Ok(v) => v,
             Err(e) => {
                 return jsonrpc_error(
@@ -1406,6 +1956,16 @@ impl McpServer {
             Err(err_resp) => return err_resp,
             Ok(Some(preview)) => return mcp_tool_result(id, preview, false),
             Ok(None) => {}
+        }
+
+        // When `--allow-write` authorizes a mutating call (not dry-run), pass `--yes`
+        // so downstream non-interactive write gates do not fail with CONFIRMATION_REQUIRED.
+        let dry_run = arguments
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if effective_mutating && self.policy.allow_write && !dry_run {
+            ensure_cli_flag(&mut cli_args, "--yes");
         }
 
         // Register CancellationToken for notifications/cancelled.
@@ -1494,15 +2054,16 @@ impl McpServer {
                 .or_insert(Value::Bool(true));
         }
 
+        let target_mutating = is_tool_call_mutating(target_spec, &target_args);
         if !self.policy.is_domain_allowed(target_spec.domain)
-            || (self.policy.read_only && target_spec.mutating)
+            || (self.policy.read_only && target_mutating)
         {
             if let Err(err_resp) = self.check_tool_policy(&id, target_spec, &target_args, None) {
                 return err_resp;
             }
         }
 
-        let cli_args = match map_tool_to_cli_args(target_name, &target_args) {
+        let mut cli_args = match map_tool_to_cli_args(target_name, &target_args) {
             Ok(v) => v,
             Err(e) => {
                 return jsonrpc_error(id, ERR_INVALID_PARAMS, e.message, None);
@@ -1514,6 +2075,14 @@ impl McpServer {
             Err(err_resp) => return err_resp,
             Ok(Some(preview)) => return mcp_tool_result(id, preview, false),
             Ok(None) => {}
+        }
+
+        let dry_run = target_args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if target_mutating && self.policy.allow_write && !dry_run {
+            ensure_cli_flag(&mut cli_args, "--yes");
         }
 
         let snap = self
@@ -1554,8 +2123,10 @@ impl McpServer {
         spec: &McpToolSpec,
         arguments: &Value,
     ) -> Value {
-        if let Err(err_resp) = self.check_tool_policy(&id, spec, arguments, None) {
-            return err_resp;
+        if !self.policy.is_domain_allowed(spec.domain) || self.policy.read_only {
+            if let Err(err_resp) = self.check_tool_policy(&id, spec, arguments, None) {
+                return err_resp;
+            }
         }
         let Some(task_id) = arguments.get("task_id").and_then(Value::as_str) else {
             return jsonrpc_error(
@@ -1565,6 +2136,11 @@ impl McpServer {
                 None,
             );
         };
+        match self.check_tool_policy(&id, spec, arguments, None) {
+            Err(err_resp) => return err_resp,
+            Ok(Some(preview)) => return mcp_tool_result(id, preview, false),
+            Ok(None) => {}
+        }
         match self.tasks.cancel(task_id).await {
             Ok(snap) => mcp_tool_result(id, serde_json::to_value(&snap).unwrap_or(Value::Null), false),
             Err(e) => mcp_tool_result(id, serde_json::to_value(&e).unwrap_or(Value::Null), true),
@@ -1979,7 +2555,7 @@ fn mcp_tool_result(id: Value, payload: Value, is_error: bool) -> Value {
 pub async fn run(args: McpArgs, ctx: &ExtRuntimeContext) -> ExtResult<CommandOutput> {
     let executor: Arc<dyn McpCommandExecutor> = Arc::new(SubprocessMcpExecutor {
         account: ctx.account.clone(),
-        user_cookie: Some(ctx.user_cookie.clone()),
+        user_cookie: ctx.explicit_cookie.clone(),
     });
     run_with_executor(args, ctx, executor).await
 }
@@ -2042,6 +2618,7 @@ pub async fn run_with_executor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2121,8 +2698,11 @@ mod tests {
         assert_eq!(responses[1]["result"], json!({}));
 
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 28);
         assert!(tools.iter().any(|t| t["name"] == "biliup_search_video"));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_favorite_get"));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_record_get"));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_task_get"));
         assert!(tools.iter().any(|t| t["name"] == "mcp_task_start"));
 
         let resources = responses[3]["result"]["resources"].as_array().unwrap();
@@ -2156,6 +2736,9 @@ mod tests {
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"] == true));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_favorite_get"));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_record_get"));
+        assert!(tools.iter().any(|t| t["name"] == "biliup_task_get"));
         assert!(!tools.iter().any(|t| t["name"] == "biliup_video_upload"));
         assert!(!tools.iter().any(|t| t["name"] == "biliup_comment_reply"));
 
@@ -2179,7 +2762,7 @@ mod tests {
         assert_eq!(ok_resp["result"]["isError"], false);
         assert_eq!(
             ok_resp["result"]["structuredContent"]["received_args"],
-            json!(["search", "video", "rust"])
+            json!(["search", "video", "--", "rust"])
         );
     }
 
@@ -2257,7 +2840,7 @@ mod tests {
         assert_eq!(exec.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             executed["result"]["structuredContent"]["received_args"],
-            json!(["comment", "reply", "BV1xx", "99", "thanks", "--yes"])
+            json!(["comment", "reply", "--yes", "--", "BV1xx", "99", "thanks"])
         );
     }
 
@@ -2483,5 +3066,190 @@ mod tests {
             map_tool_to_cli_args("biliup_task_manage", &json!({"action": "cancel", "task_id": "t1", "confirm": true})).unwrap(),
             vec!["task", "cancel", "t1", "--yes"]
         );
+        // Fixed mappings for record update/history, favorite list, and trending filtering
+        assert_eq!(
+            map_tool_to_cli_args("biliup_record_manage", &json!({"action": "update", "id": "42", "url": "https://live.bilibili.com/2", "remark": "new"})).unwrap(),
+            vec!["record", "update", "42", "--url", "https://live.bilibili.com/2", "--remark", "new"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_record_manage", &json!({"action": "history", "id": "streamerA", "limit": 10})).unwrap(),
+            vec!["record", "history", "--streamer", "streamerA", "--limit", "10"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_favorite_manage", &json!({"action": "list", "uid": "12345"})).unwrap(),
+            vec!["favorite", "list", "--uid", "12345"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_trending", &json!({"kind": "hot", "category": "tech", "number": 5})).unwrap(),
+            vec!["trending", "hot"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_trending", &json!({"kind": "weekly", "category": "ignored", "number": 12})).unwrap(),
+            vec!["trending", "weekly", "--number", "12"]
+        );
+        // Split read-only tools
+        assert_eq!(
+            map_tool_to_cli_args("biliup_favorite_get", &json!({"action": "items", "folder_id": "999"})).unwrap(),
+            vec!["favorite", "items", "999"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_record_get", &json!({"action": "history", "id": "alice"})).unwrap(),
+            vec!["record", "history", "--streamer", "alice"]
+        );
+        assert_eq!(
+            map_tool_to_cli_args("biliup_task_get", &json!({"action": "logs", "task_id": "vod:1", "lines": 20})).unwrap(),
+            vec!["task", "logs", "vod:1", "--lines", "20"]
+        );
+    }
+
+    #[test]
+    fn mcp_blocks_subcommand_and_cli_flag_injection() {
+        // Invalid enum / subcommand injection MUST return INVALID_ARGUMENT
+        for (tool, args) in [
+            ("biliup_trending", json!({"kind": "hot --yes"})),
+            ("biliup_history_list", json!({"kind": "sync-index"})),
+            ("biliup_favorite_manage", json!({"action": "evil"})),
+            ("biliup_record_manage", json!({"action": "start-once"})),
+            ("biliup_task_manage", json!({"action": "delete-all"})),
+            ("biliup_video_get", json!({"target": "--account"})),
+            ("biliup_video_status", json!({"vid": "--yes"})),
+            ("biliup_download", json!({"url": "--account"})),
+            ("biliup_record_manage", json!({"action": "add", "url": "https://live.bilibili.com/1"})), // missing remark
+            ("biliup_record_manage", json!({"action": "get", "id": "--yes"})),
+        ] {
+            let err = map_tool_to_cli_args(tool, &args).unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::agent_ext::error_codes::INVALID_ARGUMENT,
+                "expected INVALID_ARGUMENT for {tool} with {args}"
+            );
+        }
+
+        // Files array with flag-like values MUST be separated by `--` so Clap never parses global flags!
+        let upload_args = map_tool_to_cli_args(
+            "biliup_video_upload",
+            &json!({"files": ["--account", "other", "--yes", "a.mp4"], "title": "-demo"}),
+        )
+        .unwrap();
+        let mut full_argv = vec!["biliup".to_string(), "--json".to_string()];
+        full_argv.extend(upload_args);
+        let parsed = crate::cli::Cli::try_parse_from(&full_argv).unwrap();
+        assert!(parsed.agent.account.is_none());
+        assert!(!parsed.agent.yes);
+
+        // Search keyword & comment message starting with `-` parse safely after `--`
+        let search_args = map_tool_to_cli_args(
+            "biliup_search_video",
+            &json!({"keyword": "--account other"}),
+        )
+        .unwrap();
+        let mut search_argv = vec!["biliup".to_string()];
+        search_argv.extend(search_args);
+        let parsed_search = crate::cli::Cli::try_parse_from(&search_argv).unwrap();
+        assert!(parsed_search.agent.account.is_none());
+
+        let reply_args = map_tool_to_cli_args(
+            "biliup_comment_reply",
+            &json!({"vid": "BV1xx411c7mD", "rpid": 42, "message": "--yes", "confirm": false}),
+        )
+        .unwrap();
+        let mut reply_argv = vec!["biliup".to_string()];
+        reply_argv.extend(reply_args);
+        let parsed_reply = crate::cli::Cli::try_parse_from(&reply_argv).unwrap();
+        assert!(!parsed_reply.agent.yes);
+    }
+
+    #[tokio::test]
+    async fn mcp_allow_write_auto_appends_yes_and_task_cancel_enforces_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ExtRuntimeContext::with_dirs(dir.path(), dir.path());
+
+        // 1. With allow_write=true and no confirm:true, mutating call auto-appends --yes before `--`
+        let exec = FakeCliExecutor::new(0);
+        let server_allow = McpServer::new(McpPolicy::new(false, true, vec![]), ctx.clone(), exec.clone());
+        let resp = server_allow
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"biliup_video_upload","arguments":{"files":["a.mp4"],"title":"demo"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["structuredContent"]["received_args"],
+            json!(["video", "upload", "--title", "demo", "--yes", "--", "a.mp4"])
+        );
+
+        // dry_run=true with allow_write=true MUST NOT append --yes
+        let dry_resp = server_allow
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"biliup_video_upload","arguments":{"files":["a.mp4"],"dry_run":true}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dry_resp["result"]["structuredContent"]["received_args"],
+            json!(["video", "upload", "--dry-run", "--", "a.mp4"])
+        );
+
+        // 2. With allow_write=false, mcp_task_cancel without confirm:true MUST return CONFIRMATION_REQUIRED preview!
+        let slow_exec = FakeCliExecutor::new(5000);
+        let server_gated = McpServer::new(McpPolicy::new(false, false, vec![]), ctx.clone(), slow_exec);
+        let started = server_gated
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mcp_task_start","arguments":{"tool":"biliup_doctor","arguments":{}}}}"#,
+            )
+            .await
+            .unwrap();
+        let task_id = started["result"]["structuredContent"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let cancel_preview = server_gated
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"mcp_task_cancel","arguments":{{"task_id":"{task_id}"}}}}}}"#
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cancel_preview["result"]["structuredContent"]["code"],
+            "CONFIRMATION_REQUIRED"
+        );
+        // Task must still be running!
+        let status = server_gated
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"mcp_task_status","arguments":{{"task_id":"{task_id}"}}}}}}"#
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status["result"]["structuredContent"]["status"], "running");
+
+        // Re-invoking mcp_task_cancel with confirm:true cancels it!
+        let cancelled = server_gated
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"mcp_task_cancel","arguments":{{"task_id":"{task_id}","confirm":true}}}}}}"#
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cancelled["result"]["structuredContent"]["status"],
+            "cancelled"
+        );
+
+        // 3. Read-only actions on composite manage tools do NOT trigger CONFIRMATION_REQUIRED
+        let read_exec = FakeCliExecutor::new(0);
+        let server_ro_action = McpServer::new(McpPolicy::new(false, false, vec![]), ctx, read_exec.clone());
+        let task_list = server_ro_action
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"biliup_task_manage","arguments":{"action":"list"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task_list["result"]["isError"], false);
+        assert_eq!(
+            task_list["result"]["structuredContent"]["received_args"],
+            json!(["task", "list"])
+        );
+        assert_eq!(read_exec.call_count.load(Ordering::SeqCst), 1);
     }
 }

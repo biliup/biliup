@@ -365,17 +365,17 @@ impl AgentError {
         }
         if lower.contains("rate limit")
             || lower.contains("too many requests")
-            || lower.contains("429")
-            || lower.contains("-412")
-            || lower.contains("-352")
-            || lower.contains("-509")
+            || contains_http_status(&lower, "429", "too many")
+            || contains_bili_error_code(&lower, "-412")
+            || contains_bili_error_code(&lower, "-352")
+            || contains_bili_error_code(&lower, "-509")
             || raw.contains("风控")
             || lower.contains("上传过快")
         {
             return Self::rate_limited(raw);
         }
         if lower.contains("expired")
-            || lower.contains("-111")
+            || contains_bili_error_code(&lower, "-111")
             || lower.contains("csrf")
             || lower.contains("refresh_token")
             || raw.contains("登录态已失效")
@@ -384,8 +384,8 @@ impl AgentError {
         }
         if lower.contains("open cookies file")
             || lower.contains("unauthorized")
-            || lower.contains("401")
-            || lower.contains("-101")
+            || contains_http_status(&lower, "401", "unauthorized")
+            || contains_bili_error_code(&lower, "-101")
             || lower.contains("not logged in")
             || raw.contains("未登录")
             || raw.contains("未找到登录凭据")
@@ -396,16 +396,16 @@ impl AgentError {
         }
         if lower.contains("permission denied")
             || lower.contains("forbidden")
-            || lower.contains("403")
-            || lower.contains("-403")
+            || contains_http_status(&lower, "403", "forbidden")
+            || contains_bili_error_code(&lower, "-403")
             || raw.contains("无权限")
         {
             return Self::permission_denied(raw);
         }
         if lower.contains("not found")
             || lower.contains("no such file")
-            || lower.contains("404")
-            || lower.contains("-404")
+            || contains_http_status(&lower, "404", "not found")
+            || contains_bili_error_code(&lower, "-404")
             || raw.contains("不存在")
             || raw.contains("没有找到")
         {
@@ -416,7 +416,7 @@ impl AgentError {
         }
         if lower.contains("already exists")
             || lower.contains("conflict")
-            || lower.contains("409")
+            || contains_http_status(&lower, "409", "conflict")
             || raw.contains("已存在")
         {
             return Self::conflict(raw);
@@ -444,6 +444,127 @@ impl AgentError {
         }
         Self::internal_error(raw)
     }
+
+    fn from_http_status_code(code: u16, msg: String) -> Self {
+        match code {
+            400 | 422 => Self::invalid_argument(msg),
+            401 => Self::auth_required(msg),
+            403 => Self::permission_denied(msg),
+            404 => Self::not_found(msg),
+            408 | 504 => Self::timeout(msg),
+            409 => Self::conflict(msg),
+            429 => Self::rate_limited(msg),
+            500..=599 => Self::upstream_error(msg),
+            _ => Self::upstream_error(msg).with_retryable(false),
+        }
+    }
+
+    fn from_reqwest_error_ref(req_err: &reqwest::Error) -> Self {
+        let msg = format_reqwest_error_without_url(req_err);
+        if req_err.is_timeout() {
+            return Self::timeout(msg);
+        }
+        if let Some(status) = req_err.status() {
+            let code = status.as_u16();
+            return Self::from_http_status_code(code, format!("HTTP {code}: {msg}"));
+        }
+        if req_err.is_connect() || req_err.is_request() || req_err.is_body() {
+            return Self::network_error(msg);
+        }
+        if req_err.is_decode() {
+            return Self::upstream_error(msg).with_retryable(false);
+        }
+        Self::network_error(msg)
+    }
+}
+
+fn contains_token_with_boundary(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack[start..].find(needle) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let end = abs + needle.len();
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn contains_http_status(lower: &str, code: &str, phrase: &str) -> bool {
+    let patterns = [
+        format!("http {code}"),
+        format!("http/{code}"),
+        format!("status {code}"),
+        format!("status: {code}"),
+        format!("status={code}"),
+        format!("status code {code}"),
+        format!("code {code}"),
+        format!("code: {code}"),
+        format!("code={code}"),
+        format!("{code} {phrase}"),
+    ];
+    patterns
+        .iter()
+        .any(|p| contains_token_with_boundary(lower, p))
+}
+
+fn contains_bili_error_code(lower: &str, code: &str) -> bool {
+    let patterns = [
+        format!("code {code}"),
+        format!("code: {code}"),
+        format!("code={code}"),
+        format!("({code})"),
+        format!("error {code}"),
+        format!("error: {code}"),
+    ];
+    if patterns
+        .iter()
+        .any(|p| contains_token_with_boundary(lower, p))
+    {
+        return true;
+    }
+    let mut start = 0;
+    while let Some(idx) = lower[start..].find(code) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | ':' | '=' | ','));
+        let end = abs + code.len();
+        let after_ok = end == lower.len()
+            || !lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + code.len();
+    }
+    false
+}
+
+fn format_reqwest_error_without_url(req_err: &reqwest::Error) -> String {
+    let raw = req_err.to_string();
+    let stripped = if let Some(url) = req_err.url() {
+        let needle = format!(" for url ({url})");
+        raw.replace(&needle, "")
+    } else {
+        raw
+    };
+    redact_str(&stripped)
 }
 
 impl fmt::Display for AgentError {
@@ -488,17 +609,7 @@ impl From<reqwest::Error> for AgentError {
         if let Some(status) = stripped.status() {
             let code = status.as_u16();
             let msg = format!("HTTP {code}: {stripped}");
-            return match code {
-                400 | 422 => Self::invalid_argument(msg),
-                401 => Self::auth_required(msg),
-                403 => Self::permission_denied(msg),
-                404 => Self::not_found(msg),
-                408 | 504 => Self::timeout(msg),
-                409 => Self::conflict(msg),
-                429 => Self::rate_limited(msg),
-                500..=599 => Self::upstream_error(msg),
-                _ => Self::upstream_error(msg).with_retryable(false),
-            };
+            return Self::from_http_status_code(code, msg);
         }
         if stripped.is_connect() || stripped.is_request() || stripped.is_body() {
             return Self::network_error(stripped.to_string());
@@ -681,6 +792,7 @@ impl From<error_stack::Report<AppError>> for AgentError {
         }
         if let Some(kind) = report.downcast_ref::<biliup::error::Kind>() {
             return match kind {
+                biliup::error::Kind::Reqwest(req_err) => Self::from_reqwest_error_ref(req_err),
                 biliup::error::Kind::RateLimit { code, message } => {
                     Self::rate_limited(format!("Rate limited (code {code}): {message}"))
                 }
@@ -692,22 +804,7 @@ impl From<error_stack::Report<AppError>> for AgentError {
             };
         }
         if let Some(req_err) = report.downcast_ref::<reqwest::Error>() {
-            if req_err.is_timeout() {
-                return Self::timeout(req_err.to_string());
-            }
-            if let Some(status) = req_err.status() {
-                return match status.as_u16() {
-                    401 => Self::auth_required(req_err.to_string()),
-                    403 => Self::permission_denied(req_err.to_string()),
-                    404 => Self::not_found(req_err.to_string()),
-                    429 => Self::rate_limited(req_err.to_string()),
-                    500..=599 => Self::upstream_error(req_err.to_string()),
-                    _ => Self::from_message(req_err.to_string()),
-                };
-            }
-            if req_err.is_connect() {
-                return Self::network_error(req_err.to_string());
-            }
+            return Self::from_reqwest_error_ref(req_err);
         }
         if let Some(AppError::Custom(msg)) = report.downcast_ref::<AppError>() {
             return Self::from_message(msg.clone());
@@ -947,6 +1044,92 @@ mod tests {
         let a_to = AgentError::from(e_to);
         assert_eq!(a_to.code, ErrorCode::Timeout);
         assert!(a_to.retryable);
+
+        server.abort();
+    }
+
+    #[test]
+    fn from_message_does_not_misclassify_bare_business_numbers_as_http_status() {
+        // Regression test: episode 4291 contains "429", room 14030 contains "403", port 14040 contains "404"
+        let ep_err = AgentError::from_message("episode 4291 不在这个小节里");
+        assert_ne!(ep_err.code, ErrorCode::RateLimited);
+        assert!(!ep_err.retryable);
+
+        let room_err = AgentError::from_message("invalid room 14030");
+        assert_eq!(room_err.code, ErrorCode::InvalidArgument);
+
+        let port_err = AgentError::from_message("invalid port 14040");
+        assert_eq!(port_err.code, ErrorCode::InvalidArgument);
+
+        let conflict_num = AgentError::from_message("invalid vid 40912");
+        assert_eq!(conflict_num.code, ErrorCode::InvalidArgument);
+
+        let auth_num = AgentError::from_message("invalid uid 14019");
+        assert_eq!(auth_num.code, ErrorCode::InvalidArgument);
+
+        // Contextual HTTP / Bilibili status codes MUST still classify accurately
+        assert_eq!(
+            AgentError::from_message("HTTP 429 Too Many Requests").code,
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            AgentError::from_message("status 401 from remote").code,
+            ErrorCode::AuthRequired
+        );
+        assert_eq!(
+            AgentError::from_message("status=403 access blocked").code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            AgentError::from_message("HTTP 404 item missing").code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            AgentError::from_message("status 409 resource version mismatch").code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            AgentError::from_message("Bilibili API error (-412): banned").code,
+            ErrorCode::RateLimited
+        );
+    }
+
+    #[tokio::test]
+    async fn app_report_reqwest_errors_strip_url_and_map_400_408_409_422_504() {
+        let app = axum::Router::new()
+            .route("/400", axum::routing::get(|| async { axum::http::StatusCode::BAD_REQUEST }))
+            .route("/408", axum::routing::get(|| async { axum::http::StatusCode::REQUEST_TIMEOUT }))
+            .route("/409", axum::routing::get(|| async { axum::http::StatusCode::CONFLICT }))
+            .route("/422", axum::routing::get(|| async { axum::http::StatusCode::UNPROCESSABLE_ENTITY }))
+            .route("/504", axum::routing::get(|| async { axum::http::StatusCode::GATEWAY_TIMEOUT }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        for (path, expected) in [
+            ("/400", ErrorCode::InvalidArgument),
+            ("/408", ErrorCode::Timeout),
+            ("/409", ErrorCode::Conflict),
+            ("/422", ErrorCode::InvalidArgument),
+            ("/504", ErrorCode::Timeout),
+        ] {
+            let req_err = client
+                .get(format!("http://{addr}{path}?csrf=secret_jct_leak"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap_err();
+            let report = error_stack::Report::new(req_err).change_context(AppError::Unknown);
+            let mapped = AgentError::from(report);
+            assert_eq!(mapped.code, expected, "path {path}");
+            assert!(
+                !mapped.message.contains("secret_jct_leak"),
+                "URL query leaked for {path}: {}",
+                mapped.message
+            );
+        }
 
         server.abort();
     }

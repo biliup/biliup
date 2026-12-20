@@ -789,10 +789,10 @@ pub async fn run_auth_cmd(
                 redact_credential_path(&target_path)
             ));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let _ = audit.log_write_outcome(
-                        flags,
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        target_account,
                         ctx_label,
                         "auth.login",
                         &spec.target,
@@ -802,7 +802,7 @@ pub async fn run_auth_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     if flags.is_non_interactive() {
                         return Err(AgentError::interaction_required(
                             "Interactive login is not available in non-interactive mode",
@@ -831,8 +831,8 @@ pub async fn run_auth_cmd(
                     if let Some(acc) = target_account {
                         let raw = serde_json::to_vec(&info)?;
                         let meta = store.save_account_bytes(acc, &raw, None, *activate)?;
-                        let _ = audit.log_write_outcome(
-                            flags,
+                        let _ = audit.log_write_outcome_with_account(
+                            Some(acc),
                             ctx_label,
                             "auth.login",
                             acc,
@@ -858,8 +858,8 @@ pub async fn run_auth_cmd(
                         save_login_info(&target_path, &info)
                             .await
                             .map_err(AgentError::from)?;
-                        let _ = audit.log_write_outcome(
-                            flags,
+                        let _ = audit.log_write_outcome_with_account(
+                            flags.account.as_deref(),
                             ctx_label,
                             "auth.login",
                             &redact_credential_path(&target_path),
@@ -881,6 +881,18 @@ pub async fn run_auth_cmd(
                         ))
                     }
                 }
+                Err(err) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        target_account,
+                        ctx_label,
+                        "auth.login",
+                        &spec.target,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
+                }
             }
         }
 
@@ -889,10 +901,10 @@ pub async fn run_auth_cmd(
                 .with_params(json!({"account": name}))
                 .with_effect(format!("Sets active default account to '{name}'"));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let _ = audit.log_write_outcome(
-                        flags,
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
                         ctx_label,
                         "auth.switch",
                         name,
@@ -902,10 +914,10 @@ pub async fn run_auth_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let res = store.switch_active(name);
-                    let _ = audit.log_write_outcome(
-                        flags,
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
                         ctx_label,
                         "auth.switch",
                         name,
@@ -924,6 +936,18 @@ pub async fn run_auth_cmd(
                         }),
                         format!("Switched active account to '{}'", meta.name),
                     ))
+                }
+                Err(err) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
+                        ctx_label,
+                        "auth.switch",
+                        name,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
                 }
             }
         }
@@ -949,10 +973,10 @@ pub async fn run_auth_cmd(
                     redact_credential_path(&resolved.path)
                 ));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let _ = audit.log_write_outcome(
-                        flags,
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
                         ctx_label,
                         "auth.refresh",
                         &target_label,
@@ -962,7 +986,7 @@ pub async fn run_auth_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     if !resolved.path.exists() {
                         return Err(AgentError::auth_required(format!(
                             "Credential file {} does not exist",
@@ -972,8 +996,8 @@ pub async fn run_auth_cmd(
                     let res = credential::renew_login_info_file(&resolved.path, proxy)
                         .await
                         .map_err(AgentError::from);
-                    let _ = audit.log_write_outcome(
-                        flags,
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
                         ctx_label,
                         "auth.refresh",
                         &target_label,
@@ -1007,6 +1031,18 @@ pub async fn run_auth_cmd(
                         format!("Refreshed credentials for {target_label}"),
                     ))
                 }
+                Err(err) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
+                        ctx_label,
+                        "auth.refresh",
+                        &target_label,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
+                }
             }
         }
 
@@ -1035,10 +1071,10 @@ pub async fn run_auth_cmd(
                 ))
                 .high_risk(true);
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let _ = audit.log_write_outcome(
-                        flags,
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
                         ctx_label,
                         "auth.logout",
                         &target_label,
@@ -1048,7 +1084,7 @@ pub async fn run_auth_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let outcome: AgentResult<Value> = if let Some(acc) = &resolved.account_name {
                         let removed = store.remove_account(acc)?;
                         Ok(json!({
@@ -1069,8 +1105,8 @@ pub async fn run_auth_cmd(
                         )))
                     };
 
-                    let _ = audit.log_write_outcome(
-                        flags,
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
                         ctx_label,
                         "auth.logout",
                         &target_label,
@@ -1083,6 +1119,18 @@ pub async fn run_auth_cmd(
                     );
                     let data = outcome?;
                     Ok((data, format!("Logged out {target_label}")))
+                }
+                Err(err) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        resolved.account_name.as_deref(),
+                        ctx_label,
+                        "auth.logout",
+                        &target_label,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
                 }
             }
         }
@@ -1104,10 +1152,10 @@ pub async fn run_auth_cmd(
                     "Imports credentials into <config_dir>/accounts/{name}.json (0600)"
                 ));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let _ = audit.log_write_outcome(
-                        flags,
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
                         ctx_label,
                         "auth.import",
                         name,
@@ -1117,10 +1165,10 @@ pub async fn run_auth_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let res = store.import_account(&expanded, name, *activate);
-                    let _ = audit.log_write_outcome(
-                        flags,
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
                         ctx_label,
                         "auth.import",
                         name,
@@ -1148,6 +1196,18 @@ pub async fn run_auth_cmd(
                                 .unwrap_or_else(|| "-".into())
                         ),
                     ))
+                }
+                Err(err) => {
+                    let _ = audit.log_write_outcome_with_account(
+                        Some(name),
+                        ctx_label,
+                        "auth.import",
+                        name,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
                 }
             }
         }

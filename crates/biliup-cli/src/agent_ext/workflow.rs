@@ -626,9 +626,72 @@ pub trait WorkflowStepExecutor: Send + Sync {
     async fn execute_step(&self, argv: &[String], timeout_secs: Option<u64>) -> Result<Value, String>;
 }
 
-/// Default process executor: invokes `current_exe()` for `biliup` steps and executes
-/// any other binary directly via OS `exec` (NEVER via `sh -c` or `cmd /C`).
-pub struct DirectProcessStepExecutor;
+/// Default process executor: invokes `current_exe()` for `biliup` steps (propagating parent
+/// `--account`, `--context`, explicit `--user-cookie`, `--proxy`, `BILIUP_CONFIG_DIR`, and
+/// `work_dir`) and executes any other binary directly via OS `exec` (NEVER via `sh -c` or `cmd /C`).
+#[derive(Debug, Clone, Default)]
+pub struct DirectProcessStepExecutor {
+    pub config_dir: Option<PathBuf>,
+    pub work_dir: Option<PathBuf>,
+    pub account: Option<String>,
+    pub context: Option<String>,
+    pub explicit_cookie: Option<PathBuf>,
+    pub proxy: Option<String>,
+}
+
+impl DirectProcessStepExecutor {
+    pub fn from_ctx(ctx: &ExtRuntimeContext) -> Self {
+        Self {
+            config_dir: Some(ctx.config_dir.clone()),
+            work_dir: Some(ctx.work_dir.clone()),
+            account: ctx.account.clone(),
+            context: ctx.context.clone(),
+            explicit_cookie: ctx.explicit_cookie.clone(),
+            proxy: ctx.proxy.clone(),
+        }
+    }
+
+    pub fn build_biliup_args(&self, step_args: &[String]) -> Vec<String> {
+        let has_flag = |names: &[&str]| -> bool {
+            step_args.iter().any(|arg| {
+                names
+                    .iter()
+                    .any(|n| arg == n || arg.starts_with(&format!("{n}=")))
+            })
+        };
+        let mut out = vec!["--json".to_string(), "--no-interactive".to_string()];
+        if let Some(ref acct) = self.account
+            && !acct.trim().is_empty()
+            && !has_flag(&["--account"])
+        {
+            out.push("--account".to_string());
+            out.push(acct.clone());
+        }
+        if let Some(ref ctx_name) = self.context
+            && !ctx_name.trim().is_empty()
+            && !has_flag(&["--context"])
+        {
+            out.push("--context".to_string());
+            out.push(ctx_name.clone());
+        }
+        if let Some(ref cookie) = self.explicit_cookie
+            && !cookie.as_os_str().is_empty()
+            && !has_flag(&["--user-cookie", "-u"])
+        {
+            out.push("--user-cookie".to_string());
+            out.push(cookie.to_string_lossy().into_owned());
+        }
+        if let Some(ref proxy) = self.proxy
+            && !proxy.trim().is_empty()
+            && !has_flag(&["--proxy", "-p"])
+        {
+            out.push("--proxy".to_string());
+            out.push(proxy.clone());
+        }
+        out.extend(step_args.iter().cloned());
+        out
+    }
+}
 
 #[async_trait::async_trait]
 impl WorkflowStepExecutor for DirectProcessStepExecutor {
@@ -639,13 +702,20 @@ impl WorkflowStepExecutor for DirectProcessStepExecutor {
         let mut cmd = if argv[0] == "biliup" {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("biliup"));
             let mut c = Command::new(exe);
-            c.arg("--json").arg("--no-interactive").args(&argv[1..]);
+            c.args(self.build_biliup_args(&argv[1..]));
             c
         } else {
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]);
             c
         };
+        if let Some(ref cfg) = self.config_dir {
+            cmd.env("BILIUP_CONFIG_DIR", cfg);
+        }
+        if let Some(ref wd) = self.work_dir {
+            cmd.current_dir(wd);
+        }
+        cmd.kill_on_drop(true);
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
         let out = tokio::time::timeout(timeout, cmd.output())
             .await
@@ -1168,7 +1238,7 @@ pub fn render_sample_workflow(name: &str, format: WorkflowFormat) -> ExtResult<S
 // ---------------------------------------------------------------------------
 
 pub async fn run(args: WorkflowArgs, ctx: &ExtRuntimeContext) -> ExtResult<CommandOutput> {
-    let executor = DirectProcessStepExecutor;
+    let executor = DirectProcessStepExecutor::from_ctx(ctx);
     run_with_executor(args, ctx, &executor).await
 }
 
@@ -1238,11 +1308,9 @@ pub async fn run_with_executor(
             inputs,
             event_json,
         } => {
+            ctx.check_write_allowed("workflow run")?;
             let effective_dry_run = ctx.dry_run;
             let effective_yes = ctx.yes;
-            if !effective_dry_run {
-                ctx.check_write_allowed("workflow run")?;
-            }
             let path = engine.resolve_workflow_path(&target)?;
             let def = WorkflowDef::load_from_path(&path)?;
             let overrides = parse_key_value_pairs(&inputs)?;
@@ -1272,6 +1340,9 @@ pub async fn run_with_executor(
                     executor,
                 )
                 .await?;
+            if state.status == WorkflowRunStatus::Failed {
+                return Err(workflow_failed_error(&state));
+            }
             let human = match state.status {
                 WorkflowRunStatus::AwaitingApproval => format!(
                     "Workflow '{}' paused at step '{}' awaiting approval '{}' (run_id: {}).\nApprove with: biliup agent approvals approve {}\nThen resume: biliup workflow resume {}",
@@ -1288,20 +1359,14 @@ pub async fn run_with_executor(
                     state.steps.len(),
                     state.run_id
                 ),
-                WorkflowRunStatus::Failed => format!(
-                    "Workflow '{}' failed (run_id: {}).",
-                    state.workflow_name, state.run_id
-                ),
                 _ => format!("Workflow '{}' status: {:?}.", state.workflow_name, state.status),
             };
             Ok((serde_json::to_value(&state).unwrap_or(Value::Null), human))
         }
         WorkflowSubcommand::Resume { run_id } => {
+            ctx.check_write_allowed("workflow resume")?;
             let effective_dry_run = ctx.dry_run;
             let effective_yes = ctx.yes;
-            if !effective_dry_run {
-                ctx.check_write_allowed("workflow resume")?;
-            }
             if effective_dry_run {
                 let state = engine.load_run_state(&run_id)?;
                 let plan = engine.build_dry_run_plan(
@@ -1319,6 +1384,9 @@ pub async fn run_with_executor(
             let state = engine
                 .resume(&run_id, effective_yes, ctx.account.clone(), executor)
                 .await?;
+            if state.status == WorkflowRunStatus::Failed {
+                return Err(workflow_failed_error(&state));
+            }
             Ok((
                 serde_json::to_value(&state).unwrap_or(Value::Null),
                 format!(
@@ -1376,6 +1444,27 @@ pub async fn run_with_executor(
             ))
         }
     }
+}
+
+fn workflow_failed_error(state: &WorkflowRunState) -> AgentExtError {
+    let failed_step = state.steps.iter().rev().find(|s| s.status == "failed");
+    let detail = match failed_step {
+        Some(s) => format!(
+            "workflow '{}' failed at step '{}' (run_id: {}): {}",
+            state.workflow_name,
+            s.step_id,
+            state.run_id,
+            s.error.as_deref().unwrap_or("unknown step error")
+        ),
+        None => format!(
+            "workflow '{}' failed (run_id: {})",
+            state.workflow_name, state.run_id
+        ),
+    };
+    AgentExtError::new(crate::agent_ext::error_codes::UPSTREAM_ERROR, detail).with_hint(format!(
+        "Inspect saved run state for run_id '{}' under <config_dir>/workflow_runs/{}.json.",
+        state.run_id, state.run_id
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1735,5 +1824,98 @@ mod tests {
         assert_eq!(state.steps[0].status, "failed");
         assert_eq!(state.steps[1].status, "ok");
         assert_eq!(state.steps[1].data["recovered"], true);
+    }
+
+    #[tokio::test]
+    async fn workflow_failed_step_returns_err_and_read_only_precedes_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_path = dir.path().join("fail-demo.yaml");
+        std::fs::write(
+            &wf_path,
+            r#"
+name: fail-demo
+steps:
+  - id: boom
+    command: ["biliup", "boom-step"]
+"#,
+        )
+        .unwrap();
+
+        let mut ctx = ExtRuntimeContext::with_dirs(dir.path(), dir.path());
+        ctx.read_only = true;
+        ctx.dry_run = true;
+        let exec = MockExecutor::new();
+        // --read-only MUST reject even when --dry-run is also set
+        let ro_err = run_with_executor(
+            WorkflowArgs {
+                action: WorkflowSubcommand::Run {
+                    target: wf_path.to_str().unwrap().into(),
+                    inputs: vec![],
+                    event_json: None,
+                },
+            },
+            &ctx,
+            &exec,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ro_err.code, crate::agent_ext::error_codes::READ_ONLY_MODE);
+
+        // Failing step MUST cause `run_with_executor` to return Err with run_id and step_id
+        ctx.read_only = false;
+        ctx.dry_run = false;
+        exec.set_response("boom-step", Err("upstream rejected".into()));
+        let fail_err = run_with_executor(
+            WorkflowArgs {
+                action: WorkflowSubcommand::Run {
+                    target: wf_path.to_str().unwrap().into(),
+                    inputs: vec![],
+                    event_json: None,
+                },
+            },
+            &ctx,
+            &exec,
+        )
+        .await
+        .unwrap_err();
+        assert!(fail_err.message.contains("boom"));
+        assert!(fail_err.message.contains("wfr_"));
+        assert!(fail_err.message.contains("upstream rejected"));
+    }
+
+    #[test]
+    fn direct_process_executor_propagates_parent_context_flags() {
+        let mut ctx = ExtRuntimeContext::with_dirs("/tmp/cfg", "/tmp/work");
+        ctx.account = Some("work".into());
+        ctx.context = Some("prod".into());
+        ctx.explicit_cookie = Some(PathBuf::from("/tmp/explicit.json"));
+        ctx.proxy = Some("http://127.0.0.1:7890".into());
+
+        let exec = DirectProcessStepExecutor::from_ctx(&ctx);
+        let args = exec.build_biliup_args(&["doctor".into(), "--offline".into()]);
+        assert_eq!(
+            args,
+            vec![
+                "--json",
+                "--no-interactive",
+                "--account",
+                "work",
+                "--context",
+                "prod",
+                "--user-cookie",
+                "/tmp/explicit.json",
+                "--proxy",
+                "http://127.0.0.1:7890",
+                "doctor",
+                "--offline",
+            ]
+        );
+
+        // Without explicit_cookie, --user-cookie is NOT injected (so --account takes effect!)
+        ctx.explicit_cookie = None;
+        let exec_no_cookie = DirectProcessStepExecutor::from_ctx(&ctx);
+        let args2 = exec_no_cookie.build_biliup_args(&["doctor".into()]);
+        assert!(!args2.contains(&"--user-cookie".to_string()));
+        assert!(args2.contains(&"--account".to_string()));
     }
 }

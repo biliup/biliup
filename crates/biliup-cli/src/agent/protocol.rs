@@ -295,6 +295,7 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
     "biliup_sid",
     "biliup.sid",
     "csrf",
+    "csrf_token",
 ];
 
 const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
@@ -313,6 +314,7 @@ const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "private_key",
     "session_cookie",
     "auth_token",
+    "csrf_token",
 ];
 
 /// Returns `true` if a JSON field name denotes sensitive credential material.
@@ -361,9 +363,12 @@ pub fn redact_credential_path(path: &Path) -> String {
 fn secret_kv_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Matches `SESSDATA=...`, `bili_jct: ...`, `"access_token":"..."`, `Authorization: Bearer ...`
+        // Matches `SESSDATA=...`, `bili_jct: ...`, `csrf=...`, `csrf_token=...`, `"api_key":"..."`, etc.
+        // Uses horizontal whitespace `[ \t]*` around separators and excludes `&`, `;`, `,`, quotes,
+        // braces, and newlines from values so multi-credential strings (`SESSDATA=a; SESSDATA=b`)
+        // and empty-first values (`SESSDATA=; SESSDATA=real`) redact every credential cleanly.
         Regex::new(
-            r#"(?i)\b(SESSDATA|bili_jct|DedeUserID__ckMd5|access_token|refresh_token|access_key|api_key|apikey|password|passwd|secret|auth_token|session_cookie|session_token|biliup\.sid|cookie)\b(\s*[:=]\s*|\s*["']\s*[:=]\s*["']?)(?:Bearer\s+)?([^\s;,}"'\r\n]+)"#,
+            r#"(?i)\b(SESSDATA|bili_jct|DedeUserID__ckMd5|access_token|refresh_token|access_key|csrf_token|csrf|api_key|apikey|password|passwd|secret|auth_token|session_cookie|session_token|biliup\.sid|cookie)\b([ \t]*[:=][ \t]*|[ \t]*["'][ \t]*[:=][ \t]*["']?)(?:Bearer[ \t]+)?([^\s;,&}"'\r\n]+)"#,
         )
         .expect("static secret kv regex")
     })
@@ -372,15 +377,19 @@ fn secret_kv_regex() -> &'static Regex {
 fn bearer_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s;,}"'\r\n]+)"#)
-            .expect("static bearer regex")
+        // Matches both `Authorization: Bearer/Basic/Token <secret>` and standalone `Bearer <secret>`
+        // tokens (case-insensitive, cursor-advancing across multiple tokens).
+        Regex::new(
+            r#"(?i)(Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+|\bBearer[ \t]+)([^\s;,&}"'\r\n]+)"#,
+        )
+        .expect("static bearer regex")
     })
 }
 
 fn url_userinfo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(https?://|socks[45]h?://)([^/\s:@]+):([^/\s@]+)@"#)
+        Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"#)
             .expect("static url userinfo regex")
     })
 }
@@ -895,5 +904,46 @@ mod tests {
             bad_page.effective_page().unwrap_err().code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn redaction_handles_multiple_empty_case_insensitive_csrf_apikey_and_url_userinfo() {
+        let multi = redact_str(
+            "SESSDATA=first_s; SESSDATA=second_s; sessdata=; SESSDATA=real_s; \
+             Bearer tok1; bearer tok2; csrf=csrf_a&csrf_token=csrf_b&ok=1; \
+             API_KEY=key_a; apikey=key_b; \
+             https://alice:pass123@example.com/hook rtmp://user:streamkey@live.example.com/app",
+        );
+        for secret in [
+            "first_s",
+            "second_s",
+            "real_s",
+            "tok1",
+            "tok2",
+            "csrf_a",
+            "csrf_b",
+            "key_a",
+            "key_b",
+            "pass123",
+            "streamkey",
+        ] {
+            assert!(
+                !multi.contains(secret),
+                "secret '{secret}' leaked in: {multi}"
+            );
+        }
+        assert!(multi.contains("ok=1"));
+        assert!(multi.contains("https://alice:[REDACTED]@example.com/hook"));
+        assert!(multi.contains("rtmp://user:[REDACTED]@live.example.com/app"));
+
+        // Cookie `{name, value}` object redaction including csrf_token
+        let cookie_obj = redact_value(json!([
+            {"name": "SESSDATA", "value": "val_sess"},
+            {"name": "csrf_token", "value": "val_csrf"},
+            {"name": "DedeUserID", "value": "99999"}
+        ]));
+        assert_eq!(cookie_obj[0]["value"], json!(REDACTED_VALUE));
+        assert_eq!(cookie_obj[1]["value"], json!(REDACTED_VALUE));
+        assert_eq!(cookie_obj[2]["value"], json!("99999"));
     }
 }

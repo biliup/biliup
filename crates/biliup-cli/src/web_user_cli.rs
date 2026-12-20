@@ -157,20 +157,28 @@ async fn reset_password_structured(
 }
 
 fn read_new_password(flags: &GlobalAgentFlags) -> AppResult<String> {
-    let password = if std::io::stdin().is_terminal() && !flags.no_interactive {
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    read_new_password_with_io(flags, stdin_is_tty, std::io::stdin().lock())
+}
+
+fn read_new_password_with_io<R: BufRead>(
+    flags: &GlobalAgentFlags,
+    stdin_is_tty: bool,
+    mut reader: R,
+) -> AppResult<String> {
+    let password = if !flags.is_non_interactive_with_tty(stdin_is_tty) {
         dialoguer::Password::new()
             .with_prompt("新密码")
             .with_confirmation("再输入一次", "两次输入不一致")
             .interact()
             .change_context(AppError::Unknown)?
-    } else if std::io::stdin().is_terminal() && flags.no_interactive {
+    } else if stdin_is_tty {
         bail!(AppError::Custom(
-            "[INTERACTION_REQUIRED] 非交互模式下请通过标准输入管道提供新密码".into()
+            "[INTERACTION_REQUIRED] 非交互或机器输出模式下请通过标准输入管道提供新密码".into()
         ));
     } else {
         let mut line = String::new();
-        std::io::stdin()
-            .lock()
+        reader
             .read_line(&mut line)
             .change_context(AppError::Unknown)?;
         line.trim_end_matches(['\r', '\n']).to_string()
@@ -178,4 +186,32 @@ fn read_new_password(flags: &GlobalAgentFlags) -> AppResult<String> {
     validate_new_password(&password)
         .map_err(|reason| Report::new(AppError::Custom(format!("[INVALID_ARGUMENT] {reason}"))))?;
     Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::ErrorCode;
+
+    #[test]
+    fn json_mode_on_tty_refuses_interactive_password_prompt() {
+        let json_flags = GlobalAgentFlags {
+            json: true,
+            yes: true,
+            ..Default::default()
+        };
+        let err = read_new_password_with_io(&json_flags, true, std::io::Cursor::new(b""))
+            .unwrap_err();
+        let agent_err = AgentError::from(err);
+        assert_eq!(agent_err.code, ErrorCode::InteractionRequired);
+
+        // Piped password still works under --json
+        let pw = read_new_password_with_io(
+            &json_flags,
+            false,
+            std::io::Cursor::new(b"ValidPass123!\n"),
+        )
+        .unwrap();
+        assert_eq!(pw, "ValidPass123!");
+    }
 }

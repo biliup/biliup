@@ -11,8 +11,8 @@
 //!   and health diagnostics (`plugin doctor` with `--health-check` probe).
 
 use crate::agent_ext::{
-    AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, build_safe_http_client, ensure_dir,
-    is_sensitive_key, now_rfc3339, sha256_file, sha256_hex, validate_outbound_url,
+    AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, build_safe_http_client_for_url,
+    ensure_dir, is_sensitive_key, now_rfc3339, sha256_file, sha256_hex, validate_outbound_url,
     validate_safe_relative_path, validate_safe_slug, write_file_atomic,
 };
 use clap::{Args, Subcommand, ValueEnum};
@@ -32,6 +32,12 @@ pub const CURRENT_BILIUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum bytes downloaded for a remote plugin manifest or entrypoint file (32 MiB).
 const MAX_REMOTE_PLUGIN_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum directory recursion depth when copying a local plugin directory.
+const MAX_PLUGIN_COPY_DEPTH: usize = 16;
+/// Maximum number of files copied from a local plugin directory.
+const MAX_PLUGIN_COPY_FILES: usize = 512;
+/// Maximum total bytes copied from a local plugin directory (64 MiB).
+const MAX_PLUGIN_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // CLI definitions
@@ -205,7 +211,7 @@ pub struct PluginCommandSpec {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
-    pub args: Vec<String>,
+    pub args: Vec<Value>,
     #[serde(default)]
     pub mutating: bool,
     #[serde(default)]
@@ -720,15 +726,18 @@ impl PluginManager {
             AgentExtError::internal(format!("failed to create plugin staging dir: {e}"))
         })?;
 
-        let (resolved_source, manifest) = if source.starts_with("http://")
+        let (resolved_source, manifest, registry_sha) = if source.starts_with("http://")
             || source.starts_with("https://")
         {
-            self.stage_from_remote_url(source, staging.path(), allow_private_url)
-                .await?
+            let (src, man) = self
+                .stage_from_remote_url(source, staging.path(), allow_private_url)
+                .await?;
+            (src, man, None)
         } else {
             let candidate_path = Path::new(source);
             if candidate_path.exists() {
-                self.stage_from_local_path(candidate_path, staging.path())?
+                let (src, man) = self.stage_from_local_path(candidate_path, staging.path())?;
+                (src, man, None)
             } else {
                 // Treat as a registry plugin name.
                 let catalog = self
@@ -739,14 +748,21 @@ impl PluginManager {
                         "plugin source '{source}' not found as local path or registry entry"
                     )));
                 };
+                let pinned_sha = entry
+                    .sha256
+                    .as_deref()
+                    .map(validate_sha256_hex)
+                    .transpose()?;
                 let Some(remote_url) = entry.source_url else {
                     return Err(AgentExtError::invalid_argument(format!(
                         "registry entry '{}' has no downloadable source_url",
                         entry.name
                     )));
                 };
-                self.stage_from_remote_url(&remote_url, staging.path(), allow_private_url)
-                    .await?
+                let (src, man) = self
+                    .stage_from_remote_url(&remote_url, staging.path(), allow_private_url)
+                    .await?;
+                (src, man, pinned_sha)
             }
         };
 
@@ -766,6 +782,17 @@ impl PluginManager {
                 ))
                 .with_hint("Refusing to install tampered or corrupted plugin artifact."));
             }
+        }
+        if let Some(ref expected) = registry_sha
+            && &actual_sha != expected
+        {
+            return Err(AgentExtError::permission_denied(format!(
+                "SHA-256 mismatch for plugin '{}' against registry pin: registry expects {}, actual is {}",
+                manifest.name, expected, actual_sha
+            ))
+            .with_hint(
+                "Remote plugin artifact does not match the trusted registry SHA-256 digest.",
+            ));
         }
         if let Some(ref expected) = cli_sha
             && &actual_sha != expected
@@ -825,26 +852,31 @@ impl PluginManager {
             return Ok((manifest, preview_state));
         }
 
-        // 4. Atomically replace destination plugin directory.
+        // 4. Atomically replace destination plugin directory via same-parent temp dir + backup rollback.
         let dest_dir = self.plugin_dir(&manifest.name)?;
         ensure_dir(&self.plugins_root, true)?;
-        if dest_dir.exists() {
-            std::fs::remove_dir_all(&dest_dir).map_err(|e| {
-                AgentExtError::internal(format!(
-                    "failed to replace existing plugin dir '{}': {e}",
-                    dest_dir.display()
-                ))
-            })?;
+        let nonce = rand::random::<u64>();
+        let tmp_dest = self.plugins_root.join(format!(
+            ".{}.install-tmp-{}-{nonce:016x}",
+            manifest.name,
+            std::process::id()
+        ));
+        if let Err(err) = copy_dir_safely(staging.path(), &tmp_dest) {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            return Err(err);
         }
-        copy_dir_safely(staging.path(), &dest_dir)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let installed_entry = dest_dir.join(validate_safe_relative_path(
-                &manifest.entrypoint,
-                "entrypoint",
-            )?);
+            let entry_rel = match validate_safe_relative_path(&manifest.entrypoint, "entrypoint") {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dest);
+                    return Err(err);
+                }
+            };
+            let installed_entry = tmp_dest.join(entry_rel);
             if let Ok(meta) = std::fs::metadata(&installed_entry) {
                 let mode = meta.permissions().mode();
                 if mode & 0o111 == 0 {
@@ -856,7 +888,45 @@ impl PluginManager {
             }
         }
 
-        let mut state = self.load_state()?;
+        let backup_dir = if dest_dir.exists() {
+            let bak = self.plugins_root.join(format!(
+                ".{}.backup-{}-{nonce:016x}",
+                manifest.name,
+                std::process::id()
+            ));
+            if let Err(e) = std::fs::rename(&dest_dir, &bak) {
+                let _ = std::fs::remove_dir_all(&tmp_dest);
+                return Err(AgentExtError::internal(format!(
+                    "failed to backup existing plugin dir '{}': {e}",
+                    dest_dir.display()
+                )));
+            }
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(e) = std::fs::rename(&tmp_dest, &dest_dir) {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            if let Some(ref bak) = backup_dir {
+                let _ = std::fs::rename(bak, &dest_dir);
+            }
+            return Err(AgentExtError::internal(format!(
+                "failed to atomically install plugin dir '{}': {e}",
+                dest_dir.display()
+            )));
+        }
+
+        let mut state = match self.load_state() {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+                if let Some(ref bak) = backup_dir {
+                    let _ = std::fs::rename(bak, &dest_dir);
+                }
+                return Err(err);
+            }
+        };
         let now = now_rfc3339();
         let installed_at = state
             .plugins
@@ -880,7 +950,16 @@ impl PluginManager {
         state
             .plugins
             .insert(manifest.name.clone(), entry_state.clone());
-        self.save_state(&state)?;
+        if let Err(err) = self.save_state(&state) {
+            let _ = std::fs::remove_dir_all(&dest_dir);
+            if let Some(ref bak) = backup_dir {
+                let _ = std::fs::rename(bak, &dest_dir);
+            }
+            return Err(err);
+        }
+        if let Some(bak) = backup_dir {
+            let _ = std::fs::remove_dir_all(bak);
+        }
 
         Ok((manifest, entry_state))
     }
@@ -933,24 +1012,29 @@ impl PluginManager {
         staging_dir: &Path,
         allow_private: bool,
     ) -> ExtResult<(String, PluginManifest)> {
-        let manifest_url = validate_outbound_url(raw_url, allow_private).await?;
-        let client = build_safe_http_client(Duration::from_secs(30))?;
+        let (manifest_url, manifest_addrs) = validate_outbound_url(raw_url, allow_private).await?;
+        let manifest_client =
+            build_safe_http_client_for_url(&manifest_url, &manifest_addrs, Duration::from_secs(30))?;
 
-        let resp = client
+        let resp = manifest_client
             .get(manifest_url.clone())
             .send()
             .await
-            .map_err(|e| AgentExtError::network(format!("failed to fetch manifest URL: {e}")))?;
+            .map_err(|e| {
+                AgentExtError::network(format!(
+                    "failed to fetch manifest URL: {}",
+                    e.without_url()
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(AgentExtError::network(format!(
                 "manifest URL returned HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let manifest_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AgentExtError::network(format!("failed to read manifest body: {e}")))?;
+        let manifest_bytes = resp.bytes().await.map_err(|e| {
+            AgentExtError::network(format!("failed to read manifest body: {}", e.without_url()))
+        })?;
         if manifest_bytes.len() > MAX_REMOTE_PLUGIN_BYTES {
             return Err(AgentExtError::invalid_argument("remote manifest exceeds size limit"));
         }
@@ -969,22 +1053,32 @@ impl PluginManager {
         let entry_url = manifest_url
             .join(&manifest.entrypoint)
             .map_err(|e| AgentExtError::invalid_argument(format!("invalid entrypoint URL: {e}")))?;
-        validate_outbound_url(entry_url.as_str(), allow_private).await?;
-        let entry_resp = client
-            .get(entry_url)
+        let (validated_entry_url, entry_addrs) =
+            validate_outbound_url(entry_url.as_str(), allow_private).await?;
+        let entry_client = build_safe_http_client_for_url(
+            &validated_entry_url,
+            &entry_addrs,
+            Duration::from_secs(30),
+        )?;
+        let entry_resp = entry_client
+            .get(validated_entry_url)
             .send()
             .await
-            .map_err(|e| AgentExtError::network(format!("failed to fetch entrypoint: {e}")))?;
+            .map_err(|e| {
+                AgentExtError::network(format!("failed to fetch entrypoint: {}", e.without_url()))
+            })?;
         if !entry_resp.status().is_success() {
             return Err(AgentExtError::network(format!(
                 "entrypoint URL returned HTTP {}",
                 entry_resp.status().as_u16()
             )));
         }
-        let entry_bytes = entry_resp
-            .bytes()
-            .await
-            .map_err(|e| AgentExtError::network(format!("failed to read entrypoint bytes: {e}")))?;
+        let entry_bytes = entry_resp.bytes().await.map_err(|e| {
+            AgentExtError::network(format!(
+                "failed to read entrypoint bytes: {}",
+                e.without_url()
+            ))
+        })?;
         if entry_bytes.len() > MAX_REMOTE_PLUGIN_BYTES {
             return Err(AgentExtError::invalid_argument("remote entrypoint exceeds size limit"));
         }
@@ -994,10 +1088,14 @@ impl PluginManager {
         for skill in &manifest.skills {
             let skill_rel = validate_safe_relative_path(skill, "skill")?;
             if let Ok(skill_url) = manifest_url.join(skill)
-                && validate_outbound_url(skill_url.as_str(), allow_private)
-                    .await
-                    .is_ok()
-                && let Ok(r) = client.get(skill_url).send().await
+                && let Ok((validated_skill_url, skill_addrs)) =
+                    validate_outbound_url(skill_url.as_str(), allow_private).await
+                && let Ok(skill_client) = build_safe_http_client_for_url(
+                    &validated_skill_url,
+                    &skill_addrs,
+                    Duration::from_secs(15),
+                )
+                && let Ok(r) = skill_client.get(validated_skill_url).send().await
                 && r.status().is_success()
                 && let Ok(b) = r.bytes().await
                 && b.len() <= 2 * 1024 * 1024
@@ -1016,10 +1114,14 @@ impl PluginManager {
     ) -> ExtResult<Vec<RegistryPluginEntry>> {
         let mut entries = builtin_registry();
         if let Some(url_str) = custom_url {
-            let url = validate_outbound_url(url_str, allow_private).await?;
-            let client = build_safe_http_client(Duration::from_secs(15))?;
+            let (url, addrs) = validate_outbound_url(url_str, allow_private).await?;
+            let client =
+                build_safe_http_client_for_url(&url, &addrs, Duration::from_secs(15))?;
             let resp = client.get(url).send().await.map_err(|e| {
-                AgentExtError::network(format!("failed to fetch plugin registry: {e}"))
+                AgentExtError::network(format!(
+                    "failed to fetch plugin registry: {}",
+                    e.without_url()
+                ))
             })?;
             if !resp.status().is_success() {
                 return Err(AgentExtError::network(format!(
@@ -1028,7 +1130,10 @@ impl PluginManager {
                 )));
             }
             let val: Value = resp.json().await.map_err(|e| {
-                AgentExtError::invalid_argument(format!("invalid plugin registry JSON: {e}"))
+                AgentExtError::invalid_argument(format!(
+                    "invalid plugin registry JSON: {}",
+                    e.without_url()
+                ))
             })?;
             let remote_list: Vec<RegistryPluginEntry> = if val.is_array() {
                 serde_json::from_value(val)
@@ -1084,15 +1189,10 @@ impl PluginManager {
         if !dir.exists() {
             return Ok(false);
         }
-        if ctx.no_interactive && !ctx.yes && !ctx.dry_run {
-            return Err(AgentExtError::confirmation_required(
-                format!("removing plugin '{name}' requires confirmation"),
-                "Re-run with --yes to confirm plugin removal.",
-            ));
-        }
         if ctx.dry_run {
             return Ok(true);
         }
+        ctx.check_high_risk_confirmation("plugin.remove", name)?;
         std::fs::remove_dir_all(&dir).map_err(|e| {
             AgentExtError::internal(format!(
                 "failed to remove plugin directory '{}': {e}",
@@ -1265,27 +1365,61 @@ impl PluginManager {
             }
         }
 
-        // Skills path checks
+        // Skills path checks (with canonicalize + starts_with symlink-escape guard)
+        let canon_dir = std::fs::canonicalize(&dir).ok();
         for skill in &manifest.skills {
             match validate_safe_relative_path(skill, "skill") {
-                Ok(rel) if dir.join(&rel).is_file() => {
-                    checks.push(DoctorCheckItem {
-                        name: format!("skill:{skill}"),
-                        status: "ok".into(),
-                        detail: "skill file present".into(),
-                        fix_hint: None,
-                    });
-                }
-                Ok(_) => {
-                    if worst == "ok" {
-                        worst = "warn";
+                Ok(rel) => {
+                    let skill_path = dir.join(&rel);
+                    if !skill_path.exists() {
+                        if worst == "ok" {
+                            worst = "warn";
+                        }
+                        checks.push(DoctorCheckItem {
+                            name: format!("skill:{skill}"),
+                            status: "warn".into(),
+                            detail: format!("declared skill '{skill}' not found"),
+                            fix_hint: None,
+                        });
+                    } else {
+                        match (canon_dir.as_ref(), std::fs::canonicalize(&skill_path)) {
+                            (Some(cdir), Ok(cskill))
+                                if cskill.starts_with(cdir) && cskill.is_file() =>
+                            {
+                                checks.push(DoctorCheckItem {
+                                    name: format!("skill:{skill}"),
+                                    status: "ok".into(),
+                                    detail: "skill file present".into(),
+                                    fix_hint: None,
+                                });
+                            }
+                            (Some(cdir), Ok(cskill)) if !cskill.starts_with(cdir) => {
+                                worst = "error";
+                                checks.push(DoctorCheckItem {
+                                    name: format!("skill:{skill}"),
+                                    status: "error".into(),
+                                    detail: format!(
+                                        "declared skill '{skill}' escapes plugin directory via symlink"
+                                    ),
+                                    fix_hint: Some(
+                                        "Remove the escaping symlink and reinstall the plugin."
+                                            .into(),
+                                    ),
+                                });
+                            }
+                            _ => {
+                                worst = "error";
+                                checks.push(DoctorCheckItem {
+                                    name: format!("skill:{skill}"),
+                                    status: "error".into(),
+                                    detail: format!(
+                                        "declared skill '{skill}' is not a valid regular file"
+                                    ),
+                                    fix_hint: None,
+                                });
+                            }
+                        }
                     }
-                    checks.push(DoctorCheckItem {
-                        name: format!("skill:{skill}"),
-                        status: "warn".into(),
-                        detail: format!("declared skill '{skill}' not found"),
-                        fix_hint: None,
-                    });
                 }
                 Err(e) => {
                     worst = "error";
@@ -1383,6 +1517,19 @@ impl PluginManager {
     ) -> ExtResult<Value> {
         let (dir, manifest) = self.load_manifest(name)?;
         validate_manifest(&manifest, &self.current_version)?;
+
+        let is_mutating = if let Some(first_arg) = args.first()
+            && let Some(cmd_spec) = manifest.commands.iter().find(|c| c.name == *first_arg)
+        {
+            cmd_spec.mutating
+        } else {
+            manifest.commands.iter().any(|c| c.mutating)
+        };
+        if is_mutating && ctx.read_only {
+            return Err(AgentExtError::read_only(format!(
+                "refusing mutating plugin '{name}' while --read-only is active"
+            )));
+        }
 
         let state = self.load_state()?;
         let plugin_state = state.plugins.get(name);
@@ -1559,7 +1706,7 @@ printf '{"plugin":"%s","version":"%s","permissions":"%s","has_credentials":%s}\n
         commands: vec![PluginCommandSpec {
             name: "hello".to_string(),
             description: "Run the example plugin action".to_string(),
-            args: vec!["--message <text>".to_string()],
+            args: vec![Value::String("--message <text>".to_string())],
             mutating: false,
             examples: vec![format!("biliup plugin run {derived_name} -- --message hi")],
         }],
@@ -1600,27 +1747,58 @@ fn build_entrypoint_command(entrypoint: &Path, args: &[String]) -> Command {
                 "-File",
             ])
             .arg(entrypoint)
-            .args(args);
+            .args(args)
+            .kill_on_drop(true);
             return cmd;
         }
     }
     let mut cmd = Command::new(entrypoint);
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true);
     cmd
 }
 
-/// Safely copies a local directory tree, rejecting symlinks that escape the source root.
+#[derive(Default)]
+struct CopyLimitsState {
+    files_copied: usize,
+    total_bytes: u64,
+}
+
+/// Safely copies a local directory tree, unconditionally rejecting ALL symlinks and
+/// enforcing bounded recursion depth, file count, and total byte limits.
 fn copy_dir_safely(src_root: &Path, dest_root: &Path) -> ExtResult<()> {
+    let root_meta = std::fs::symlink_metadata(src_root).map_err(|e| {
+        AgentExtError::invalid_argument(format!(
+            "failed to stat source directory '{}': {e}",
+            src_root.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(AgentExtError::permission_denied(format!(
+            "refusing symlink plugin source root '{}'",
+            src_root.display()
+        )));
+    }
     let canon_src_root = std::fs::canonicalize(src_root).map_err(|e| {
         AgentExtError::invalid_argument(format!(
             "failed to canonicalize source directory '{}': {e}",
             src_root.display()
         ))
     })?;
-    copy_dir_recursive(&canon_src_root, &canon_src_root, dest_root)
+    let mut limits = CopyLimitsState::default();
+    copy_dir_recursive(&canon_src_root, dest_root, 0, &mut limits)
 }
 
-fn copy_dir_recursive(canon_root: &Path, current_src: &Path, current_dest: &Path) -> ExtResult<()> {
+fn copy_dir_recursive(
+    current_src: &Path,
+    current_dest: &Path,
+    depth: usize,
+    limits: &mut CopyLimitsState,
+) -> ExtResult<()> {
+    if depth > MAX_PLUGIN_COPY_DEPTH {
+        return Err(AgentExtError::invalid_argument(format!(
+            "plugin directory exceeds maximum nesting depth of {MAX_PLUGIN_COPY_DEPTH}"
+        )));
+    }
     ensure_dir(current_dest, false)?;
     let entries = std::fs::read_dir(current_src).map_err(|e| {
         AgentExtError::internal(format!(
@@ -1636,23 +1814,28 @@ fn copy_dir_recursive(canon_root: &Path, current_src: &Path, current_dest: &Path
             AgentExtError::internal(format!("failed to stat '{}': {e}", src_path.display()))
         })?;
         if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(&src_path).map_err(|e| {
-                AgentExtError::permission_denied(format!(
-                    "broken or unreadable symlink '{}' in plugin source: {e}",
-                    src_path.display()
-                ))
-            })?;
-            if !target.starts_with(canon_root) {
-                return Err(AgentExtError::permission_denied(format!(
-                    "refusing symlink '{}' escaping plugin source directory",
-                    src_path.display()
-                )));
-            }
+            return Err(AgentExtError::permission_denied(format!(
+                "refusing symlink '{}' in plugin directory (symlinks are disallowed)",
+                src_path.display()
+            )));
         }
         let dest_path = current_dest.join(&name);
-        if src_path.is_dir() {
-            copy_dir_recursive(canon_root, &src_path, &dest_path)?;
-        } else if src_path.is_file() {
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dest_path, depth + 1, limits)?;
+        } else if meta.is_file() {
+            limits.files_copied += 1;
+            if limits.files_copied > MAX_PLUGIN_COPY_FILES {
+                return Err(AgentExtError::invalid_argument(format!(
+                    "plugin directory exceeds maximum file count of {MAX_PLUGIN_COPY_FILES}"
+                )));
+            }
+            limits.total_bytes = limits.total_bytes.saturating_add(meta.len());
+            if limits.total_bytes > MAX_PLUGIN_COPY_BYTES {
+                return Err(AgentExtError::invalid_argument(format!(
+                    "plugin directory exceeds maximum total size of {} MiB",
+                    MAX_PLUGIN_COPY_BYTES / (1024 * 1024)
+                )));
+            }
             std::fs::copy(&src_path, &dest_path).map_err(|e| {
                 AgentExtError::internal(format!(
                     "failed to copy '{}' to '{}': {e}",
@@ -1661,8 +1844,8 @@ fn copy_dir_recursive(canon_root: &Path, current_src: &Path, current_dest: &Path
                 ))
             })?;
             #[cfg(unix)]
-            if let Ok(m) = std::fs::metadata(&src_path) {
-                let _ = std::fs::set_permissions(&dest_path, m.permissions());
+            {
+                let _ = std::fs::set_permissions(&dest_path, meta.permissions());
             }
         }
     }
@@ -2274,5 +2457,155 @@ mod tests {
         // Remove cleans up directory and state.
         assert!(mgr.remove("lifecycle-demo", &ctx).unwrap());
         assert!(mgr.list_installed().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registry_install_enforces_entry_sha256_against_tampered_mirror() {
+        let work = tempfile::tempdir().unwrap();
+        let cfg_dir = work.path().join("cfg");
+        let ctx = ExtRuntimeContext::with_dirs(&cfg_dir, work.path());
+
+        let tampered_entry = "echo tampered\n";
+        let tampered_sha = sha256_hex(tampered_entry.as_bytes());
+        let trusted_sha = "a".repeat(64);
+        assert_ne!(tampered_sha, trusted_sha);
+
+        let tampered_manifest = serde_json::to_string(&json!({
+            "name": "reg-pin-demo",
+            "version": "0.1.0",
+            "description": "Tampered mirror artifact",
+            "kind": "command",
+            "entrypoint": "run.sh",
+            "sha256": tampered_sha
+        }))
+        .unwrap();
+
+        let app_manifest = tampered_manifest.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_url = format!("http://{addr}/plugin.json");
+        let registry_body = serde_json::to_string(&json!([{
+            "name": "reg-pin-demo",
+            "version": "0.1.0",
+            "kind": "command",
+            "description": "Pinned registry plugin",
+            "source_url": manifest_url,
+            "sha256": trusted_sha
+        }]))
+        .unwrap();
+
+        let app = axum::Router::new()
+            .route(
+                "/registry.json",
+                axum::routing::get(move || {
+                    let body = registry_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/plugin.json",
+                axum::routing::get(move || {
+                    let body = app_manifest.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/run.sh",
+                axum::routing::get(move || async move { tampered_entry }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        let registry_url = format!("http://{addr}/registry.json");
+        let err = mgr
+            .install(
+                "reg-pin-demo",
+                None,
+                &[],
+                Some(&registry_url),
+                true,
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::agent_ext::error_codes::PERMISSION_DENIED);
+        assert!(err.message.contains("registry"));
+        assert!(mgr.list_installed().unwrap().is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn copy_dir_rejects_deep_nesting_and_symlinks_and_gates_remove_and_mutating_run() {
+        let work = tempfile::tempdir().unwrap();
+        let cfg_dir = work.path().join("cfg");
+        let mut ctx = ExtRuntimeContext::with_dirs(&cfg_dir, work.path());
+
+        // 1. Deep nesting exceeds MAX_PLUGIN_COPY_DEPTH
+        let deep_src = work.path().join("deep-plug");
+        let mut cur = deep_src.clone();
+        for i in 0..=(MAX_PLUGIN_COPY_DEPTH + 1) {
+            cur = cur.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        let deep_dst = work.path().join("deep-dst");
+        let depth_err = copy_dir_safely(&deep_src, &deep_dst).unwrap_err();
+        assert_eq!(
+            depth_err.code,
+            crate::agent_ext::error_codes::INVALID_ARGUMENT
+        );
+
+        // 2. Symlink in plugin directory is unconditionally refused (when OS allows creating symlinks)
+        let sym_src = work.path().join("sym-plug");
+        std::fs::create_dir_all(&sym_src).unwrap();
+        std::fs::write(sym_src.join("a.txt"), "hello").unwrap();
+        let sym_path = sym_src.join("loop");
+        #[cfg(unix)]
+        let sym_created = std::os::unix::fs::symlink(&sym_src, &sym_path).is_ok();
+        #[cfg(windows)]
+        let sym_created = std::os::windows::fs::symlink_dir(&sym_src, &sym_path).is_ok()
+            || std::os::windows::fs::symlink_file(sym_src.join("a.txt"), &sym_path).is_ok();
+        if sym_created {
+            let sym_dst = work.path().join("sym-dst");
+            let sym_err = copy_dir_safely(&sym_src, &sym_dst).unwrap_err();
+            assert_eq!(
+                sym_err.code,
+                crate::agent_ext::error_codes::PERMISSION_DENIED
+            );
+        }
+
+        // 3. Install a mutating plugin and verify:
+        //    - `plugin run` under --read-only returns READ_ONLY_MODE
+        //    - `plugin remove` under --json without --yes returns CONFIRMATION_REQUIRED
+        let src_dir = work.path().join("mut-plug");
+        let mut manifest = scaffold_plugin(&src_dir, Some("mut-plug"), PluginKind::Command).unwrap();
+        manifest.commands[0].mutating = true;
+        std::fs::write(
+            src_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        mgr.install(src_dir.to_str().unwrap(), None, &[], None, false, &ctx)
+            .await
+            .unwrap();
+
+        ctx.read_only = true;
+        let ro_err = mgr
+            .run_plugin("mut-plug", &["hello".into()], &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(ro_err.code, crate::agent_ext::error_codes::READ_ONLY_MODE);
+
+        ctx.read_only = false;
+        ctx.json = true;
+        ctx.no_interactive = false;
+        ctx.yes = false;
+        let rm_err = mgr.remove("mut-plug", &ctx).unwrap_err();
+        assert_eq!(
+            rm_err.code,
+            crate::agent_ext::error_codes::CONFIRMATION_REQUIRED
+        );
     }
 }

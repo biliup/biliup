@@ -8,7 +8,7 @@
 
 use crate::agent_ext::{
     AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, append_jsonl_line,
-    build_safe_http_client, generate_id, now_rfc3339, redact_json, validate_outbound_url,
+    build_safe_http_client_for_url, generate_id, now_rfc3339, redact_json, validate_outbound_url,
     validate_safe_slug, write_file_atomic,
 };
 use clap::{Args, Subcommand, ValueEnum};
@@ -1073,12 +1073,7 @@ fn run_profile(action: ProfileSubcommand, ctx: &ExtRuntimeContext) -> ExtResult<
                     format!("[dry-run] Would delete agent profile '{account}'."),
                 ));
             }
-            if ctx.no_interactive && !ctx.yes {
-                return Err(AgentExtError::confirmation_required(
-                    format!("deleting agent profile '{account}' requires confirmation"),
-                    "Re-run with --yes to confirm deletion.",
-                ));
-            }
+            ctx.check_high_risk_confirmation("agent.profile.delete", &account)?;
             if !store.delete(&account)? {
                 return Err(AgentExtError::not_found(format!(
                     "agent profile '{account}' not found"
@@ -1166,6 +1161,7 @@ fn run_kb(action: KbSubcommand, ctx: &ExtRuntimeContext) -> ExtResult<CommandOut
                     format!("[dry-run] Would remove KB entry '{id}'."),
                 ));
             }
+            ctx.check_high_risk_confirmation("agent.kb.remove", &id)?;
             let Some(removed) = store.remove(&id)? else {
                 return Err(AgentExtError::not_found(format!(
                     "KB entry '{id}' not found"
@@ -1563,6 +1559,7 @@ fn run_approvals(
                     format!("[dry-run] Would approve item '{id}'."),
                 ));
             }
+            ctx.check_high_risk_confirmation("agent.approvals.approve", &id)?;
             let updated = queue.approve(&id, reviewer, note)?;
             let hint = updated
                 .workflow_run_id
@@ -1709,10 +1706,10 @@ pub async fn call_openai_compatible_draft(
     } else {
         format!("{normalized}/chat/completions")
     };
-    validate_outbound_url(&endpoint, allow_private).await?;
+    let (validated_url, addrs) = validate_outbound_url(&endpoint, allow_private).await?;
 
-    let client = build_safe_http_client(timeout)?;
-    let mut req = client.post(&endpoint).json(&json!({
+    let client = build_safe_http_client_for_url(&validated_url, &addrs, timeout)?;
+    let mut req = client.post(validated_url).json(&json!({
         "model": model,
         "messages": [
             { "role": "system", "content": prompt.system },
@@ -1724,15 +1721,16 @@ pub async fn call_openai_compatible_draft(
         req = req.bearer_auth(key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AgentExtError::network(format!("provider request failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        AgentExtError::network(format!("provider request failed: {}", e.without_url()))
+    })?;
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AgentExtError::network(format!("failed to read provider response: {e}")))?;
+    let body = resp.text().await.map_err(|e| {
+        AgentExtError::network(format!(
+            "failed to read provider response: {}",
+            e.without_url()
+        ))
+    })?;
     if !status.is_success() {
         let snippet: String = body.chars().take(300).collect();
         return Err(AgentExtError::new(
@@ -1859,7 +1857,10 @@ mod tests {
             .unwrap();
         assert_eq!(item.status, ApprovalStatus::Pending);
         // Secret field in payload must be redacted.
-        assert_eq!(item.payload["SESSDATA"], "***REDACTED***");
+        assert_eq!(
+            item.payload["SESSDATA"],
+            crate::agent::protocol::REDACTED_VALUE
+        );
 
         let pending = queue.list(ApprovalStatusFilter::Pending, None).unwrap();
         assert_eq!(pending.len(), 1);
@@ -2116,5 +2117,92 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(del_ok["deleted"], true);
+
+        // KB remove and approvals approve also enforce confirmation under --json without --yes!
+        let kb = KbStore::new(dir.path());
+        let entry = kb
+            .add("FAQ".into(), "answer".into(), KbEntryKind::Faq, None, vec![])
+            .unwrap();
+        let queue = ApprovalQueue::new(dir.path());
+        let apr = queue
+            .enqueue(NewApprovalRequest {
+                kind: ApprovalKind::CommentReply,
+                account: None,
+                title: "Reply".into(),
+                action: "comment.reply".into(),
+                target: "BV1xx#1".into(),
+                payload: json!({}),
+                workflow_run_id: None,
+            })
+            .unwrap();
+
+        ctx.no_interactive = false;
+        ctx.json = true;
+        ctx.yes = false;
+
+        let kb_err = run(
+            AgentArgs {
+                action: AgentSubcommand::Kb {
+                    action: KbSubcommand::Remove {
+                        id: entry.id.clone(),
+                    },
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            kb_err.code,
+            crate::agent_ext::error_codes::CONFIRMATION_REQUIRED
+        );
+
+        let apr_err = run(
+            AgentArgs {
+                action: AgentSubcommand::Approvals {
+                    action: ApprovalsSubcommand::Approve {
+                        id: apr.id.clone(),
+                        reviewer: None,
+                        note: None,
+                    },
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            apr_err.code,
+            crate::agent_ext::error_codes::CONFIRMATION_REQUIRED
+        );
+
+        ctx.yes = true;
+        let (kb_ok, _) = run(
+            AgentArgs {
+                action: AgentSubcommand::Kb {
+                    action: KbSubcommand::Remove { id: entry.id },
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kb_ok["removed"], true);
+
+        let (apr_ok, _) = run(
+            AgentArgs {
+                action: AgentSubcommand::Approvals {
+                    action: ApprovalsSubcommand::Approve {
+                        id: apr.id,
+                        reviewer: Some("tester".into()),
+                        note: None,
+                    },
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(apr_ok["status"], "approved");
     }
 }

@@ -922,16 +922,72 @@ fn check_plugins(config_dir: &Path) -> DoctorCheckItem {
             continue;
         }
         let ep_path = dir.join(ep_rel);
-        if !ep_path.is_file() {
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            issues.push(format!("{dir_name}: unable to canonicalize plugin directory"));
+            continue;
+        };
+        let Ok(canon_ep) = std::fs::canonicalize(&ep_path) else {
             issues.push(format!("{dir_name}: entrypoint '{entrypoint}' not found"));
             continue;
+        };
+        if !canon_ep.starts_with(&canon_dir) {
+            issues.push(format!(
+                "{dir_name}: entrypoint '{entrypoint}' escapes plugin directory via symlink"
+            ));
+            continue;
+        }
+        if !canon_ep.is_file() {
+            issues.push(format!(
+                "{dir_name}: entrypoint '{entrypoint}' is not a regular file"
+            ));
+            continue;
+        }
+        if let Some(skills) = manifest.get("skills").and_then(Value::as_array) {
+            let mut skill_escape = false;
+            for skill_val in skills {
+                if let Some(skill) = skill_val.as_str() {
+                    let s_rel = Path::new(skill);
+                    if s_rel.is_absolute()
+                        || s_rel.components().any(|c| {
+                            matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+                        })
+                    {
+                        issues.push(format!("{dir_name}: unsafe skill path '{skill}'"));
+                        skill_escape = true;
+                        break;
+                    }
+                    let s_path = dir.join(s_rel);
+                    if s_path.exists() {
+                        match std::fs::canonicalize(&s_path) {
+                            Ok(canon_s) if canon_s.starts_with(&canon_dir) && canon_s.is_file() => {}
+                            Ok(_) => {
+                                issues.push(format!(
+                                    "{dir_name}: skill '{skill}' escapes plugin directory via symlink"
+                                ));
+                                skill_escape = true;
+                                break;
+                            }
+                            Err(_) => {
+                                issues.push(format!(
+                                    "{dir_name}: unable to resolve skill '{skill}'"
+                                ));
+                                skill_escape = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if skill_escape {
+                continue;
+            }
         }
         if let Some(expected_sha) = manifest
             .get("sha256")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            match std::fs::read(&ep_path) {
+            match std::fs::read(&canon_ep) {
                 Ok(bytes) => {
                     let actual = format!("{:x}", Sha256::digest(&bytes));
                     if !actual.eq_ignore_ascii_case(expected_sha.trim()) {

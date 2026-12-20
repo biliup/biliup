@@ -12,7 +12,7 @@
 
 use crate::agent_ext::{
     AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, append_jsonl_line,
-    build_safe_http_client, generate_id, glob_match, now_rfc3339, redact_json,
+    build_safe_http_client_for_url, generate_id, glob_match, now_rfc3339, redact_json,
     validate_outbound_url,
 };
 use chrono::{DateTime, TimeZone, Utc};
@@ -711,41 +711,44 @@ pub async fn dispatch_webhooks(
         }
     };
     let sig = secret.map(|s| compute_webhook_signature(s, &body));
-    let client = match build_safe_http_client(Duration::from_secs(10)) {
-        Ok(c) => c,
-        Err(e) => {
-            return webhooks
-                .iter()
-                .map(|u| WebhookDeliveryResult {
-                    url: u.clone(),
-                    event_id: event.id.clone(),
-                    ok: false,
-                    status_code: None,
-                    error: Some(e.message.clone()),
-                })
-                .collect();
-        }
-    };
 
     let futs = webhooks.iter().map(|url| {
-        let client = client.clone();
         let body = body.clone();
         let sig = sig.clone();
         let url = url.clone();
         let event_id = event.id.clone();
         let event_type = event.event_type.clone();
         async move {
-            if let Err(err) = validate_outbound_url(&url, allow_private).await {
-                return WebhookDeliveryResult {
-                    url,
-                    event_id,
-                    ok: false,
-                    status_code: None,
-                    error: Some(err.message),
-                };
-            }
+            let (validated_url, addrs) = match validate_outbound_url(&url, allow_private).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return WebhookDeliveryResult {
+                        url,
+                        event_id,
+                        ok: false,
+                        status_code: None,
+                        error: Some(err.message),
+                    };
+                }
+            };
+            let client = match build_safe_http_client_for_url(
+                &validated_url,
+                &addrs,
+                Duration::from_secs(10),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    return WebhookDeliveryResult {
+                        url,
+                        event_id,
+                        ok: false,
+                        status_code: None,
+                        error: Some(err.message),
+                    };
+                }
+            };
             let mut req = client
-                .post(&url)
+                .post(validated_url)
                 .header("Content-Type", "application/json")
                 .header("X-Biliup-Event-Id", &event_id)
                 .header("X-Biliup-Event-Type", &event_type)
@@ -770,7 +773,7 @@ pub async fn dispatch_webhooks(
                     event_id,
                     ok: false,
                     status_code: None,
-                    error: Some(e.to_string()),
+                    error: Some(e.without_url().to_string()),
                 },
             }
         }
@@ -826,8 +829,9 @@ pub async fn poll_all_events(
 
     // 5. Optional remote biliup server poll (detects node.offline)
     if let Some(base) = remote_url
-        && validate_outbound_url(base, allow_private_remote).await.is_ok()
-        && let Ok(client) = build_safe_http_client(Duration::from_secs(5))
+        && let Ok((validated_base, addrs)) = validate_outbound_url(base, allow_private_remote).await
+        && let Ok(client) =
+            build_safe_http_client_for_url(&validated_base, &addrs, Duration::from_secs(5))
     {
         let status_url = format!("{}/v1/status", base.trim_end_matches('/'));
         match client.get(&status_url).send().await {
@@ -836,7 +840,7 @@ pub async fn poll_all_events(
                 let minute_bucket = Utc::now().timestamp() / 60;
                 let detail = match other {
                     Ok(r) => format!("HTTP {}", r.status().as_u16()),
-                    Err(e) => e.to_string(),
+                    Err(e) => e.without_url().to_string(),
                 };
                 collected.push(EventEnvelope::with_id_and_ts(
                     format!("monitor:node_offline:{base}:{minute_bucket}"),
@@ -972,11 +976,11 @@ pub async fn run(args: EventsArgs, ctx: &ExtRuntimeContext) -> ExtResult<Command
                 if !filter.matches(&e.event_type) {
                     return false;
                 }
-                if let Some(ref threshold) = since_dt
-                    && let Ok(ts) = DateTime::parse_from_rfc3339(&e.timestamp)
-                    && ts < *threshold
-                {
-                    return false;
+                if let Some(ref threshold) = since_dt {
+                    match DateTime::parse_from_rfc3339(&e.timestamp) {
+                        Ok(ts) if ts >= *threshold => {}
+                        _ => return false,
+                    }
                 }
                 true
             });
@@ -1118,7 +1122,10 @@ mod tests {
         assert!(!line.contains("secret-token"));
         let parsed: EventEnvelope = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed.event_type, "video.submitted");
-        assert_eq!(parsed.payload["SESSDATA"], "***REDACTED***");
+        assert_eq!(
+            parsed.payload["SESSDATA"],
+            crate::agent::protocol::REDACTED_VALUE
+        );
         assert_eq!(parsed.payload["bvid"], "BV1xx");
     }
 

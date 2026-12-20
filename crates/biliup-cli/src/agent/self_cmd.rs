@@ -174,6 +174,7 @@ pub async fn fetch_latest_release(
 ) -> AgentResult<ReleaseInfo> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("biliup-cli/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout.unwrap_or_else(|| Duration::from_secs(15)));
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let rp = reqwest::Proxy::all(p).map_err(|e| {

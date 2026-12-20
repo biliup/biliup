@@ -113,7 +113,7 @@ impl GlobalAgentFlags {
 
     /// Testable helper accepting an explicit TTY indicator.
     pub fn is_non_interactive_with_tty(&self, stdin_is_tty: bool) -> bool {
-        self.no_interactive || !stdin_is_tty
+        self.no_interactive || self.is_machine_output() || !stdin_is_tty
     }
 }
 
@@ -659,8 +659,8 @@ pub async fn run_context_cmd(
                 }))
                 .with_effect(format!("Writes context '{name}' to contexts.json"));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
                     let _ = audit.log_write_outcome(
                         flags,
                         &active_ctx_name,
@@ -672,7 +672,7 @@ pub async fn run_context_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let res = store.set(entry, *activate);
                     let _ = audit.log_write_outcome(
                         flags,
@@ -690,6 +690,18 @@ pub async fn run_context_cmd(
                     let human = format!("Saved context '{}' ({})", saved.name, saved.kind);
                     Ok((serde_json::to_value(&summary)?, human))
                 }
+                Err(err) => {
+                    let _ = audit.log_write_outcome(
+                        flags,
+                        &active_ctx_name,
+                        "context.set",
+                        name,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
+                }
             }
         }
         ContextSubcommand::Use { name } => {
@@ -697,8 +709,8 @@ pub async fn run_context_cmd(
                 .with_params(json!({"name": name}))
                 .with_effect(format!("Sets active execution context to '{name}'"));
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
                     let _ = audit.log_write_outcome(
                         flags,
                         &active_ctx_name,
@@ -710,7 +722,7 @@ pub async fn run_context_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let res = store.use_context(name);
                     let _ = audit.log_write_outcome(
                         flags,
@@ -730,6 +742,18 @@ pub async fn run_context_cmd(
                         format!("Switched active context to '{}'", activated.name),
                     ))
                 }
+                Err(err) => {
+                    let _ = audit.log_write_outcome(
+                        flags,
+                        &active_ctx_name,
+                        "context.use",
+                        name,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
+                }
             }
         }
         ContextSubcommand::Delete { name } => {
@@ -738,8 +762,8 @@ pub async fn run_context_cmd(
                 .with_effect(format!("Removes context '{name}' from contexts.json"))
                 .high_risk(true);
 
-            match check_write_gate(flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
                     let _ = audit.log_write_outcome(
                         flags,
                         &active_ctx_name,
@@ -751,7 +775,7 @@ pub async fn run_context_cmd(
                     );
                     Ok((preview.to_value(), preview.render_human()))
                 }
-                WriteGateOutcome::Proceed => {
+                Ok(WriteGateOutcome::Proceed) => {
                     let res = store.delete(name);
                     let _ = audit.log_write_outcome(
                         flags,
@@ -769,6 +793,18 @@ pub async fn run_context_cmd(
                         json!({"deleted": removed.name, "kind": removed.kind}),
                         format!("Deleted context '{}'", removed.name),
                     ))
+                }
+                Err(err) => {
+                    let _ = audit.log_write_outcome(
+                        flags,
+                        &active_ctx_name,
+                        "context.delete",
+                        name,
+                        Some(spec.params.clone()),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    Err(err)
                 }
             }
         }
@@ -830,6 +866,7 @@ impl RemoteClient {
 
         let mut builder = reqwest::Client::builder()
             .user_agent(format!("biliup-cli/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout.unwrap_or_else(|| Duration::from_secs(30)));
         if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
             let p = reqwest::Proxy::all(proxy_url).map_err(|e| {
@@ -858,7 +895,19 @@ impl RemoteClient {
 
     fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(token) = &self.auth_token {
-            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            let trimmed = token.trim();
+            let header_value = if trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                || trimmed
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
+            {
+                trimmed.to_string()
+            } else {
+                format!("Bearer {trimmed}")
+            };
+            req = req.header(reqwest::header::AUTHORIZATION, header_value);
         }
         if let Some(cookie) = &self.session_cookie {
             req = req.header(reqwest::header::COOKIE, cookie);
@@ -1231,5 +1280,84 @@ mod tests {
         assert_eq!(parse_timeout_duration("30").unwrap(), Duration::from_secs(30));
         assert_eq!(parse_timeout_duration("2m").unwrap(), Duration::from_secs(120));
         assert!(parse_timeout_duration("0s").is_err());
+    }
+
+    #[test]
+    fn machine_output_flags_force_non_interactive_even_on_tty() {
+        let human = GlobalAgentFlags::default();
+        assert!(!human.is_non_interactive_with_tty(true));
+        assert!(human.is_non_interactive_with_tty(false));
+
+        let json_flags = GlobalAgentFlags {
+            json: true,
+            ..Default::default()
+        };
+        assert!(json_flags.is_non_interactive_with_tty(true));
+
+        let jsonl_flags = GlobalAgentFlags {
+            jsonl: true,
+            ..Default::default()
+        };
+        assert!(jsonl_flags.is_non_interactive_with_tty(true));
+    }
+
+    #[tokio::test]
+    async fn remote_client_does_not_duplicate_bearer_basic_or_follow_redirects() {
+        let app = axum::Router::new()
+            .route(
+                "/v1/auth-echo",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    axum::Json(json!({ "auth": auth }))
+                }),
+            )
+            .route(
+                "/v1/redirect",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "http://127.0.0.1/v1/auth-echo")],
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let bearer_client = RemoteClient::new(
+            &format!("http://{addr}"),
+            Some("Bearer already-prefixed".into()),
+            None,
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let echoed = bearer_client.get_json("/v1/auth-echo", &[]).await.unwrap();
+        assert_eq!(echoed["auth"], json!("Bearer already-prefixed"));
+
+        let basic_client = RemoteClient::new(
+            &format!("http://{addr}"),
+            Some("Basic dXNlcjpwYXNz".into()),
+            None,
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let echoed_basic = basic_client.get_json("/v1/auth-echo", &[]).await.unwrap();
+        assert_eq!(echoed_basic["auth"], json!("Basic dXNlcjpwYXNz"));
+
+        // 302 redirect must NOT be followed automatically
+        let redir_err = bearer_client
+            .get_json("/v1/redirect", &[])
+            .await
+            .unwrap_err();
+        assert!(redir_err.message.contains("302"));
+
+        server.abort();
     }
 }
