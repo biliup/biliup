@@ -66,19 +66,33 @@ impl BilibiliVod {
         parse_bilibili_cookies_json(&text)
     }
 
-    async fn resolve_short_link(
-        client: &reqwest::Client,
-        url: &str,
-        headers: &HeaderMap,
-    ) -> VodResult<String> {
-        let resp = client
-            .get(url)
-            .headers(headers.clone())
-            .send()
-            .await
-            .map_err(|err| VodError::custom(format!("解析 b23.tv 短链失败: {err}")))?;
-        let final_url = resp.url().to_string();
-        validate_vod_url(&final_url)?;
+    async fn resolve_b23_short_link(client: &reqwest::Client, url: &str) -> VodResult<String> {
+        let (final_url, _) = resolve_short_link(
+            client,
+            url,
+            BILIBILI_USER_AGENT,
+            Some("zh-CN,zh;q=0.9"),
+            |u| {
+                u.host_str().is_some_and(|h| {
+                    matches!(
+                        h.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                        "b23.tv" | "www.b23.tv"
+                    )
+                })
+            },
+            |u| {
+                matches!(
+                    parse_bili_target(u.as_str()),
+                    Some(BiliTarget::Video { .. } | BiliTarget::Bangumi { .. })
+                )
+            },
+            false,
+        )
+        .await
+        .map_err(|err| match err {
+            VodError::UnsupportedUrl(u) => VodError::UnsupportedUrl(u),
+            other => VodError::custom(format!("解析 b23.tv 短链失败: {other}")),
+        })?;
         Ok(final_url)
     }
 
@@ -103,14 +117,14 @@ impl BilibiliVod {
             }
         }
 
-        let view_json: Value = request
+        let view_resp = request
             .client
             .get(view_url)
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|err| VodError::custom(format!("获取 B 站视频信息失败: {err}")))?
-            .json()
+            .map_err(|err| VodError::custom(format!("获取 B 站视频信息失败: {err}")))?;
+        let view_json: Value = read_json_bounded(view_resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|err| VodError::custom(format!("解析 B 站视频信息失败: {err}")))?;
 
@@ -211,6 +225,7 @@ impl BilibiliVod {
         } else {
             format!("https://www.bilibili.com/video/{id}")
         };
+        validate_vod_url(&webpage_url)?;
 
         let title = if pages.len() > 1 && !selected_page.part.trim().is_empty() {
             let part = selected_page.part.trim();
@@ -271,21 +286,21 @@ impl BilibiliVod {
                 .headers(headers.clone())
                 .send()
                 .await
-            && let Ok(json) = resp.json::<Value>().await
+            && let Ok(json) = read_json_bounded::<Value>(resp, MAX_VOD_RESPONSE_BYTES).await
             && let Some(parsed) = parse_playurl_envelope(&json, false)
         {
             return Ok(parsed);
         }
 
         // Unsigned fallback
-        let resp_json: Value = client
+        let fallback_resp = client
             .get(format!("{}/x/player/playurl", self.api_base))
             .query(&base_params)
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|err| VodError::custom(format!("获取 B 站播放地址失败: {err}")))?
-            .json()
+            .map_err(|err| VodError::custom(format!("获取 B 站播放地址失败: {err}")))?;
+        let resp_json: Value = read_json_bounded(fallback_resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|err| VodError::custom(format!("解析 B 站播放地址失败: {err}")))?;
 
@@ -326,14 +341,14 @@ impl BilibiliVod {
             }
         }
 
-        let season_json: Value = request
+        let season_resp = request
             .client
             .get(season_url)
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|err| VodError::custom(format!("获取 B 站番剧信息失败: {err}")))?
-            .json()
+            .map_err(|err| VodError::custom(format!("获取 B 站番剧信息失败: {err}")))?;
+        let season_json: Value = read_json_bounded(season_resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|err| VodError::custom(format!("解析 B 站番剧信息失败: {err}")))?;
 
@@ -355,26 +370,27 @@ impl BilibiliVod {
         let season: BangumiSeason = serde_json::from_value(result.clone())
             .map_err(|err| VodError::custom(format!("解析 B 站番剧详情失败: {err}")))?;
 
-        if season.episodes.is_empty() {
+        let all_episodes = flatten_bangumi_episodes(&season);
+        if all_episodes.is_empty() {
             return Err(VodError::custom("B 站番剧剧集列表为空"));
         }
 
         let selected_idx = if let Some(page) = requested_page {
-            validate_page_index(Some(page), season.episodes.len())?
+            validate_page_index(Some(page), all_episodes.len())?
         } else if let Some(target_ep) = ep_id {
-            season
-                .episodes
+            all_episodes
                 .iter()
                 .position(|ep| ep.id == target_ep)
                 .map(|i| i + 1)
-                .unwrap_or(1)
+                .ok_or_else(|| {
+                    VodError::FormatNotFound(format!("未在番剧剧集列表中找到 ep{target_ep}"))
+                })?
         } else {
             1
         };
 
-        let selected_ep = &season.episodes[selected_idx - 1];
-        let pages: Vec<VodPage> = season
-            .episodes
+        let selected_ep = &all_episodes[selected_idx - 1];
+        let pages: Vec<VodPage> = all_episodes
             .iter()
             .enumerate()
             .map(|(i, ep)| {
@@ -414,6 +430,9 @@ impl BilibiliVod {
             .unwrap_or_else(|| format!("ep{}", selected_ep.id));
         let full_title = format!("{base_title} - {ep_title}");
 
+        let webpage_url = format!("https://www.bilibili.com/bangumi/play/ep{}", selected_ep.id);
+        validate_vod_url(&webpage_url)?;
+
         Ok(VodInfo {
             platform: "bilibili".to_string(),
             id: format!("ep{}", selected_ep.id),
@@ -425,7 +444,7 @@ impl BilibiliVod {
                 .as_deref()
                 .or(season.cover.as_deref())
                 .and_then(normalize_cover_url),
-            webpage_url: format!("https://www.bilibili.com/bangumi/play/ep{}", selected_ep.id),
+            webpage_url,
             description: season.evaluate.and_then(non_empty),
             current_page: Some(selected_idx),
             pages,
@@ -463,21 +482,21 @@ impl BilibiliVod {
             .headers(headers.clone())
             .send()
             .await
-            && let Ok(json) = resp.json::<Value>().await
+            && let Ok(json) = read_json_bounded::<Value>(resp, MAX_VOD_RESPONSE_BYTES).await
             && let Some(parsed) = parse_playurl_envelope(&json, true)
         {
             return Ok(parsed);
         }
 
         // Fall back to legacy v1 endpoint
-        let resp_json: Value = client
+        let v1_resp = client
             .get(format!("{}/pgc/player/web/playurl", self.api_base))
             .query(&params)
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|err| VodError::custom(format!("获取 B 站番剧播放地址失败: {err}")))?
-            .json()
+            .map_err(|err| VodError::custom(format!("获取 B 站番剧播放地址失败: {err}")))?;
+        let resp_json: Value = read_json_bounded(v1_resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|err| VodError::custom(format!("解析 B 站番剧播放地址失败: {err}")))?;
 
@@ -536,7 +555,8 @@ impl VodPlugin for BilibiliVod {
             .ok_or_else(|| VodError::UnsupportedUrl(request.url.clone()))?;
 
         if let BiliTarget::ShortLink = target {
-            let resolved = Self::resolve_short_link(&request.client, &request.url, &headers).await?;
+            // NEVER send SESSDATA / Cookie to `b23.tv`!
+            let resolved = Self::resolve_b23_short_link(&request.client, &request.url).await?;
             target = match parse_bili_target(&resolved) {
                 Some(BiliTarget::ShortLink) | None => {
                     return Err(VodError::UnsupportedUrl(resolved));
@@ -591,7 +611,7 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
         .find(|(k, _)| k.eq_ignore_ascii_case("p"))
         .and_then(|(_, v)| v.parse::<usize>().ok());
 
-    if host == "b23.tv" {
+    if host == "b23.tv" || host == "www.b23.tv" {
         let seg = parsed.path_segments()?.next().unwrap_or("");
         if seg.is_empty() {
             return None;
@@ -613,8 +633,9 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
 
     if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("video") {
         let id = segments[1];
-        if id.len() > 2 && id[..2].eq_ignore_ascii_case("bv") {
-            let rest = &id[2..];
+        if id.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("bv"))
+            && let Some(rest) = id.get(2..)
+        {
             if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
                 return Some(BiliTarget::Video {
                     bvid: Some(format!("BV{rest}")),
@@ -622,17 +643,16 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
                     url_page,
                 });
             }
-        } else if id.len() > 2 && id[..2].eq_ignore_ascii_case("av") {
-            let digits = &id[2..];
-            if let Ok(aid) = digits.parse::<u64>()
-                && aid > 0
-            {
-                return Some(BiliTarget::Video {
-                    bvid: None,
-                    aid: Some(aid),
-                    url_page,
-                });
-            }
+        } else if id.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("av"))
+            && let Some(digits) = id.get(2..)
+            && let Ok(aid) = digits.parse::<u64>()
+            && aid > 0
+        {
+            return Some(BiliTarget::Video {
+                bvid: None,
+                aid: Some(aid),
+                url_page,
+            });
         }
         return None;
     }
@@ -642,8 +662,10 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
         && segments[1].eq_ignore_ascii_case("play")
     {
         let id = segments[2];
-        if id.len() > 2 && id[..2].eq_ignore_ascii_case("ep") {
-            if let Ok(ep_id) = id[2..].parse::<u64>()
+        if id.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("ep"))
+            && let Some(digits) = id.get(2..)
+        {
+            if let Ok(ep_id) = digits.parse::<u64>()
                 && ep_id > 0
             {
                 return Some(BiliTarget::Bangumi {
@@ -652,8 +674,9 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
                     url_page,
                 });
             }
-        } else if id.len() > 2 && id[..2].eq_ignore_ascii_case("ss")
-            && let Ok(season_id) = id[2..].parse::<u64>()
+        } else if id.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("ss"))
+            && let Some(digits) = id.get(2..)
+            && let Ok(season_id) = digits.parse::<u64>()
             && season_id > 0
         {
             return Some(BiliTarget::Bangumi {
@@ -720,11 +743,13 @@ fn normalize_cover_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("//") {
-        Some(format!("https:{trimmed}"))
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
     } else {
-        Some(trimmed.to_string())
-    }
+        trimmed.to_string()
+    };
+    validate_vod_url(&candidate).ok()?;
+    Some(candidate)
 }
 
 fn format_bangumi_episode_title(ep: &BangumiEpisode, fallback_idx: usize) -> String {
@@ -797,6 +822,14 @@ struct BangumiSeason {
     up_info: Option<BangumiUpInfo>,
     #[serde(default)]
     episodes: Vec<BangumiEpisode>,
+    #[serde(default)]
+    section: Vec<BangumiSection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BangumiSection {
+    #[serde(default)]
+    episodes: Vec<BangumiEpisode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -805,7 +838,7 @@ struct BangumiUpInfo {
     uname: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct BangumiEpisode {
     id: u64,
     cid: u64,
@@ -823,6 +856,24 @@ struct BangumiEpisode {
     cover: Option<String>,
     #[serde(default)]
     badge: Option<String>,
+}
+
+fn flatten_bangumi_episodes(season: &BangumiSeason) -> Vec<BangumiEpisode> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for ep in &season.episodes {
+        if ep.id > 0 && ep.cid > 0 && seen_ids.insert(ep.id) {
+            out.push(ep.clone());
+        }
+    }
+    for sec in &season.section {
+        for ep in &sec.episodes {
+            if ep.id > 0 && ep.cid > 0 && seen_ids.insert(ep.id) {
+                out.push(ep.clone());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,13 +941,20 @@ struct DashStream {
 }
 
 impl DashStream {
+    fn clean_base_url(&self) -> Option<String> {
+        let trimmed = self.base_url.trim();
+        validate_vod_url(trimmed).ok()?;
+        Some(trimmed.to_string())
+    }
+
     fn backup_urls(&self) -> Vec<String> {
         self.backup_url
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .filter(|u| !u.trim().is_empty())
-            .cloned()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty() && validate_vod_url(u).is_ok())
+            .map(str::to_string)
             .collect()
     }
 
@@ -943,7 +1001,8 @@ impl DashStream {
     }
 
     fn bitrate_kbps(&self) -> Option<u32> {
-        self.bandwidth.map(|bps| (bps / 1000) as u32)
+        self.bandwidth
+            .map(|bps| u32::try_from(bps / 1000).unwrap_or(u32::MAX))
     }
 
     fn parsed_fps(&self) -> Option<f32> {
@@ -955,11 +1014,11 @@ impl DashStream {
             let n = num.trim().parse::<f32>().ok()?;
             let d = den.trim().parse::<f32>().ok()?;
             if d > 0.0 {
-                return Some(n / d);
+                return sanitize_fps(Some(n / d));
             }
             return None;
         }
-        raw.parse::<f32>().ok().filter(|f| *f > 0.0)
+        sanitize_fps(raw.parse::<f32>().ok())
     }
 }
 
@@ -1016,7 +1075,7 @@ fn build_formats_from_playurl(
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .filter(|a| !a.base_url.trim().is_empty())
+            .filter(|a| a.clean_base_url().is_some())
             .collect();
         let dolby_audios: Vec<&DashStream> = dash
             .dolby
@@ -1024,13 +1083,13 @@ fn build_formats_from_playurl(
             .and_then(|d| d.audio.as_deref())
             .unwrap_or(&[])
             .iter()
-            .filter(|a| !a.base_url.trim().is_empty())
+            .filter(|a| a.clean_base_url().is_some())
             .collect();
         let flac_audio: Option<&DashStream> = dash
             .flac
             .as_ref()
             .and_then(|f| f.audio.as_ref())
-            .filter(|a| !a.base_url.trim().is_empty());
+            .filter(|a| a.clean_base_url().is_some());
 
         // Prefer AAC/MP4A for maximum mobile compatibility on iOS/Android, then highest bandwidth.
         standard_audios.sort_by(|a, b| {
@@ -1045,6 +1104,7 @@ fn build_formats_from_playurl(
             .copied()
             .or_else(|| dolby_audios.first().copied())
             .or(flac_audio);
+        let best_audio_url = best_audio.and_then(DashStream::clean_base_url);
 
         let max_returned_qn = dash
             .video
@@ -1056,14 +1116,15 @@ fn build_formats_from_playurl(
         let unauth_capped = !is_authenticated && max_accept_qn > max_returned_qn;
 
         for (idx, v) in dash.video.iter().enumerate() {
-            if v.base_url.trim().is_empty() {
+            let Some(video_url) = v.clean_base_url() else {
                 continue;
-            }
+            };
             let fps = v.parsed_fps();
             let vcodec = v.resolved_codec(false);
             let acodec = best_audio.and_then(|a| a.resolved_codec(true));
             let height = v.height.or_else(|| qn_to_height(v.id));
             let width = v.width;
+            let eff_h = effective_height(width, height);
             let codec_slug = vcodec
                 .as_deref()
                 .unwrap_or("vid")
@@ -1071,14 +1132,16 @@ fn build_formats_from_playurl(
             let base_id = format!("dash-{}-{codec_slug}", v.id);
             let format_id = ensure_unique_id(base_id, idx, &mut used_ids);
             let bitrate_kbps = v.bitrate_kbps();
-            let total_bps = v.bandwidth.unwrap_or(0)
-                + best_audio.and_then(|a| a.bandwidth).unwrap_or(0);
+            let total_bps = v
+                .bandwidth
+                .unwrap_or(0)
+                .saturating_add(best_audio.and_then(|a| a.bandwidth).unwrap_or(0));
             let filesize = duration_secs
                 .filter(|d| *d > 0.0 && total_bps > 0)
                 .map(|d| (total_bps as f64 * d / 8.0) as u64);
 
-            let label = format_quality_label(height, fps, vcodec.as_deref(), false, bitrate_kbps);
-            let quality_rank = bili_video_quality_rank(v.id, height, fps, vcodec.as_deref());
+            let label = format_quality_label(eff_h, fps, vcodec.as_deref(), false, bitrate_kbps);
+            let quality_rank = bili_video_quality_rank(v.id, eff_h, fps, vcodec.as_deref());
             let requires_login = v.id >= 80 || unauth_capped;
 
             formats.push(VodFormat {
@@ -1094,9 +1157,9 @@ fn build_formats_from_playurl(
                 filesize,
                 ext: "mp4".to_string(),
                 kind: VodStreamKind::Dash {
-                    video_url: v.base_url.clone(),
+                    video_url,
                     video_backup_urls: v.backup_urls(),
-                    audio_url: best_audio.map(|a| a.base_url.clone()),
+                    audio_url: best_audio_url.clone(),
                     audio_backup_urls: best_audio.map(|a| a.backup_urls()).unwrap_or_default(),
                 },
                 headers: headers.clone(),
@@ -1118,6 +1181,9 @@ fn build_formats_from_playurl(
         }
 
         for (idx, (a, is_premium_audio)) in audio_entries.into_iter().enumerate() {
+            let Some(audio_base_url) = a.clean_base_url() else {
+                continue;
+            };
             let acodec = a.resolved_codec(true);
             let codec_slug = acodec
                 .as_deref()
@@ -1151,7 +1217,7 @@ fn build_formats_from_playurl(
                 filesize,
                 ext: "m4a".to_string(),
                 kind: VodStreamKind::Dash {
-                    video_url: a.base_url.clone(),
+                    video_url: audio_base_url,
                     video_backup_urls: a.backup_urls(),
                     audio_url: None,
                     audio_backup_urls: Vec::new(),
@@ -1167,6 +1233,17 @@ fn build_formats_from_playurl(
     if formats.is_empty()
         && let Some(ref durls) = play_data.durl
     {
+        let valid_durls: Vec<&DurlEntry> = durls
+            .iter()
+            .filter(|d| validate_vod_url(d.url.trim()).is_ok())
+            .collect();
+        if valid_durls.len() > 1 {
+            return Err(VodError::custom(format!(
+                "该旧版 B 站视频仅返回多段分片流（共 {} 段），为避免仅下载首段造成截断已拒绝，请提供登录 Cookie 获取完整 DASH 流",
+                valid_durls.len()
+            )));
+        }
+
         let qn = play_data.quality.unwrap_or(0);
         let unauth_capped = !is_authenticated && max_accept_qn > qn;
         let height = qn_to_height(qn);
@@ -1177,11 +1254,9 @@ fn build_formats_from_playurl(
             .and_then(|idx| play_data.accept_description.get(idx))
             .map(String::as_str);
 
-        for (idx, d) in durls.iter().enumerate() {
-            if d.url.trim().is_empty() {
-                continue;
-            }
-            let ext = detect_progressive_ext(&d.url);
+        if let Some(d) = valid_durls.first().copied() {
+            let clean_url = d.url.trim().to_string();
+            let ext = detect_progressive_ext(&clean_url);
             let seg_duration = d
                 .length
                 .map(|ms| ms as f64 / 1000.0)
@@ -1193,17 +1268,12 @@ fn build_formats_from_playurl(
                 }
                 _ => None,
             };
-            let base_id = format!("durl-{qn}-{idx}");
-            let format_id = ensure_unique_id(base_id, idx, &mut used_ids);
-            let base_label = qn_desc
+            let base_id = format!("durl-{qn}-0");
+            let format_id = ensure_unique_id(base_id, 0, &mut used_ids);
+            let label = qn_desc
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| format_quality_label(height, None, None, false, bitrate_kbps));
-            let label = if durls.len() > 1 {
-                format!("{base_label} (分段 {})", idx + 1)
-            } else {
-                base_label
-            };
             let quality_rank = bili_video_quality_rank(qn, height, None, None);
 
             formats.push(VodFormat {
@@ -1219,14 +1289,15 @@ fn build_formats_from_playurl(
                 filesize: d.size,
                 ext,
                 kind: VodStreamKind::Progressive {
-                    url: d.url.clone(),
+                    url: clean_url,
                     backup_urls: d
                         .backup_url
                         .as_deref()
                         .unwrap_or(&[])
                         .iter()
-                        .filter(|u| !u.trim().is_empty())
-                        .cloned()
+                        .map(|u| u.trim())
+                        .filter(|u| !u.is_empty() && validate_vod_url(u).is_ok())
+                        .map(str::to_string)
                         .collect(),
                 },
                 headers: headers.clone(),
@@ -1275,7 +1346,10 @@ fn bili_video_quality_rank(
     fps: Option<f32>,
     vcodec: Option<&str>,
 ) -> u32 {
-    let base = height.or_else(|| qn_to_height(qn)).unwrap_or(0) * 100;
+    let base = height
+        .or_else(|| qn_to_height(qn))
+        .unwrap_or(0)
+        .saturating_mul(100);
     let qn_bonus = match qn {
         127 => 90,
         126 => 85,
@@ -1290,14 +1364,15 @@ fn bili_video_quality_rank(
         16 => 10,
         _ => qn.min(99),
     };
-    let fps_bonus = if fps.unwrap_or(0.0) >= 50.0 { 5 } else { 0 };
-    let codec_bonus = match vcodec.map(normalize_codec).as_deref() {
-        Some("AVC") => 3,
-        Some("HEVC") => 2,
-        Some("AV1") => 1,
-        _ => 0,
+    let fps_bonus = if sanitize_fps(fps).unwrap_or(0.0) >= 50.0 {
+        5
+    } else {
+        0
     };
-    base + qn_bonus + fps_bonus + codec_bonus
+    let codec_bonus = video_codec_rank_bonus(vcodec);
+    base.saturating_add(qn_bonus)
+        .saturating_add(fps_bonus)
+        .saturating_add(codec_bonus)
 }
 
 fn bili_audio_quality_rank(id: u32, bitrate_kbps: Option<u32>, acodec: Option<&str>) -> u32 {
@@ -1782,6 +1857,167 @@ mod tests {
         assert!(parse_bili_target(loc).is_none());
 
         redir_handle.abort();
+        handle.abort();
+    }
+
+    #[test]
+    fn non_ascii_video_and_bangumi_ids_never_panic_and_multi_part_durl_is_guarded() {
+        let plugin = BilibiliVod::new();
+        for url in [
+            "https://www.bilibili.com/video/中",
+            "https://www.bilibili.com/video/中123",
+            "https://www.bilibili.com/bangumi/play/中",
+            "https://www.bilibili.com/bangumi/play/中99",
+        ] {
+            assert!(!plugin.matches(url), "expected false without panic for {url}");
+        }
+
+        let multi_durl = serde_json::json!({
+            "code": 0,
+            "data": {
+                "quality": 32,
+                "accept_quality": [32],
+                "durl": [
+                    { "url": "https://cdn.example/part1.flv", "size": 1000, "length": 360000 },
+                    { "url": "https://cdn.example/part2.flv", "size": 1000, "length": 360000 }
+                ]
+            }
+        });
+        let parsed = parse_playurl_envelope(&multi_durl, false).unwrap();
+        assert!(build_formats_from_playurl(&parsed, Some(720.0), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn bangumi_section_episodes_and_b23_shortlink_cookie_isolation() {
+        let season_body = serde_json::json!({
+            "code": 0,
+            "result": {
+                "title": "测试番剧OVA",
+                "episodes": [
+                    { "id": 9001, "cid": 5001, "title": "1", "long_title": "本篇", "duration": 1440000 }
+                ],
+                "section": [
+                    {
+                        "episodes": [
+                            { "id": 9999, "cid": 5999, "title": "OVA", "long_title": "特别篇", "duration": 1800000 }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let ova_playurl_body = serde_json::json!({
+            "code": 0,
+            "result": {
+                "video_info": {
+                    "quality": 80,
+                    "accept_quality": [80],
+                    "dash": {
+                        "duration": 1800,
+                        "video": [{
+                            "id": 80,
+                            "baseUrl": "https://upos.bilivideo.com/ova9999.m4s",
+                            "bandwidth": 3_000_000,
+                            "codecs": "avc1.640032",
+                            "width": 1920,
+                            "height": 1080,
+                            "frameRate": "24"
+                        }],
+                        "audio": [{
+                            "id": 30280,
+                            "baseUrl": "https://upos.bilivideo.com/ova9999-a.m4s",
+                            "bandwidth": 192_000,
+                            "codecs": "mp4a.40.2"
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let (base, handle) = spawn_mock_server(vec![
+            (
+                "/pgc/view/web/season".to_string(),
+                "200 OK".to_string(),
+                season_body,
+            ),
+            (
+                "/pgc/player/web/v2/playurl".to_string(),
+                "200 OK".to_string(),
+                ova_playurl_body,
+            ),
+        ])
+        .await;
+
+        let plugin = BilibiliVod::with_api_base(base);
+        let info = plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/bangumi/play/ep9999".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.id, "ep9999");
+        assert_eq!(info.current_page, Some(2));
+        assert_eq!(info.pages.len(), 2);
+
+        // Missing ep<id> must error instead of silently falling back to Episode 1
+        let missing_err = plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/bangumi/play/ep8888".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, VodError::FormatNotFound(_)));
+
+        // Verify b23.tv short-link resolution works with Policy::none(), rejects external host,
+        // and never sends Cookie on the redirector request.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let saw_cookie_handle = tokio::spawn(async move {
+            let mut saw_cookie = false;
+            for target_loc in [
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                "https://evil.example/video/BV1xx411c7mD",
+            ] {
+                if let Ok((mut s, _)) = redir_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("cookie:") {
+                        saw_cookie = true;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+            saw_cookie
+        });
+
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let ok_resolved =
+            BilibiliVod::resolve_b23_short_link(&no_redir_client, &format!("http://{redir_addr}/s1"))
+                .await
+                .unwrap();
+        assert_eq!(ok_resolved, "https://www.bilibili.com/video/BV1xx411c7mD");
+
+        let evil_err =
+            BilibiliVod::resolve_b23_short_link(&no_redir_client, &format!("http://{redir_addr}/s2"))
+                .await
+                .unwrap_err();
+        assert!(matches!(evil_err, VodError::UnsupportedUrl(_)));
+        assert!(!saw_cookie_handle.await.unwrap());
+
         handle.abort();
     }
 }

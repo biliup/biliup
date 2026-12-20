@@ -39,10 +39,9 @@ pub use weibo::WeiboVod;
 pub use xiaohongshu::XiaohongshuVod;
 pub use youtube::YouTubeVod;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-/// Returns all built-in VOD extractors ordered from specific platforms to generic direct media.
-pub fn builtin_vod_plugins() -> Vec<Arc<dyn VodPlugin>> {
+static BUILTIN_VOD_PLUGINS: LazyLock<Vec<Arc<dyn VodPlugin>>> = LazyLock::new(|| {
     vec![
         Arc::new(BilibiliVod::new()),
         Arc::new(YouTubeVod::new()),
@@ -57,17 +56,22 @@ pub fn builtin_vod_plugins() -> Vec<Arc<dyn VodPlugin>> {
         Arc::new(VimeoVod::new()),
         Arc::new(DirectVod::new()),
     ]
+});
+
+/// Returns all built-in VOD extractors ordered from specific platforms to generic direct media.
+pub fn builtin_vod_plugins() -> Vec<Arc<dyn VodPlugin>> {
+    BUILTIN_VOD_PLUGINS.clone()
 }
 
 /// Returns metadata describing all supported VOD platforms (for CLI help & WebUI).
 pub fn supported_vod_platforms() -> Vec<VodPlatformMeta> {
-    builtin_vod_plugins().into_iter().map(|p| p.meta()).collect()
+    BUILTIN_VOD_PLUGINS.iter().map(|p| p.meta()).collect()
 }
 
 /// Returns true when `url` matches a dedicated (non-generic Direct) VOD platform extractor.
 pub fn matches_specific_vod_url(url: &str) -> bool {
-    builtin_vod_plugins()
-        .into_iter()
+    BUILTIN_VOD_PLUGINS
+        .iter()
         .filter(|p| p.meta().id != "direct")
         .any(|p| p.matches(url))
 }
@@ -75,10 +79,45 @@ pub fn matches_specific_vod_url(url: &str) -> bool {
 /// Finds the first matching VOD plugin and extracts full video metadata + selectable formats.
 pub async fn probe_vod(request: VodRequest) -> VodResult<VodInfo> {
     validate_vod_url(&request.url)?;
-    let plugins = builtin_vod_plugins();
-    let plugin = plugins
-        .into_iter()
+    let plugin = BUILTIN_VOD_PLUGINS
+        .iter()
         .find(|p| p.matches(&request.url))
+        .cloned()
         .ok_or_else(|| VodError::UnsupportedUrl(request.url.clone()))?;
     plugin.extract(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_vod_plugins_reuses_singleton_instances_across_calls() {
+        let first = builtin_vod_plugins();
+        let second = builtin_vod_plugins();
+        assert_eq!(first.len(), 12);
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert!(
+                Arc::ptr_eq(a, b),
+                "plugin {} should reuse cached Arc instance",
+                a.meta().id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_vod_future_is_send_across_tokio_spawn() {
+        let handle = tokio::spawn(async move {
+            let req = VodRequest {
+                client: reqwest::Client::new(),
+                url: "ftp://invalid.example/video.mp4".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            };
+            probe_vod(req).await
+        });
+        let res = handle.await.unwrap();
+        assert!(matches!(res, Err(VodError::UnsupportedUrl(_))));
+    }
 }

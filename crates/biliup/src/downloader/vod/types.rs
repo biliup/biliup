@@ -1,10 +1,19 @@
 use async_trait::async_trait;
 use reqwest::Client;
+use reqwest::header::{ACCEPT_LANGUAGE, LOCATION, USER_AGENT};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
+
+/// Maximum buffered HTML / JSON response size (16 MiB) to prevent OOM DoS on mobile.
+pub(crate) const MAX_VOD_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum buffered HLS M3U8 playlist size (4 MiB).
+pub(crate) const MAX_VOD_M3U8_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum redirect hops when resolving platform short links.
+pub(crate) const MAX_SHORT_LINK_HOPS: usize = 8;
 
 pub type VodResult<T> = Result<T, VodError>;
 
@@ -191,7 +200,7 @@ pub enum VodStreamKind {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct VodFormat {
     pub format_id: String,
     pub label: String,
@@ -212,6 +221,48 @@ pub struct VodFormat {
     pub requires_login: bool,
     #[serde(default)]
     pub audio_only: bool,
+}
+
+struct RedactedHeaderMap<'a>(&'a HashMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaderMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in self.0 {
+            if k.eq_ignore_ascii_case("cookie")
+                || k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("set-cookie")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+            {
+                map.entry(k, &"[REDACTED]");
+            } else {
+                map.entry(k, v);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl std::fmt::Debug for VodFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VodFormat")
+            .field("format_id", &self.format_id)
+            .field("label", &self.label)
+            .field("quality_rank", &self.quality_rank)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("vcodec", &self.vcodec)
+            .field("acodec", &self.acodec)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("filesize", &self.filesize)
+            .field("ext", &self.ext)
+            .field("kind", &self.kind)
+            .field("headers", &RedactedHeaderMap(&self.headers))
+            .field("requires_login", &self.requires_login)
+            .field("audio_only", &self.audio_only)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -327,6 +378,222 @@ pub fn validate_vod_url(raw: &str) -> VodResult<&str> {
         .map_err(|err| VodError::UnsupportedUrl(err.to_string()))
 }
 
+/// Reads an HTTP response body into memory up to `max_bytes`, failing immediately if the body
+/// exceeds the cap so untrusted servers cannot trigger mobile OOM crashes.
+pub(crate) async fn read_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> VodResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(VodError::custom(format!(
+            "响应体过大 ({len} bytes > {max_bytes} bytes 上限)"
+        )));
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(256 * 1024)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(VodError::custom(format!(
+                "响应体超过最大允许大小 ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Reads an HTTP text response up to `max_bytes`, returning an error if the body exceeds `max_bytes`.
+pub(crate) async fn read_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> VodResult<String> {
+    let bytes = read_bytes_bounded(resp, max_bytes).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(&err.into_bytes()).into_owned(),
+    })
+}
+
+/// Reads and deserializes an HTTP JSON response up to `max_bytes`.
+pub(crate) async fn read_json_bounded<T: DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> VodResult<T> {
+    let bytes = read_bytes_bounded(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| VodError::custom(format!("解析 JSON 响应失败: {err}")))
+}
+
+/// Replaces bare JS `undefined` identifier tokens outside JSON string literals with `null`,
+/// scanning UTF-8 bytes directly without `Vec<char>` allocation.
+pub(crate) fn sanitize_js_undefined(raw: &str) -> String {
+    fn is_js_ident_char(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || ch == '$'
+    }
+
+    let bytes = raw.as_bytes();
+    let mut out = String::new();
+    let mut last_copy = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'u' && bytes.get(i..i + 9) == Some(b"undefined") {
+            let prev_ok = raw[..i].chars().next_back().is_none_or(|c| !is_js_ident_char(c));
+            let next_ok = raw[i + 9..].chars().next().is_none_or(|c| !is_js_ident_char(c));
+            if prev_ok && next_ok {
+                if out.is_empty() && last_copy == 0 {
+                    out.reserve(raw.len());
+                }
+                out.push_str(&raw[last_copy..i]);
+                out.push_str("null");
+                i += 9;
+                last_copy = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if last_copy == 0 {
+        return raw.to_string();
+    }
+    out.push_str(&raw[last_copy..]);
+    out
+}
+
+/// Returns `true` when the URL path (excluding query/fragment) ends with `.m3u8` (case-insensitive).
+pub(crate) fn is_hls_m3u8_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return parsed.path().to_ascii_lowercase().ends_with(".m3u8");
+    }
+    let before_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    before_query.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// Resolves a platform short-link URL without ever sending user `Cookie` headers.
+///
+/// Works seamlessly with both `reqwest::redirect::Policy::none()` (manual hop-by-hop) and default
+/// auto-redirecting `reqwest::Client` instances, validating every hop and final destination via
+/// `validate_vod_url` and `is_allowed_target`.
+pub(crate) async fn resolve_short_link(
+    client: &Client,
+    start_url: &str,
+    user_agent: &str,
+    accept_language: Option<&str>,
+    is_short_url: fn(&url::Url) -> bool,
+    is_allowed_target: fn(&url::Url) -> bool,
+    capture_unauth_body: bool,
+) -> VodResult<(String, Option<String>)> {
+    validate_vod_url(start_url)?;
+    let mut current = start_url.to_string();
+
+    for _ in 0..MAX_SHORT_LINK_HOPS {
+        let mut req = client.get(&current).header(USER_AGENT, user_agent);
+        if let Some(lang) = accept_language {
+            req = req.header(ACCEPT_LANGUAGE, lang);
+        }
+        let resp = req.send().await?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VodError::custom("短链接重定向响应缺少 Location 头"))?;
+            if loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(VodError::UnsupportedUrl(loc.to_string()));
+            }
+            let next = url::Url::parse(&current)?.join(loc)?;
+            let next_str = next.to_string();
+            validate_vod_url(&next_str)?;
+            if is_short_url(&next) {
+                current = next_str;
+                continue;
+            }
+            if !is_allowed_target(&next) {
+                return Err(VodError::UnsupportedUrl(next_str));
+            }
+            return Ok((next_str, None));
+        }
+
+        let final_parsed = resp.url().clone();
+        let final_url = final_parsed.to_string();
+        validate_vod_url(&final_url)?;
+        if !is_allowed_target(&final_parsed) {
+            return Err(VodError::UnsupportedUrl(final_url));
+        }
+        let body = if capture_unauth_body && resp.status().is_success() {
+            Some(read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?)
+        } else {
+            None
+        };
+        return Ok((final_url, body));
+    }
+
+    Err(VodError::custom("短链接重定向次数过多"))
+}
+
+/// Returns the short-edge resolution height for quality tier labeling and resolution matching so
+/// portrait 9:16 videos (e.g. `1080x1920` -> `1080`, `720x1280` -> `720`) are never misclassified
+/// as `2K` or `1080P`.
+pub(crate) fn effective_height(width: Option<u32>, height: Option<u32>) -> Option<u32> {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 && w < h => Some(w.min(h)),
+        (_, Some(h)) if h > 0 => Some(h),
+        _ => None,
+    }
+}
+
+/// Filters non-finite or non-positive frame rates (`NaN`, `inf`, `<= 0.0`).
+pub(crate) fn sanitize_fps(fps: Option<f32>) -> Option<f32> {
+    fps.filter(|f| f.is_finite() && *f > 0.0)
+}
+
+/// Clamps finite positive frame rate into a safe integer rank bonus `0..=max_bonus`.
+pub(crate) fn fps_rank_u32(fps: Option<f32>, max_bonus: u32) -> u32 {
+    sanitize_fps(fps)
+        .map(|f| f.round().clamp(0.0, max_bonus as f32) as u32)
+        .unwrap_or(0)
+}
+
+/// Compatibility tie-breaker bonus for video codecs (`AVC > HEVC > AV1`).
+pub(crate) fn video_codec_rank_bonus(vcodec: Option<&str>) -> u32 {
+    match vcodec.map(normalize_codec).as_deref() {
+        Some("AVC") => 3,
+        Some("HEVC") => 2,
+        Some("AV1") => 1,
+        _ => 0,
+    }
+}
+
 /// Normalizes codec strings into concise Apple/media-friendly tokens (`AVC`, `HEVC`, `AV1`, `VP9`, `AAC`, `Opus`, `FLAC`).
 pub fn normalize_codec(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
@@ -384,10 +651,10 @@ pub fn format_quality_label(
         _ => "默认画质".to_string(),
     };
     let mut extras = Vec::new();
-    if let Some(f) = fps
+    if let Some(f) = sanitize_fps(fps)
         && f >= 50.0
     {
-        extras.push(format!("{}fps", f.round() as u32));
+        extras.push(format!("{}fps", f.round().min(9999.0) as u32));
     }
     if let Some(vc) = vcodec.filter(|s| !s.trim().is_empty()) {
         extras.push(normalize_codec(vc));
@@ -402,14 +669,17 @@ pub fn format_quality_label(
 /// Sorts VOD formats deterministically: video formats highest quality first, then audio-only highest bitrate first.
 pub fn sort_formats(formats: &mut [VodFormat]) {
     formats.sort_by(|a, b| {
+        let a_eff_h = effective_height(a.width, a.height).unwrap_or(0);
+        let b_eff_h = effective_height(b.width, b.height).unwrap_or(0);
+        let a_fps = sanitize_fps(a.fps).unwrap_or(0.0);
+        let b_fps = sanitize_fps(b.fps).unwrap_or(0.0);
         a.audio_only
             .cmp(&b.audio_only)
             .then_with(|| b.quality_rank.cmp(&a.quality_rank))
-            .then_with(|| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)))
+            .then_with(|| b_eff_h.cmp(&a_eff_h))
             .then_with(|| {
-                b.fps
-                    .unwrap_or(0.0)
-                    .partial_cmp(&a.fps.unwrap_or(0.0))
+                b_fps
+                    .partial_cmp(&a_fps)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| b.bitrate_kbps.unwrap_or(0).cmp(&a.bitrate_kbps.unwrap_or(0)))
@@ -422,10 +692,10 @@ pub fn sort_formats(formats: &mut [VodFormat]) {
 /// Supported selectors:
 /// - `None` / `""` / `"best"` / `"highest"` -> best video format (falls back to first format)
 /// - `"worst"` / `"lowest"` -> lowest video format
-/// - `"audio"` / `"audio_only"` / `"audio-only"` / `"m4a"` -> best audio-only format
+/// - `"audio"` / `"audio_only"` / `"audio-only"` / `"m4a"` -> best audio-only format (`"m4a"` prefers AAC)
 /// - Exact `format_id` (case-insensitive)
-/// - Resolution keywords: `"8k"`, `"4k"`, `"2k"`, `"2160p"`, `"1440p"`, `"1080p60"`, `"1080p"`, `"720p"`, `"480p"`, `"360p"`
-/// - Upper-bound height: `"<=1080"`, `"<=720p"`, `"max:1080"` -> highest video format with height <= N
+/// - Resolution keywords: `"8k"`, `"8k60"`, `"4k"`, `"4k60"`, `"2k"`, `"2k60"`, `"4320p60"`, `"2160p"`, `"1440p"`, `"1080p60"`, `"1080p"`, `"720p"`, `"480p"`, `"360p"`
+/// - Upper-bound height: `"<=1080"`, `"<=720p"`, `"max:1080"` -> highest video format with effective height <= N
 pub fn select_format<'a>(
     formats: &'a [VodFormat],
     selector: Option<&str>,
@@ -439,7 +709,8 @@ pub fn select_format<'a>(
     if lower.is_empty() || matches!(lower.as_str(), "best" | "highest" | "auto") {
         return formats
             .iter()
-            .find(|f| !f.audio_only)
+            .filter(|f| !f.audio_only)
+            .max_by_key(|f| f.quality_rank)
             .or_else(|| formats.first())
             .ok_or_else(|| VodError::FormatNotFound("无可用清晰度".into()));
     }
@@ -447,8 +718,8 @@ pub fn select_format<'a>(
     if matches!(lower.as_str(), "worst" | "lowest") {
         return formats
             .iter()
-            .rev()
-            .find(|f| !f.audio_only)
+            .filter(|f| !f.audio_only)
+            .min_by_key(|f| f.quality_rank)
             .or_else(|| formats.last())
             .ok_or_else(|| VodError::FormatNotFound("无可用清晰度".into()));
     }
@@ -457,10 +728,23 @@ pub fn select_format<'a>(
         lower.as_str(),
         "audio" | "audio_only" | "audio-only" | "audioonly" | "m4a" | "mp3"
     ) {
+        let want_aac_m4a = lower == "m4a";
         return formats
             .iter()
             .filter(|f| f.audio_only)
-            .max_by_key(|f| (f.quality_rank, f.bitrate_kbps.unwrap_or(0)))
+            .max_by_key(|f| {
+                let aac_pref = if want_aac_m4a {
+                    let is_aac = f
+                        .acodec
+                        .as_deref()
+                        .is_some_and(|c| normalize_codec(c) == "AAC");
+                    let is_m4a_ext = f.ext.eq_ignore_ascii_case("m4a");
+                    (is_aac, is_m4a_ext)
+                } else {
+                    (false, false)
+                };
+                (aac_pref, f.quality_rank, f.bitrate_kbps.unwrap_or(0))
+            })
             .ok_or_else(|| VodError::FormatNotFound("该视频没有独立音频流".into()));
     }
 
@@ -472,6 +756,8 @@ pub fn select_format<'a>(
         return Ok(found);
     }
 
+    let eff_h = |f: &VodFormat| effective_height(f.width, f.height);
+
     // 2. Upper bound syntax: `<=1080`, `<=720p`, `max:1080`
     if let Some(bound_str) = lower
         .strip_prefix("<=")
@@ -481,30 +767,31 @@ pub fn select_format<'a>(
     {
         if let Some(best_under) = formats
             .iter()
-            .filter(|f| !f.audio_only && f.height.unwrap_or(0) <= max_h)
-            .max_by_key(|f| (f.height.unwrap_or(0), f.quality_rank, f.bitrate_kbps.unwrap_or(0)))
+            .filter(|f| !f.audio_only && eff_h(f).is_some_and(|h| h <= max_h))
+            .max_by_key(|f| (eff_h(f).unwrap_or(0), f.quality_rank, f.bitrate_kbps.unwrap_or(0)))
         {
             return Ok(best_under);
         }
         return formats
             .iter()
-            .filter(|f| !f.audio_only)
-            .min_by_key(|f| f.height.unwrap_or(u32::MAX))
+            .filter(|f| !f.audio_only && eff_h(f).is_some())
+            .min_by_key(|f| eff_h(f).unwrap_or(u32::MAX))
+            .or_else(|| formats.iter().find(|f| !f.audio_only))
             .or_else(|| formats.first())
             .ok_or_else(|| VodError::FormatNotFound(raw.to_string()));
     }
 
-    // 3. Resolution target: `4k`, `2k`, `1080p60`, `1080p`, `720`, etc.
-    let want_high_fps = lower.contains("60");
+    // 3. Resolution target: `8k60`, `4k60`, `2k60`, `1080p60`, `1080p`, `720`, etc.
+    let want_high_fps = lower.ends_with("p60") || lower.ends_with("k60");
     let target_height: Option<u32> = match lower.as_str() {
-        "8k" | "4320" | "4320p" => Some(4320),
-        "4k" | "2160" | "2160p" | "2160p60" => Some(2160),
-        "2k" | "1440" | "1440p" | "1440p60" => Some(1440),
+        "8k" | "8k60" | "4320" | "4320p" | "4320p60" => Some(4320),
+        "4k" | "4k60" | "2160" | "2160p" | "2160p60" => Some(2160),
+        "2k" | "2k60" | "1440" | "1440p" | "1440p60" => Some(1440),
         "1080" | "1080p" | "1080p60" | "1080p+" | "fhd" => Some(1080),
         "720" | "720p" | "720p60" | "hd" => Some(720),
-        "540" | "540p" => Some(540),
-        "480" | "480p" | "sd" => Some(480),
-        "360" | "360p" => Some(360),
+        "540" | "540p" | "540p60" => Some(540),
+        "480" | "480p" | "480p60" | "sd" => Some(480),
+        "360" | "360p" | "360p60" => Some(360),
         "240" | "240p" => Some(240),
         _ => lower
             .trim_end_matches("p60")
@@ -516,35 +803,50 @@ pub fn select_format<'a>(
 
     if let Some(target) = target_height {
         let video_formats: Vec<&VodFormat> = formats.iter().filter(|f| !f.audio_only).collect();
-        // Exact height match first
+        // Exact effective height match first
         let exact: Vec<&VodFormat> = video_formats
             .iter()
             .copied()
-            .filter(|f| f.height == Some(target))
+            .filter(|f| eff_h(f) == Some(target))
             .collect();
         if !exact.is_empty() {
             if want_high_fps
-                && let Some(hf) = exact.iter().copied().find(|f| f.fps.unwrap_or(0.0) >= 50.0)
+                && let Some(hf) = exact
+                    .iter()
+                    .copied()
+                    .filter(|f| sanitize_fps(f.fps).is_some_and(|fps| fps >= 50.0))
+                    .max_by_key(|f| f.quality_rank)
             {
                 return Ok(hf);
             }
-            return Ok(exact[0]);
+            if let Some(best_exact) = exact.iter().copied().max_by_key(|f| f.quality_rank) {
+                return Ok(best_exact);
+            }
         }
-        // Fallback: closest lower height, then closest higher height
+        // Fallback: closest lower height, then closest higher known height
         if let Some(lower_best) = video_formats
             .iter()
             .copied()
-            .filter(|f| f.height.is_some_and(|h| h <= target))
-            .max_by_key(|f| (f.height.unwrap_or(0), f.quality_rank))
+            .filter(|f| eff_h(f).is_some_and(|h| h <= target))
+            .max_by_key(|f| (eff_h(f).unwrap_or(0), f.quality_rank))
         {
             return Ok(lower_best);
         }
         if let Some(closest) = video_formats
             .iter()
             .copied()
-            .min_by_key(|f| f.height.unwrap_or(0).abs_diff(target))
+            .filter(|f| eff_h(f).is_some())
+            .min_by_key(|f| {
+                (
+                    eff_h(f).unwrap_or(u32::MAX).abs_diff(target),
+                    std::cmp::Reverse(f.quality_rank),
+                )
+            })
         {
             return Ok(closest);
+        }
+        if let Some(any_video) = video_formats.iter().copied().max_by_key(|f| f.quality_rank) {
+            return Ok(any_video);
         }
     }
 
@@ -566,7 +868,11 @@ pub fn parse_hls_master_qualities(
     manifest_text: &str,
     headers: &HashMap<String, String>,
 ) -> Vec<VodFormat> {
-    let base = url::Url::parse(master_url).ok();
+    let master_trimmed = master_url.trim();
+    if validate_vod_url(master_trimmed).is_err() {
+        return Vec::new();
+    }
+    let base = url::Url::parse(master_trimmed).ok();
     let mut audio_groups: HashMap<String, String> = HashMap::new();
     let mut formats = Vec::new();
 
@@ -605,45 +911,75 @@ pub fn parse_hls_master_qualities(
                 let (width, height) = map
                     .get("RESOLUTION")
                     .and_then(|res| res.split_once(['x', 'X']))
-                    .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                    .and_then(|(w, h)| {
+                        let w = w.parse::<u32>().ok().filter(|&v| v > 0)?;
+                        let h = h.parse::<u32>().ok().filter(|&v| v > 0)?;
+                        Some((w, h))
+                    })
                     .map(|(w, h)| (Some(w), Some(h)))
                     .unwrap_or((None, None));
-                let fps = map
-                    .get("FRAME-RATE")
-                    .and_then(|s| s.parse::<f32>().ok());
+                let fps = sanitize_fps(
+                    map.get("FRAME-RATE")
+                        .and_then(|s| s.parse::<f32>().ok()),
+                );
                 let bandwidth = map
                     .get("BANDWIDTH")
                     .and_then(|s| s.parse::<u64>().ok())
-                    .map(|b| (b / 1000) as u32);
+                    .map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX))
+                    .filter(|&b| b > 0);
                 let codecs = map.get("CODECS").cloned().unwrap_or_default();
                 let (vcodec, acodec) = split_hls_codecs(&codecs);
-                let audio_manifest_url = map
-                    .get("AUDIO")
-                    .and_then(|gid| audio_groups.get(gid))
-                    .cloned();
-                let format_id = match (height, fps) {
-                    (Some(h), Some(f)) if f >= 50.0 => format!("hls-{h}p60-{variant_counter}"),
-                    (Some(h), _) => format!("hls-{h}p-{variant_counter}"),
-                    _ => format!("hls-variant-{variant_counter}"),
+                let video_group_audio_only = map
+                    .get("VIDEO")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("audio_only"));
+                let is_audio_only = video_group_audio_only
+                    || (width.is_none() && height.is_none() && vcodec.is_none() && acodec.is_some());
+
+                let audio_manifest_url = if is_audio_only {
+                    None
+                } else {
+                    map.get("AUDIO")
+                        .and_then(|gid| audio_groups.get(gid))
+                        .cloned()
+                };
+
+                let eff_h = effective_height(width, height);
+                let format_id = if is_audio_only {
+                    format!("hls-audio-{variant_counter}")
+                } else {
+                    match (eff_h, fps) {
+                        (Some(h), Some(f)) if f >= 50.0 => {
+                            format!("hls-{h}p60-{variant_counter}")
+                        }
+                        (Some(h), _) => format!("hls-{h}p-{variant_counter}"),
+                        _ => format!("hls-variant-{variant_counter}"),
+                    }
                 };
                 let label = format_quality_label(
-                    height,
-                    fps,
-                    vcodec.as_deref(),
-                    false,
+                    if is_audio_only { None } else { eff_h },
+                    if is_audio_only { None } else { fps },
+                    if is_audio_only { None } else { vcodec.as_deref() },
+                    is_audio_only,
                     bandwidth,
                 );
-                let quality_rank = height.unwrap_or(0) * 100
-                    + fps.map(|f| f.round() as u32).unwrap_or(0)
-                    + bandwidth.unwrap_or(0).min(99);
+                let quality_rank = if is_audio_only {
+                    (bandwidth.unwrap_or(64) / 4).clamp(1, 99)
+                } else {
+                    eff_h
+                        .unwrap_or(0)
+                        .saturating_mul(100)
+                        .saturating_add(fps_rank_u32(fps, 90))
+                        .saturating_add(bandwidth.unwrap_or(0).min(90))
+                        .saturating_add(video_codec_rank_bonus(vcodec.as_deref()))
+                };
                 formats.push(VodFormat {
                     format_id,
                     label,
                     quality_rank,
-                    width,
-                    height,
-                    fps,
-                    vcodec,
+                    width: if is_audio_only { None } else { width },
+                    height: if is_audio_only { None } else { height },
+                    fps: if is_audio_only { None } else { fps },
+                    vcodec: if is_audio_only { None } else { vcodec },
                     acodec,
                     bitrate_kbps: bandwidth,
                     filesize: None,
@@ -654,7 +990,7 @@ pub fn parse_hls_master_qualities(
                     },
                     headers: headers.clone(),
                     requires_login: false,
-                    audio_only: false,
+                    audio_only: is_audio_only,
                 });
             }
             idx = next_idx + 1;
@@ -667,15 +1003,35 @@ pub fn parse_hls_master_qualities(
     formats
 }
 
-fn resolve_m3u8_uri(base: Option<&url::Url>, uri: &str) -> Option<String> {
+pub(crate) fn resolve_m3u8_uri(base: Option<&url::Url>, uri: &str) -> Option<String> {
     let trimmed = uri.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
-    base.and_then(|b| b.join(trimmed).ok()).map(|u| u.to_string())
+    let candidate = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        trimmed.to_string()
+    } else {
+        // Explicitly reject non-HTTP URI schemes (e.g. `file:///etc/passwd`, `javascript:`)
+        if let Some((scheme, _)) = trimmed.split_once(':')
+            && !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        base.and_then(|b| b.join(trimmed).ok())?.to_string()
+    };
+    validate_vod_url(&candidate).ok()?;
+    Some(candidate)
 }
 
 fn parse_m3u8_attrs(raw: &str) -> HashMap<String, String> {
@@ -906,5 +1262,272 @@ mod tests {
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].width, Some(1920));
         assert_eq!(formats[0].height, Some(1080));
+    }
+
+    #[test]
+    fn vod_format_debug_redacts_cookie_and_authorization_headers() {
+        let fmt = VodFormat {
+            format_id: "test-1".into(),
+            label: "1080P 高清".into(),
+            quality_rank: 108000,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            vcodec: Some("AVC".into()),
+            acodec: Some("AAC".into()),
+            bitrate_kbps: Some(2500),
+            filesize: None,
+            ext: "mp4".into(),
+            kind: VodStreamKind::Progressive {
+                url: "https://cdn.example.invalid/v.mp4".into(),
+                backup_urls: vec![],
+            },
+            headers: HashMap::from([
+                ("Cookie".into(), "SESSDATA=ultra-secret-cookie".into()),
+                ("authorization".into(), "Bearer super-secret-token".into()),
+                ("Referer".into(), "https://example.invalid/".into()),
+            ]),
+            requires_login: false,
+            audio_only: false,
+        };
+        for rendered in [format!("{fmt:?}"), format!("{fmt:#?}")] {
+            assert!(!rendered.contains("ultra-secret-cookie"));
+            assert!(!rendered.contains("super-secret-token"));
+            assert!(rendered.contains("[REDACTED]"));
+            assert!(rendered.contains("https://example.invalid/"));
+        }
+    }
+
+    #[test]
+    fn portrait_vertical_resolutions_use_short_edge_for_label_and_selection() {
+        let mut formats = vec![
+            VodFormat {
+                format_id: "vertical-1080".into(),
+                label: format_quality_label(
+                    effective_height(Some(1080), Some(1920)),
+                    Some(60.0),
+                    Some("hev1"),
+                    false,
+                    Some(3200),
+                ),
+                quality_rank: 108060,
+                width: Some(1080),
+                height: Some(1920),
+                fps: Some(60.0),
+                vcodec: Some("HEVC".into()),
+                acodec: Some("AAC".into()),
+                bitrate_kbps: Some(3200),
+                filesize: None,
+                ext: "mp4".into(),
+                kind: VodStreamKind::Progressive {
+                    url: "https://cdn.example.invalid/1080x1920.mp4".into(),
+                    backup_urls: vec![],
+                },
+                headers: HashMap::new(),
+                requires_login: false,
+                audio_only: false,
+            },
+            VodFormat {
+                format_id: "vertical-720".into(),
+                label: format_quality_label(
+                    effective_height(Some(720), Some(1280)),
+                    Some(30.0),
+                    Some("avc1"),
+                    false,
+                    Some(1600),
+                ),
+                quality_rank: 72030,
+                width: Some(720),
+                height: Some(1280),
+                fps: Some(30.0),
+                vcodec: Some("AVC".into()),
+                acodec: Some("AAC".into()),
+                bitrate_kbps: Some(1600),
+                filesize: None,
+                ext: "mp4".into(),
+                kind: VodStreamKind::Progressive {
+                    url: "https://cdn.example.invalid/720x1280.mp4".into(),
+                    backup_urls: vec![],
+                },
+                headers: HashMap::new(),
+                requires_login: false,
+                audio_only: false,
+            },
+            VodFormat {
+                format_id: "origin-unknown-height".into(),
+                label: "原画".into(),
+                quality_rank: 1000,
+                width: None,
+                height: None,
+                fps: None,
+                vcodec: Some("AVC".into()),
+                acodec: Some("AAC".into()),
+                bitrate_kbps: None,
+                filesize: None,
+                ext: "mp4".into(),
+                kind: VodStreamKind::Progressive {
+                    url: "https://cdn.example.invalid/origin.mp4".into(),
+                    backup_urls: vec![],
+                },
+                headers: HashMap::new(),
+                requires_login: false,
+                audio_only: false,
+            },
+        ];
+        sort_formats(&mut formats);
+
+        assert!(formats[0].label.starts_with("1080P 高清"));
+        assert!(!formats[0].label.contains("2K"));
+        assert!(formats[1].label.starts_with("720P 清晰"));
+
+        assert_eq!(
+            select_format(&formats, Some("1080p")).unwrap().format_id,
+            "vertical-1080"
+        );
+        assert_eq!(
+            select_format(&formats, Some("<=1080p")).unwrap().format_id,
+            "vertical-1080"
+        );
+        assert_eq!(
+            select_format(&formats, Some("720p")).unwrap().format_id,
+            "vertical-720"
+        );
+        assert_eq!(
+            select_format(&formats, Some("<=720p")).unwrap().format_id,
+            "vertical-720"
+        );
+        // `height: None` must NOT be treated as `0` under `<=480p`
+        assert_eq!(
+            select_format(&formats, Some("<=480p")).unwrap().format_id,
+            "vertical-720"
+        );
+    }
+
+    #[test]
+    fn select_format_supports_k60_selectors_and_prefers_aac_on_m4a() {
+        let mut formats = sample_formats();
+        formats.push(VodFormat {
+            format_id: "audio-flac".into(),
+            label: "仅音频 (1200 kbps) · FLAC".into(),
+            quality_rank: 95,
+            width: None,
+            height: None,
+            fps: None,
+            vcodec: None,
+            acodec: Some("FLAC".into()),
+            bitrate_kbps: Some(1200),
+            filesize: None,
+            ext: "m4a".into(),
+            kind: VodStreamKind::Progressive {
+                url: "https://example.invalid/flac.m4s".into(),
+                backup_urls: vec![],
+            },
+            headers: HashMap::new(),
+            requires_login: true,
+            audio_only: true,
+        });
+        sort_formats(&mut formats);
+
+        assert_eq!(
+            select_format(&formats, Some("4k60")).unwrap().format_id,
+            "dash-2160-hevc"
+        );
+        assert_eq!(
+            select_format(&formats, Some("2k60")).unwrap().format_id,
+            "dash-1080-avc"
+        );
+        assert_eq!(
+            select_format(&formats, Some("8k60")).unwrap().format_id,
+            "dash-2160-hevc"
+        );
+        assert_eq!(
+            select_format(&formats, Some("4320p60")).unwrap().format_id,
+            "dash-2160-hevc"
+        );
+        // Generic `audio` picks highest quality (FLAC), while `m4a` prefers AAC
+        assert_eq!(
+            select_format(&formats, Some("audio")).unwrap().format_id,
+            "audio-flac"
+        );
+        assert_eq!(
+            select_format(&formats, Some("m4a")).unwrap().format_id,
+            "audio-192"
+        );
+    }
+
+    #[test]
+    fn resolve_m3u8_uri_and_hls_parser_block_file_scheme_inf_fps_and_classify_audio_only() {
+        let base = url::Url::parse("https://cdn.example.invalid/vod/master.m3u8").unwrap();
+        assert_eq!(resolve_m3u8_uri(Some(&base), "file:///etc/passwd"), None);
+        assert_eq!(resolve_m3u8_uri(Some(&base), "javascript:alert(1)"), None);
+        assert_eq!(
+            resolve_m3u8_uri(Some(&base), "https://cdn.example.invalid/seg.ts\n--evil"),
+            None
+        );
+        assert_eq!(
+            resolve_m3u8_uri(Some(&base), "sub/seg.m3u8").as_deref(),
+            Some("https://cdn.example.invalid/vod/sub/seg.m3u8")
+        );
+
+        let manifest = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=99999999x99999999,FRAME-RATE=inf,CODECS=\"avc1.640028,mp4a.40.2\"
+https://cdn.example.invalid/vod/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"
+https://cdn.example.invalid/vod/audio-only.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=1280x720
+file:///etc/passwd
+";
+        let formats = parse_hls_master_qualities(
+            "https://cdn.example.invalid/vod/master.m3u8",
+            manifest,
+            &HashMap::new(),
+        );
+        // `file:///etc/passwd` rejected; video first, audio-only classified as `audio_only: true` last
+        assert_eq!(formats.len(), 2);
+        assert!(!formats[0].audio_only);
+        assert_eq!(formats[0].fps, None);
+        assert!(formats[1].audio_only);
+        assert!(formats[1].label.starts_with("仅音频"));
+    }
+
+    #[test]
+    fn sanitize_js_undefined_handles_utf8_and_strings_without_char_vec() {
+        let raw = r#"{"标题":undefined,"desc":"中文 undefined 保留 \"undefined\"","arr":[undefined,1],"变量undefined":2,"my_undefined":3}"#;
+        let sanitized = sanitize_js_undefined(raw);
+        assert_eq!(
+            sanitized,
+            r#"{"标题":null,"desc":"中文 undefined 保留 \"undefined\"","arr":[null,1],"变量undefined":2,"my_undefined":3}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn read_text_and_json_bounded_reject_oversized_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "x".repeat(2048);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let resp1 = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        assert!(read_text_bounded(resp1, 512).await.is_err());
+
+        let resp2 = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        assert!(read_json_bounded::<serde_json::Value>(resp2, 512).await.is_err());
     }
 }

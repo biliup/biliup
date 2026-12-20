@@ -50,10 +50,11 @@ impl VodPlugin for WeiboVod {
     }
 
     fn matches(&self, url: &str) -> bool {
-        parse_weibo_target(url).is_some()
+        validate_vod_url(url).is_ok() && parse_weibo_target(url).is_some()
     }
 
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
+        validate_vod_url(&request.url)?;
         let target = parse_weibo_target(&request.url)
             .ok_or_else(|| VodError::UnsupportedUrl(request.url.clone()))?;
         let cookie = request.credentials.cookie_for("weibo");
@@ -79,6 +80,7 @@ impl VodPlugin for WeiboVod {
                 .await?;
                 match parse_mobile_status_json(&json, &id, &request.url) {
                     Ok(info) => Ok(info),
+                    Err(err @ VodError::UnsupportedUrl(_)) => Err(err),
                     Err(err) => {
                         if let Some(oid) = extract_object_id_from_status(&json) {
                             let tv_json = fetch_tv_playinfo(
@@ -99,32 +101,66 @@ impl VodPlugin for WeiboVod {
     }
 }
 
+fn is_valid_weibo_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_weibo_oid(oid: &str) -> bool {
+    !oid.is_empty()
+        && oid.len() <= 96
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
 fn parse_weibo_target(raw_url: &str) -> Option<WeiboTarget> {
-    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if validate_vod_url(raw_url).is_err() {
+        return None;
+    }
+    let parsed = Url::parse(raw_url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     let path = parsed.path();
 
-    if host == "video.weibo.com" && path == "/show" {
-        let oid = parsed
-            .query_pairs()
-            .find(|(k, v)| k == "fid" && !v.trim().is_empty())
-            .map(|(_, v)| v.trim().to_string())?;
-        return Some(WeiboTarget::TvShow { oid });
+    if matches!(host.as_str(), "video.weibo.com" | "h5.video.weibo.com") {
+        if let Some(rest) = path.strip_prefix("/show/") {
+            let oid = rest.split('/').next()?.trim();
+            if is_valid_weibo_oid(oid) {
+                return Some(WeiboTarget::TvShow {
+                    oid: oid.to_string(),
+                });
+            }
+            return None;
+        }
+        if path == "/show" {
+            let oid = parsed
+                .query_pairs()
+                .find(|(k, v)| k == "fid" && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_string())?;
+            if is_valid_weibo_oid(&oid) {
+                return Some(WeiboTarget::TvShow { oid });
+            }
+            return None;
+        }
     }
 
     if matches!(host.as_str(), "weibo.com" | "www.weibo.com") {
         if let Some(rest) = path.strip_prefix("/tv/show/") {
             let oid = rest.split('/').next()?.trim();
-            if !oid.is_empty() {
+            if is_valid_weibo_oid(oid) {
                 return Some(WeiboTarget::TvShow {
                     oid: oid.to_string(),
                 });
             }
+            return None;
         }
-        let segments: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let segments: Vec<&str> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
         if segments.len() == 2 {
             let first = segments[0];
             let second = segments[1];
@@ -133,7 +169,7 @@ fn parse_weibo_target(raw_url: &str) -> Option<WeiboTarget> {
                 "tv" | "u" | "p" | "n" | "ttarticle" | "login" | "newlogin" | "mygroups" | "home" | "hot" | "search" | "ajax"
             );
             let valid_uid = first.chars().all(|c| c.is_ascii_digit()) || first == "detail";
-            let valid_bid = !second.is_empty() && second.chars().all(|c| c.is_ascii_alphanumeric());
+            let valid_bid = is_valid_weibo_id(second);
             if !reserved && valid_uid && valid_bid {
                 return Some(WeiboTarget::Status {
                     id: second.to_string(),
@@ -142,15 +178,14 @@ fn parse_weibo_target(raw_url: &str) -> Option<WeiboTarget> {
         }
     }
 
-    if host == "m.weibo.cn" {
-        if let Some(rest) = path
+    if host == "m.weibo.cn"
+        && let Some(rest) = path
             .strip_prefix("/status/")
             .or_else(|| path.strip_prefix("/detail/"))
-        {
-            let id = rest.split('/').next()?.trim();
-            if !id.is_empty() {
-                return Some(WeiboTarget::Status { id: id.to_string() });
-            }
+    {
+        let id = rest.split('/').next()?.trim();
+        if is_valid_weibo_id(id) {
+            return Some(WeiboTarget::Status { id: id.to_string() });
         }
     }
 
@@ -163,7 +198,15 @@ async fn fetch_tv_playinfo(
     oid: &str,
     cookie: Option<&str>,
 ) -> VodResult<Value> {
-    let endpoint = format!("{base_url}/tv/api/component?page=/tv/show/{oid}");
+    if !is_valid_weibo_oid(oid) {
+        return Err(VodError::UnsupportedUrl(oid.to_string()));
+    }
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut endpoint = Url::parse(&format!("{base_trimmed}/tv/api/component"))?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("page", &format!("/tv/show/{oid}"));
+
     let payload = serde_json::json!({
         "Component_Play_Playinfo": { "oid": oid }
     });
@@ -171,10 +214,10 @@ async fn fetch_tv_playinfo(
         .map_err(|e| VodError::custom(format!("构造微博请求参数失败: {e}")))?;
 
     let mut req = client
-        .post(&endpoint)
+        .post(endpoint)
         .header(USER_AGENT, WEIBO_DESKTOP_UA)
-        .header(REFERER, format!("{base_url}/tv/show/{oid}"))
-        .header(ORIGIN, base_url)
+        .header(REFERER, format!("{base_trimmed}/tv/show/{oid}"))
+        .header(ORIGIN, base_trimmed)
         .header(ACCEPT, "application/json, text/plain, */*")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("X-Requested-With", "XMLHttpRequest")
@@ -189,7 +232,7 @@ async fn fetch_tv_playinfo(
             resp.status()
         )));
     }
-    Ok(resp.json::<Value>().await?)
+    read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
 }
 
 async fn fetch_mobile_status(
@@ -198,11 +241,17 @@ async fn fetch_mobile_status(
     id: &str,
     cookie: Option<&str>,
 ) -> VodResult<Value> {
-    let endpoint = format!("{base_url}/statuses/show?id={id}");
+    if !is_valid_weibo_id(id) {
+        return Err(VodError::UnsupportedUrl(id.to_string()));
+    }
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut endpoint = Url::parse(&format!("{base_trimmed}/statuses/show"))?;
+    endpoint.query_pairs_mut().append_pair("id", id);
+
     let mut req = client
-        .get(&endpoint)
+        .get(endpoint)
         .header(USER_AGENT, WEIBO_MOBILE_UA)
-        .header(REFERER, format!("{base_url}/detail/{id}"))
+        .header(REFERER, format!("{base_trimmed}/detail/{id}"))
         .header(ACCEPT, "application/json, text/plain, */*")
         .header("MWeibo-Pwa", "1")
         .header("X-Requested-With", "XMLHttpRequest");
@@ -216,7 +265,7 @@ async fn fetch_mobile_status(
             resp.status()
         )));
     }
-    Ok(resp.json::<Value>().await?)
+    read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
 }
 
 fn default_weibo_headers() -> HashMap<String, String> {
@@ -236,6 +285,7 @@ fn normalize_weibo_url(raw: &str) -> String {
 }
 
 fn parse_tv_playinfo_json(json: &Value, fallback_oid: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let playinfo = json
         .pointer("/data/Component_Play_Playinfo")
         .filter(|v| v.is_object())
@@ -280,7 +330,7 @@ fn parse_tv_playinfo_json(json: &Value, fallback_oid: &str, webpage_url: &str) -
         .get("cover_image")
         .and_then(Value::as_str)
         .map(normalize_weibo_url)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok());
 
     let headers = default_weibo_headers();
     let mut formats = Vec::new();
@@ -317,7 +367,16 @@ fn parse_tv_playinfo_json(json: &Value, fallback_oid: &str, webpage_url: &str) -
     })
 }
 
+fn is_live_page_info(page_info: &Value) -> bool {
+    page_info
+        .get("object_type")
+        .or_else(|| page_info.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("live"))
+}
+
 fn parse_mobile_status_json(json: &Value, fallback_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let data = json
         .get("data")
         .filter(|v| v.is_object())
@@ -328,6 +387,16 @@ fn parse_mobile_status_json(json: &Value, fallback_id: &str, webpage_url: &str) 
                 VodError::custom("微博详情接口未返回 data 字段")
             }
         })?;
+
+    if data.get("page_info").is_some_and(is_live_page_info)
+        || data
+            .pointer("/retweeted_status/page_info")
+            .is_some_and(is_live_page_info)
+    {
+        return Err(VodError::UnsupportedUrl(
+            "该微博为直播内容，请使用直播录制功能".into(),
+        ));
+    }
 
     let (owner_data, page_info) = if let Some(pi) = data.get("page_info").filter(|v| has_video_info(v)) {
         (data, pi)
@@ -382,7 +451,7 @@ fn parse_mobile_status_json(json: &Value, fallback_id: &str, webpage_url: &str) 
         .or_else(|| page_info.get("page_pic"))
         .and_then(Value::as_str)
         .map(normalize_weibo_url)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok());
 
     let headers = default_weibo_headers();
     let mut formats = Vec::new();
@@ -410,18 +479,20 @@ fn parse_mobile_status_json(json: &Value, fallback_id: &str, webpage_url: &str) 
                 .filter(|s| !s.is_empty())
             {
                 let url = normalize_weibo_url(raw);
-                formats.push(build_format(
-                    key.to_string(),
-                    label.to_string(),
-                    url,
-                    None,
-                    height,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &headers,
-                ));
+                if validate_vod_url(&url).is_ok() {
+                    formats.push(build_format(
+                        key.to_string(),
+                        label.to_string(),
+                        url,
+                        None,
+                        height,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &headers,
+                    ));
+                }
             }
         }
     }
@@ -463,7 +534,7 @@ fn extract_object_id_from_status(json: &Value) -> Option<String> {
         .or_else(|| json.pointer("/data/retweeted_status/page_info/object_id"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_weibo_oid(s))
         .map(ToString::to_string)
 }
 
@@ -477,6 +548,9 @@ fn extract_urls_map(
             continue;
         };
         let url = normalize_weibo_url(raw);
+        if validate_vod_url(&url).is_err() {
+            continue;
+        }
         let height = infer_height_from_label(key);
         let format_id = match height {
             Some(h) => format!("weibo-{h}p"),
@@ -514,15 +588,18 @@ fn extract_playback_list(
             continue;
         };
         let url = normalize_weibo_url(raw);
+        if validate_vod_url(&url).is_err() {
+            continue;
+        }
         let width = play_info
             .get("width")
             .and_then(Value::as_u64)
-            .map(|v| v as u32)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0);
         let height = play_info
             .get("height")
             .and_then(Value::as_u64)
-            .map(|v| v as u32)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
             .or_else(|| {
                 play_info
@@ -531,10 +608,14 @@ fn extract_playback_list(
                     .and_then(Value::as_str)
                     .and_then(infer_height_from_label)
             });
+        let eff_h = effective_height(width, height);
         let bitrate_kbps = play_info
             .get("bitrate")
             .and_then(Value::as_u64)
-            .map(|b| if b >= 50_000 { (b / 1000) as u32 } else { b as u32 })
+            .map(|b| {
+                let kb = if b >= 50_000 { b / 1000 } else { b };
+                u32::try_from(kb).unwrap_or(u32::MAX)
+            })
             .filter(|&v| v > 0);
         let filesize = play_info
             .get("size")
@@ -542,9 +623,10 @@ fn extract_playback_list(
             .filter(|&v| v > 0);
         let vcodec = play_info
             .get("video_codec")
-            .or_else(|| play_info.get("mime"))
+            .or_else(|| play_info.get("codecs"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(normalize_codec);
         let label = play_info
             .get("quality_desc")
@@ -553,8 +635,8 @@ fn extract_playback_list(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format_quality_label(height, None, vcodec.as_deref(), false, bitrate_kbps));
-        let format_id = match height {
+            .unwrap_or_else(|| format_quality_label(eff_h, None, vcodec.as_deref(), false, bitrate_kbps));
+        let format_id = match eff_h {
             Some(h) => format!("pb-{h}p-{idx}"),
             None => format!("pb-{idx}"),
         };
@@ -587,10 +669,7 @@ fn build_format(
     filesize: Option<u64>,
     headers: &HashMap<String, String>,
 ) -> VodFormat {
-    let is_hls = url
-        .split('?')
-        .next()
-        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".m3u8"));
+    let is_hls = is_hls_m3u8_url(&url);
     let kind = if is_hls {
         VodStreamKind::Hls {
             manifest_url: url,
@@ -602,8 +681,13 @@ fn build_format(
             backup_urls: Vec::new(),
         }
     };
-    let quality_rank = height.unwrap_or(0) * 1000
-        + bitrate_kbps.unwrap_or(0).min(800);
+    let eff_h = effective_height(width, height);
+    let resolved_vcodec = vcodec.or_else(|| Some("AVC".to_string()));
+    let quality_rank = eff_h
+        .unwrap_or(0)
+        .saturating_mul(1000)
+        .saturating_add(bitrate_kbps.unwrap_or(0).min(800))
+        .saturating_add(video_codec_rank_bonus(resolved_vcodec.as_deref()));
 
     VodFormat {
         format_id,
@@ -612,7 +696,7 @@ fn build_format(
         width,
         height,
         fps,
-        vcodec: vcodec.or_else(|| Some("AVC".to_string())),
+        vcodec: resolved_vcodec,
         acodec: Some("AAC".to_string()),
         bitrate_kbps,
         filesize,
@@ -908,5 +992,61 @@ mod tests {
             .unwrap();
         let st_info = parse_mobile_status_json(&st_json, "42", "https://m.weibo.cn/status/42").unwrap();
         assert_eq!(st_info.title, "Mock Status");
+    }
+
+    #[test]
+    fn rejects_weibo_injection_and_live_posts_and_supports_h5_and_codecs() {
+        let plugin = WeiboVod::new();
+        assert!(plugin.matches("https://h5.video.weibo.com/show/1034:4900000000000000"));
+        assert!(plugin.matches("https://h5.video.weibo.com/show?fid=1034:4900000000000000"));
+
+        // Path traversal / query injection in fid, oid, or status id must be rejected
+        for injected in [
+            "https://video.weibo.com/show?fid=1034:4900%26evil%3d1",
+            "https://video.weibo.com/show?fid=../../api/admin",
+            "https://weibo.com/tv/show/1034:4900%3fa%3d1",
+            "https://m.weibo.cn/status/4900%26other%3d1",
+            " https://weibo.com/tv/show/1034:4900000000000000",
+        ] {
+            assert!(!plugin.matches(injected), "must reject {injected:?}");
+            assert!(parse_weibo_target(injected).is_none());
+        }
+
+        // Live posts must be rejected with UnsupportedUrl
+        let live_json = serde_json::json!({
+            "ok": 1,
+            "data": {
+                "idstr": "99",
+                "page_info": {
+                    "object_type": "live",
+                    "media_info": { "stream_url": "https://f.video.weibocdn.com/live.m3u8" }
+                }
+            }
+        });
+        let err = parse_mobile_status_json(&live_json, "99", "https://m.weibo.cn/status/99").unwrap_err();
+        assert!(matches!(err, VodError::UnsupportedUrl(_)));
+
+        // `codecs` (not `mime`) determines `vcodec`
+        let pb_json = serde_json::json!({
+            "ok": 1,
+            "data": {
+                "Component_Play_Playinfo": {
+                    "oid": "1034:1",
+                    "title": "Codec Test",
+                    "playback_list": [{
+                        "play_info": {
+                            "url": "https://f.video.weibocdn.com/hevc.mp4",
+                            "width": 1080,
+                            "height": 1920,
+                            "mime": "video/mp4",
+                            "codecs": "hev1.1.6.L120"
+                        }
+                    }]
+                }
+            }
+        });
+        let info = parse_tv_playinfo_json(&pb_json, "1034:1", "https://weibo.com/tv/show/1034:1").unwrap();
+        assert_eq!(info.formats[0].vcodec.as_deref(), Some("HEVC"));
+        assert!(info.formats[0].label.starts_with("1080P 高清"));
     }
 }

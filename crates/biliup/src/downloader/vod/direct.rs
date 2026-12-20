@@ -4,7 +4,6 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, USER_AGENT};
 use std::collections::{HashMap, HashSet};
 
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const MEDIA_EXTENSIONS: &[&str] = &[
@@ -48,28 +47,35 @@ impl VodPlugin for DirectVod {
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
         validate_vod_url(&request.url)?;
 
-        let mut headers = HashMap::new();
-        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        if let Some(cookie) = request.credentials.raw_cookie.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            headers.insert("Cookie".to_string(), cookie.to_string());
-        }
+        let raw_cookie = request
+            .credentials
+            .raw_cookie
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let initial_headers = headers_for_target(&request.url, &request.url, raw_cookie);
 
         let url_ext = ext_from_url(&request.url);
 
         // 1. Direct .m3u8 URL
         if url_ext.as_deref() == Some("m3u8") {
-            return extract_hls(&request.client, &request.url, &headers).await;
+            return extract_hls(&request.client, &request.url, &request.url, raw_cookie).await;
         }
 
-        // 2. Direct video/audio file URL by extension
+        // 2. Direct video/audio file URL by extension (unless HEAD reveals an HTML wrapper page)
         if let Some(ext) = url_ext.as_deref().filter(|e| MEDIA_EXTENSIONS.contains(e)) {
             let mut filesize = None;
             let mut head_ct = None;
-            if let Ok(resp) = apply_headers(request.client.head(&request.url), &headers)
+            let mut head_final_url: Option<String> = None;
+            if let Ok(resp) = apply_headers(request.client.head(&request.url), &initial_headers)
                 .send()
                 .await
                 && resp.status().is_success()
             {
+                let u = resp.url().to_string();
+                if validate_vod_url(&u).is_ok() {
+                    head_final_url = Some(u);
+                }
                 filesize = parse_content_length(resp.headers());
                 head_ct = header_content_type(resp.headers());
             }
@@ -77,17 +83,25 @@ impl VodPlugin for DirectVod {
                 .as_deref()
                 .is_some_and(|ct| ct.contains("mpegurl"))
             {
-                return extract_hls(&request.client, &request.url, &headers).await;
+                return extract_hls(&request.client, &request.url, &request.url, raw_cookie).await;
             }
-            return Ok(build_progressive_info(&request.url, ext, filesize, headers));
+            let is_html_landing = head_ct.as_deref().is_some_and(|ct| {
+                ct.contains("text/html") || ct.contains("application/xhtml+xml")
+            });
+            if !is_html_landing {
+                let media_url = head_final_url.as_deref().unwrap_or(&request.url);
+                let fmt_headers = headers_for_target(&request.url, media_url, raw_cookie);
+                return Ok(build_progressive_info(media_url, ext, filesize, fmt_headers));
+            }
         }
 
-        // 3. Probe unknown URL via GET and inspect Content-Type before buffering body
-        let resp = apply_headers(request.client.get(&request.url), &headers)
+        // 3. Probe unknown (or HTML-wrapped) URL via GET and inspect Content-Type before buffering body
+        let resp = apply_headers(request.client.get(&request.url), &initial_headers)
             .send()
             .await?;
         let status = resp.status();
         let final_url = resp.url().to_string();
+        validate_vod_url(&final_url)?;
         if !status.is_success() {
             return Err(VodError::custom(format!("请求失败: HTTP {status}")));
         }
@@ -96,8 +110,8 @@ impl VodPlugin for DirectVod {
         let content_length = parse_content_length(resp.headers());
 
         if content_type.contains("mpegurl") {
-            let manifest = read_body_capped(resp, MAX_MANIFEST_BYTES).await?;
-            return build_hls_info(&final_url, &manifest, &headers);
+            let manifest = read_text_bounded(resp, MAX_VOD_M3U8_BYTES).await?;
+            return build_hls_info(&final_url, &manifest, &request.url, raw_cookie);
         }
 
         if content_type.starts_with("video/") || content_type.starts_with("audio/") {
@@ -111,7 +125,13 @@ impl VodPlugin for DirectVod {
                         "mp4".to_string()
                     }
                 });
-            return Ok(build_progressive_info(&final_url, &ext, content_length, headers));
+            let fmt_headers = headers_for_target(&request.url, &final_url, raw_cookie);
+            return Ok(build_progressive_info(
+                &final_url,
+                &ext,
+                content_length,
+                fmt_headers,
+            ));
         }
 
         let is_html_like = content_type.is_empty()
@@ -123,11 +143,46 @@ impl VodPlugin for DirectVod {
 
         let body = read_body_capped(resp, MAX_HTML_BYTES).await?;
         if body.trim_start().starts_with("#EXTM3U") {
-            return build_hls_info(&final_url, &body, &headers);
+            return build_hls_info(&final_url, &body, &request.url, raw_cookie);
         }
 
-        extract_from_html(&body, &final_url, &request.url, &headers)
+        extract_from_html(&body, &final_url, &request.url, raw_cookie)
     }
+}
+
+fn same_origin_for_cookie(request_url: &str, target_url: &str) -> bool {
+    let (Ok(req), Ok(target)) = (url::Url::parse(request_url), url::Url::parse(target_url)) else {
+        return false;
+    };
+    let (Some(req_host), Some(target_host)) = (req.host_str(), target.host_str()) else {
+        return false;
+    };
+    if !req_host
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(target_host.trim_end_matches('.'))
+    {
+        return false;
+    }
+    // Never downgrade HTTPS cookies over plaintext HTTP or across different ports.
+    if req.scheme() == target.scheme() {
+        return req.port_or_known_default() == target.port_or_known_default();
+    }
+    req.scheme() == "http" && req.port().is_none() && target.scheme() == "https" && target.port().is_none()
+}
+
+fn headers_for_target(
+    request_url: &str,
+    target_url: &str,
+    raw_cookie: Option<&str>,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+    if let Some(cookie) = raw_cookie
+        && same_origin_for_cookie(request_url, target_url)
+    {
+        headers.insert("Cookie".to_string(), cookie.to_string());
+    }
+    headers
 }
 
 fn apply_headers(
@@ -178,28 +233,37 @@ async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> VodR
 async fn extract_hls(
     client: &reqwest::Client,
     manifest_url: &str,
-    headers: &HashMap<String, String>,
+    request_url: &str,
+    raw_cookie: Option<&str>,
 ) -> VodResult<VodInfo> {
-    let resp = apply_headers(client.get(manifest_url), headers)
+    validate_vod_url(manifest_url)?;
+    let req_headers = headers_for_target(request_url, manifest_url, raw_cookie);
+    let resp = apply_headers(client.get(manifest_url), &req_headers)
         .send()
         .await?;
     let status = resp.status();
     let final_url = resp.url().to_string();
+    validate_vod_url(&final_url)?;
     if !status.is_success() {
         return Err(VodError::custom(format!("HLS 播放列表请求失败: HTTP {status}")));
     }
-    let manifest = read_body_capped(resp, MAX_MANIFEST_BYTES).await?;
-    build_hls_info(&final_url, &manifest, headers)
+    let manifest = read_text_bounded(resp, MAX_VOD_M3U8_BYTES).await?;
+    build_hls_info(&final_url, &manifest, request_url, raw_cookie)
 }
 
 fn build_hls_info(
     manifest_url: &str,
     manifest: &str,
-    headers: &HashMap<String, String>,
+    request_url: &str,
+    raw_cookie: Option<&str>,
 ) -> VodResult<VodInfo> {
+    validate_vod_url(manifest_url)?;
     let title = filename_title_from_url(manifest_url);
+    let mut base_headers = HashMap::new();
+    base_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+
     let mut formats = if manifest.contains("#EXT-X-STREAM-INF") {
-        parse_hls_master_qualities(manifest_url, manifest, headers)
+        parse_hls_master_qualities(manifest_url, manifest, &base_headers)
     } else {
         Vec::new()
     };
@@ -224,10 +288,26 @@ fn build_hls_info(
                 manifest_url: manifest_url.to_string(),
                 audio_manifest_url: None,
             },
-            headers: headers.clone(),
+            headers: base_headers,
             requires_login: false,
             audio_only: false,
         });
+    }
+
+    if let Some(cookie) = raw_cookie {
+        for fmt in &mut formats {
+            if let VodStreamKind::Hls {
+                manifest_url: ref v_url,
+                audio_manifest_url: ref a_url,
+            } = fmt.kind
+                && same_origin_for_cookie(request_url, v_url)
+                && a_url
+                    .as_deref()
+                    .is_none_or(|au| same_origin_for_cookie(request_url, au))
+            {
+                fmt.headers.insert("Cookie".to_string(), cookie.to_string());
+            }
+        }
     }
 
     Ok(VodInfo {
@@ -297,8 +377,9 @@ fn extract_from_html(
     html: &str,
     final_url: &str,
     original_url: &str,
-    headers: &HashMap<String, String>,
+    raw_cookie: Option<&str>,
 ) -> VodResult<VodInfo> {
+    validate_vod_url(final_url)?;
     let base = url::Url::parse(final_url).ok();
     let mut og_title: Option<String> = None;
     let mut og_image: Option<String> = None;
@@ -398,6 +479,7 @@ fn extract_from_html(
         } else {
             format!("网页媒体 {} · {}", idx + 1, ext.to_ascii_uppercase())
         };
+        let fmt_headers = headers_for_target(original_url, &media_url, raw_cookie);
         let kind = if is_hls {
             VodStreamKind::Hls {
                 manifest_url: media_url,
@@ -427,7 +509,7 @@ fn extract_from_html(
             filesize: None,
             ext: if is_hls { "mp4".to_string() } else { ext },
             kind,
-            headers: headers.clone(),
+            headers: fmt_headers,
             requires_login: false,
             audio_only,
         });
@@ -587,13 +669,42 @@ fn unescape_html(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_string();
     }
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let max_end = (i + 14).min(bytes.len());
+            if let Some(rel_semi) = raw[i + 1..max_end].find(';') {
+                let entity = &raw[i + 1..i + 1 + rel_semi];
+                let decoded = if let Some(hex) =
+                    entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    match entity.to_ascii_lowercase().as_str() {
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        _ => None,
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += 1 + rel_semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn ext_from_url(raw: &str) -> Option<String> {
@@ -850,5 +961,65 @@ mod tests {
             .expect_err("non-media HTML must be rejected");
 
         assert!(matches!(err, VodError::UnsupportedUrl(_)));
+    }
+
+    #[tokio::test]
+    async fn scopes_raw_cookie_to_same_origin_and_handles_mp4_html_trap_and_numeric_entities() {
+        assert_eq!(
+            unescape_html("https://a.example/v.mp4?x&#x3d;1&#38;y=2&AMP;z=&#x26;"),
+            "https://a.example/v.mp4?x=1&y=2&z=&"
+        );
+
+        let addr = spawn_server(|_| {
+            let html = r#"<!DOCTYPE html><html><head>
+              <meta property="og:title" content="Landing Page &#38; Video">
+              <meta property="og:video" content="/local/clip.mp4?tok&#x3d;1&AMP;b&#38;2">
+              <video src="https://cdn.other-origin.example/remote.mp4"></video>
+            </head></html>"#;
+            (
+                "200 OK".into(),
+                "text/html; charset=utf-8".into(),
+                html.into(),
+                vec![],
+            )
+        })
+        .await;
+
+        // URL ends in `.mp4`, but server returns `text/html` on HEAD -> must fall through to HTML scraping!
+        let url = format!("http://{addr}/viewer/landing.mp4");
+        let info = DirectVod::new()
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url,
+                page: None,
+                credentials: VodCredentials {
+                    raw_cookie: Some("site_session=secret123".into()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .expect("should fall through from text/html HEAD to HTML scraping");
+
+        assert_eq!(info.title, "Landing Page & Video");
+        assert_eq!(info.formats.len(), 2);
+        // Same-origin format keeps Cookie and decoded numeric entities
+        assert_eq!(
+            info.formats[0].headers.get("Cookie").map(String::as_str),
+            Some("site_session=secret123")
+        );
+        if let VodStreamKind::Progressive { url: local_url, .. } = &info.formats[0].kind {
+            assert_eq!(
+                local_url,
+                &format!("http://{addr}/local/clip.mp4?tok=1&b&2")
+            );
+        } else {
+            panic!("expected progressive local format");
+        }
+
+        // Cross-origin format MUST NOT receive raw_cookie!
+        assert!(
+            !info.formats[1].headers.contains_key("Cookie"),
+            "Cross-origin media must NEVER receive raw_cookie"
+        );
     }
 }

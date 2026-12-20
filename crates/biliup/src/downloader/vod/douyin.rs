@@ -1,13 +1,12 @@
 use super::types::*;
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use url::Url;
 
 const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
 const DOUYIN_REFERER: &str = "https://www.douyin.com/";
-const MAX_REDIRECT_HOPS: usize = 8;
 
 pub struct DouyinVod;
 impl Default for DouyinVod {
@@ -38,13 +37,19 @@ impl VodPlugin for DouyinVod {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let Ok(parsed) = Url::parse(url.trim()) else {
+        if validate_vod_url(url).is_err() {
+            return false;
+        }
+        let Ok(parsed) = Url::parse(url) else {
             return false;
         };
         if !matches!(parsed.scheme(), "http" | "https") {
             return false;
         }
-        let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        let Some(host) = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return false;
         };
         if is_live_douyin_host(&host) {
@@ -55,17 +60,23 @@ impl VodPlugin for DouyinVod {
             return path.trim_matches('/').split('/').any(|s| !s.is_empty());
         }
         if is_iesdouyin_host(&host) {
-            return extract_segment_after(path, "/share/video/").is_some()
-                || extract_segment_after(path, "/share/note/").is_some();
+            return extract_segment_after(path, "/share/video/").is_some_and(is_valid_aweme_id)
+                || extract_segment_after(path, "/share/note/").is_some_and(is_valid_aweme_id);
         }
         if is_main_douyin_host(&host) {
-            if extract_segment_after(path, "/video/").is_some()
-                || extract_segment_after(path, "/note/").is_some()
+            if extract_segment_after(path, "/video/").is_some_and(is_valid_aweme_id)
+                || extract_segment_after(path, "/note/").is_some_and(is_valid_aweme_id)
             {
                 return true;
             }
-            if (path.starts_with("/jingxuan") || path.starts_with("/user/"))
-                && query_param(&parsed, "modal_id").is_some()
+            let allows_modal = path == "/"
+                || path.starts_with("/jingxuan")
+                || path.starts_with("/user/")
+                || path.starts_with("/discover")
+                || path.starts_with("/search")
+                || path.starts_with("/note");
+            if allows_modal
+                && query_param(&parsed, "modal_id").is_some_and(|id| is_valid_aweme_id(&id))
             {
                 return true;
             }
@@ -74,8 +85,11 @@ impl VodPlugin for DouyinVod {
     }
 
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
-        let parsed = Url::parse(request.url.trim())?;
-        if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase())
+        validate_vod_url(&request.url)?;
+        let parsed = Url::parse(&request.url)?;
+        if let Some(host) = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
             && is_live_douyin_host(&host)
         {
             return Err(VodError::UnsupportedUrl(request.url));
@@ -88,6 +102,10 @@ impl VodPlugin for DouyinVod {
         } else {
             parse_douyin_target_url(&request.url)?
         };
+
+        if !is_valid_aweme_id(&aweme_id) {
+            return Err(VodError::UnsupportedUrl(request.url));
+        }
 
         let share_url = format!("https://www.iesdouyin.com/share/video/{aweme_id}/");
         let html = fetch_share_page(&request.client, &share_url, cookie).await?;
@@ -119,7 +137,11 @@ fn is_main_douyin_host(host: &str) -> bool {
 fn is_short_url(parsed: &Url) -> bool {
     parsed
         .host_str()
-        .is_some_and(|h| is_short_douyin_host(&h.to_ascii_lowercase()))
+        .is_some_and(|h| is_short_douyin_host(&h.trim_end_matches('.').to_ascii_lowercase()))
+}
+
+fn is_valid_aweme_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn extract_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -139,28 +161,31 @@ fn query_param(url: &Url, key: &str) -> Option<String> {
 }
 
 /// Parses a Douyin video/note/share/modal_id URL into `(aweme_id, is_note)`.
-/// Rejects `live.douyin.com` URLs with `VodError::UnsupportedUrl`.
+/// Rejects `live.douyin.com`, external hosts, and non-alphanumeric IDs with `VodError::UnsupportedUrl`.
 fn parse_douyin_target_url(raw_url: &str) -> VodResult<(String, bool)> {
-    let parsed = Url::parse(raw_url.trim())?;
+    validate_vod_url(raw_url)?;
+    let parsed = Url::parse(raw_url)?;
     let host = parsed
         .host_str()
-        .map(|h| h.to_ascii_lowercase())
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
         .unwrap_or_default();
-    if is_live_douyin_host(&host) {
+    if is_live_douyin_host(&host) || (!is_main_douyin_host(&host) && !is_iesdouyin_host(&host)) {
         return Err(VodError::UnsupportedUrl(raw_url.to_string()));
     }
     let path = parsed.path();
     if let Some(id) = extract_segment_after(path, "/video/")
         .or_else(|| extract_segment_after(path, "/share/video/"))
+        .filter(|id| is_valid_aweme_id(id))
     {
         return Ok((id.to_string(), false));
     }
     if let Some(id) = extract_segment_after(path, "/note/")
         .or_else(|| extract_segment_after(path, "/share/note/"))
+        .filter(|id| is_valid_aweme_id(id))
     {
         return Ok((id.to_string(), true));
     }
-    if let Some(modal_id) = query_param(&parsed, "modal_id") {
+    if let Some(modal_id) = query_param(&parsed, "modal_id").filter(|id| is_valid_aweme_id(id)) {
         let is_note = path.contains("/note");
         return Ok((modal_id, is_note));
     }
@@ -170,44 +195,19 @@ fn parse_douyin_target_url(raw_url: &str) -> VodResult<(String, bool)> {
 async fn resolve_short_url(
     client: &reqwest::Client,
     start_url: &str,
-    cookie: Option<&str>,
+    _cookie: Option<&str>,
 ) -> VodResult<String> {
-    let mut current = start_url.trim().to_string();
-    for _ in 0..MAX_REDIRECT_HOPS {
-        let mut req = client
-            .get(&current)
-            .header(USER_AGENT, DOUYIN_MOBILE_UA)
-            .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
-        if let Some(c) = cookie {
-            req = req.header(COOKIE, c);
-        }
-        let resp = req.send().await?;
-        let status = resp.status();
-        if status.is_redirection()
-            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
-        {
-            let base = Url::parse(&current)?;
-            let next = base.join(loc.trim())?;
-            if let Some(host) = next.host_str().map(|h| h.to_ascii_lowercase())
-                && is_live_douyin_host(&host)
-            {
-                return Err(VodError::UnsupportedUrl(next.to_string()));
-            }
-            current = next.to_string();
-            if !is_short_url(&next) {
-                return Ok(current);
-            }
-            continue;
-        }
-        let final_url = resp.url().to_string();
-        if let Some(host) = resp.url().host_str().map(|h| h.to_ascii_lowercase())
-            && is_live_douyin_host(&host)
-        {
-            return Err(VodError::UnsupportedUrl(final_url));
-        }
-        return Ok(final_url);
-    }
-    Err(VodError::custom("抖音短链接重定向次数过多"))
+    let (final_url, _) = resolve_short_link(
+        client,
+        start_url,
+        DOUYIN_MOBILE_UA,
+        Some("zh-CN,zh;q=0.9"),
+        is_short_url,
+        |u| parse_douyin_target_url(u.as_str()).is_ok(),
+        false,
+    )
+    .await?;
+    Ok(final_url)
 }
 
 async fn fetch_share_page(
@@ -215,6 +215,7 @@ async fn fetch_share_page(
     share_url: &str,
     cookie: Option<&str>,
 ) -> VodResult<String> {
+    validate_vod_url(share_url)?;
     let mut req = client
         .get(share_url)
         .header(USER_AGENT, DOUYIN_MOBILE_UA)
@@ -228,13 +229,23 @@ async fn fetch_share_page(
         req = req.header(COOKIE, c);
     }
     let resp = req.send().await?;
+    let final_url = resp.url().to_string();
+    validate_vod_url(&final_url)?;
+    if let Some(host) = resp
+        .url()
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        && is_live_douyin_host(&host)
+    {
+        return Err(VodError::UnsupportedUrl(final_url));
+    }
     if !resp.status().is_success() {
         return Err(VodError::custom(format!(
             "获取抖音页面失败: HTTP {}",
             resp.status()
         )));
     }
-    Ok(resp.text().await?)
+    read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
 }
 
 fn strip_douyin_watermark(raw: &str) -> String {
@@ -267,7 +278,9 @@ fn parse_douyin_html(html: &str, aweme_id: &str, webpage_url: &str) -> VodResult
 fn extract_item_from_router_data(html: &str) -> Option<Value> {
     let json_str = extract_js_assigned_json(html, "window._ROUTER_DATA")
         .or_else(|| extract_js_assigned_json(html, "_ROUTER_DATA"))?;
-    let val: Value = serde_json::from_str(&json_str).ok()?;
+    let val: Value = serde_json::from_str(json_str)
+        .or_else(|_| serde_json::from_str(&sanitize_js_undefined(json_str)))
+        .ok()?;
     let loader = val.get("loaderData")?.as_object()?;
     for key in ["video_(id)/page", "video_page", "note_(id)/page"] {
         if let Some(page) = loader.get(key)
@@ -309,6 +322,7 @@ fn extract_item_from_item_list_scan(html: &str) -> Option<Value> {
             if after_colon.starts_with('[')
                 && let Some(array_str) = extract_balanced_json(after_colon, '[', ']')
                 && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(array_str)
+                    .or_else(|_| serde_json::from_str::<Value>(&sanitize_js_undefined(array_str)))
                 && let Some(first) = items.into_iter().next()
                 && first.get("video").is_some()
             {
@@ -410,6 +424,7 @@ fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
 }
 
 fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let id = item
         .get("aweme_id")
         .and_then(Value::as_str)
@@ -464,13 +479,14 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
             let width = play_addr
                 .get("width")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
             let height = play_addr
                 .get("height")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
+            let eff_h = effective_height(width, height);
             let filesize = play_addr
                 .get("data_size")
                 .and_then(Value::as_u64)
@@ -478,14 +494,14 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
             let bitrate_kbps = br
                 .get("bit_rate")
                 .and_then(Value::as_u64)
-                .map(|b| (b / 1000) as u32)
+                .map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX))
                 .filter(|&v| v > 0);
-            let fps = br
-                .get("fps")
-                .and_then(Value::as_f64)
-                .or_else(|| video.get("fps").and_then(Value::as_f64))
-                .map(|v| v as f32)
-                .filter(|&v| v > 0.0);
+            let fps = sanitize_fps(
+                br.get("fps")
+                    .and_then(Value::as_f64)
+                    .or_else(|| video.get("fps").and_then(Value::as_f64))
+                    .map(|v| v as f32),
+            );
 
             let is_h265 = br
                 .get("is_h265")
@@ -510,13 +526,16 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
             let quality_type = br
                 .get("quality_type")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32);
+                .and_then(|v| u32::try_from(v).ok());
 
             let base_id = gear_name
                 .map(ToString::to_string)
                 .or_else(|| quality_type.map(|q| format!("q{q}")))
                 .unwrap_or_else(|| format!("br-{idx}"));
-            let mut format_id = if is_h265 && !base_id.to_ascii_lowercase().contains("hevc") && !base_id.to_ascii_lowercase().contains("265") {
+            let mut format_id = if is_h265
+                && !base_id.to_ascii_lowercase().contains("hevc")
+                && !base_id.to_ascii_lowercase().contains("265")
+            {
                 format!("{base_id}-hevc")
             } else {
                 base_id.clone()
@@ -527,17 +546,31 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
             }
 
             let label = format_quality_label(
-                height,
+                eff_h,
                 fps,
                 Some(&vcodec),
                 false,
                 bitrate_kbps,
             );
-            let quality_rank = height.unwrap_or(0) * 1000
-                + fps.map(|f| (f.round() as u32).min(120)).unwrap_or(0)
-                + bitrate_kbps.unwrap_or(0).min(800);
+            let quality_rank = eff_h
+                .unwrap_or(0)
+                .saturating_mul(1000)
+                .saturating_add(fps_rank_u32(fps, 120))
+                .saturating_add(bitrate_kbps.unwrap_or(0).min(800))
+                .saturating_add(video_codec_rank_bonus(Some(&vcodec)));
 
             let (primary, backup_urls) = split_primary_backup(urls);
+            let kind = if is_hls_m3u8_url(&primary) {
+                VodStreamKind::Hls {
+                    manifest_url: primary,
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive {
+                    url: primary,
+                    backup_urls,
+                }
+            };
             formats.push(VodFormat {
                 format_id,
                 label,
@@ -550,10 +583,7 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
                 bitrate_kbps,
                 filesize,
                 ext: "mp4".to_string(),
-                kind: VodStreamKind::Progressive {
-                    url: primary,
-                    backup_urls,
-                },
+                kind,
                 headers: headers.clone(),
                 requires_login: false,
                 audio_only: false,
@@ -570,24 +600,36 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
                 .get("width")
                 .or_else(|| video.get("width"))
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
             let height = play_addr
                 .get("height")
                 .or_else(|| video.get("height"))
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
+            let eff_h = effective_height(width, height);
             let filesize = play_addr
                 .get("data_size")
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0);
-            let label = format_quality_label(height, None, Some("AVC"), false, None);
+            let label = format_quality_label(eff_h, None, Some("AVC"), false, None);
             let (primary, backup_urls) = split_primary_backup(urls);
+            let kind = if is_hls_m3u8_url(&primary) {
+                VodStreamKind::Hls {
+                    manifest_url: primary,
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive {
+                    url: primary,
+                    backup_urls,
+                }
+            };
             formats.push(VodFormat {
                 format_id: "default".to_string(),
                 label,
-                quality_rank: height.unwrap_or(0) * 1000,
+                quality_rank: eff_h.unwrap_or(0).saturating_mul(1000),
                 width,
                 height,
                 fps: None,
@@ -596,10 +638,7 @@ fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodR
                 bitrate_kbps: None,
                 filesize,
                 ext: "mp4".to_string(),
-                kind: VodStreamKind::Progressive {
-                    url: primary,
-                    backup_urls,
-                },
+                kind,
                 headers,
                 requires_login: false,
                 audio_only: false,
@@ -636,11 +675,13 @@ fn extract_first_url(addr: Option<&Value>) -> Option<String> {
         .filter_map(Value::as_str)
         .map(str::trim)
         .find(|s| !s.is_empty())?;
-    if url.starts_with("//") {
-        Some(format!("https:{url}"))
+    let candidate = if url.starts_with("//") {
+        format!("https:{url}")
     } else {
-        Some(url.to_string())
-    }
+        url.to_string()
+    };
+    validate_vod_url(&candidate).ok()?;
+    Some(candidate)
 }
 
 fn collect_watermark_free_urls(url_list: Option<&Value>) -> Vec<String> {
@@ -652,7 +693,7 @@ fn collect_watermark_free_urls(url_list: Option<&Value>) -> Vec<String> {
     for val in arr {
         if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             let clean = strip_douyin_watermark(raw);
-            if seen.insert(clean.clone()) {
+            if validate_vod_url(&clean).is_ok() && seen.insert(clean.clone()) {
                 out.push(clean);
             }
         }
@@ -861,5 +902,56 @@ mod tests {
             parse_douyin_target_url(&resolved).unwrap(),
             ("7345678901234567890".to_string(), false)
         );
+    }
+
+    #[test]
+    fn matches_discover_search_root_modal_id_and_rejects_injection_and_router_undefined() {
+        let plugin = DouyinVod::new();
+        assert!(plugin.matches("https://www.douyin.com/discover?modal_id=7345678901234567890"));
+        assert!(plugin.matches("https://www.douyin.com/search/rust?modal_id=7345678901234567890"));
+        assert!(plugin.matches("https://www.douyin.com/?modal_id=7345678901234567890"));
+
+        // Path traversal / query injection in aweme_id or modal_id must be rejected
+        for injected in [
+            "https://www.douyin.com/?modal_id=7345%2f..%2f..%2fevil",
+            "https://www.douyin.com/video/7345%3fa%3d1",
+            "https://www.douyin.com/?modal_id=7345&extra=1\n--bad",
+            " https://www.douyin.com/video/7345678901234567890",
+        ] {
+            assert!(!plugin.matches(injected), "must reject {injected:?}");
+            assert!(parse_douyin_target_url(injected).is_err());
+        }
+        assert!(parse_douyin_target_url("https://evil.example/video/7345678901234567890").is_err());
+
+        // Verify _ROUTER_DATA with JS `undefined` parses cleanly and 1080x1920 labels as 1080P
+        let html = r#"
+        <script>
+        window._ROUTER_DATA = {
+            "extra": undefined,
+            "loaderData": {
+                "video_(id)/page": {
+                    "item_list": [{
+                        "aweme_id": "7345678901234567890",
+                        "desc": "测试 undefined",
+                        "video": {
+                            "play_addr": {
+                                "width": 1080,
+                                "height": 1920,
+                                "url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?id=1"]
+                            }
+                        }
+                    }]
+                }
+            }
+        };
+        </script>
+        "#;
+        let info = parse_douyin_html(
+            html,
+            "7345678901234567890",
+            "https://www.douyin.com/video/7345678901234567890",
+        )
+        .unwrap();
+        assert!(info.formats[0].label.starts_with("1080P 高清"));
     }
 }

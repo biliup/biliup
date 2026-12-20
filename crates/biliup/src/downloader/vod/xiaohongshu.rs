@@ -8,7 +8,6 @@ use url::Url;
 const XHS_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const XHS_REFERER: &str = "https://www.xiaohongshu.com/";
 const XHS_CDN_ORIGIN_PREFIX: &str = "https://sns-video-bd.xhscdn.com/";
-const MAX_REDIRECT_HOPS: usize = 8;
 
 pub struct XiaohongshuVod;
 impl Default for XiaohongshuVod {
@@ -39,53 +38,95 @@ impl VodPlugin for XiaohongshuVod {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let Ok(parsed) = Url::parse(url.trim()) else {
+        if validate_vod_url(url).is_err() {
+            return false;
+        }
+        let Ok(parsed) = Url::parse(url) else {
             return false;
         };
         if !matches!(parsed.scheme(), "http" | "https") {
             return false;
         }
-        let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
-            return false;
-        };
-        let path = parsed.path();
-        if host == "xhslink.com" || host == "www.xhslink.com" {
-            return path.trim_matches('/').split('/').any(|s| !s.is_empty());
+        if is_short_xhs_host(parsed.host_str()) {
+            return parsed
+                .path()
+                .trim_matches('/')
+                .split('/')
+                .any(|s| !s.is_empty());
         }
-        if matches!(host.as_str(), "xiaohongshu.com" | "www.xiaohongshu.com" | "m.xiaohongshu.com") {
-            return extract_note_id_from_path(path).is_some();
-        }
-        false
+        is_allowed_xhs_vod_url(&parsed)
     }
 
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
-        let parsed = Url::parse(request.url.trim())?;
+        validate_vod_url(&request.url)?;
+        let parsed = Url::parse(&request.url)?;
         let cookie = request.credentials.cookie_for("xiaohongshu");
 
         let (target_url, pre_fetched_html) = if is_short_xhs_host(parsed.host_str()) {
             resolve_short_url(&request.client, &request.url, cookie).await?
         } else {
-            (request.url.trim().to_string(), None)
+            if !is_allowed_xhs_vod_url(&parsed) {
+                return Err(VodError::UnsupportedUrl(request.url));
+            }
+            (request.url.clone(), None)
         };
 
         let target_parsed = Url::parse(&target_url)?;
+        if !is_allowed_xhs_vod_url(&target_parsed) {
+            return Err(VodError::UnsupportedUrl(target_url));
+        }
         let note_id = extract_note_id_from_path(target_parsed.path())
             .ok_or_else(|| VodError::UnsupportedUrl(target_url.clone()))?
             .to_string();
 
-        let html = match pre_fetched_html {
-            Some(body) if body.contains("__INITIAL_STATE__") => body,
-            _ => fetch_xhs_page(&request.client, &target_url, cookie).await?,
-        };
+        if cookie.is_none()
+            && let Some(body) = pre_fetched_html
+            && body.contains("__INITIAL_STATE__")
+            && let Ok(info) = parse_xhs_html(&body, &note_id, &target_url)
+        {
+            return Ok(info);
+        }
+
+        let html = fetch_xhs_page(&request.client, &target_url, cookie).await?;
         parse_xhs_html(&html, &note_id, &target_url)
     }
 }
 
 fn is_short_xhs_host(host: Option<&str>) -> bool {
     host.is_some_and(|h| {
-        let lower = h.to_ascii_lowercase();
+        let lower = h.trim_end_matches('.').to_ascii_lowercase();
         lower == "xhslink.com" || lower == "www.xhslink.com"
     })
+}
+
+fn is_allowed_xhs_vod_url(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "xiaohongshu.com" | "www.xiaohongshu.com" | "m.xiaohongshu.com"
+    ) && extract_note_id_from_path(parsed.path()).is_some()
+}
+
+fn can_send_xhs_cookie(parsed: &Url) -> bool {
+    if is_allowed_xhs_vod_url(parsed) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        parsed.host_str() == Some("127.0.0.1")
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 fn extract_note_id_from_path(path: &str) -> Option<&str> {
@@ -118,11 +159,41 @@ async fn resolve_short_url(
     start_url: &str,
     cookie: Option<&str>,
 ) -> VodResult<(String, Option<String>)> {
-    let mut current = start_url.trim().to_string();
-    for _ in 0..MAX_REDIRECT_HOPS {
+    resolve_short_link(
+        client,
+        start_url,
+        XHS_DESKTOP_UA,
+        Some("zh-CN,zh;q=0.9"),
+        |u| is_short_xhs_host(u.host_str()),
+        is_allowed_xhs_vod_url,
+        cookie.is_none(),
+    )
+    .await
+}
+
+async fn fetch_xhs_page(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> VodResult<String> {
+    validate_vod_url(url)?;
+    let mut current = url.to_string();
+    for _ in 0..MAX_SHORT_LINK_HOPS {
+        let parsed = Url::parse(&current)?;
+        if !can_send_xhs_cookie(&parsed) {
+            return Err(VodError::UnsupportedUrl(current));
+        }
+        let initial_host = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
         let mut req = client
             .get(&current)
             .header(USER_AGENT, XHS_DESKTOP_UA)
+            .header(REFERER, XHS_REFERER)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
         if let Some(c) = cookie {
             req = req.header(COOKIE, c);
@@ -131,49 +202,41 @@ async fn resolve_short_url(
         if resp.status().is_redirection()
             && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
         {
-            let next = Url::parse(&current)?.join(loc.trim())?;
-            current = next.to_string();
-            if !is_short_xhs_host(next.host_str()) {
-                return Ok((current, None));
+            let loc = loc.trim();
+            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(VodError::UnsupportedUrl(loc.to_string()));
             }
+            let next = parsed.join(loc)?;
+            let next_str = next.to_string();
+            validate_vod_url(&next_str)?;
+            if !can_send_xhs_cookie(&next) {
+                return Err(VodError::UnsupportedUrl(next_str));
+            }
+            current = next_str;
             continue;
         }
-        let final_url = resp.url().to_string();
-        let body = if resp.status().is_success() {
-            resp.text().await.ok()
-        } else {
-            None
-        };
-        return Ok((final_url, body));
+        let final_parsed = resp.url().clone();
+        let final_url = final_parsed.to_string();
+        validate_vod_url(&final_url)?;
+        if !can_send_xhs_cookie(&final_parsed) {
+            return Err(VodError::UnsupportedUrl(final_url));
+        }
+        let final_host = final_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        if cookie.is_some() && initial_host != final_host && current != final_url {
+            current = final_url;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(VodError::custom(format!(
+                "获取小红书页面失败: HTTP {}",
+                resp.status()
+            )));
+        }
+        return read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await;
     }
-    Err(VodError::custom("小红书短链接重定向次数过多"))
-}
-
-async fn fetch_xhs_page(
-    client: &reqwest::Client,
-    url: &str,
-    cookie: Option<&str>,
-) -> VodResult<String> {
-    let mut req = client
-        .get(url)
-        .header(USER_AGENT, XHS_DESKTOP_UA)
-        .header(REFERER, XHS_REFERER)
-        .header(
-            ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
-    if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
-    }
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        return Err(VodError::custom(format!(
-            "获取小红书页面失败: HTTP {}",
-            resp.status()
-        )));
-    }
-    Ok(resp.text().await?)
+    Err(VodError::custom("小红书页面重定向次数过多"))
 }
 
 fn default_xhs_headers() -> HashMap<String, String> {
@@ -184,6 +247,7 @@ fn default_xhs_headers() -> HashMap<String, String> {
 }
 
 fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let raw_json = extract_js_assigned_json(html, "window.__INITIAL_STATE__")
         .or_else(|| extract_js_assigned_json(html, "__INITIAL_STATE__"))
         .ok_or_else(|| {
@@ -253,7 +317,7 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                 .and_then(Value::as_str)
         })
         .map(normalize_url)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok());
 
     let video = note
         .get("video")
@@ -284,6 +348,9 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                     continue;
                 };
                 let master_url = normalize_url(master_raw);
+                if validate_vod_url(&master_url).is_err() {
+                    continue;
+                }
                 let mut seen_urls = HashSet::new();
                 seen_urls.insert(master_url.clone());
                 let mut backup_urls = Vec::new();
@@ -291,7 +358,7 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                     for b in backups {
                         if let Some(raw) = b.as_str().map(str::trim).filter(|u| !u.is_empty()) {
                             let norm = normalize_url(raw);
-                            if seen_urls.insert(norm.clone()) {
+                            if validate_vod_url(&norm).is_ok() && seen_urls.insert(norm.clone()) {
                                 backup_urls.push(norm);
                             }
                         }
@@ -301,22 +368,26 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                 let width = s
                     .get("width")
                     .and_then(Value::as_u64)
-                    .map(|v| v as u32)
+                    .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0);
                 let height = s
                     .get("height")
                     .and_then(Value::as_u64)
-                    .map(|v| v as u32)
+                    .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0);
-                let fps = s
-                    .get("fps")
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32)
-                    .filter(|&v| v > 0.0);
+                let eff_h = effective_height(width, height);
+                let fps = sanitize_fps(
+                    s.get("fps")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                );
                 let bitrate_kbps = s
                     .get("videoBitrate")
                     .and_then(Value::as_u64)
-                    .map(|b| if b >= 10_000 { (b / 1000) as u32 } else { b as u32 })
+                    .map(|b| {
+                        let kb = if b >= 10_000 { b / 1000 } else { b };
+                        u32::try_from(kb).unwrap_or(u32::MAX)
+                    })
                     .filter(|&v| v > 0);
                 let filesize = s
                     .get("size")
@@ -334,7 +405,7 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                     .map(str::trim)
                     .filter(|q| !q.is_empty());
 
-                let base_id = match (quality_type, height) {
+                let base_id = match (quality_type, eff_h) {
                     (Some(qt), _) => format!("{codec_key}-{}", qt.to_ascii_lowercase()),
                     (None, Some(h)) => format!("{codec_key}-{h}p"),
                     (None, None) => format!("{codec_key}-{idx}"),
@@ -345,10 +416,25 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                     seen_ids.insert(format_id.clone());
                 }
 
-                let label = format_quality_label(height, fps, Some(&vcodec), false, bitrate_kbps);
-                let quality_rank = height.unwrap_or(0) * 1000
-                    + fps.map(|f| (f.round() as u32).min(120)).unwrap_or(0)
-                    + bitrate_kbps.unwrap_or(0).min(800);
+                let label = format_quality_label(eff_h, fps, Some(&vcodec), false, bitrate_kbps);
+                let quality_rank = eff_h
+                    .unwrap_or(0)
+                    .saturating_mul(1000)
+                    .saturating_add(fps_rank_u32(fps, 120))
+                    .saturating_add(bitrate_kbps.unwrap_or(0).min(800))
+                    .saturating_add(video_codec_rank_bonus(Some(&vcodec)));
+
+                let kind = if is_hls_m3u8_url(&master_url) {
+                    VodStreamKind::Hls {
+                        manifest_url: master_url,
+                        audio_manifest_url: None,
+                    }
+                } else {
+                    VodStreamKind::Progressive {
+                        url: master_url,
+                        backup_urls,
+                    }
+                };
 
                 formats.push(VodFormat {
                     format_id,
@@ -362,10 +448,7 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
                     bitrate_kbps,
                     filesize,
                     ext: "mp4".to_string(),
-                    kind: VodStreamKind::Progressive {
-                        url: master_url,
-                        backup_urls,
-                    },
+                    kind,
                     headers: headers.clone(),
                     requires_login: false,
                     audio_only: false,
@@ -381,27 +464,40 @@ fn parse_xhs_html(html: &str, note_id: &str, webpage_url: &str) -> VodResult<Vod
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        let origin_url = format!("{XHS_CDN_ORIGIN_PREFIX}{}", origin_key.trim_start_matches('/'));
-        formats.push(VodFormat {
-            format_id: "origin".to_string(),
-            label: "原画".to_string(),
-            quality_rank: 1000,
-            width: None,
-            height: None,
-            fps: None,
-            vcodec: Some("AVC".to_string()),
-            acodec: Some("AAC".to_string()),
-            bitrate_kbps: None,
-            filesize: None,
-            ext: "mp4".to_string(),
-            kind: VodStreamKind::Progressive {
-                url: origin_url,
-                backup_urls: Vec::new(),
-            },
-            headers,
-            requires_login: false,
-            audio_only: false,
-        });
+        let origin_url = format!(
+            "{XHS_CDN_ORIGIN_PREFIX}{}",
+            origin_key.trim_start_matches('/')
+        );
+        if validate_vod_url(&origin_url).is_ok() {
+            let kind = if is_hls_m3u8_url(&origin_url) {
+                VodStreamKind::Hls {
+                    manifest_url: origin_url,
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive {
+                    url: origin_url,
+                    backup_urls: Vec::new(),
+                }
+            };
+            formats.push(VodFormat {
+                format_id: "origin".to_string(),
+                label: "原画".to_string(),
+                quality_rank: 1000,
+                width: None,
+                height: None,
+                fps: None,
+                vcodec: Some("AVC".to_string()),
+                acodec: Some("AAC".to_string()),
+                bitrate_kbps: None,
+                filesize: None,
+                ext: "mp4".to_string(),
+                kind,
+                headers,
+                requires_login: false,
+                audio_only: false,
+            });
+        }
     }
 
     if formats.is_empty() {
@@ -488,54 +584,6 @@ fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
         }
     }
     None
-}
-
-/// Replaces JS `undefined` tokens outside JSON strings with `null`.
-fn sanitize_js_undefined(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let token: Vec<char> = "undefined".chars().collect();
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if i + token.len() <= chars.len() && chars[i..i + token.len()] == token[..] {
-            let prev_ok = i == 0 || !is_ident_char(chars[i - 1]);
-            let next_ok = i + token.len() == chars.len() || !is_ident_char(chars[i + token.len()]);
-            if prev_ok && next_ok {
-                out.push_str("null");
-                i += token.len();
-                continue;
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
 }
 
 #[cfg(test)]
@@ -729,5 +777,119 @@ mod tests {
             extract_note_id_from_path(parsed.path()),
             Some("650000000000000000000099")
         );
+    }
+
+    #[tokio::test]
+    async fn short_link_blocks_external_cookie_exfiltration_and_emits_hls_m3u8() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let saw_cookie = Arc::new(AtomicBool::new(false));
+        let saw_short = saw_cookie.clone();
+        let saw_evil = saw_cookie.clone();
+
+        let evil_app = Router::new().route(
+            "/explore/650000000000000000000099",
+            get(move |headers: axum::http::HeaderMap| {
+                let saw = saw_evil.clone();
+                async move {
+                    if headers.contains_key(COOKIE) {
+                        saw.store(true, Ordering::SeqCst);
+                    }
+                    "<html><script>window.__INITIAL_STATE__ = {};</script></html>"
+                }
+            }),
+        );
+        let evil_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(evil_listener, evil_app).await.unwrap();
+        });
+
+        let app = Router::new()
+            .route(
+                "/a/evil-auto",
+                get(move |headers: axum::http::HeaderMap| {
+                    let saw = saw_short.clone();
+                    async move {
+                        if headers.contains_key(COOKIE) {
+                            saw.store(true, Ordering::SeqCst);
+                        }
+                        Redirect::temporary(&format!(
+                            "http://{evil_addr}/explore/650000000000000000000099"
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/a/evil-manual",
+                get(|| async {
+                    Redirect::temporary("https://evil.example/explore/650000000000000000000099")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. Default auto-redirect client landing on reachable non-XHS host
+        let auto_client = reqwest::Client::new();
+        let err = resolve_short_url(
+            &auto_client,
+            &format!("http://{addr}/a/evil-auto"),
+            Some("web_session=secret_xhs_session"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, VodError::UnsupportedUrl(_)));
+        assert!(!saw_cookie.load(Ordering::SeqCst));
+
+        // 2. Manual Policy::none() client pointing to external domain
+        let manual_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err_manual = resolve_short_url(
+            &manual_client,
+            &format!("http://{addr}/a/evil-manual"),
+            Some("web_session=secret_xhs_session"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_manual, VodError::UnsupportedUrl(_)));
+        assert!(!saw_cookie.load(Ordering::SeqCst));
+
+        // Verify .m3u8 masterUrl emits VodStreamKind::Hls and portrait 1080x1920 labels as 1080P
+        let html = r#"
+        <script>
+        window.__INITIAL_STATE__ = {
+            "note": {
+                "noteDetailMap": {
+                    "65hls": {
+                        "note": {
+                            "noteId": "65hls",
+                            "title": "HLS 小红书视频",
+                            "video": {
+                                "media": {
+                                    "stream": {
+                                        "h264": [{
+                                            "masterUrl": "https://sns-video-bd.xhscdn.com/stream/master.m3u8?sign=1",
+                                            "width": 1080,
+                                            "height": 1920
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        </script>
+        "#;
+        let info = parse_xhs_html(html, "65hls", "https://www.xiaohongshu.com/explore/65hls").unwrap();
+        assert!(info.formats[0].label.starts_with("1080P 高清"));
+        assert!(matches!(info.formats[0].kind, VodStreamKind::Hls { .. }));
     }
 }

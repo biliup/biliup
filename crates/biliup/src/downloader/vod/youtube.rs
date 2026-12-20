@@ -10,6 +10,9 @@ const DEFAULT_API_BASE: &str = "https://www.youtube.com";
 const DEFAULT_ORIGIN: &str = "https://www.youtube.com";
 const WEB_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+/// Rank tier ensuring ISO-BMFF MP4 / HLS streams (muxable in-process on iOS & Android without FFmpeg)
+/// always sort ahead of WebM VP9+Opus DASH streams for `"best"` selection.
+const ISOBMFF_MUXABLE_RANK_TIER: u32 = 1_000_000;
 
 pub struct YouTubeVod;
 
@@ -185,7 +188,10 @@ pub(crate) fn extract_video_id(raw: &str) -> Option<String> {
             }
             return None;
         }
-        if matches!(segments.first().copied(), Some("shorts") | Some("embed"))
+        if matches!(
+            segments.first().copied(),
+            Some("shorts") | Some("embed") | Some("live") | Some("v")
+        )
             && let Some(id) = segments.get(1)
             && is_valid_video_id(id)
         {
@@ -230,6 +236,7 @@ async fn extract_with_base(request: &VodRequest, api_base: &str) -> VodResult<Vo
                 .await
                 {
                     Ok(info) => return Ok(info),
+                    Err(err @ VodError::UnsupportedUrl(_)) => return Err(err),
                     Err(VodError::LoginRequired(msg)) => {
                         debug!(client = client.name, "YouTube Innertube returned LOGIN_REQUIRED");
                         login_reason = Some(msg);
@@ -261,6 +268,7 @@ async fn extract_with_base(request: &VodRequest, api_base: &str) -> VodResult<Vo
             .await
             {
                 Ok(info) => return Ok(info),
+                Err(err @ VodError::UnsupportedUrl(_)) => return Err(err),
                 Err(VodError::LoginRequired(msg)) => {
                     login_reason = Some(msg);
                 }
@@ -323,7 +331,7 @@ async fn fetch_innertube_player(
             resp.status()
         )));
     }
-    Ok(resp.json::<Value>().await?)
+    read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
 }
 
 async fn fetch_web_player_response(
@@ -347,7 +355,7 @@ async fn fetch_web_player_response(
             resp.status()
         )));
     }
-    let html = resp.text().await?;
+    let html = read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
     extract_initial_player_response(&html)
         .ok_or_else(|| VodError::custom("YouTube 网页中未找到 ytInitialPlayerResponse"))
 }
@@ -419,14 +427,28 @@ async fn parse_player_with_hls(
 ) -> VodResult<VodInfo> {
     let mut info = parse_player_response(video_id, webpage_url, player, headers)?;
 
-    if let Some(hls_url) = player
-        .pointer("/streamingData/hlsManifestUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let has_fhd_mp4 = info.formats.iter().any(|f| {
+        !f.audio_only
+            && f.ext == "mp4"
+            && effective_height(f.width, f.height).is_some_and(|h| h >= 1080)
+    });
+
+    if !has_fhd_mp4
+        && let Some(hls_url) = player
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         match fetch_hls_formats(http, hls_url, headers).await {
             Ok(mut hls_formats) => {
+                for fmt in &mut hls_formats {
+                    if !fmt.audio_only {
+                        fmt.quality_rank = fmt
+                            .quality_rank
+                            .saturating_add(ISOBMFF_MUXABLE_RANK_TIER);
+                    }
+                }
                 info.formats.append(&mut hls_formats);
                 sort_formats(&mut info.formats);
             }
@@ -450,6 +472,7 @@ async fn fetch_hls_formats(
     hls_url: &str,
     headers: &HashMap<String, String>,
 ) -> VodResult<Vec<VodFormat>> {
+    validate_vod_url(hls_url)?;
     let mut req = http.get(hls_url);
     if let Some(ua) = headers.get("User-Agent") {
         req = req.header(USER_AGENT, ua);
@@ -464,7 +487,7 @@ async fn fetch_hls_formats(
             resp.status()
         )));
     }
-    let text = resp.text().await?;
+    let text = read_text_bounded(resp, MAX_VOD_M3U8_BYTES).await?;
     Ok(parse_hls_master_qualities(hls_url, &text, headers))
 }
 
@@ -474,6 +497,23 @@ fn parse_player_response(
     player: &Value,
     headers: &HashMap<String, String>,
 ) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
+
+    let video_details = player.get("videoDetails");
+    let is_currently_live = video_details
+        .and_then(|d| d.get("isLive"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let is_upcoming = video_details
+        .and_then(|d| d.get("isUpcoming"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if is_currently_live || is_upcoming {
+        return Err(VodError::UnsupportedUrl(
+            "该 YouTube 链接为正在进行的直播或预告，请使用直播录制功能".into(),
+        ));
+    }
+
     if let Some(status) = player
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -486,6 +526,11 @@ fn parse_player_response(
             "LOGIN_REQUIRED" => {
                 return Err(VodError::LoginRequired(format!("YouTube: {reason}")));
             }
+            "LIVE_STREAM_OFFLINE" => {
+                return Err(VodError::UnsupportedUrl(format!(
+                    "YouTube 直播尚未开始或已下播 ({status}): {reason}"
+                )));
+            }
             "OK" => {}
             other => {
                 return Err(VodError::custom(format!(
@@ -493,17 +538,6 @@ fn parse_player_response(
                 )));
             }
         }
-    }
-
-    let video_details = player.get("videoDetails");
-    let is_currently_live = video_details
-        .and_then(|d| d.get("isLive"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    if is_currently_live {
-        return Err(VodError::custom(
-            "该 YouTube 链接为正在进行的直播，请使用直播录制功能",
-        ));
     }
 
     let title = video_details
@@ -533,7 +567,7 @@ fn parse_player_response(
                 .iter()
                 .filter_map(|t| {
                     let url = t.get("url")?.as_str()?.trim();
-                    if url.is_empty() {
+                    if url.is_empty() || validate_vod_url(url).is_err() {
                         return None;
                     }
                     let w = t.get("width").and_then(parse_u64_value).unwrap_or(0);
@@ -588,11 +622,15 @@ fn parse_player_response(
             let best_audio_mp4 = pick_best_audio(&audio_mp4);
             let best_audio_webm = pick_best_audio(&audio_webm);
 
-            for v in &video_mp4 {
-                formats.push(build_dash_format(v, best_audio_mp4, true, headers));
+            if best_audio_mp4.is_some() {
+                for v in &video_mp4 {
+                    formats.push(build_dash_format(v, best_audio_mp4, true, headers));
+                }
             }
-            for v in &video_webm {
-                formats.push(build_dash_format(v, best_audio_webm, false, headers));
+            if best_audio_webm.is_some() {
+                for v in &video_webm {
+                    formats.push(build_dash_format(v, best_audio_webm, false, headers));
+                }
             }
 
             for a in &audio_mp4 {
@@ -686,7 +724,7 @@ fn parse_progressive_format(
     headers: &HashMap<String, String>,
 ) -> Option<VodFormat> {
     let url = item.get("url")?.as_str()?.trim();
-    if url.is_empty() {
+    if url.is_empty() || validate_vod_url(url).is_err() {
         return None;
     }
     let mime_raw = item.get("mimeType").and_then(Value::as_str).unwrap_or("");
@@ -704,21 +742,27 @@ fn parse_progressive_format(
         .get("height")
         .and_then(parse_u64_value)
         .map(|v| v as u32);
-    let fps = item.get("fps").and_then(parse_f64_value).map(|v| v as f32);
+    let eff_h = effective_height(width, height);
+    let fps = sanitize_fps(item.get("fps").and_then(parse_f64_value).map(|v| v as f32));
     let bitrate_kbps = item
         .get("averageBitrate")
         .or_else(|| item.get("bitrate"))
         .and_then(parse_u64_value)
-        .map(|b| (b / 1000) as u32);
+        .map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX));
     let filesize = item.get("contentLength").and_then(parse_u64_value);
 
-    let container_bonus = if mime.container == "mp4" { 3 } else { 1 };
-    let quality_rank = height.unwrap_or(0) * 100
-        + fps.map(|f| f.round() as u32).unwrap_or(0).min(90)
-        + container_bonus;
+    let is_mp4 = mime.container == "mp4";
+    let tier = if is_mp4 { ISOBMFF_MUXABLE_RANK_TIER } else { 0 };
+    let container_bonus = if is_mp4 { 4 } else { 1 };
+    let codec_bonus = video_codec_rank_bonus(mime.vcodec.as_deref());
+    let quality_rank = tier
+        .saturating_add(eff_h.unwrap_or(0).saturating_mul(100))
+        .saturating_add(fps_rank_u32(fps, 90))
+        .saturating_add(container_bonus)
+        .saturating_add(codec_bonus);
 
     let label = format_quality_label(
-        height,
+        eff_h,
         fps,
         mime.vcodec.as_deref(),
         false,
@@ -764,7 +808,7 @@ struct AdaptiveItem {
 
 fn parse_adaptive_item(item: &Value, idx: usize) -> Option<AdaptiveItem> {
     let url = item.get("url")?.as_str()?.trim();
-    if url.is_empty() {
+    if url.is_empty() || validate_vod_url(url).is_err() {
         return None;
     }
     let mime_raw = item.get("mimeType").and_then(Value::as_str)?;
@@ -780,12 +824,12 @@ fn parse_adaptive_item(item: &Value, idx: usize) -> Option<AdaptiveItem> {
         .get("height")
         .and_then(parse_u64_value)
         .map(|v| v as u32);
-    let fps = item.get("fps").and_then(parse_f64_value).map(|v| v as f32);
+    let fps = sanitize_fps(item.get("fps").and_then(parse_f64_value).map(|v| v as f32));
     let bitrate_kbps = item
         .get("averageBitrate")
         .or_else(|| item.get("bitrate"))
         .and_then(parse_u64_value)
-        .map(|b| (b / 1000) as u32);
+        .map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX));
     let filesize = item.get("contentLength").and_then(parse_u64_value);
     let audio_quality_score = match item.get("audioQuality").and_then(Value::as_str) {
         Some("AUDIO_QUALITY_HIGH") => 3,
@@ -832,13 +876,22 @@ fn build_dash_format(
         (Some(v), Some(a)) => Some(v.saturating_add(a)),
         (v, _) => v,
     };
-    let container_bonus = if prefer_mp4 { 5 } else { 2 };
-    let quality_rank = video.height.unwrap_or(0) * 100
-        + video.fps.map(|f| f.round() as u32).unwrap_or(0).min(90)
-        + container_bonus;
+    let eff_h = effective_height(video.width, video.height);
+    let tier = if prefer_mp4 {
+        ISOBMFF_MUXABLE_RANK_TIER
+    } else {
+        0
+    };
+    let container_bonus = if prefer_mp4 { 6 } else { 2 };
+    let codec_bonus = video_codec_rank_bonus(video.vcodec.as_deref());
+    let quality_rank = tier
+        .saturating_add(eff_h.unwrap_or(0).saturating_mul(100))
+        .saturating_add(fps_rank_u32(video.fps, 90))
+        .saturating_add(container_bonus)
+        .saturating_add(codec_bonus);
 
     let label = format_quality_label(
-        video.height,
+        eff_h,
         video.fps,
         video.vcodec.as_deref(),
         false,
@@ -953,6 +1006,8 @@ mod tests {
         assert!(yt.matches("https://youtu.be/dQw4w9WgXcQ?si=xyz"));
         assert!(yt.matches("https://www.youtube.com/shorts/dQw4w9WgXcQ"));
         assert!(yt.matches("https://www.youtube.com/embed/dQw4w9WgXcQ"));
+        assert!(yt.matches("https://www.youtube.com/live/dQw4w9WgXcQ?si=replay"));
+        assert!(yt.matches("https://www.youtube.com/v/dQw4w9WgXcQ"));
         assert!(yt.matches("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"));
 
         // Non-VOD / invalid
@@ -1060,7 +1115,7 @@ mod tests {
 
         // 1 prog + 2 dash + 2 audio-only = 5 (signatureCipher skipped)
         assert_eq!(info.formats.len(), 5);
-        // MP4 1080p DASH ranked first
+        // MP4 1080p DASH ranked first, followed by in-process-playable Progressive MP4, then WebM DASH
         assert_eq!(info.formats[0].format_id, "137");
         assert_eq!(info.formats[0].ext, "mp4");
         assert_eq!(info.formats[0].filesize, Some(83_000_000));
@@ -1073,11 +1128,14 @@ mod tests {
                 audio_backup_urls: vec![],
             }
         );
+        // Progressive 360p MP4 ranks ahead of unmuxable-on-mobile WebM DASH
+        assert_eq!(info.formats[1].format_id, "18");
+        assert!(matches!(info.formats[1].kind, VodStreamKind::Progressive { .. }));
         // WebM 1080p DASH paired with Opus
-        assert_eq!(info.formats[1].format_id, "248");
-        assert_eq!(info.formats[1].ext, "webm");
+        assert_eq!(info.formats[2].format_id, "248");
+        assert_eq!(info.formats[2].ext, "webm");
         assert_eq!(
-            info.formats[1].kind,
+            info.formats[2].kind,
             VodStreamKind::Dash {
                 video_url: "https://cdn.example/v1080.webm".into(),
                 video_backup_urls: vec![],
@@ -1085,9 +1143,6 @@ mod tests {
                 audio_backup_urls: vec![],
             }
         );
-        // Progressive 360p
-        assert_eq!(info.formats[2].format_id, "18");
-        assert!(matches!(info.formats[2].kind, VodStreamKind::Progressive { .. }));
         // Audio-only formats last
         assert!(info.formats[3].audio_only);
         assert!(info.formats[4].audio_only);
@@ -1171,5 +1226,219 @@ mod tests {
         assert_eq!(info.formats.len(), 1);
         assert_eq!(info.formats[0].height, Some(1080));
         assert!(matches!(info.formats[0].kind, VodStreamKind::Hls { .. }));
+    }
+
+    #[test]
+    fn best_prefers_mp4_avc_over_av1_and_4k_webm_and_skips_silent_video_mp4() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "dQw4w9WgXcQ", "title": "4K Mobile Ranking" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 313,
+                        "url": "https://cdn.example/v2160.webm",
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "width": 3840,
+                        "height": 2160,
+                        "fps": 30,
+                        "averageBitrate": 18000000
+                    },
+                    {
+                        "itag": 271,
+                        "url": "https://cdn.example/v1440.webm",
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "width": 2560,
+                        "height": 1440,
+                        "fps": 30,
+                        "averageBitrate": 9000000
+                    },
+                    {
+                        "itag": 399,
+                        "url": "https://cdn.example/v1080-av1.mp4",
+                        "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "averageBitrate": 2500000
+                    },
+                    {
+                        "itag": 137,
+                        "url": "https://cdn.example/v1080-avc.mp4",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "averageBitrate": 4000000
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/a128.m4a",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 128000,
+                        "audioQuality": "AUDIO_QUALITY_MEDIUM"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/a160.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 160000,
+                        "audioQuality": "AUDIO_QUALITY_HIGH"
+                    }
+                ]
+            }
+        });
+
+        let info = parse_player_response(
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &payload,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let best = select_format(&info.formats, Some("best")).unwrap();
+        assert_eq!(best.format_id, "137");
+        assert_eq!(best.ext, "mp4");
+        assert_eq!(best.vcodec.as_deref(), Some("AVC"));
+        assert_eq!(info.formats[1].format_id, "399");
+        assert_eq!(info.formats[1].vcodec.as_deref(), Some("AV1"));
+
+        // When no MP4 audio track is available, video_mp4 must not emit silent A/V formats
+        let no_mp4_audio = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "dQw4w9WgXcQ", "title": "Silent Guard" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 137,
+                        "url": "https://cdn.example/v1080-avc.mp4",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/a160.webm",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 160000
+                    }
+                ]
+            }
+        });
+        let info_no_aud = parse_player_response(
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &no_mp4_audio,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(info_no_aud.formats.iter().all(|f| f.format_id != "137"));
+    }
+
+    #[tokio::test]
+    async fn live_and_upcoming_short_circuit_immediately_after_first_innertube_call() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = json!({
+                    "playabilityStatus": { "status": "OK" },
+                    "videoDetails": {
+                        "videoId": "dQw4w9WgXcQ",
+                        "title": "Currently Live",
+                        "isLive": true
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let req = VodRequest {
+            client: reqwest::Client::new(),
+            url: "https://www.youtube.com/live/dQw4w9WgXcQ".to_string(),
+            page: None,
+            credentials: VodCredentials::default(),
+        };
+        let err = extract_with_base(&req, &format!("http://{addr}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VodError::UnsupportedUrl(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Verify isUpcoming == true also returns UnsupportedUrl
+        let upcoming_err = parse_player_response(
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &json!({
+                "playabilityStatus": { "status": "LIVE_STREAM_OFFLINE", "reason": "Premieres in 10 minutes" },
+                "videoDetails": { "videoId": "dQw4w9WgXcQ", "isUpcoming": true }
+            }),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(upcoming_err, VodError::UnsupportedUrl(_)));
+
+        // Verify hlsManifestUrl is NOT fetched when MP4 adaptiveFormats already cover >=1080p
+        let hls_hits = Arc::new(AtomicUsize::new(0));
+        let hls_hits_clone = hls_hits.clone();
+        let hls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hls_addr = hls_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = hls_listener.accept().await {
+                hls_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n#EXTM3U")
+                    .await;
+            }
+        });
+        let fhd_player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "videoId": "dQw4w9WgXcQ", "title": "Skip HLS" },
+            "streamingData": {
+                "hlsManifestUrl": format!("http://{hls_addr}/should-not-fetch.m3u8"),
+                "adaptiveFormats": [
+                    {
+                        "itag": 137,
+                        "url": "https://cdn.example/v1080.mp4",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/a128.m4a",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let info = parse_player_with_hls(
+            &req.client,
+            "dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &fhd_player,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.formats[0].format_id, "137");
+        assert_eq!(hls_hits.load(Ordering::SeqCst), 0);
     }
 }

@@ -1,6 +1,6 @@
 use super::types::*;
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, COOKIE, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
@@ -75,18 +75,56 @@ fn parse_vimeo_id_and_hash(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
 
-    if matches!(host.as_str(), "vimeo.com" | "www.vimeo.com")
-        && let Some(id) = segments.first()
-        && is_numeric_id(id)
-    {
-        let path_hash = segments
-            .get(1)
-            .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .map(|h| (*h).to_string());
-        return Some(((*id).to_string(), path_hash.or(query_hash)));
+    if matches!(host.as_str(), "vimeo.com" | "www.vimeo.com") {
+        if let Some(id) = segments.first()
+            && is_numeric_id(id)
+        {
+            let path_hash = segments
+                .get(1)
+                .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(|h| (*h).to_string());
+            return Some(((*id).to_string(), path_hash.or(query_hash)));
+        }
+        if segments.len() >= 3
+            && segments[0].eq_ignore_ascii_case("channels")
+            && !segments[1].is_empty()
+            && is_numeric_id(segments[2])
+        {
+            let path_hash = segments
+                .get(3)
+                .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(|h| (*h).to_string());
+            return Some((segments[2].to_string(), path_hash.or(query_hash)));
+        }
     }
 
     None
+}
+
+fn is_vimeo_cookie_allowed(request_url: &str, target_url: &Url) -> bool {
+    let Some(target_host) = target_url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if target_host == "vimeo.com" || target_host.ends_with(".vimeo.com") {
+        return true;
+    }
+    if let Ok(req_parsed) = Url::parse(request_url)
+        && let Some(req_host) = req_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        && req_host == target_host
+        && req_parsed.port_or_known_default() == target_url.port_or_known_default()
+    {
+        return true;
+    }
+    #[cfg(test)]
+    if target_host == "127.0.0.1" {
+        return true;
+    }
+    false
 }
 
 fn vimeo_headers() -> HashMap<String, String> {
@@ -109,14 +147,23 @@ async fn extract_with_base(request: &VodRequest, player_base: &str) -> VodResult
         config_url.query_pairs_mut().append_pair("h", h);
     }
 
-    let resp = request
+    let mut req = request
         .client
-        .get(config_url)
+        .get(config_url.clone())
         .header(REFERER, VIMEO_REFERER)
         .header(USER_AGENT, VIMEO_USER_AGENT)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await?;
+        .header(ACCEPT, "application/json");
+    if let Some(raw_cookie) = request
+        .credentials
+        .raw_cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_vimeo_cookie_allowed(&request.url, &config_url)
+    {
+        req = req.header(COOKIE, raw_cookie);
+    }
+    let resp = req.send().await?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -131,7 +178,7 @@ async fn extract_with_base(request: &VodRequest, player_base: &str) -> VodResult
         return Err(VodError::custom(format!("Vimeo 配置请求失败 HTTP {status}")));
     }
 
-    let config: Value = resp.json().await?;
+    let config: Value = read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
     let headers = vimeo_headers();
     let mut info = parse_vimeo_config(&video_id, &config, &headers)?;
 
@@ -139,7 +186,7 @@ async fn extract_with_base(request: &VodRequest, player_base: &str) -> VodResult
     let max_prog_height = info
         .formats
         .iter()
-        .filter_map(|f| f.height)
+        .filter_map(|f| effective_height(f.width, f.height))
         .max()
         .unwrap_or(0);
     if (info.formats.is_empty() || max_prog_height < 1080)
@@ -147,11 +194,13 @@ async fn extract_with_base(request: &VodRequest, player_base: &str) -> VodResult
     {
         match fetch_vimeo_hls(&request.client, &hls_url, &headers).await {
             Ok(hls_formats) => {
-                let existing_heights: HashSet<u32> =
-                    info.formats.iter().filter_map(|f| f.height).collect();
+                let existing_heights: HashSet<u32> = info
+                    .formats
+                    .iter()
+                    .filter_map(|f| effective_height(f.width, f.height))
+                    .collect();
                 for fmt in hls_formats {
-                    let is_new_height = fmt
-                        .height
+                    let is_new_height = effective_height(fmt.width, fmt.height)
                         .map(|h| !existing_heights.contains(&h))
                         .unwrap_or(info.formats.is_empty());
                     if info.formats.is_empty() || is_new_height {
@@ -180,6 +229,7 @@ async fn fetch_vimeo_hls(
     hls_url: &str,
     headers: &HashMap<String, String>,
 ) -> VodResult<Vec<VodFormat>> {
+    validate_vod_url(hls_url)?;
     let resp = http
         .get(hls_url)
         .header(REFERER, VIMEO_REFERER)
@@ -192,7 +242,7 @@ async fn fetch_vimeo_hls(
             resp.status()
         )));
     }
-    let manifest = resp.text().await?;
+    let manifest = read_text_bounded(resp, MAX_VOD_M3U8_BYTES).await?;
     Ok(parse_hls_master_qualities(hls_url, &manifest, headers))
 }
 
@@ -207,7 +257,7 @@ fn pick_vimeo_hls_url(config: &Value) -> Option<String> {
             .or_else(|| cdn_val.get("avc_url"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
             .map(ToOwned::to_owned)
     };
 
@@ -245,14 +295,16 @@ fn parse_vimeo_config(
         .and_then(|d| d.as_f64().or_else(|| d.as_u64().map(|n| n as f64)));
     let cover_url = video
         .and_then(|v| v.get("thumbs"))
-        .and_then(pick_best_thumb);
+        .and_then(pick_best_thumb)
+        .filter(|u| validate_vod_url(u).is_ok());
     let webpage_url = video
         .and_then(|v| v.get("share_url").or_else(|| v.get("url")))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("https://vimeo.com/{video_id}"));
+    validate_vod_url(&webpage_url)?;
 
     let mut formats = Vec::new();
     if let Some(progressive) = config
@@ -260,32 +312,60 @@ fn parse_vimeo_config(
         .and_then(Value::as_array)
     {
         for (idx, item) in progressive.iter().enumerate() {
-            let Some(url) = item.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(url) = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
+            else {
                 continue;
             };
-            let width = item.get("width").and_then(Value::as_u64).map(|v| v as u32);
-            let height = item.get("height").and_then(Value::as_u64).map(|v| v as u32);
-            let fps = item.get("fps").and_then(Value::as_f64).map(|v| v as f32);
+            let width = item
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let height = item
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let eff_h = effective_height(width, height);
+            let fps = sanitize_fps(item.get("fps").and_then(Value::as_f64).map(|v| v as f32));
             let quality = item
                 .get("quality")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let mime = item.get("mime").and_then(Value::as_str).unwrap_or("video/mp4");
-            let ext = if mime.to_ascii_lowercase().contains("webm") {
-                "webm"
+            let is_webm = mime.to_ascii_lowercase().contains("webm");
+            let ext = if is_webm { "webm" } else { "mp4" };
+            let vcodec = item
+                .get("codec")
+                .or_else(|| item.get("codecs"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_codec)
+                .or_else(|| if is_webm { None } else { Some("AVC".to_string()) });
+            let acodec = if is_webm {
+                None
             } else {
-                "mp4"
+                Some("AAC".to_string())
             };
-            let format_id = match (height, quality) {
+            let format_id = match (eff_h, quality) {
                 (Some(h), _) => format!("vimeo-{h}p-{idx}"),
                 (None, Some(q)) => format!("vimeo-{q}-{idx}"),
                 _ => format!("vimeo-prog-{idx}"),
             };
-            let quality_rank = height.unwrap_or(0) * 100
-                + fps.map(|f| f.round() as u32).unwrap_or(0).min(90)
-                + 5;
-            let label = format_quality_label(height, fps, Some("AVC"), false, None);
+            let container_bonus = if is_webm { 1 } else { 5 };
+            let quality_rank = eff_h
+                .unwrap_or(0)
+                .saturating_mul(100)
+                .saturating_add(fps_rank_u32(fps, 90))
+                .saturating_add(container_bonus)
+                .saturating_add(video_codec_rank_bonus(vcodec.as_deref()));
+            let label = format_quality_label(eff_h, fps, vcodec.as_deref(), false, None);
 
             formats.push(VodFormat {
                 format_id,
@@ -294,8 +374,8 @@ fn parse_vimeo_config(
                 width,
                 height,
                 fps,
-                vcodec: Some("AVC".to_string()),
-                acodec: Some("AAC".to_string()),
+                vcodec,
+                acodec,
                 bitrate_kbps: None,
                 filesize: None,
                 ext: ext.to_string(),
@@ -392,6 +472,7 @@ mod tests {
         assert!(vimeo.matches("https://vimeo.com/76979871"));
         assert!(vimeo.matches("https://www.vimeo.com/76979871"));
         assert!(vimeo.matches("https://vimeo.com/76979871/abcdef1234"));
+        assert!(vimeo.matches("https://vimeo.com/channels/staffpicks/76979871"));
         assert!(vimeo.matches("https://player.vimeo.com/video/76979871"));
         assert!(vimeo.matches("https://player.vimeo.com/video/76979871?h=abcdef1234"));
 
@@ -533,5 +614,58 @@ https://skyfire.example/720p.m3u8
         assert_eq!(info.formats.len(), 2);
         assert_eq!(info.formats[0].height, Some(1080));
         assert!(matches!(info.formats[0].kind, VodStreamKind::Hls { .. }));
+    }
+
+    #[tokio::test]
+    async fn honors_raw_cookie_and_avoids_avc_aac_labels_on_webm_progressive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = json!({
+                "video": { "id": 76979871, "title": "WebM Test", "duration": 10 },
+                "request": {
+                    "files": {
+                        "progressive": [{
+                            "quality": "1080p",
+                            "width": 1920,
+                            "height": 1080,
+                            "fps": 30,
+                            "mime": "video/webm",
+                            "url": "https://vod-progressive.example/1080.webm"
+                        }]
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let req = VodRequest {
+            client: reqwest::Client::new(),
+            url: "https://vimeo.com/channels/staffpicks/76979871".to_string(),
+            page: None,
+            credentials: VodCredentials {
+                raw_cookie: Some("vimeo_sess=xyz".to_string()),
+                ..Default::default()
+            },
+        };
+        let info = extract_with_base(&req, &format!("http://{addr}"))
+            .await
+            .unwrap();
+        let captured = server.await.unwrap();
+        assert!(captured.to_ascii_lowercase().contains("cookie: vimeo_sess=xyz"));
+        assert_eq!(info.formats[0].ext, "webm");
+        assert_eq!(info.formats[0].vcodec, None);
+        assert_eq!(info.formats[0].acodec, None);
+        assert!(!info.formats[0].headers.contains_key("Cookie"));
     }
 }

@@ -92,7 +92,7 @@ impl AcfunVod {
                 _ => VodError::custom(format!("AcFun 页面返回 HTTP {status}")),
             });
         }
-        resp.text()
+        read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|err| VodError::custom(format!("读取 AcFun 页面内容失败: {err}")))
     }
@@ -136,28 +136,90 @@ impl VodPlugin for AcfunVod {
 
         let mut page_info = extract_acfun_page_info(&html)?;
         let total_pages = page_info.video_list.len().max(1);
-        let selected_idx = validate_page_index(requested_page, total_pages)?;
-
-        // For multi-P videos, fetch the requested part page if the returned currentVideoInfo
-        // corresponds to a different part (common when the initial URL didn't carry `_N`).
-        if page_info.video_list.len() > 1
-            && let AcfunTarget::Video { ac_id, .. } = &target
-        {
-            let target_part = &page_info.video_list[selected_idx - 1];
-            let current_id = page_info
-                .current_video_info
-                .as_ref()
-                .and_then(|c| c.id.as_deref());
-            let target_id = target_part.id.as_deref();
-            if let Some(tid) = target_id
-                && current_id != Some(tid)
+        let inferred_page = requested_page.or_else(|| {
+            if let AcfunTarget::Bangumi {
+                extra_suffix: Some(suffix),
+                ..
+            } = &target
             {
-                let part_url = format!("{}/v/ac{ac_id}_{selected_idx}", self.site_base);
-                if let Ok(part_html) = self.fetch_html(&request.client, &part_url, &headers).await
-                    && let Ok(part_info) = extract_acfun_page_info(&part_html)
-                    && part_info.current_video_info.is_some()
-                {
-                    page_info = part_info;
+                let suffix_item = suffix.rsplit('_').next().unwrap_or(suffix.as_str());
+                page_info
+                    .video_list
+                    .iter()
+                    .position(|ep| ep.bangumi_item_id() == Some(suffix_item))
+                    .map(|i| i + 1)
+            } else {
+                None
+            }
+        });
+        let selected_idx = validate_page_index(inferred_page, total_pages)?;
+
+        // For multi-P videos & multi-episode Bangumi, fetch the requested part/episode page if
+        // the returned currentVideoInfo corresponds to a different part/episode.
+        if page_info.video_list.len() > 1 {
+            match &target {
+                AcfunTarget::Video { ac_id, .. } => {
+                    let target_part = &page_info.video_list[selected_idx - 1];
+                    let current_id = page_info
+                        .current_video_info
+                        .as_ref()
+                        .and_then(|c| c.id.as_deref());
+                    let target_id = target_part.video_id.as_deref().or(target_part.id.as_deref());
+                    if let Some(tid) = target_id
+                        && current_id != Some(tid)
+                    {
+                        let part_url = format!("{}/v/ac{ac_id}_{selected_idx}", self.site_base);
+                        if let Ok(part_html) =
+                            self.fetch_html(&request.client, &part_url, &headers).await
+                            && let Ok(part_info) = extract_acfun_page_info(&part_html)
+                            && part_info.current_video_info.is_some()
+                        {
+                            let saved_list = std::mem::take(&mut page_info.video_list);
+                            page_info = part_info;
+                            if page_info.video_list.is_empty() {
+                                page_info.video_list = saved_list;
+                            }
+                        }
+                    }
+                }
+                AcfunTarget::Bangumi { aa_id, .. } => {
+                    let target_ep = &page_info.video_list[selected_idx - 1];
+                    let current_vid = page_info
+                        .current_video_info
+                        .as_ref()
+                        .and_then(|c| c.id.as_deref());
+                    let target_vid = target_ep.video_id.as_deref();
+                    let target_item = target_ep.bangumi_item_id();
+                    let already_loaded = (target_item.is_some()
+                        && page_info.item_id.as_deref() == target_item)
+                        || (target_vid.is_some() && current_vid == target_vid);
+
+                    if !already_loaded && (selected_idx != 1 || page_info.current_video_info.is_none()) {
+                        let Some(item_id) = target_item else {
+                            return Err(VodError::custom(format!(
+                                "AcFun 番剧缺少第 {selected_idx} 集的剧集 itemId"
+                            )));
+                        };
+                        let ep_url =
+                            format!("{}/bangumi/aa{aa_id}_36188_{item_id}", self.site_base);
+                        let ep_html = self.fetch_html(&request.client, &ep_url, &headers).await?;
+                        let mut ep_info = extract_acfun_page_info(&ep_html)?;
+                        if ep_info.current_video_info.is_none() {
+                            return Err(VodError::custom(format!(
+                                "AcFun 番剧第 {selected_idx} 集缺少 currentVideoInfo"
+                            )));
+                        }
+                        if ep_info.video_list.is_empty() {
+                            ep_info.video_list = std::mem::take(&mut page_info.video_list);
+                        }
+                        if ep_info.title.is_none() {
+                            ep_info.title = page_info.title.take();
+                        }
+                        if ep_info.bangumi_title.is_none() {
+                            ep_info.bangumi_title = page_info.bangumi_title.take();
+                        }
+                        page_info = ep_info;
+                    }
                 }
             }
         }
@@ -252,8 +314,14 @@ fn parse_acfun_target(raw_url: &str) -> Option<AcfunTarget> {
         let id_seg = segments[1];
         if let Some(rest) = strip_prefix_ci(id_seg, "aa") {
             let (digits, suffix) = match rest.split_once('_') {
-                Some((d, s)) if !s.is_empty() => (d, Some(s.to_string())),
-                _ => (rest, None),
+                Some((d, s))
+                    if !s.is_empty()
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+                {
+                    (d, Some(s.to_string()))
+                }
+                Some(_) => return None,
+                None => (rest, None),
             };
             if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
                 return Some(AcfunTarget::Bangumi {
@@ -271,8 +339,10 @@ fn parse_acfun_target(raw_url: &str) -> Option<AcfunTarget> {
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let len = prefix.len();
-    if s.len() >= len && s[..len].eq_ignore_ascii_case(prefix) {
-        Some(&s[len..])
+    if s.get(..len)
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        s.get(len..)
     } else {
         None
     }
@@ -299,6 +369,7 @@ fn extract_acfun_page_info(html: &str) -> VodResult<AcfunPageInfo> {
     for marker in markers {
         if let Some(json_str) = extract_assigned_json(html, marker)
             && let Ok(info) = serde_json::from_str::<AcfunPageInfo>(json_str)
+                .or_else(|_| serde_json::from_str::<AcfunPageInfo>(&sanitize_js_undefined(json_str)))
             && (info.current_video_info.is_some() || !info.video_list.is_empty())
         {
             return Ok(info);
@@ -427,18 +498,17 @@ fn build_vod_info_from_page_info(
                             format!("https://www.acfun.cn/v/ac{ac_id}_{idx}")
                         }
                     }
-                    AcfunTarget::Bangumi { aa_id, .. } => {
-                        format!("https://www.acfun.cn/bangumi/aa{aa_id}")
-                    }
+                    AcfunTarget::Bangumi { aa_id, .. } => match p.bangumi_item_id() {
+                        Some(item_id) => {
+                            format!("https://www.acfun.cn/bangumi/aa{aa_id}_36188_{item_id}")
+                        }
+                        None => format!("https://www.acfun.cn/bangumi/aa{aa_id}"),
+                    },
                 };
                 VodPage {
                     index: idx,
                     title: p
-                        .title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
+                        .display_title()
                         .unwrap_or_else(|| format!("P{idx}")),
                     duration_secs: p.duration_millis.map(|ms| ms as f64 / 1000.0),
                     url: Some(page_url),
@@ -488,11 +558,14 @@ fn build_vod_info_from_page_info(
             } else {
                 s
             }
-        });
+        })
+        .filter(|u| validate_vod_url(u).is_ok());
 
     let webpage_url = selected_page
         .and_then(|p| p.url.clone())
+        .filter(|u| validate_vod_url(u).is_ok())
         .unwrap_or_else(|| format!("https://www.acfun.cn/v/{canonical_id}"));
+    validate_vod_url(&webpage_url)?;
 
     Ok(VodInfo {
         platform: "acfun".to_string(),
@@ -524,7 +597,7 @@ fn parse_ks_play_formats(ks_play: &KsPlayJson) -> VodResult<Vec<VodFormat>> {
     for set in &ks_play.adaptation_set {
         for (idx, rep) in set.representation.iter().enumerate() {
             let url = rep.url.trim();
-            if url.is_empty() {
+            if url.is_empty() || validate_vod_url(url).is_err() {
                 continue;
             }
             let backup_urls: Vec<String> = rep
@@ -533,11 +606,11 @@ fn parse_ks_play_formats(ks_play: &KsPlayJson) -> VodResult<Vec<VodFormat>> {
                 .unwrap_or(&[])
                 .iter()
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
                 .map(str::to_string)
                 .collect();
 
-            let fps = rep.parsed_fps().or_else(|| {
+            let fps = sanitize_fps(rep.parsed_fps().or_else(|| {
                 let qt = rep.quality_type.as_deref().unwrap_or("");
                 let ql = rep.quality_label.as_deref().unwrap_or("");
                 if qt.contains("60") || ql.contains("60") {
@@ -545,17 +618,20 @@ fn parse_ks_play_formats(ks_play: &KsPlayJson) -> VodResult<Vec<VodFormat>> {
                 } else {
                     None
                 }
-            });
+            }));
             let vcodec = rep
                 .codecs
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(normalize_codec);
-            let bitrate_kbps = rep.avg_bitrate.or_else(|| rep.bandwidth.map(|b| (b / 1000) as u32));
+            let bitrate_kbps = rep
+                .avg_bitrate
+                .or_else(|| rep.bandwidth.map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX)));
             let height = rep.height.or_else(|| infer_height_from_label(rep.quality_label.as_deref()));
+            let eff_h = effective_height(rep.width, height);
 
-            let is_hls = url.to_ascii_lowercase().contains(".m3u8")
+            let is_hls = is_hls_m3u8_url(url)
                 || url.to_ascii_lowercase().contains("m3u8");
             let ext = if is_hls {
                 "mp4".to_string()
@@ -584,14 +660,14 @@ fn parse_ks_play_formats(ks_play: &KsPlayJson) -> VodResult<Vec<VodFormat>> {
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or_else(|| match height {
+                .unwrap_or_else(|| match eff_h {
                     Some(h) => format!("acfun-{h}p"),
                     None => format!("acfun-fmt-{idx}"),
                 });
             let format_id = ensure_unique_id(base_id, idx, &mut used_ids);
 
-            let label = if height.is_some() {
-                format_quality_label(height, fps, vcodec.as_deref(), false, bitrate_kbps)
+            let label = if eff_h.is_some() {
+                format_quality_label(eff_h, fps, vcodec.as_deref(), false, bitrate_kbps)
             } else if let Some(ql) = rep
                 .quality_label
                 .as_deref()
@@ -606,9 +682,12 @@ fn parse_ks_play_formats(ks_play: &KsPlayJson) -> VodResult<Vec<VodFormat>> {
                 format_quality_label(None, fps, vcodec.as_deref(), false, bitrate_kbps)
             };
 
-            let quality_rank = height.unwrap_or(0) * 100
-                + fps.map(|f| if f >= 50.0 { 50 } else { 0 }).unwrap_or(0)
-                + bitrate_kbps.map(|b| (b / 200).min(45)).unwrap_or(0);
+            let quality_rank = eff_h
+                .unwrap_or(0)
+                .saturating_mul(100)
+                .saturating_add(fps.map(|f| if f >= 50.0 { 50 } else { 0 }).unwrap_or(0))
+                .saturating_add(bitrate_kbps.map(|b| (b / 200).min(45)).unwrap_or(0))
+                .saturating_add(video_codec_rank_bonus(vcodec.as_deref()));
 
             formats.push(VodFormat {
                 format_id,
@@ -694,6 +773,8 @@ fn detect_media_ext(raw_url: &str) -> String {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AcfunPageInfo {
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    item_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -710,7 +791,7 @@ struct AcfunPageInfo {
     duration_millis: Option<u64>,
     #[serde(default)]
     user: Option<AcfunUser>,
-    #[serde(default)]
+    #[serde(default, alias = "items", alias = "episodeList")]
     video_list: Vec<AcfunVideoPart>,
     #[serde(default)]
     current_video_info: Option<AcfunCurrentVideoInfo>,
@@ -727,10 +808,40 @@ struct AcfunUser {
 struct AcfunVideoPart {
     #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     id: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "episodeId",
+        deserialize_with = "deserialize_opt_string_or_number"
+    )]
+    item_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    video_id: Option<String>,
+    #[serde(default, alias = "partTitle")]
     title: Option<String>,
     #[serde(default)]
+    episode_name: Option<String>,
+    #[serde(default)]
     duration_millis: Option<u64>,
+}
+
+impl AcfunVideoPart {
+    fn bangumi_item_id(&self) -> Option<&str> {
+        self.item_id
+            .as_deref()
+            .or(self.id.as_deref())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }
+
+    fn display_title(&self) -> Option<String> {
+        let ep = self.episode_name.as_deref().map(str::trim).unwrap_or("");
+        let t = self.title.as_deref().map(str::trim).unwrap_or("");
+        match (ep.is_empty(), t.is_empty()) {
+            (false, false) if ep != t => Some(format!("{ep} {t}")),
+            (false, _) => Some(ep.to_string()),
+            (true, false) => Some(t.to_string()),
+            (true, true) => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -789,15 +900,15 @@ struct KsRepresentation {
     m3u8_slice: Option<String>,
 }
 
-impl KsRepresentation {
-    fn parsed_fps(&self) -> Option<f32> {
-        match self.frame_rate.as_ref()? {
-            Value::Number(n) => n.as_f64().map(|v| v as f32).filter(|f| *f > 0.0),
-            Value::String(s) => s.trim().parse::<f32>().ok().filter(|f| *f > 0.0),
-            _ => None,
+    impl KsRepresentation {
+        fn parsed_fps(&self) -> Option<f32> {
+            match self.frame_rate.as_ref()? {
+                Value::Number(n) => sanitize_fps(n.as_f64().map(|v| v as f32)),
+                Value::String(s) => sanitize_fps(s.trim().parse::<f32>().ok()),
+                _ => None,
+            }
         }
     }
-}
 
 fn deserialize_opt_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -1061,6 +1172,101 @@ mod tests {
         match &info.formats[0].kind {
             VodStreamKind::Hls { manifest_url, .. } => {
                 assert_eq!(manifest_url, "https://cdn.acfun.cn/p2.m3u8");
+            }
+            other => panic!("expected HLS, got {other:?}"),
+        }
+
+        handle.abort();
+    }
+
+    #[test]
+    fn non_ascii_query_and_path_never_panic_in_matches_or_target_parser() {
+        let plugin = AcfunVod::new();
+        for url in [
+            "https://m.acfun.cn/v/?ac=中",
+            "https://m.acfun.cn/v/?ac=%E4%B8%AD",
+            "https://www.acfun.cn/v/中",
+            "https://www.acfun.cn/bangumi/中",
+            "https://m.acfun.cn/v/?ac=😊",
+        ] {
+            assert!(!plugin.matches(url), "expected false without panic for {url}");
+            assert!(parse_acfun_target(url).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_multi_episode_bangumi_fetches_selected_episode_and_sanitizes_undefined() {
+        let ep1_ks = serde_json::json!({
+            "adaptationSet": [{
+                "representation": [{
+                    "id": 1,
+                    "url": "https://cdn.acfun.cn/ep1.m3u8",
+                    "width": 1920,
+                    "height": 1080,
+                    "avgBitrate": 2500,
+                    "codecs": "avc1.640028"
+                }]
+            }]
+        })
+        .to_string();
+        let ep2_ks = serde_json::json!({
+            "adaptationSet": [{
+                "representation": [{
+                    "id": 2,
+                    "url": "https://cdn.acfun.cn/ep2.m3u8",
+                    "width": 1920,
+                    "height": 1080,
+                    "avgBitrate": 3200,
+                    "codecs": "avc1.640028"
+                }]
+            }]
+        })
+        .to_string();
+
+        let ep1_html = format!(
+            r#"<script>window.bangumiData = {{"bangumiTitle":"测试番剧","extra":undefined,"itemId":1001,"items":[{{"itemId":1001,"videoId":501,"episodeName":"第1话","title":"相遇","durationMillis":1400000}},{{"itemId":1002,"videoId":502,"episodeName":"第2话","title":"启程","durationMillis":1420000}}],"currentVideoInfo":{{"id":501,"durationMillis":1400000,"ksPlayJson":{}}}}};</script>"#,
+            serde_json::to_string(&ep1_ks).unwrap()
+        );
+        let ep2_html = format!(
+            r#"<script>window.bangumiData = {{"bangumiTitle":"测试番剧","extra":undefined,"itemId":1002,"currentVideoInfo":{{"id":502,"durationMillis":1420000,"ksPlayJson":{}}}}};</script>"#,
+            serde_json::to_string(&ep2_ks).unwrap()
+        );
+
+        let (base, handle) = spawn_html_server(vec![
+            ("/bangumi/aa6001".to_string(), ep1_html),
+            ("/bangumi/aa6001_36188_1002".to_string(), ep2_html),
+        ])
+        .await;
+
+        let plugin = AcfunVod::with_site_base(base);
+        let info = plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.acfun.cn/bangumi/aa6001".to_string(),
+                page: Some(2),
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(info.id, "aa6001");
+        assert_eq!(info.current_page, Some(2));
+        assert_eq!(info.pages.len(), 2);
+        assert_eq!(
+            info.pages[0].url.as_deref(),
+            Some("https://www.acfun.cn/bangumi/aa6001_36188_1001")
+        );
+        assert_eq!(
+            info.pages[1].url.as_deref(),
+            Some("https://www.acfun.cn/bangumi/aa6001_36188_1002")
+        );
+        assert_eq!(
+            info.webpage_url,
+            "https://www.acfun.cn/bangumi/aa6001_36188_1002"
+        );
+        match &info.formats[0].kind {
+            VodStreamKind::Hls { manifest_url, .. } => {
+                assert_eq!(manifest_url, "https://cdn.acfun.cn/ep2.m3u8");
             }
             other => panic!("expected HLS, got {other:?}"),
         }

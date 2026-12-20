@@ -7,7 +7,6 @@ use url::Url;
 
 const KUAISHOU_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const KUAISHOU_REFERER: &str = "https://www.kuaishou.com/";
-const MAX_REDIRECT_HOPS: usize = 8;
 
 pub struct KuaishouVod;
 impl Default for KuaishouVod {
@@ -38,35 +37,40 @@ impl VodPlugin for KuaishouVod {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let Ok(parsed) = Url::parse(url.trim()) else {
+        if validate_vod_url(url).is_err() {
+            return false;
+        }
+        let Ok(parsed) = Url::parse(url) else {
             return false;
         };
         if !matches!(parsed.scheme(), "http" | "https") {
             return false;
         }
-        let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        let Some(host) = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return false;
         };
         if is_live_kuaishou_host(&host) {
             return false;
         }
-        let path = parsed.path();
         if host == "v.kuaishou.com" {
-            return path.trim_matches('/').split('/').any(|s| !s.is_empty());
+            return parsed
+                .path()
+                .trim_matches('/')
+                .split('/')
+                .any(|s| !s.is_empty());
         }
-        if matches!(host.as_str(), "kuaishou.com" | "www.kuaishou.com" | "m.kuaishou.com") {
-            return extract_segment_after(path, "/short-video/").is_some()
-                || extract_segment_after(path, "/fw/photo/").is_some();
-        }
-        if host == "chenzhongtech.com" || host.ends_with(".chenzhongtech.com") {
-            return extract_segment_after(path, "/fw/photo/").is_some();
-        }
-        false
+        is_allowed_kuaishou_vod_url(&parsed)
     }
 
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
-        let parsed = Url::parse(request.url.trim())?;
-        if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase())
+        validate_vod_url(&request.url)?;
+        let parsed = Url::parse(&request.url)?;
+        if let Some(host) = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
             && is_live_kuaishou_host(&host)
         {
             return Err(VodError::UnsupportedUrl(request.url));
@@ -75,24 +79,73 @@ impl VodPlugin for KuaishouVod {
         let cookie = request.credentials.cookie_for("kuaishou");
         let (target_url, pre_fetched_html) = if parsed
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("v.kuaishou.com"))
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("v.kuaishou.com"))
         {
             resolve_short_url(&request.client, &request.url, cookie).await?
         } else {
-            (request.url.trim().to_string(), None)
+            if !is_allowed_kuaishou_vod_url(&parsed) {
+                return Err(VodError::UnsupportedUrl(request.url));
+            }
+            (request.url.clone(), None)
         };
 
-        let html = match pre_fetched_html {
-            Some(body) if body.contains("__APOLLO_STATE__") || body.contains("INIT_STATE") => body,
-            _ => fetch_kuaishou_page(&request.client, &target_url, cookie).await?,
-        };
         let photo_id = extract_photo_id(&target_url).unwrap_or_default();
+        if cookie.is_none()
+            && let Some(body) = pre_fetched_html
+            && (body.contains("__APOLLO_STATE__") || body.contains("INIT_STATE"))
+            && let Ok(info) = parse_kuaishou_html(&body, &photo_id, &target_url)
+        {
+            return Ok(info);
+        }
+
+        let html = fetch_kuaishou_page(&request.client, &target_url, cookie).await?;
         parse_kuaishou_html(&html, &photo_id, &target_url)
     }
 }
 
 fn is_live_kuaishou_host(host: &str) -> bool {
     host == "live.kuaishou.com" || host.ends_with(".live.kuaishou.com")
+}
+
+fn is_allowed_kuaishou_vod_url(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if is_live_kuaishou_host(&host) {
+        return false;
+    }
+    let path = parsed.path();
+    if matches!(
+        host.as_str(),
+        "kuaishou.com" | "www.kuaishou.com" | "m.kuaishou.com"
+    ) {
+        return extract_segment_after(path, "/short-video/").is_some()
+            || extract_segment_after(path, "/fw/photo/").is_some();
+    }
+    if host == "chenzhongtech.com" || host.ends_with(".chenzhongtech.com") {
+        return extract_segment_after(path, "/fw/photo/").is_some();
+    }
+    false
+}
+
+fn can_send_kuaishou_cookie(parsed: &Url) -> bool {
+    if is_allowed_kuaishou_vod_url(parsed) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        parsed.host_str() == Some("127.0.0.1")
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 fn extract_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -124,11 +177,44 @@ async fn resolve_short_url(
     start_url: &str,
     cookie: Option<&str>,
 ) -> VodResult<(String, Option<String>)> {
-    let mut current = start_url.trim().to_string();
-    for _ in 0..MAX_REDIRECT_HOPS {
+    resolve_short_link(
+        client,
+        start_url,
+        KUAISHOU_DESKTOP_UA,
+        Some("zh-CN,zh;q=0.9"),
+        |u| {
+            u.host_str()
+                .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("v.kuaishou.com"))
+        },
+        is_allowed_kuaishou_vod_url,
+        cookie.is_none(),
+    )
+    .await
+}
+
+async fn fetch_kuaishou_page(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> VodResult<String> {
+    validate_vod_url(url)?;
+    let mut current = url.to_string();
+    for _ in 0..MAX_SHORT_LINK_HOPS {
+        let parsed = Url::parse(&current)?;
+        if !can_send_kuaishou_cookie(&parsed) {
+            return Err(VodError::UnsupportedUrl(current));
+        }
+        let initial_host = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
         let mut req = client
             .get(&current)
             .header(USER_AGENT, KUAISHOU_DESKTOP_UA)
+            .header(REFERER, KUAISHOU_REFERER)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
         if let Some(c) = cookie {
             req = req.header(COOKIE, c);
@@ -137,62 +223,43 @@ async fn resolve_short_url(
         if resp.status().is_redirection()
             && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
         {
-            let next = Url::parse(&current)?.join(loc.trim())?;
-            if let Some(host) = next.host_str().map(|h| h.to_ascii_lowercase())
-                && is_live_kuaishou_host(&host)
-            {
-                return Err(VodError::UnsupportedUrl(next.to_string()));
+            let loc = loc.trim();
+            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(VodError::UnsupportedUrl(loc.to_string()));
             }
-            current = next.to_string();
-            if !next
-                .host_str()
-                .is_some_and(|h| h.eq_ignore_ascii_case("v.kuaishou.com"))
-            {
-                return Ok((current, None));
+            let next = parsed.join(loc)?;
+            let next_str = next.to_string();
+            validate_vod_url(&next_str)?;
+            if !can_send_kuaishou_cookie(&next) {
+                return Err(VodError::UnsupportedUrl(next_str));
             }
+            current = next_str;
             continue;
         }
-        let final_url = resp.url().to_string();
-        if let Some(host) = resp.url().host_str().map(|h| h.to_ascii_lowercase())
-            && is_live_kuaishou_host(&host)
-        {
+        let final_parsed = resp.url().clone();
+        let final_url = final_parsed.to_string();
+        validate_vod_url(&final_url)?;
+        if !can_send_kuaishou_cookie(&final_parsed) {
             return Err(VodError::UnsupportedUrl(final_url));
         }
-        let body = if resp.status().is_success() {
-            resp.text().await.ok()
-        } else {
-            None
-        };
-        return Ok((final_url, body));
+        let final_host = final_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        // If auto-redirect crossed domains (e.g. m.chenzhongtech.com -> www.kuaishou.com),
+        // reqwest stripped COOKIE; re-fetch once directly against the verified target host.
+        if cookie.is_some() && initial_host != final_host && current != final_url {
+            current = final_url;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(VodError::custom(format!(
+                "获取快手页面失败: HTTP {}",
+                resp.status()
+            )));
+        }
+        return read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await;
     }
-    Err(VodError::custom("快手短链接重定向次数过多"))
-}
-
-async fn fetch_kuaishou_page(
-    client: &reqwest::Client,
-    url: &str,
-    cookie: Option<&str>,
-) -> VodResult<String> {
-    let mut req = client
-        .get(url)
-        .header(USER_AGENT, KUAISHOU_DESKTOP_UA)
-        .header(REFERER, KUAISHOU_REFERER)
-        .header(
-            ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
-    if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
-    }
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        return Err(VodError::custom(format!(
-            "获取快手页面失败: HTTP {}",
-            resp.status()
-        )));
-    }
-    Ok(resp.text().await?)
+    Err(VodError::custom("快手页面重定向次数过多"))
 }
 
 fn default_kuaishou_headers() -> HashMap<String, String> {
@@ -203,6 +270,7 @@ fn default_kuaishou_headers() -> HashMap<String, String> {
 }
 
 fn parse_kuaishou_html(html: &str, fallback_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     if let Some(raw) = extract_js_assigned_json(html, "window.__APOLLO_STATE__")
         .or_else(|| extract_js_assigned_json(html, "__APOLLO_STATE__"))
     {
@@ -288,7 +356,7 @@ fn parse_apollo_state(state: &Value, fallback_id: &str, webpage_url: &str) -> Op
         .get("coverUrl")
         .and_then(Value::as_str)
         .map(normalize_url)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok());
 
     let mut formats = Vec::new();
     let headers = default_kuaishou_headers();
@@ -392,7 +460,7 @@ fn parse_init_state(state: &Value, fallback_id: &str, webpage_url: &str) -> Opti
                 .and_then(|v| v.get("url").and_then(Value::as_str).or_else(|| v.as_str()))
         })
         .map(normalize_url)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok());
 
     let mut formats = Vec::new();
     let headers = default_kuaishou_headers();
@@ -493,6 +561,9 @@ fn extract_manifest(
                 continue;
             };
             let url = normalize_url(raw_url);
+            if validate_vod_url(&url).is_err() {
+                continue;
+            }
             let mut backup_urls = Vec::new();
             let mut seen = HashSet::new();
             seen.insert(url.clone());
@@ -500,7 +571,7 @@ fn extract_manifest(
                 for b in backups {
                     if let Some(s) = b.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         let norm = normalize_url(s);
-                        if seen.insert(norm.clone()) {
+                        if validate_vod_url(&norm).is_ok() && seen.insert(norm.clone()) {
                             backup_urls.push(norm);
                         }
                     }
@@ -510,25 +581,29 @@ fn extract_manifest(
             let width = rep
                 .get("width")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
             let height = rep
                 .get("height")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0);
-            let fps = rep
-                .get("frameRate")
-                .or_else(|| rep.get("fps"))
-                .and_then(Value::as_f64)
-                .map(|v| v as f32)
-                .filter(|&v| v > 0.0);
+            let eff_h = effective_height(width, height);
+            let fps = sanitize_fps(
+                rep.get("frameRate")
+                    .or_else(|| rep.get("fps"))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+            );
             let bitrate_kbps = rep
                 .get("avgBitrate")
                 .or_else(|| rep.get("maxBitrate"))
                 .or_else(|| rep.get("bitrate"))
                 .and_then(Value::as_u64)
-                .map(|b| if b >= 50_000 { (b / 1000) as u32 } else { b as u32 })
+                .map(|b| {
+                    let kb = if b >= 50_000 { b / 1000 } else { b };
+                    u32::try_from(kb).unwrap_or(u32::MAX)
+                })
                 .filter(|&v| v > 0);
             let filesize = rep
                 .get("fileSize")
@@ -554,10 +629,22 @@ fn extract_manifest(
                 .map(|s| format!("{}-{s}", vcodec.to_ascii_lowercase()))
                 .unwrap_or_else(|| format!("{}-{idx}", vcodec.to_ascii_lowercase()));
 
-            let label = format_quality_label(height, fps, Some(&vcodec), false, bitrate_kbps);
-            let quality_rank = height.unwrap_or(0) * 1000
-                + fps.map(|f| (f.round() as u32).min(120)).unwrap_or(0)
-                + bitrate_kbps.unwrap_or(0).min(800);
+            let label = format_quality_label(eff_h, fps, Some(&vcodec), false, bitrate_kbps);
+            let quality_rank = eff_h
+                .unwrap_or(0)
+                .saturating_mul(1000)
+                .saturating_add(fps_rank_u32(fps, 120))
+                .saturating_add(bitrate_kbps.unwrap_or(0).min(800))
+                .saturating_add(video_codec_rank_bonus(Some(&vcodec)));
+
+            let kind = if is_hls_m3u8_url(&url) {
+                VodStreamKind::Hls {
+                    manifest_url: url,
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive { url, backup_urls }
+            };
 
             formats.push(VodFormat {
                 format_id,
@@ -571,7 +658,7 @@ fn extract_manifest(
                 bitrate_kbps,
                 filesize,
                 ext: "mp4".to_string(),
-                kind: VodStreamKind::Progressive { url, backup_urls },
+                kind,
                 headers: headers.clone(),
                 requires_login: false,
                 audio_only: false,
@@ -596,7 +683,7 @@ fn extract_fallback_urls(
                 .or_else(|| item.as_str());
             if let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
                 let norm = normalize_url(raw);
-                if seen.insert(norm.clone()) {
+                if validate_vod_url(&norm).is_ok() && seen.insert(norm.clone()) {
                     urls.push(norm);
                 }
             }
@@ -610,7 +697,7 @@ fn extract_fallback_urls(
         .filter(|s| !s.is_empty())
     {
         let norm = normalize_url(raw);
-        if seen.insert(norm.clone()) {
+        if validate_vod_url(&norm).is_ok() && seen.insert(norm.clone()) {
             urls.push(norm);
         }
     }
@@ -623,18 +710,30 @@ fn extract_fallback_urls(
     let width = photo
         .get("width")
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0);
     let height = photo
         .get("height")
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0);
+    let eff_h = effective_height(width, height);
+    let kind = if is_hls_m3u8_url(&primary) {
+        VodStreamKind::Hls {
+            manifest_url: primary,
+            audio_manifest_url: None,
+        }
+    } else {
+        VodStreamKind::Progressive {
+            url: primary,
+            backup_urls: urls,
+        }
+    };
 
     formats.push(VodFormat {
         format_id: "default".to_string(),
-        label: format_quality_label(height, None, Some("AVC"), false, None),
-        quality_rank: height.unwrap_or(0) * 1000,
+        label: format_quality_label(eff_h, None, Some("AVC"), false, None),
+        quality_rank: eff_h.unwrap_or(0).saturating_mul(1000),
         width,
         height,
         fps: None,
@@ -643,10 +742,7 @@ fn extract_fallback_urls(
         bitrate_kbps: None,
         filesize: None,
         ext: "mp4".to_string(),
-        kind: VodStreamKind::Progressive {
-            url: primary,
-            backup_urls: urls,
-        },
+        kind,
         headers: headers.clone(),
         requires_login: false,
         audio_only: false,
@@ -659,6 +755,7 @@ fn dedup_and_sort_formats(formats: &mut Vec<VodFormat>) {
     let mut seen_ids = HashSet::new();
     formats.retain(|f| match &f.kind {
         VodStreamKind::Progressive { url, .. } => seen_urls.insert(url.clone()),
+        VodStreamKind::Hls { manifest_url, .. } => seen_urls.insert(manifest_url.clone()),
         _ => true,
     });
     for (idx, f) in formats.iter_mut().enumerate() {
@@ -732,53 +829,6 @@ fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
         }
     }
     None
-}
-
-fn sanitize_js_undefined(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let token: Vec<char> = "undefined".chars().collect();
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if i + token.len() <= chars.len() && chars[i..i + token.len()] == token[..] {
-            let prev_ok = i == 0 || !is_ident_char(chars[i - 1]);
-            let next_ok = i + token.len() == chars.len() || !is_ident_char(chars[i + token.len()]);
-            if prev_ok && next_ok {
-                out.push_str("null");
-                i += token.len();
-                continue;
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
 }
 
 #[cfg(test)]
@@ -952,5 +1002,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(extract_photo_id(&resolved).as_deref(), Some("3xresolved"));
+    }
+
+    #[tokio::test]
+    async fn short_link_never_exfiltrates_cookie_and_hls_m3u8_emits_hls_kind() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let saw_cookie_on_short = Arc::new(AtomicBool::new(false));
+        let saw_clone = saw_cookie_on_short.clone();
+        let app = Router::new().route(
+            "/evil",
+            get(move |headers: axum::http::HeaderMap| {
+                let saw = saw_clone.clone();
+                async move {
+                    if headers.contains_key(COOKIE) {
+                        saw.store(true, Ordering::SeqCst);
+                    }
+                    Redirect::temporary("https://evil.example/short-video/3xhijack")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = resolve_short_url(
+            &client,
+            &format!("http://{addr}/evil"),
+            Some("kuaishou.server.web_st=secret"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, VodError::UnsupportedUrl(_)));
+        assert!(!saw_cookie_on_short.load(Ordering::SeqCst));
+
+        // Verify .m3u8 stream is classified as VodStreamKind::Hls and 1080x1920 labels as 1080P
+        let html = r#"
+        <script>
+        window.__APOLLO_STATE__ = {
+            "defaultClient": {
+                "VisionVideoDetailPhoto:3xhls": {
+                    "id": "3xhls",
+                    "caption": "HLS 竖屏测试",
+                    "videoResource": {
+                        "h264": {
+                            "adaptationSet": [{
+                                "representation": [{
+                                    "id": "1",
+                                    "url": "https://cdn.kuaishou.com/stream/1080p.m3u8?sig=1",
+                                    "width": 1080,
+                                    "height": 1920
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        };
+        </script>
+        "#;
+        let info = parse_kuaishou_html(
+            html,
+            "3xhls",
+            "https://www.kuaishou.com/short-video/3xhls",
+        )
+        .unwrap();
+        assert!(info.formats[0].label.starts_with("1080P 高清"));
+        assert!(matches!(info.formats[0].kind, VodStreamKind::Hls { .. }));
     }
 }

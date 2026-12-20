@@ -1,7 +1,7 @@
 use super::types::*;
 use async_trait::async_trait;
 use regex::Regex;
-use reqwest::header::{ACCEPT, COOKIE, USER_AGENT};
+use reqwest::header::{ACCEPT, USER_AGENT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -45,26 +45,18 @@ impl TwitterVod {
         }
     }
 
-    async fn fetch_json(
-        &self,
-        client: &reqwest::Client,
-        url: &str,
-        cookie: Option<&str>,
-    ) -> VodResult<Value> {
-        let mut req = client
+    async fn fetch_json(&self, client: &reqwest::Client, url: &str) -> VodResult<Value> {
+        let resp = client
             .get(url)
             .header(USER_AGENT, DEFAULT_USER_AGENT)
-            .header(ACCEPT, "application/json");
-        if let Some(cookie) = cookie {
-            req = req.header(COOKIE, cookie);
-        }
-        let resp = req.send().await?;
+            .header(ACCEPT, "application/json")
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(VodError::custom(format!("HTTP {status} from {url}")));
         }
-        let body = resp.json::<Value>().await?;
-        Ok(body)
+        read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
     }
 }
 
@@ -117,15 +109,14 @@ impl VodPlugin for TwitterVod {
         let tweet_id = extract_tweet_id(&request.url)
             .ok_or_else(|| VodError::UnsupportedUrl(request.url.clone()))?;
         let token = compute_syndication_token(&tweet_id);
-        let cookie = request.credentials.cookie_for("twitter");
         let mut errors = Vec::new();
 
-        // 1. Primary: Twitter syndication endpoint
+        // 1. Primary: cookieless Twitter syndication endpoint (NEVER send .x.com auth_token here!)
         let syndication_url = format!(
             "{}/tweet-result?id={tweet_id}&token={token}",
             self.syndication_base.trim_end_matches('/')
         );
-        match self.fetch_json(&request.client, &syndication_url, cookie).await {
+        match self.fetch_json(&request.client, &syndication_url).await {
             Ok(json) => match parse_syndication_json(&json, &tweet_id, &request.url) {
                 Ok(info) => return Ok(info),
                 Err(e) => errors.push(format!("syndication: {e}")),
@@ -138,7 +129,7 @@ impl VodPlugin for TwitterVod {
             "{}/Twitter/status/{tweet_id}",
             self.vxtwitter_base.trim_end_matches('/')
         );
-        match self.fetch_json(&request.client, &vx_url, None).await {
+        match self.fetch_json(&request.client, &vx_url).await {
             Ok(json) => match parse_vxtwitter_json(&json, &tweet_id, &request.url) {
                 Ok(info) => return Ok(info),
                 Err(e) => errors.push(format!("vxtwitter: {e}")),
@@ -151,7 +142,7 @@ impl VodPlugin for TwitterVod {
             "{}/status/{tweet_id}",
             self.fxtwitter_base.trim_end_matches('/')
         );
-        match self.fetch_json(&request.client, &fx_url, None).await {
+        match self.fetch_json(&request.client, &fx_url).await {
             Ok(json) => match parse_fxtwitter_json(&json, &tweet_id, &request.url) {
                 Ok(info) => return Ok(info),
                 Err(e) => errors.push(format!("fxtwitter: {e}")),
@@ -261,6 +252,7 @@ fn infer_vcodec_from_url(url: &str) -> Option<String> {
 }
 
 fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let text = json
         .get("text")
         .and_then(Value::as_str)
@@ -302,7 +294,7 @@ fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> Vo
             .get("media_url_https")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
             .map(str::to_string);
         (variants, duration_secs, cover_url)
     } else if let Some(video) = json.get("video") {
@@ -320,7 +312,7 @@ fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> Vo
             .get("poster")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
             .map(str::to_string);
         (variants, duration_secs, cover_url)
     } else {
@@ -362,18 +354,38 @@ fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> Vo
             .get("bitrate")
             .and_then(Value::as_u64)
             .filter(|b| *b > 0)
-            .map(|b| (b / 1000).max(1) as u32);
+            .map(|b| u32::try_from((b / 1000).max(1)).unwrap_or(u32::MAX));
         let (width, height) = parse_resolution_from_url(url);
-        let vcodec = infer_vcodec_from_url(url);
-        let format_id = match (height, bitrate_kbps) {
+        let eff_h = effective_height(width, height);
+        let is_hls = is_hls_m3u8_url(url);
+        let vcodec = if is_hls {
+            None
+        } else {
+            infer_vcodec_from_url(url)
+        };
+        let format_id = match (eff_h, bitrate_kbps) {
             (Some(h), Some(kb)) => format!("mp4-{h}p-{kb}"),
             (Some(h), None) => format!("mp4-{h}p-{}", idx + 1),
             (None, Some(kb)) => format!("mp4-{kb}k"),
             (None, None) => format!("mp4-{}", idx + 1),
         };
-        let label = format_quality_label(height, None, vcodec.as_deref(), false, bitrate_kbps);
-        let quality_rank = height.unwrap_or(0) * 100_000
-            + bitrate_kbps.unwrap_or(0).min(99_999);
+        let label = format_quality_label(eff_h, None, vcodec.as_deref(), false, bitrate_kbps);
+        let quality_rank = eff_h
+            .unwrap_or(0)
+            .saturating_mul(100_000)
+            .saturating_add(bitrate_kbps.unwrap_or(0).min(99_990))
+            .saturating_add(video_codec_rank_bonus(vcodec.as_deref()));
+        let kind = if is_hls {
+            VodStreamKind::Hls {
+                manifest_url: url.to_string(),
+                audio_manifest_url: None,
+            }
+        } else {
+            VodStreamKind::Progressive {
+                url: url.to_string(),
+                backup_urls: Vec::new(),
+            }
+        };
 
         formats.push(VodFormat {
             format_id,
@@ -383,14 +395,11 @@ fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> Vo
             height,
             fps: None,
             vcodec,
-            acodec: Some("AAC".to_string()),
+            acodec: if is_hls { None } else { Some("AAC".to_string()) },
             bitrate_kbps,
             filesize: None,
             ext: "mp4".to_string(),
-            kind: VodStreamKind::Progressive {
-                url: url.to_string(),
-                backup_urls: Vec::new(),
-            },
+            kind,
             headers: HashMap::new(),
             requires_login: false,
             audio_only: false,
@@ -463,6 +472,7 @@ fn parse_syndication_json(json: &Value, tweet_id: &str, webpage_url: &str) -> Vo
 }
 
 fn parse_vxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let media_arr = json
         .get("media_extended")
         .and_then(Value::as_array)
@@ -509,22 +519,25 @@ fn parse_vxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
         .get("thumbnail_url")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
         .map(str::to_string);
 
     let (url_w, url_h) = parse_resolution_from_url(url);
     let width = video_media
         .pointer("/size/width")
         .and_then(Value::as_u64)
-        .map(|w| w as u32)
+        .and_then(|w| u32::try_from(w).ok())
+        .filter(|&w| w > 0)
         .or(url_w);
     let height = video_media
         .pointer("/size/height")
         .and_then(Value::as_u64)
-        .map(|h| h as u32)
+        .and_then(|h| u32::try_from(h).ok())
+        .filter(|&h| h > 0)
         .or(url_h);
+    let eff_h = effective_height(width, height);
 
-    let is_hls = url.to_ascii_lowercase().contains(".m3u8");
+    let is_hls = is_hls_m3u8_url(url);
     let kind = if is_hls {
         VodStreamKind::Hls {
             manifest_url: url.to_string(),
@@ -541,7 +554,7 @@ fn parse_vxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
     } else {
         infer_vcodec_from_url(url)
     };
-    let label = format_quality_label(height, None, vcodec.as_deref(), false, None);
+    let label = format_quality_label(eff_h, None, vcodec.as_deref(), false, None);
 
     Ok(VodInfo {
         platform: "twitter".to_string(),
@@ -557,7 +570,10 @@ fn parse_vxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
         formats: vec![VodFormat {
             format_id: if is_hls { "vx-hls" } else { "vx-mp4" }.to_string(),
             label,
-            quality_rank: height.unwrap_or(0) * 100_000 + 1,
+            quality_rank: eff_h
+                .unwrap_or(0)
+                .saturating_mul(100_000)
+                .saturating_add(1),
             width,
             height,
             fps: None,
@@ -575,6 +591,7 @@ fn parse_vxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
 }
 
 fn parse_fxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let tweet = json
         .get("tweet")
         .ok_or_else(|| VodError::FormatNotFound("fxtwitter 响应缺少 tweet 字段".into()))?;
@@ -606,17 +623,19 @@ fn parse_fxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
         .get("thumbnail_url")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
         .map(str::to_string);
 
     let default_w = video
         .get("width")
         .and_then(Value::as_u64)
-        .map(|v| v as u32);
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
     let default_h = video
         .get("height")
         .and_then(Value::as_u64)
-        .map(|v| v as u32);
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
 
     let mut formats = Vec::new();
     let mut seen_urls = HashSet::new();
@@ -635,54 +654,85 @@ fn parse_fxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
             else {
                 continue;
             };
-            let is_mp4 = var
+            let container_str = var
                 .get("container")
                 .or_else(|| var.get("content_type"))
                 .and_then(Value::as_str)
-                .is_none_or(|c| c.eq_ignore_ascii_case("mp4") || c.eq_ignore_ascii_case("video/mp4"));
-            if !is_mp4 || !seen_urls.insert(url.to_string()) {
+                .map(|s| s.to_ascii_lowercase());
+            let is_hls = is_hls_m3u8_url(url)
+                || container_str
+                    .as_deref()
+                    .is_some_and(|c| c.contains("m3u8") || c.contains("mpegurl"));
+            let is_mp4 = !is_hls
+                && container_str
+                    .as_deref()
+                    .is_none_or(|c| c == "mp4" || c == "video/mp4");
+            if (!is_mp4 && !is_hls) || !seen_urls.insert(url.to_string()) {
                 continue;
             }
             let bitrate_kbps = var
                 .get("bitrate")
                 .and_then(Value::as_u64)
                 .filter(|b| *b > 0)
-                .map(|b| (b / 1000).max(1) as u32);
+                .map(|b| u32::try_from((b / 1000).max(1)).unwrap_or(u32::MAX));
             let (url_w, url_h) = parse_resolution_from_url(url);
             let width = var
                 .get("width")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
                 .or(url_w)
                 .or(default_w);
             let height = var
                 .get("height")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
                 .or(url_h)
                 .or(default_h);
-            let vcodec = infer_vcodec_from_url(url);
-            let label = format_quality_label(height, None, vcodec.as_deref(), false, bitrate_kbps);
+            let eff_h = effective_height(width, height);
+            let vcodec = if is_hls {
+                None
+            } else {
+                infer_vcodec_from_url(url)
+            };
+            let label = format_quality_label(eff_h, None, vcodec.as_deref(), false, bitrate_kbps);
+            let kind = if is_hls {
+                VodStreamKind::Hls {
+                    manifest_url: url.to_string(),
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive {
+                    url: url.to_string(),
+                    backup_urls: Vec::new(),
+                }
+            };
             formats.push(VodFormat {
-                format_id: match (height, bitrate_kbps) {
-                    (Some(h), Some(kb)) => format!("fx-{h}p-{kb}"),
+                format_id: match (is_hls, eff_h, bitrate_kbps) {
+                    (true, _, _) => format!("fx-hls-{}", idx + 1),
+                    (false, Some(h), Some(kb)) => format!("fx-{h}p-{kb}"),
                     _ => format!("fx-{}", idx + 1),
                 },
                 label,
-                quality_rank: height.unwrap_or(0) * 100_000
-                    + bitrate_kbps.unwrap_or(0).min(99_999),
+                quality_rank: if is_hls {
+                    eff_h.unwrap_or(0).saturating_mul(100_000).saturating_add(100)
+                } else {
+                    eff_h
+                        .unwrap_or(0)
+                        .saturating_mul(100_000)
+                        .saturating_add(bitrate_kbps.unwrap_or(0).min(99_990))
+                        .saturating_add(video_codec_rank_bonus(vcodec.as_deref()))
+                },
                 width,
                 height,
                 fps: None,
                 vcodec,
-                acodec: Some("AAC".to_string()),
+                acodec: if is_hls { None } else { Some("AAC".to_string()) },
                 bitrate_kbps,
                 filesize: None,
                 ext: "mp4".to_string(),
-                kind: VodStreamKind::Progressive {
-                    url: url.to_string(),
-                    backup_urls: Vec::new(),
-                },
+                kind,
                 headers: HashMap::new(),
                 requires_login: false,
                 audio_only: false,
@@ -700,17 +750,21 @@ fn parse_fxtwitter_json(json: &Value, tweet_id: &str, webpage_url: &str) -> VodR
         let (url_w, url_h) = parse_resolution_from_url(url);
         let width = default_w.or(url_w);
         let height = default_h.or(url_h);
-        let is_hls = url.to_ascii_lowercase().contains(".m3u8");
+        let eff_h = effective_height(width, height);
+        let is_hls = is_hls_m3u8_url(url);
         let vcodec = if is_hls {
             None
         } else {
             infer_vcodec_from_url(url)
         };
-        let label = format_quality_label(height, None, vcodec.as_deref(), false, None);
+        let label = format_quality_label(eff_h, None, vcodec.as_deref(), false, None);
         formats.push(VodFormat {
             format_id: "fx-default".to_string(),
             label,
-            quality_rank: height.unwrap_or(0) * 100_000 + 1,
+            quality_rank: eff_h
+                .unwrap_or(0)
+                .saturating_mul(100_000)
+                .saturating_add(1),
             width,
             height,
             fps: None,
@@ -905,7 +959,10 @@ mod tests {
                 client: reqwest::Client::new(),
                 url: "https://x.com/alicedev/status/1800000000000000000".to_string(),
                 page: None,
-                credentials: VodCredentials::default(),
+                credentials: VodCredentials {
+                    twitter_cookie: Some("auth_token=super-secret-x-token".to_string()),
+                    ..Default::default()
+                },
             })
             .await
             .expect("syndication extraction should succeed");
@@ -913,6 +970,10 @@ mod tests {
         let req = server.await.unwrap();
         let expected_token = compute_syndication_token("1800000000000000000");
         assert!(req.contains(&format!("token={expected_token}")));
+        assert!(
+            !req.to_ascii_lowercase().contains("cookie:"),
+            "twitter_cookie must NEVER be sent to cdn.syndication.twimg.com"
+        );
 
         assert_eq!(info.platform, "twitter");
         assert_eq!(info.id, "1800000000000000000");
@@ -964,5 +1025,30 @@ mod tests {
         assert_eq!(info.duration_secs, Some(9.2));
         assert_eq!(info.formats.len(), 1);
         assert_eq!((info.formats[0].width, info.formats[0].height), (Some(720), Some(1280)));
+        assert!(info.formats[0].label.starts_with("720P 清晰"));
+    }
+
+    #[test]
+    fn fxtwitter_m3u8_without_container_emits_hls_and_huge_height_never_overflows() {
+        let fx_json: Value = serde_json::from_str(
+            r#"{
+              "tweet": {
+                "text": "FX HLS & large dims",
+                "media": {
+                  "videos": [{
+                    "width": 50000,
+                    "height": 80000,
+                    "variants": [{
+                      "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/master.m3u8?tag=12"
+                    }]
+                  }]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let info = parse_fxtwitter_json(&fx_json, "1", "https://x.com/u/status/1").unwrap();
+        assert_eq!(info.formats.len(), 1);
+        assert!(matches!(info.formats[0].kind, VodStreamKind::Hls { .. }));
     }
 }

@@ -2,7 +2,7 @@ use super::types::*;
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -56,18 +56,35 @@ enum TwitchTarget {
     Clip(String),
 }
 
+fn is_valid_clip_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn parse_twitch_target(raw: &str) -> Option<TwitchTarget> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     let segments: Vec<&str> = parsed
         .path_segments()
         .map(|s| s.filter(|p| !p.is_empty()).collect())
         .unwrap_or_default();
 
     if host == "clips.twitch.tv" {
-        let slug = segments.first()?;
-        if !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Some(TwitchTarget::Clip((*slug).to_string()));
+        let first = segments.first().copied()?;
+        if first.eq_ignore_ascii_case("embed") {
+            let clip_slug = parsed
+                .query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("clip"))
+                .map(|(_, v)| v.trim().to_string())?;
+            if is_valid_clip_slug(&clip_slug) {
+                return Some(TwitchTarget::Clip(clip_slug));
+            }
+            return None;
+        }
+        if is_valid_clip_slug(first) {
+            return Some(TwitchTarget::Clip(first.to_string()));
         }
         return None;
     }
@@ -82,9 +99,7 @@ fn parse_twitch_target(raw: &str) -> Option<TwitchTarget> {
         }
         if segments.len() >= 3 && segments[1].eq_ignore_ascii_case("clip") {
             let slug = segments[2];
-            if !slug.is_empty()
-                && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if is_valid_clip_slug(slug) {
                 return Some(TwitchTarget::Clip(slug.to_string()));
             }
         }
@@ -173,7 +188,7 @@ async fn post_gql(
     if !resp.status().is_success() {
         return Err(VodError::custom(format!("Twitch GQL HTTP {}", resp.status())));
     }
-    Ok(resp.json::<Value>().await?)
+    read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
 }
 
 async fn extract_vod(
@@ -246,7 +261,7 @@ async fn extract_vod(
             resp.status()
         )));
     }
-    let manifest_text = resp.text().await?;
+    let manifest_text = read_text_bounded(resp, MAX_VOD_M3U8_BYTES).await?;
     let headers = twitch_media_headers();
     let formats = parse_twitch_usher_manifest(usher_url.as_str(), &manifest_text, &headers);
     if formats.is_empty() {
@@ -276,7 +291,7 @@ async fn extract_vod(
         .get("previewThumbnailURL")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
         .map(ToOwned::to_owned);
     let description = video
         .get("description")
@@ -285,6 +300,9 @@ async fn extract_vod(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let webpage_url = format!("https://www.twitch.tv/videos/{video_id}");
+    validate_vod_url(&webpage_url)?;
+
     Ok(VodInfo {
         platform: "twitch".to_string(),
         id: video_id.to_string(),
@@ -292,7 +310,7 @@ async fn extract_vod(
         uploader,
         duration_secs,
         cover_url,
-        webpage_url: format!("https://www.twitch.tv/videos/{video_id}"),
+        webpage_url,
         description,
         current_page: None,
         pages: Vec::new(),
@@ -306,8 +324,8 @@ fn parse_twitch_usher_manifest(
     headers: &HashMap<String, String>,
 ) -> Vec<VodFormat> {
     let mut formats = parse_hls_master_qualities(master_url, manifest_text, headers);
-    // Remove any audio-only stream that `parse_hls_master_qualities` emitted as a video entry
-    formats.retain(|f| !(f.height.is_none() && f.vcodec.is_none() && f.acodec.is_some()));
+    // Replace generic HLS audio-only stream with Twitch's explicit `hls-audio-only` `.ts` entry
+    formats.retain(|f| !f.audio_only && !(f.height.is_none() && f.vcodec.is_none() && f.acodec.is_some()));
 
     if let Some(audio_fmt) = extract_twitch_audio_only(master_url, manifest_text, headers) {
         formats.push(audio_fmt);
@@ -330,13 +348,13 @@ fn extract_twitch_audio_only(
             if upper.contains("VIDEO=\"AUDIO_ONLY\"") {
                 let bandwidth = extract_attr_value(line, "BANDWIDTH")
                     .and_then(|s| s.parse::<u64>().ok())
-                    .map(|b| (b / 1000) as u32);
+                    .map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX));
                 let mut next = idx + 1;
                 while next < lines.len() && (lines[next].is_empty() || lines[next].starts_with('#')) {
                     next += 1;
                 }
                 if next < lines.len() {
-                    let uri = resolve_uri(base.as_ref(), lines[next])?;
+                    let uri = resolve_m3u8_uri(base.as_ref(), lines[next])?;
                     return Some(VodFormat {
                         format_id: "hls-audio-only".to_string(),
                         label: format_quality_label(None, None, None, true, bandwidth),
@@ -348,7 +366,7 @@ fn extract_twitch_audio_only(
                         acodec: Some("AAC".to_string()),
                         bitrate_kbps: bandwidth,
                         filesize: None,
-                        ext: "m4a".to_string(),
+                        ext: "ts".to_string(),
                         kind: VodStreamKind::Hls {
                             manifest_url: uri,
                             audio_manifest_url: None,
@@ -374,17 +392,6 @@ fn extract_attr_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
-}
-
-fn resolve_uri(base: Option<&Url>, uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
-    base.and_then(|b| b.join(trimmed).ok()).map(|u| u.to_string())
 }
 
 async fn extract_clip(
@@ -447,9 +454,15 @@ fn parse_clip_response(slug: &str, gql_json: &Value) -> VodResult<VodInfo> {
 
     let headers = twitch_media_headers();
     let mut formats = Vec::new();
+    let mut used_ids = HashSet::new();
     if let Some(qualities) = clip.get("videoQualities").and_then(Value::as_array) {
         for (idx, q) in qualities.iter().enumerate() {
-            let Some(source_url) = q.get("sourceURL").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(source_url) = q
+                .get("sourceURL")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
+            else {
                 continue;
             };
             let Ok(mut signed) = Url::parse(source_url) else {
@@ -459,20 +472,39 @@ fn parse_clip_response(slug: &str, gql_json: &Value) -> VodResult<VodInfo> {
                 .query_pairs_mut()
                 .append_pair("sig", sig)
                 .append_pair("token", token);
+            let signed_str = signed.to_string();
+            if validate_vod_url(&signed_str).is_err() {
+                continue;
+            }
 
             let quality_str = q.get("quality").and_then(Value::as_str).unwrap_or("");
             let height = quality_str
                 .trim_end_matches(|c: char| !c.is_ascii_digit())
                 .parse::<u32>()
-                .ok();
-            let fps = q.get("frameRate").and_then(Value::as_f64).map(|f| f as f32);
-            let format_id = match (height, fps) {
+                .ok()
+                .filter(|&h| h > 0);
+            let fps = sanitize_fps(q.get("frameRate").and_then(Value::as_f64).map(|f| f as f32));
+            let base_id = match (height, fps) {
                 (Some(h), Some(f)) if f >= 50.0 => format!("clip-{h}p60"),
                 (Some(h), _) => format!("clip-{h}p"),
                 _ => format!("clip-{idx}"),
             };
-            let quality_rank =
-                height.unwrap_or(0) * 100 + fps.map(|f| f.round() as u32).unwrap_or(0).min(99);
+            let mut format_id = base_id.clone();
+            if !used_ids.insert(format_id.clone()) {
+                let mut n = idx;
+                loop {
+                    let cand = format!("{base_id}-{n}");
+                    if used_ids.insert(cand.clone()) {
+                        format_id = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            let quality_rank = height
+                .unwrap_or(0)
+                .saturating_mul(100)
+                .saturating_add(fps_rank_u32(fps, 99));
             let label = format_quality_label(height, fps, Some("AVC"), false, None);
 
             formats.push(VodFormat {
@@ -488,7 +520,7 @@ fn parse_clip_response(slug: &str, gql_json: &Value) -> VodResult<VodInfo> {
                 filesize: None,
                 ext: "mp4".to_string(),
                 kind: VodStreamKind::Progressive {
-                    url: signed.to_string(),
+                    url: signed_str,
                     backup_urls: Vec::new(),
                 },
                 headers: headers.clone(),
@@ -522,21 +554,24 @@ fn parse_clip_response(slug: &str, gql_json: &Value) -> VodResult<VodInfo> {
         .get("thumbnailURL")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && validate_vod_url(s).is_ok())
         .map(ToOwned::to_owned);
+    let canonical_slug = clip
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_clip_slug(s))
+        .unwrap_or(slug);
+    let webpage_url = format!("https://clips.twitch.tv/{canonical_slug}");
+    validate_vod_url(&webpage_url)?;
 
     Ok(VodInfo {
         platform: "twitch".to_string(),
-        id: clip
-            .get("slug")
-            .and_then(Value::as_str)
-            .unwrap_or(slug)
-            .to_string(),
+        id: canonical_slug.to_string(),
         title,
         uploader,
         duration_secs,
         cover_url,
-        webpage_url: format!("https://clips.twitch.tv/{slug}"),
+        webpage_url,
         description: None,
         current_page: None,
         pages: Vec::new(),
@@ -583,10 +618,12 @@ mod tests {
         assert!(tw.matches("https://www.twitch.tv/videos/1234567890"));
         assert!(tw.matches("https://m.twitch.tv/videos/1234567890?t=10s"));
         assert!(tw.matches("https://clips.twitch.tv/AwkwardSlug_123"));
+        assert!(tw.matches("https://clips.twitch.tv/embed?clip=AwkwardSlug_123&parent=example.com"));
         assert!(tw.matches("https://www.twitch.tv/shroud/clip/AwkwardSlug_123"));
         assert!(tw.matches("https://m.twitch.tv/shroud/clip/AwkwardSlug_123"));
 
-        // Plain live channel URLs must NOT match
+        // Plain live channel URLs & incomplete embed must NOT match
+        assert!(!tw.matches("https://clips.twitch.tv/embed"));
         assert!(!tw.matches("https://www.twitch.tv/shroud"));
         assert!(!tw.matches("https://www.twitch.tv/shroud/videos"));
         assert!(!tw.matches("https://www.twitch.tv/videos/notnumeric"));
@@ -654,7 +691,7 @@ https://video-edge.example/audio_only/index-dvr.m3u8
         assert_eq!(info.formats[0].height, Some(1080));
         assert_eq!(info.formats[1].height, Some(720));
         assert!(info.formats[2].audio_only);
-        assert_eq!(info.formats[2].ext, "m4a");
+        assert_eq!(info.formats[2].ext, "ts");
     }
 
     #[tokio::test]
@@ -670,7 +707,8 @@ https://video-edge.example/audio_only/index-dvr.m3u8
                     "broadcaster": { "displayName": "ProPlayer", "login": "proplayer" },
                     "videoQualities": [
                         { "frameRate": 30.0, "quality": "720", "sourceURL": "https://clips-media.example/clip-720.mp4" },
-                        { "frameRate": 60.0, "quality": "1080", "sourceURL": "https://clips-media.example/clip-1080.mp4" }
+                        { "frameRate": 60.0, "quality": "1080", "sourceURL": "https://clips-media.example/clip-1080-a.mp4" },
+                        { "frameRate": 60.0, "quality": "1080", "sourceURL": "https://clips-media.example/clip-1080-b.mp4" }
                     ],
                     "playbackAccessToken": {
                         "signature": "clipsig",
@@ -682,14 +720,15 @@ https://video-edge.example/audio_only/index-dvr.m3u8
         let gql_server = spawn_mock_server(vec![("application/json".to_string(), clip_resp.to_string())]).await;
         let req = VodRequest {
             client: reqwest::Client::new(),
-            url: "https://clips.twitch.tv/GreatPlay123".to_string(),
+            url: "https://clips.twitch.tv/embed?clip=GreatPlay123".to_string(),
             page: None,
             credentials: VodCredentials::default(),
         };
         let info = extract_with_endpoints(&req, &gql_server, &gql_server).await.unwrap();
         assert_eq!(info.id, "GreatPlay123");
         assert_eq!(info.title, "Insane Clutch");
-        assert_eq!(info.formats.len(), 2);
+        assert_eq!(info.formats.len(), 3);
+        assert_ne!(info.formats[0].format_id, info.formats[1].format_id);
         assert_eq!(info.formats[0].height, Some(1080));
         assert_eq!(info.formats[0].fps, Some(60.0));
         match &info.formats[0].kind {

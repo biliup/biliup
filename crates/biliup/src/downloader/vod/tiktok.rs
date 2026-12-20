@@ -1,10 +1,11 @@
 use super::types::*;
 use async_trait::async_trait;
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use url::Url;
 
 const TIKTOK_REFERER: &str = "https://www.tiktok.com/";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -29,33 +30,32 @@ impl TikTokVod {
         original_url: &str,
         credentials: &VodCredentials,
     ) -> VodResult<VodInfo> {
-        let mut req = client
-            .get(fetch_url)
-            .header(USER_AGENT, DEFAULT_USER_AGENT)
-            .header(REFERER, TIKTOK_REFERER)
-            .header(
-                ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        validate_vod_url(fetch_url)?;
+        validate_vod_url(original_url)?;
 
+        let cookie = credentials.cookie_for("tiktok");
+
+        // NEVER put user session cookies into `VodFormat.headers` (prevents leaking secrets into
+        // `/v1/vod/probe` JSON, Debug logs, and third-party CDN requests).
         let mut format_headers = HashMap::new();
         format_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         format_headers.insert("Referer".to_string(), TIKTOK_REFERER.to_string());
 
-        if let Some(cookie) = credentials.cookie_for("tiktok") {
-            req = req.header(COOKIE, cookie);
-            format_headers.insert("Cookie".to_string(), cookie.to_string());
-        }
+        let parsed_fetch = Url::parse(fetch_url)?;
+        let (target_url, pre_fetched_html) = if is_short_tiktok_parsed(&parsed_fetch) {
+            resolve_tiktok_short_link(client, fetch_url, cookie).await?
+        } else {
+            if is_tiktok_live_url(&parsed_fetch) || !can_send_tiktok_cookie(&parsed_fetch) {
+                return Err(VodError::UnsupportedUrl(fetch_url.to_string()));
+            }
+            (fetch_url.to_string(), None)
+        };
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        let final_url = resp.url().to_string();
-        if !status.is_success() {
-            return Err(VodError::custom(format!("TikTok 页面请求失败: HTTP {status}")));
-        }
+        let (final_url, html) = match pre_fetched_html {
+            Some(body) if cookie.is_none() => (target_url, body),
+            _ => fetch_tiktok_page(client, &target_url, cookie).await?,
+        };
 
-        let html = resp.text().await?;
         let fallback_id = extract_tiktok_video_id(&final_url)
             .or_else(|| extract_tiktok_video_id(original_url));
         let webpage_url = if is_short_tiktok_url(original_url) && !final_url.is_empty() {
@@ -63,6 +63,7 @@ impl TikTokVod {
         } else {
             original_url.to_string()
         };
+        validate_vod_url(&webpage_url)?;
 
         extract_from_html(&html, &webpage_url, fallback_id.as_deref(), format_headers)
     }
@@ -85,12 +86,18 @@ impl VodPlugin for TikTokVod {
         if validate_vod_url(url).is_err() {
             return false;
         }
-        let Ok(parsed) = url::Url::parse(url) else {
+        let Ok(parsed) = Url::parse(url) else {
             return false;
         };
-        let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        let Some(host) = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return false;
         };
+        if is_tiktok_live_url(&parsed) {
+            return false;
+        }
         let path = parsed.path();
 
         if matches!(host.as_str(), "vm.tiktok.com" | "vt.tiktok.com") {
@@ -98,7 +105,8 @@ impl VodPlugin for TikTokVod {
         }
 
         if matches!(host.as_str(), "m.tiktok.com" | "tiktok.com" | "www.tiktok.com") {
-            return extract_tiktok_video_id_from_path(path).is_some();
+            return extract_tiktok_video_id_from_path(path).is_some()
+                || is_tiktok_t_share_path(path);
         }
 
         false
@@ -114,22 +122,195 @@ impl VodPlugin for TikTokVod {
     }
 }
 
+fn is_short_code_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn has_short_code(path: &str) -> bool {
     path.trim_matches('/')
         .split('/')
         .next()
-        .is_some_and(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .is_some_and(is_short_code_segment)
+}
+
+fn is_tiktok_t_share_path(path: &str) -> bool {
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    segs.len() >= 2 && segs[0].eq_ignore_ascii_case("t") && is_short_code_segment(segs[1])
+}
+
+fn is_tiktok_live_url(parsed: &Url) -> bool {
+    if let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        && (host == "live.tiktok.com" || host.ends_with(".live.tiktok.com"))
+    {
+        return true;
+    }
+    let segs: Vec<&str> = parsed
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("live")) {
+        return true;
+    }
+    segs.len() >= 2 && segs[0].starts_with('@') && segs[1].eq_ignore_ascii_case("live")
+}
+
+fn is_short_tiktok_parsed(parsed: &Url) -> bool {
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if matches!(host.as_str(), "vm.tiktok.com" | "vt.tiktok.com") {
+        return true;
+    }
+    if matches!(host.as_str(), "tiktok.com" | "www.tiktok.com" | "m.tiktok.com")
+        && is_tiktok_t_share_path(parsed.path())
+    {
+        return true;
+    }
+    #[cfg(test)]
+    if host == "127.0.0.1"
+        && extract_tiktok_video_id_from_path(parsed.path()).is_none()
+        && !is_tiktok_live_url(parsed)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_short_tiktok_url(raw: &str) -> bool {
-    url::Url::parse(raw)
+    Url::parse(raw)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|h| matches!(h.as_str(), "vm.tiktok.com" | "vt.tiktok.com"))
+        .is_some_and(|u| is_short_tiktok_parsed(&u))
+}
+
+fn is_allowed_tiktok_vod_url(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") || is_tiktok_live_url(parsed) {
+        return false;
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if matches!(host.as_str(), "tiktok.com" | "www.tiktok.com" | "m.tiktok.com") {
+        return extract_tiktok_video_id_from_path(parsed.path()).is_some();
+    }
+    false
+}
+
+fn can_send_tiktok_cookie(parsed: &Url) -> bool {
+    if is_allowed_tiktok_vod_url(parsed) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        parsed.host_str() == Some("127.0.0.1")
+            && !is_tiktok_live_url(parsed)
+            && extract_tiktok_video_id_from_path(parsed.path()).is_some()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+async fn resolve_tiktok_short_link(
+    client: &reqwest::Client,
+    start_url: &str,
+    cookie: Option<&str>,
+) -> VodResult<(String, Option<String>)> {
+    resolve_short_link(
+        client,
+        start_url,
+        DEFAULT_USER_AGENT,
+        Some("en-US,en;q=0.9"),
+        is_short_tiktok_parsed,
+        can_send_tiktok_cookie,
+        cookie.is_none(),
+    )
+    .await
+}
+
+async fn fetch_tiktok_page(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> VodResult<(String, String)> {
+    validate_vod_url(url)?;
+    let mut current = url.to_string();
+    for _ in 0..MAX_SHORT_LINK_HOPS {
+        let parsed = Url::parse(&current)?;
+        if !can_send_tiktok_cookie(&parsed) {
+            return Err(VodError::UnsupportedUrl(current));
+        }
+        let initial_host = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        let mut req = client
+            .get(&current)
+            .header(USER_AGENT, DEFAULT_USER_AGENT)
+            .header(REFERER, TIKTOK_REFERER)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if let Some(c) = cookie {
+            req = req.header(COOKIE, c);
+        }
+        let resp = req.send().await?;
+        if resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+        {
+            let loc = loc.trim();
+            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(VodError::UnsupportedUrl(loc.to_string()));
+            }
+            let next = parsed.join(loc)?;
+            let next_str = next.to_string();
+            validate_vod_url(&next_str)?;
+            if !can_send_tiktok_cookie(&next) {
+                return Err(VodError::UnsupportedUrl(next_str));
+            }
+            current = next_str;
+            continue;
+        }
+        let final_parsed = resp.url().clone();
+        let final_url = final_parsed.to_string();
+        validate_vod_url(&final_url)?;
+        if !can_send_tiktok_cookie(&final_parsed) {
+            return Err(VodError::UnsupportedUrl(final_url));
+        }
+        let final_host = final_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        if cookie.is_some() && initial_host != final_host && current != final_url {
+            current = final_url;
+            continue;
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VodError::custom(format!("TikTok 页面请求失败: HTTP {status}")));
+        }
+        let html = read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
+        return Ok((final_url, html));
+    }
+    Err(VodError::custom("TikTok 页面重定向次数过多"))
 }
 
 fn extract_tiktok_video_id(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
+    let parsed = Url::parse(raw).ok()?;
     extract_tiktok_video_id_from_path(parsed.path())
 }
 
@@ -220,6 +401,7 @@ fn parse_item_struct(
     fallback_id: Option<&str>,
     headers: HashMap<String, String>,
 ) -> VodResult<VodInfo> {
+    validate_vod_url(webpage_url)?;
     let id = value_as_nonempty_string(item.get("id"))
         .or_else(|| fallback_id.map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
@@ -247,10 +429,11 @@ fn parse_item_struct(
     let duration_secs = parse_f64(video.get("duration")).filter(|d| *d > 0.0);
     let cover_url = value_as_nonempty_string(video.get("cover"))
         .or_else(|| value_as_nonempty_string(video.get("originCover")))
-        .or_else(|| value_as_nonempty_string(video.get("dynamicCover")));
+        .or_else(|| value_as_nonempty_string(video.get("dynamicCover")))
+        .filter(|u| validate_vod_url(u).is_ok());
 
-    let default_width = parse_u32(video.get("width"));
-    let default_height = parse_u32(video.get("height"));
+    let default_width = parse_u32(video.get("width")).filter(|&v| v > 0);
+    let default_height = parse_u32(video.get("height")).filter(|&v| v > 0);
 
     let mut formats = Vec::new();
     let mut seen_urls = HashSet::new();
@@ -275,21 +458,41 @@ fn parse_item_struct(
             let raw_codec = value_as_nonempty_string(entry.get("CodecType"));
             let vcodec = raw_codec.as_deref().map(normalize_tiktok_codec);
 
-            let width = parse_u32(play_addr.get("Width")).or(default_width);
-            let height = parse_u32(play_addr.get("Height")).or(default_height);
+            let width = parse_u32(play_addr.get("Width"))
+                .filter(|&v| v > 0)
+                .or(default_width);
+            let height = parse_u32(play_addr.get("Height"))
+                .filter(|&v| v > 0)
+                .or(default_height);
+            let eff_h = effective_height(width, height);
             let filesize = parse_u64(play_addr.get("DataSize")).filter(|s| *s > 0);
 
             let format_id = gear_name
                 .clone()
-                .unwrap_or_else(|| match (height, vcodec.as_deref()) {
+                .unwrap_or_else(|| match (eff_h, vcodec.as_deref()) {
                     (Some(h), Some(c)) => format!("tt-{h}p-{}-{}", c.to_ascii_lowercase(), idx + 1),
                     (Some(h), None) => format!("tt-{h}p-{}", idx + 1),
                     _ => format!("tt-{}", idx + 1),
                 });
 
-            let label = format_quality_label(height, None, vcodec.as_deref(), false, bitrate_kbps);
-            let quality_rank = height.unwrap_or(0) * 100_000
-                + bitrate_kbps.unwrap_or(0).min(99_999);
+            let label = format_quality_label(eff_h, None, vcodec.as_deref(), false, bitrate_kbps);
+            let quality_rank = eff_h
+                .unwrap_or(0)
+                .saturating_mul(100_000)
+                .saturating_add(bitrate_kbps.unwrap_or(0).min(99_990))
+                .saturating_add(video_codec_rank_bonus(vcodec.as_deref()));
+
+            let kind = if is_hls_m3u8_url(&primary_url) {
+                VodStreamKind::Hls {
+                    manifest_url: primary_url,
+                    audio_manifest_url: None,
+                }
+            } else {
+                VodStreamKind::Progressive {
+                    url: primary_url,
+                    backup_urls,
+                }
+            };
 
             formats.push(VodFormat {
                 format_id,
@@ -303,10 +506,7 @@ fn parse_item_struct(
                 bitrate_kbps,
                 filesize,
                 ext: "mp4".to_string(),
-                kind: VodStreamKind::Progressive {
-                    url: primary_url,
-                    backup_urls,
-                },
+                kind,
                 headers: headers.clone(),
                 requires_login: false,
                 audio_only: false,
@@ -328,12 +528,27 @@ fn parse_item_struct(
             continue;
         }
         let backup_urls: Vec<String> = urls.into_iter().skip(1).collect();
-        let base_label = format_quality_label(default_height, None, None, false, None);
+        let default_eff_h = effective_height(default_width, default_height);
+        let base_label = format_quality_label(default_eff_h, None, None, false, None);
         let label = format!("{base_label} ({label_suffix})");
         let quality_rank = if formats.is_empty() {
-            default_height.unwrap_or(0) * 100_000 + rank_bonus
+            default_eff_h
+                .unwrap_or(0)
+                .saturating_mul(100_000)
+                .saturating_add(rank_bonus)
         } else {
             rank_bonus
+        };
+        let kind = if is_hls_m3u8_url(&primary_url) {
+            VodStreamKind::Hls {
+                manifest_url: primary_url,
+                audio_manifest_url: None,
+            }
+        } else {
+            VodStreamKind::Progressive {
+                url: primary_url,
+                backup_urls,
+            }
         };
         formats.push(VodFormat {
             format_id: format!("tt-{fmt_id}"),
@@ -347,10 +562,7 @@ fn parse_item_struct(
             bitrate_kbps: None,
             filesize: None,
             ext: "mp4".to_string(),
-            kind: VodStreamKind::Progressive {
-                url: primary_url,
-                backup_urls,
-            },
+            kind,
             headers: headers.clone(),
             requires_login: false,
             audio_only: false,
@@ -544,8 +756,12 @@ mod tests {
         assert!(plugin.matches("https://m.tiktok.com/v/7350000000000000001"));
         assert!(plugin.matches("https://vm.tiktok.com/ZGeAbCdEf/"));
         assert!(plugin.matches("https://vt.tiktok.com/ZSN123abc/"));
+        assert!(plugin.matches("https://www.tiktok.com/t/ZPR123abc/"));
+        assert!(plugin.matches("https://tiktok.com/t/ZPR123abc"));
 
         assert!(!plugin.matches("https://www.tiktok.com/@user"));
+        assert!(!plugin.matches("https://www.tiktok.com/@user/live"));
+        assert!(!plugin.matches("https://live.tiktok.com/@user"));
         assert!(!plugin.matches("https://vm.tiktok.com/"));
         assert!(!plugin.matches("https://example.com/@user/video/123"));
         assert!(!plugin.matches("javascript:alert(1)"));
@@ -619,26 +835,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follows_short_link_redirect_and_sends_cookie() {
+    async fn follows_short_link_redirect_without_leaking_cookie_to_shortlink_or_format_headers() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            let mut saw_cookie = false;
+            let mut saw_cookie_on_shortlink = false;
+            let mut saw_cookie_on_target = false;
             for step in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.to_ascii_lowercase().contains("cookie: sessionid=abc") {
-                    saw_cookie = true;
-                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                 if step == 0 {
+                    if req.contains("cookie:") {
+                        saw_cookie_on_shortlink = true;
+                    }
                     let resp = format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://{addr}/@rustcreator/video/7350000000000000001\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
                     sock.write_all(resp.as_bytes()).await.unwrap();
                 } else {
+                    if req.contains("cookie: sessionid=abc") {
+                        saw_cookie_on_target = true;
+                    }
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         SAMPLE_UNIVERSAL_HTML.len(),
@@ -647,10 +867,13 @@ mod tests {
                     sock.write_all(resp.as_bytes()).await.unwrap();
                 }
             }
-            saw_cookie
+            (saw_cookie_on_shortlink, saw_cookie_on_target)
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         let creds = VodCredentials {
             tiktok_cookie: Some("sessionid=abc".to_string()),
             ..Default::default()
@@ -661,12 +884,60 @@ mod tests {
             .await
             .expect("redirect fetch should succeed");
 
-        let saw_cookie = server.await.unwrap();
-        assert!(saw_cookie);
-        assert_eq!(info.id, "7350000000000000001");
-        assert_eq!(
-            info.formats[0].headers.get("Cookie").map(String::as_str),
-            Some("sessionid=abc")
+        let (saw_cookie_on_shortlink, saw_cookie_on_target) = server.await.unwrap();
+        assert!(
+            !saw_cookie_on_shortlink,
+            "Cookie must NEVER be sent to short-link redirector"
         );
+        assert!(
+            saw_cookie_on_target,
+            "Cookie MUST be sent to verified TikTok video page"
+        );
+        assert_eq!(info.id, "7350000000000000001");
+        assert!(
+            !info.formats[0].headers.contains_key("Cookie"),
+            "User Cookie must NEVER leak into VodFormat.headers"
+        );
+        assert!(info.formats[0].label.starts_with("720P 清晰"));
+
+        // Verify redirect to `/@user/live` or external host is rejected with UnsupportedUrl
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for loc in [
+                "https://www.tiktok.com/@rustcreator/live",
+                "https://evil.example/@rustcreator/video/7350000000000000001",
+            ] {
+                if let Ok((mut sock, _)) = live_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let live_err = TikTokVod::new()
+            .fetch_and_extract(
+                &client,
+                &format!("http://{live_addr}/short1/"),
+                &format!("http://{live_addr}/short1/"),
+                &creds,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(live_err, VodError::UnsupportedUrl(_)));
+
+        let evil_err = TikTokVod::new()
+            .fetch_and_extract(
+                &client,
+                &format!("http://{live_addr}/short2/"),
+                &format!("http://{live_addr}/short2/"),
+                &creds,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(evil_err, VodError::UnsupportedUrl(_)));
     }
 }
