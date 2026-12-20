@@ -6,6 +6,7 @@
 use super::{
     CommandOutput, CreatorContext, format_bytes, parse_duration_flexible, parse_human_size,
 };
+use crate::cli::expand_path;
 use crate::downloader::{DownloadCliOptions, download_with_cli_options};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::models::live_streamer::InsertLiveStreamer;
@@ -508,6 +509,12 @@ pub async fn run(args: RecordArgs, ctx: &CreatorContext) -> AppResult<CommandOut
             extensions,
             recursive,
         } => {
+            if bridge.is_remote() {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 当前处于远端服务上下文（{}），`record cleanup` 仅支持清理本机录制目录，已拒绝在远端模式下扫描删除本机文件；请切换到本地上下文（如 `--context local`）或在目标服务所在机器上执行清理",
+                    bridge.mode_label()
+                )));
+            }
             let max_age = parse_duration_flexible(&older_than)?;
             let root = resolve_recording_dir(dir.as_deref(), &bridge, ctx).await?;
             let exts: HashSet<String> = match extensions.as_deref() {
@@ -521,7 +528,14 @@ pub async fn run(args: RecordArgs, ctx: &CreatorContext) -> AppResult<CommandOut
                     .map(|s| (*s).to_string())
                     .collect(),
             };
-            let pinned = bridge.pinned_segment_paths().await.unwrap_or_default();
+            let pinned_raw = bridge.pinned_segment_paths().await.unwrap_or_default();
+            let mut pinned = HashSet::with_capacity(pinned_raw.len() * 2);
+            for p in pinned_raw {
+                if let Ok(canon) = p.canonicalize() {
+                    pinned.insert(canon);
+                }
+                pinned.insert(p);
+            }
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -616,7 +630,7 @@ async fn resolve_recording_dir(
     ctx: &CreatorContext,
 ) -> AppResult<PathBuf> {
     if let Some(dir) = explicit {
-        return Ok(dir.to_path_buf());
+        return Ok(expand_path(dir.to_path_buf()));
     }
     let cfg = bridge.get_config().await.unwrap_or_default();
     let root = cfg.recording_root().to_path_buf();
@@ -658,9 +672,18 @@ fn scan_dir_inner(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             if recursive && entry.file_name() != "data" {
                 scan_dir_inner(&path, allowed_exts, true, depth + 1, out)?;
@@ -871,5 +894,99 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(removed["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn record_cleanup_rejects_remote_context_and_protects_relative_pinned_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Remote context must reject local cleanup
+        let mut remote_ctx = CreatorContext::remote(
+            Url::parse("http://127.0.0.1:19159").unwrap(),
+            None,
+            dir.path().join("cookies.json"),
+            None,
+        );
+        remote_ctx.work_dir = dir.path().to_path_buf();
+        remote_ctx.confirmed = true;
+        let err = run(
+            RecordArgs {
+                action: RecordAction::Cleanup {
+                    dir: Some(dir.path().to_path_buf()),
+                    older_than: "7d".into(),
+                    extensions: None,
+                    recursive: false,
+                },
+            },
+            &remote_ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("远端"));
+
+        // 2. Relative pinned segment path in DB must protect the canonicalized candidate file
+        let rec_dir = dir.path().join("recs");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let pinned_file = rec_dir.join("keep_me.flv");
+        std::fs::write(&pinned_file, vec![0u8; 512]).unwrap();
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&pinned_file)
+            .unwrap()
+            .set_modified(ten_days_ago)
+            .unwrap();
+
+        let db_path = dir.path().join("data/data.sqlite3");
+        let pool = crate::server::infrastructure::connection_pool::ConnectionManager::new_pool(
+            db_path.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_sessions (id, kind, name, url, title, date, live_cover_path, started_at)
+             VALUES (1, 'source', 's1', 'https://live.bilibili.com/1', 't', '2026-10-01', '', 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Store a non-canonical relative path with `./`
+        sqlx::query(
+            "INSERT INTO segments (id, session_id, path, container, state, start_ms, end_ms, bytes)
+             VALUES (1, 1, './recs/keep_me.flv', 'flv', 'finished', 0, 1000, 512)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO segment_pins (owner, session_id, from_ms, to_ms)
+             VALUES ('clip:test', 1, 0, 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let mut local_ctx = CreatorContext::with_dirs(
+            dir.path().to_path_buf(),
+            dir.path().join("cfg"),
+            dir.path().join("cookies.json"),
+        );
+        local_ctx.confirmed = true;
+        let (cleaned, _) = run(
+            RecordArgs {
+                action: RecordAction::Cleanup {
+                    dir: Some(rec_dir.clone()),
+                    older_than: "7d".into(),
+                    extensions: None,
+                    recursive: false,
+                },
+            },
+            &local_ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleaned["deleted_count"], 0);
+        assert_eq!(cleaned["skipped_pinned_count"], 1);
+        assert!(pinned_file.exists());
     }
 }

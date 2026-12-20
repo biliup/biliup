@@ -132,7 +132,8 @@ enum BridgeBackend {
     Local {
         work_dir: PathBuf,
         db_path: PathBuf,
-        pool: OnceCell<ConnectionPool>,
+        ro_pool: OnceCell<ConnectionPool>,
+        rw_pool: OnceCell<ConnectionPool>,
     },
     Remote {
         base_url: Url,
@@ -155,7 +156,8 @@ impl ServiceBridge {
             backend: BridgeBackend::Local {
                 work_dir,
                 db_path,
-                pool: OnceCell::new(),
+                ro_pool: OnceCell::new(),
+                rw_pool: OnceCell::new(),
             },
             proxy: None,
         }
@@ -212,35 +214,53 @@ impl ServiceBridge {
         }
     }
 
-    /// 只读打开本地数据库：若文件尚不存在，直接返回 `Ok(None)`，**不创建目录或空库文件**。
+    /// 只读打开本地数据库：若文件尚不存在，直接返回 `Ok(None)`，**不创建目录或空库文件**；
+    /// 已存在时严格以 SQLite `read_only(true)` 打开，不修改文件权限、不执行迁移、不争抢写锁。
     async fn pool_readonly(&self) -> AppResult<Option<&ConnectionPool>> {
-        let BridgeBackend::Local { db_path, pool, .. } = &self.backend else {
+        let BridgeBackend::Local {
+            db_path, ro_pool, ..
+        } = &self.backend
+        else {
             return Ok(None);
         };
-        if let Some(existing) = pool.get() {
+        if let Some(existing) = ro_pool.get() {
             return Ok(Some(existing));
         }
         if !db_path.exists() {
             return Ok(None);
         }
-        let db_str = db_path
-            .to_str()
-            .ok_or_else(|| AppError::Custom(format!("数据库路径包含非 UTF-8 字符: {}", db_path.display())))?;
-        let opened = pool
-            .get_or_try_init(|| async { ConnectionManager::new_pool(db_str).await })
+        let opened = ro_pool
+            .get_or_try_init(|| async {
+                let connect_options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .read_only(true)
+                    .busy_timeout(Duration::from_secs(5));
+                sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(4)
+                    .connect_with(connect_options)
+                    .await
+                    .change_context(AppError::Custom(format!(
+                        "以只读方式打开本地 SQLite 数据库失败: {}",
+                        db_path.display()
+                    )))
+            })
             .await?;
         Ok(Some(opened))
     }
 
     /// 读写打开本地数据库：不存在时自动建库并执行迁移。
     async fn pool_readwrite(&self) -> AppResult<&ConnectionPool> {
-        let BridgeBackend::Local { db_path, pool, .. } = &self.backend else {
+        let BridgeBackend::Local {
+            db_path, rw_pool, ..
+        } = &self.backend
+        else {
             bail!(AppError::Custom("远程模式下不可直接获取本地 SQLite 连接池".into()));
         };
         let db_str = db_path
             .to_str()
             .ok_or_else(|| AppError::Custom(format!("数据库路径包含非 UTF-8 字符: {}", db_path.display())))?;
-        pool.get_or_try_init(|| async { ConnectionManager::new_pool(db_str).await })
+        rw_pool
+            .get_or_try_init(|| async { ConnectionManager::new_pool(db_str).await })
             .await
     }
 
@@ -260,6 +280,22 @@ impl ServiceBridge {
             .await
             .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
         decode_remote_json(resp, &url).await
+    }
+
+    async fn remote_get_json_optional<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> AppResult<Option<T>> {
+        let (client, url) = self.remote_endpoint(path)?;
+        let resp = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode_remote_json(resp, &url).await.map(Some)
     }
 
     async fn remote_send_json<B: Serialize, T: serde::de::DeserializeOwned>(
@@ -570,19 +606,25 @@ impl ServiceBridge {
     ) -> AppResult<Vec<SessionHistoryEntry>> {
         let limit = limit.clamp(1, 500);
         if self.is_remote() {
-            let raw: Value = self.remote_get_json("/v1/sessions").await?;
-            let arr = raw
-                .as_array()
-                .or_else(|| raw.get("sessions").and_then(Value::as_array))
-                .cloned()
-                .unwrap_or_default();
+            let page_size = if streamer_filter.is_some() {
+                100
+            } else {
+                limit.min(100)
+            };
+            let raw: Value = self
+                .remote_get_json(&format!("/v1/sessions?page_size={page_size}"))
+                .await?;
+            let arr = extract_session_items(&raw);
             let mut out = Vec::new();
+            let mut detail_fetches = 0usize;
             for item in arr {
                 let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let streamer_id = item.get("streamer_id").and_then(Value::as_i64);
                 let name = item
                     .get("name")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| item.get("streamer_name").and_then(Value::as_str))
                     .unwrap_or_default()
                     .to_string();
                 let url = item
@@ -595,51 +637,34 @@ impl ServiceBridge {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let started_at = item.get("started_at").and_then(Value::as_i64);
+                let ended_at = item.get("ended_at").and_then(Value::as_i64);
                 let date = item
                     .get("date")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let started_at = item.get("started_at").and_then(Value::as_i64);
-                let ended_at = item.get("ended_at").and_then(Value::as_i64);
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| started_at.map(ms_to_iso))
+                    .unwrap_or_default();
                 if let Some(filter) = streamer_filter
                     && !matches_session_filter(filter, streamer_id, &name, &url)
                 {
                     continue;
                 }
-                let segments = item
-                    .get("segments")
-                    .and_then(Value::as_array)
-                    .map(|segs| {
-                        segs.iter()
-                            .map(|s| SessionSegmentEntry {
-                                id: s.get("id").and_then(Value::as_i64).unwrap_or(0),
-                                path: s
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                container: s
-                                    .get("container")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                state: s
-                                    .get("state")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                start_ms: s.get("start_ms").and_then(Value::as_i64).unwrap_or(0),
-                                end_ms: s.get("end_ms").and_then(Value::as_i64),
-                                bytes: s.get("bytes").and_then(Value::as_i64),
-                                danmaku_path: s
-                                    .get("danmaku_path")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut segments = parse_remote_session_segments(&item);
+                let has_more_segments = item
+                    .get("segment_count")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|c| c > 0);
+                if segments.is_empty() && has_more_segments && id > 0 && detail_fetches < 10 {
+                    detail_fetches += 1;
+                    if let Ok(Some(detail)) = self
+                        .remote_get_json_optional::<Value>(&format!("/v1/sessions/{id}"))
+                        .await
+                    {
+                        segments = parse_remote_session_segments(&detail);
+                    }
+                }
                 out.push(SessionHistoryEntry {
                     id,
                     streamer_id,
@@ -733,28 +758,48 @@ impl ServiceBridge {
         Ok(sessions)
     }
 
-    /// 读取本地被工作台 pin 住、不可清理的分段路径集合（空库时返回空集合）。
+    /// 读取本地被工作台 pin 住、保留期内或正在录制、不可清理的分段路径集合（空库时返回空集合）。
     pub async fn pinned_segment_paths(&self) -> AppResult<std::collections::HashSet<PathBuf>> {
         let mut pinned = std::collections::HashSet::new();
         let Some(pool) = self.pool_readonly().await? else {
             return Ok(pinned);
         };
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let paths: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT s.path
              FROM segments s
-             JOIN segment_pins p ON p.segment_id = s.id",
+             LEFT JOIN stream_sessions ss ON ss.id = s.session_id
+             WHERE s.pin_count > 0
+                OR s.state = 'recording'
+                OR (ss.retain_until IS NOT NULL AND ss.retain_until > ?1)
+                OR EXISTS (
+                    SELECT 1 FROM segment_pins p
+                    WHERE p.session_id = s.session_id
+                      AND (s.end_ms IS NULL OR s.end_ms > p.from_ms)
+                      AND s.start_ms < p.to_ms
+                )
+                OR EXISTS (
+                    SELECT 1 FROM session_group_members m
+                    JOIN segment_pins p ON p.session_id = m.group_session_id
+                    WHERE m.source_session_id = s.session_id
+                )",
         )
+        .bind(now_ms)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
         let work_dir = self.local_work_dir().unwrap_or_else(|| Path::new("."));
         for raw in paths {
             let p = PathBuf::from(&raw);
-            if p.is_absolute() {
-                pinned.insert(p);
+            let resolved = if p.is_absolute() {
+                p
             } else {
-                pinned.insert(work_dir.join(p));
+                work_dir.join(p)
+            };
+            if let Ok(canon) = resolved.canonicalize() {
+                pinned.insert(canon);
             }
+            pinned.insert(resolved);
         }
         Ok(pinned)
     }
@@ -779,9 +824,8 @@ impl ServiceBridge {
         let want = |k: TaskKind| kind_filter.is_none() || kind_filter == Some(k);
 
         if self.is_remote() {
-            if want(TaskKind::Vod)
-                && let Ok(v) = self.remote_get_json::<Value>("/v1/vod/tasks").await
-            {
+            if want(TaskKind::Vod) {
+                let v: Value = self.remote_get_json("/v1/vod/tasks").await?;
                 let arr = v
                     .as_array()
                     .or_else(|| v.get("tasks").and_then(Value::as_array))
@@ -791,9 +835,8 @@ impl ServiceBridge {
                     tasks.push(vod_json_to_unified(item));
                 }
             }
-            if want(TaskKind::Render)
-                && let Ok(v) = self.remote_get_json::<Value>("/v1/renders").await
-            {
+            if want(TaskKind::Render) {
+                let v: Value = self.remote_get_json("/v1/renders?limit=100").await?;
                 let arr = v
                     .get("jobs")
                     .and_then(Value::as_array)
@@ -804,23 +847,40 @@ impl ServiceBridge {
                     tasks.push(render_json_to_unified(item));
                 }
             }
-            if want(TaskKind::Autoclip)
-                && let Ok(v) = self.remote_get_json::<Value>("/v1/auto-clip/jobs").await
-            {
-                let arr = v
-                    .as_array()
-                    .or_else(|| v.get("jobs").and_then(Value::as_array))
-                    .cloned()
-                    .unwrap_or_default();
-                for item in arr {
-                    tasks.push(autoclip_json_to_unified(item));
+            if want(TaskKind::Autoclip) {
+                let sessions_raw: Value = self.remote_get_json("/v1/sessions?page_size=100").await?;
+                let mut session_ids: Vec<i64> = extract_session_items(&sessions_raw)
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_i64))
+                    .filter(|&id| id > 0)
+                    .collect();
+                session_ids.sort_unstable();
+                session_ids.dedup();
+                session_ids.truncate(100);
+                if !session_ids.is_empty() {
+                    let ids_param = session_ids
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let v: Value = self
+                        .remote_get_json(&format!("/v1/auto-clip/jobs?session_ids={ids_param}"))
+                        .await?;
+                    let arr = v
+                        .get("jobs")
+                        .and_then(Value::as_array)
+                        .or_else(|| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for item in arr {
+                        tasks.push(autoclip_json_to_unified(item));
+                    }
                 }
             }
-            if want(TaskKind::Upload)
-                && let Ok(v) = self
-                    .remote_get_json::<Value>("/v1/upload-queue?limit=100&include_files=false")
-                    .await
-            {
+            if want(TaskKind::Upload) {
+                let v: Value = self
+                    .remote_get_json("/v1/upload-queue?limit=100&include_files=false")
+                    .await?;
                 let arr = v
                     .get("tasks")
                     .and_then(Value::as_array)
@@ -955,14 +1015,51 @@ impl ServiceBridge {
         task_id: &str,
         kind_hint: Option<TaskKind>,
     ) -> AppResult<Option<UnifiedTask>> {
-        let (parsed_kind, raw_id) = match TaskKind::parse_prefix(task_id.trim()) {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let (parsed_kind, raw_id) = match TaskKind::parse_prefix(trimmed) {
             Some((k, rest)) => (Some(k), rest),
-            None => (kind_hint, task_id.trim()),
+            None => (kind_hint, trimmed),
         };
+        if self.is_remote() {
+            match parsed_kind {
+                Some(TaskKind::Vod) => {
+                    let Ok(id) = raw_id.parse::<i64>() else {
+                        return Ok(None);
+                    };
+                    let found: Option<Value> = self
+                        .remote_get_json_optional(&format!("/v1/vod/tasks/{id}"))
+                        .await?;
+                    return Ok(found.map(vod_json_to_unified));
+                }
+                Some(TaskKind::Render) => {
+                    let Ok(id) = raw_id.parse::<i64>() else {
+                        return Ok(None);
+                    };
+                    let found: Option<Value> = self
+                        .remote_get_json_optional(&format!("/v1/renders/{id}"))
+                        .await?;
+                    return Ok(found.map(render_json_to_unified));
+                }
+                Some(TaskKind::Upload) => {
+                    if raw_id.is_empty() {
+                        return Ok(None);
+                    }
+                    let encoded = urlencoding::encode(raw_id);
+                    let found: Option<Value> = self
+                        .remote_get_json_optional(&format!("/v1/upload-queue/{encoded}"))
+                        .await?;
+                    return Ok(found.map(upload_json_to_unified));
+                }
+                Some(TaskKind::Autoclip) | None => {}
+            }
+        }
         let all = self.list_tasks(parsed_kind, None, 500).await?;
         let matches: Vec<UnifiedTask> = all
             .into_iter()
-            .filter(|t| t.id == task_id.trim() || t.raw_id == raw_id)
+            .filter(|t| t.id == trimmed || t.raw_id == raw_id)
             .collect();
         if matches.len() > 1 && parsed_kind.is_none() {
             let ids: Vec<&str> = matches.iter().map(|t| t.id.as_str()).collect();
@@ -1231,7 +1328,17 @@ impl ServiceBridge {
 
     pub async fn get_config(&self) -> AppResult<Config> {
         if self.is_remote() {
-            return self.remote_get_json("/v1/configuration").await;
+            let mut value: Value = self.remote_get_json("/v1/configuration").await?;
+            if let Some(obj) = value.as_object_mut()
+                && obj.get("streamers").is_some_and(Value::is_null)
+            {
+                obj.insert("streamers".to_string(), json!({}));
+            }
+            return serde_json::from_value::<Config>(value).map_err(|e| {
+                Report::new(AppError::Custom(format!(
+                    "解析远端 /v1/configuration 配置响应失败: {e}"
+                )))
+            });
         }
         let Some(pool) = self.pool_readonly().await? else {
             return Ok(Config::default());
@@ -1488,6 +1595,51 @@ fn parse_remote_streamer_record(value: Value) -> AppResult<StreamerRecord> {
         live_bytes_per_sec,
         live_streamer_name,
     })
+}
+
+fn extract_session_items(raw: &Value) -> Vec<Value> {
+    raw.get("items")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("sessions").and_then(Value::as_array))
+        .or_else(|| raw.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn parse_remote_session_segments(item: &Value) -> Vec<SessionSegmentEntry> {
+    item.get("segments")
+        .and_then(Value::as_array)
+        .map(|segs| {
+            segs.iter()
+                .map(|s| SessionSegmentEntry {
+                    id: s.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    path: s
+                        .get("path")
+                        .or_else(|| s.get("file_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    container: s
+                        .get("container")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    state: s
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    start_ms: s.get("start_ms").and_then(Value::as_i64).unwrap_or(0),
+                    end_ms: s.get("end_ms").and_then(Value::as_i64),
+                    bytes: s.get("bytes").and_then(Value::as_i64),
+                    danmaku_path: s
+                        .get("danmaku_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn matches_session_filter(
@@ -1927,5 +2079,222 @@ mod tests {
         let status = bridge.probe_server_status(None).await.unwrap();
         assert_eq!(status["running"], true);
         assert_eq!(status["server_status"]["version"], "1.4.0");
+    }
+
+    #[tokio::test]
+    async fn pool_readonly_opens_sqlite_truly_readonly_without_running_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("data.sqlite3");
+
+        // Create a bare SQLite file with a single custom table (no _sqlx_migrations).
+        let setup_opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let setup_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(setup_opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE dummy_ro_check (v INTEGER)")
+            .execute(&setup_pool)
+            .await
+            .unwrap();
+        setup_pool.close().await;
+
+        let bridge = ServiceBridge::local(dir.path());
+        let ro_pool = bridge.pool_readonly().await.unwrap().expect("db exists");
+
+        // Must NOT have run sqlx migrations.
+        let mig_table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_optional(ro_pool)
+        .await
+        .unwrap();
+        assert!(mig_table.is_none(), "pool_readonly must not run migrations");
+
+        // Must reject writes because SQLite connection is opened read-only.
+        let write_err = sqlx::query("INSERT INTO dummy_ro_check (v) VALUES (1)")
+            .execute(ro_pool)
+            .await;
+        assert!(write_err.is_err(), "pool_readonly must reject writes");
+    }
+
+    #[tokio::test]
+    async fn remote_sessions_autoclip_single_task_errors_and_redacted_config() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let authorized = req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer valid-token");
+                    let (status, body) = if !authorized {
+                        ("401 Unauthorized", r#"{"message":"expired"}"#.to_string())
+                    } else if first_line.starts_with("GET /v1/sessions?page_size=") {
+                        (
+                            "200 OK",
+                            json!({
+                                "items": [
+                                    {
+                                        "id": 42,
+                                        "kind": "source",
+                                        "streamer_id": 7,
+                                        "streamer_name": "测试主播A",
+                                        "title": "晚间直播",
+                                        "started_at": 1700000000000_i64,
+                                        "ended_at": 1700003600000_i64,
+                                        "segment_count": 1
+                                    }
+                                ],
+                                "total": 1,
+                                "page": 1,
+                                "page_size": 20
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/sessions/42 ") {
+                        (
+                            "200 OK",
+                            json!({
+                                "id": 42,
+                                "streamer_name": "测试主播A",
+                                "title": "晚间直播",
+                                "started_at": 1700000000000_i64,
+                                "segments": [
+                                    {
+                                        "id": 101,
+                                        "file_name": "seg_001.flv",
+                                        "container": "flv",
+                                        "state": "finished",
+                                        "start_ms": 0,
+                                        "end_ms": 60000,
+                                        "bytes": 12345
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/auto-clip/jobs?session_ids=42 ") {
+                        (
+                            "200 OK",
+                            json!({
+                                "jobs": [
+                                    {
+                                        "id": 88,
+                                        "session_id": 42,
+                                        "state": "running",
+                                        "progress_done": 1,
+                                        "progress_total": 4,
+                                        "created_at": 1700000000000_i64
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/renders?limit=100 ") {
+                        (
+                            "200 OK",
+                            json!({
+                                "jobs": [
+                                    {
+                                        "id": 31,
+                                        "session_id": 42,
+                                        "session_title": "晚间直播",
+                                        "state": "ready",
+                                        "ratio": 1.0,
+                                        "created_at": 1700000000000_i64,
+                                        "updated_at": 1700000050000_i64
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/renders/99 ") {
+                        (
+                            "200 OK",
+                            json!({
+                                "id": 99,
+                                "session_id": 42,
+                                "session_title": "历史第99号渲染",
+                                "state": "failed",
+                                "error": "oom",
+                                "created_at": 1700000000000_i64,
+                                "updated_at": 1700000090000_i64
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/renders/404 ") {
+                        ("404 Not Found", r#"{"message":"not found"}"#.to_string())
+                    } else if first_line.starts_with("GET /v1/configuration ") {
+                        (
+                            "200 OK",
+                            crate::server::api::redact::config(&Config::default()).to_string(),
+                        )
+                    } else {
+                        ("400 Bad Request", r#"{"message":"unexpected request"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}")).unwrap();
+        let bridge = ServiceBridge::remote(&url, Some("valid-token"), None).unwrap();
+
+        // P0-1: SessionPage.items + streamer_name -> name + started_at -> date + detail segments
+        let sessions = bridge.list_sessions(None, 20).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, 42);
+        assert_eq!(sessions[0].name, "测试主播A");
+        assert!(sessions[0].date.starts_with("2023-11-14T"));
+        assert_eq!(sessions[0].segments.len(), 1);
+        assert_eq!(sessions[0].segments[0].path, "seg_001.flv");
+
+        // P0-2: Autoclip queries /v1/sessions?page_size=100 then /v1/auto-clip/jobs?session_ids=42
+        let ac_tasks = bridge
+            .list_tasks(Some(TaskKind::Autoclip), None, 20)
+            .await
+            .unwrap();
+        assert_eq!(ac_tasks.len(), 1);
+        assert_eq!(ac_tasks[0].id, "autoclip:88");
+
+        // P1-5: /v1/renders?limit=100 and single-item get_task + 404 -> None
+        let r_tasks = bridge
+            .list_tasks(Some(TaskKind::Render), None, 20)
+            .await
+            .unwrap();
+        assert_eq!(r_tasks.len(), 1);
+        assert_eq!(r_tasks[0].id, "render:31");
+
+        let single = bridge.get_task("render:99", None).await.unwrap().unwrap();
+        assert_eq!(single.id, "render:99");
+        assert_eq!(single.error.as_deref(), Some("oom"));
+        assert!(bridge.get_task("render:404", None).await.unwrap().is_none());
+
+        // P1-3: Non-superadmin redacted /v1/configuration with "streamers": null deserializes cleanly
+        let cfg = bridge.get_config().await.unwrap();
+        assert!(cfg.streamers.is_empty());
+        assert_eq!(cfg.pool1_size, Config::default().pool1_size);
+
+        // P1-5: 401 error is propagated, never swallowed as empty list
+        let unauth_bridge = ServiceBridge::remote(&url, Some("wrong-token"), None).unwrap();
+        let err = unauth_bridge
+            .list_tasks(Some(TaskKind::Render), None, 20)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("AUTH_REQUIRED"));
     }
 }

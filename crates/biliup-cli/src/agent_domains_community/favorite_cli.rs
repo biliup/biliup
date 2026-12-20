@@ -1,6 +1,8 @@
 //! `biliup favorite …`：收藏夹增删改查、稿件加入/移除/移动与清理失效视频。
 
-use super::{outcome_to_pair, parse_vid, to_app_err};
+use super::{
+    load_bili_readonly, load_bili_readonly_or_guest, outcome_to_pair, parse_vid, to_app_err,
+};
 use crate::server::errors::{AppError, AppResult};
 use crate::uploader::login_by_cookies;
 use biliup::bilibili_api::library::{FavoriteApi, WriteGate};
@@ -103,9 +105,15 @@ pub async fn run(
     proxy: Option<&str>,
     gate: WriteGate,
 ) -> AppResult<(Value, String)> {
-    let bili = login_by_cookies(user_cookie, proxy)
-        .await
-        .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
+    let bili = match &args.action {
+        FavoriteAction::List { .. } | FavoriteAction::Items { .. } => {
+            load_bili_readonly(user_cookie, proxy)?
+        }
+        _ if gate.dry_run => load_bili_readonly_or_guest(user_cookie, proxy)?,
+        _ => login_by_cookies(user_cookie, proxy)
+            .await
+            .map_err(|e| Report::new(AppError::Custom(e.to_string())))?,
+    };
     execute(&FavoriteApi::new(&bili), args, gate).await
 }
 

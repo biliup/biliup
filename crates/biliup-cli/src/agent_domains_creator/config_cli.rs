@@ -9,7 +9,8 @@ use super::{
     redact_sensitive_json, write_atomic_file,
 };
 use crate::server::api::redact;
-use crate::server::config::Config;
+use crate::server::auto_clip::settings::AutoClipConfig;
+use crate::server::config::{Config, UserConfig};
 use crate::server::errors::{AppError, AppResult};
 use clap::{Args, Subcommand, ValueEnum};
 use error_stack::{Report, bail};
@@ -161,11 +162,12 @@ pub async fn run_config(args: ConfigArgs, ctx: &CreatorContext) -> AppResult<Com
             ))
         }
         ConfigAction::Set { key, value, file } => {
+            let normalized_key = validate_and_normalize_config_key(&key)?;
             let (cfg, source) = load_config_source(file.as_deref(), &bridge).await?;
             let mut root = serde_json::to_value(&cfg)
                 .map_err(|e| AppError::Custom(format!("序列化配置失败: {e}")))?;
             let parsed_val = parse_config_value(&value);
-            set_dotted_key(&mut root, &key, parsed_val.clone())?;
+            set_dotted_key(&mut root, &normalized_key, parsed_val.clone())?;
             let mut updated: Config = serde_json::from_value(root).map_err(|e| {
                 AppError::Custom(format!(
                     "[INVALID_ARGUMENT] 设置 `{key}` 后的配置格式无效: {e}"
@@ -501,6 +503,168 @@ pub fn set_dotted_key(root: &mut Value, dotted: &str, new_val: Value) -> AppResu
     Ok(())
 }
 
+/// `Config` 全部合法顶层字段白名单（包含 `skip_serializing_if` 字段及 `douyu_device_id` 别名）。
+const KNOWN_CONFIG_TOP_KEYS: &[&str] = &[
+    "downloader",
+    "mesio_media_proxy",
+    "proxy",
+    "recording_dir",
+    "sync_save_dir",
+    "ffmpeg_path",
+    "render_fonts_dir",
+    "danmaku_factory_path",
+    "file_size",
+    "segment_time",
+    "filtering_threshold",
+    "filename_prefix",
+    "segment_processor_parallel",
+    "uploader",
+    "submit_api",
+    "lines",
+    "threads",
+    "max_upload_limit",
+    "delay",
+    "event_loop_interval",
+    "checker_sleep",
+    "pool1_size",
+    "pool2_size",
+    "live_merge_minutes",
+    "retention_hours",
+    "min_free_space",
+    "preview_transport",
+    "preview_max_minutes",
+    "auto_clip",
+    "auto_clip_after_live",
+    "use_live_cover",
+    "douyu_cdn",
+    "douyu_force_hs",
+    "douyu_danmaku",
+    "douyu_rate",
+    "douyu_deviceId",
+    "douyu_device_id",
+    "douyu_cookie",
+    "douyu_ltp0",
+    "douyu_refresh_device_id",
+    "douyu_auto_refresh",
+    "douyu_codec",
+    "douyu_disable_interactive_game",
+    "huya_cdn",
+    "huya_cdn_fallback",
+    "huya_danmaku",
+    "huya_max_ratio",
+    "huya_protocol",
+    "huya_imgplus",
+    "huya_mobile_api",
+    "huya_codec",
+    "douyin_danmaku",
+    "douyin_quality",
+    "douyin_protocol",
+    "douyin_double_screen",
+    "douyin_true_origin",
+    "kuaishou_cookie",
+    "cc_protocol",
+    "kila_protocol",
+    "bilibili_danmaku",
+    "bilibili_danmaku_detail",
+    "bilibili_danmaku_raw",
+    "bilibili_danmaku_preview",
+    "bili_protocol",
+    "bili_cdn",
+    "bili_force_source",
+    "bili_liveapi",
+    "bili_fallback_api",
+    "bili_cdn_fallback",
+    "bili_hls_transcode_timeout",
+    "bili_replace_cn01",
+    "bili_qn",
+    "bili_anonymous_origin",
+    "youtube_prefer_vcodec",
+    "youtube_prefer_acodec",
+    "youtube_max_resolution",
+    "youtube_max_videosize",
+    "youtube_after_date",
+    "youtube_before_date",
+    "youtube_enable_download_live",
+    "youtube_enable_download_playback",
+    "youtube_danmaku",
+    "ytb_danmaku",
+    "twitch_danmaku",
+    "twitch_disable_ads",
+    "twitcasting_danmaku",
+    "twitcasting_password",
+    "twitcasting_quality",
+    "streamers",
+    "user",
+    "loggers_level",
+    "mosaic_config",
+];
+
+fn validate_and_normalize_config_key(dotted: &str) -> AppResult<String> {
+    let parts: Vec<&str> = dotted
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        bail!(AppError::Custom("[INVALID_ARGUMENT] 配置键名不能为空".into()));
+    }
+    let top = parts[0];
+    if !KNOWN_CONFIG_TOP_KEYS.contains(&top) {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：顶层字段 `{top}` 不在 Config 定义中（请用 `biliup config show` 查看可用字段）"
+        )));
+    }
+    if parts.len() > 1 {
+        match top {
+            "auto_clip" => {
+                if parts.len() != 2 {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`auto_clip` 仅支持一级子字段"
+                    )));
+                }
+                let schema = serde_json::to_value(AutoClipConfig::default()).unwrap_or_default();
+                if !schema
+                    .as_object()
+                    .is_some_and(|m| m.contains_key(parts[1]))
+                {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`auto_clip` 下不存在字段 `{}`",
+                        parts[1]
+                    )));
+                }
+            }
+            "user" => {
+                if parts.len() != 2 {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`user` 仅支持一级子字段"
+                    )));
+                }
+                let schema = serde_json::to_value(UserConfig::default()).unwrap_or_default();
+                if !schema
+                    .as_object()
+                    .is_some_and(|m| m.contains_key(parts[1]))
+                {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`user` 下不存在字段 `{}`",
+                        parts[1]
+                    )));
+                }
+            }
+            "streamers" | "mosaic_config" => {}
+            _ => {
+                bail!(AppError::Custom(format!(
+                    "[INVALID_ARGUMENT] 配置项 `{top}` 不是对象字段，不能设置嵌套路径 `{dotted}`"
+                )));
+            }
+        }
+    }
+    let mut normalized_parts = parts;
+    if normalized_parts[0] == "douyu_device_id" {
+        normalized_parts[0] = "douyu_deviceId";
+    }
+    Ok(normalized_parts.join("."))
+}
+
 fn parse_config_value(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed == "null" {
@@ -514,6 +678,15 @@ fn parse_config_value(raw: &str) -> Value {
     }
     if let Ok(i) = trimmed.parse::<i64>() {
         return Value::Number(i.into());
+    }
+    if let Ok(u) = trimmed.parse::<u64>() {
+        return Value::Number(u.into());
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+        && let Some(num) = serde_json::Number::from_f64(f)
+    {
+        return Value::Number(num);
     }
     let looks_json = (trimmed.starts_with('[') && trimmed.ends_with(']'))
         || (trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -670,5 +843,87 @@ mod tests {
         assert_eq!(data["running"], false);
         assert!(data["local_resources"]["cpu_logical_cores"].as_u64().unwrap_or(0) > 0);
         assert!(human.contains("OFFLINE"));
+    }
+
+    #[tokio::test]
+    async fn config_set_rejects_unknown_keys_and_parses_floats() {
+        // Every default-serialized Config key must exist in KNOWN_CONFIG_TOP_KEYS.
+        let default_json = serde_json::to_value(Config::default()).unwrap();
+        for key in default_json.as_object().unwrap().keys() {
+            assert!(
+                KNOWN_CONFIG_TOP_KEYS.contains(&key.as_str()),
+                "Config key `{key}` missing from KNOWN_CONFIG_TOP_KEYS"
+            );
+        }
+
+        // Float parsing works and rejects non-finite strings back to Value::String.
+        assert_eq!(parse_config_value("0.75"), json!(0.75));
+        assert_eq!(parse_config_value("-2.5"), json!(-2.5));
+        assert_eq!(parse_config_value("42"), json!(42));
+        assert_eq!(parse_config_value("NaN"), json!("NaN"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = CreatorContext::with_dirs(
+            dir.path().to_path_buf(),
+            dir.path().join("cfg"),
+            dir.path().join("cookies.json"),
+        );
+
+        // Typo in top-level key must fail instead of silently succeeding.
+        let err = run_config(
+            ConfigArgs {
+                action: ConfigAction::Set {
+                    key: "pool1_siz".into(),
+                    value: "8".into(),
+                    file: None,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("未知的配置项"));
+
+        // Typo in nested auto_clip key must also fail.
+        let nested_err = run_config(
+            ConfigArgs {
+                action: ConfigAction::Set {
+                    key: "auto_clip.nonexistent_flag".into(),
+                    value: "true".into(),
+                    file: None,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(nested_err.to_string().contains("auto_clip"));
+
+        // Float setting inside valid mosaic_config succeeds and preserves floating point value.
+        run_config(
+            ConfigArgs {
+                action: ConfigAction::Set {
+                    key: "mosaic_config".into(),
+                    value: r#"{"enabled":false,"regions":[]}"#.into(),
+                    file: None,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let (res, _) = run_config(
+            ConfigArgs {
+                action: ConfigAction::Set {
+                    key: "mosaic_config.opacity".into(),
+                    value: "0.75".into(),
+                    file: None,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["value"], json!(0.75));
     }
 }

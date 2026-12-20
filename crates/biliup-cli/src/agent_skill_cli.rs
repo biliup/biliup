@@ -17,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file written beside an installed `SKILL.md` so `update` and `remove`
 /// only touch skills managed by `biliup skill`.
 pub const SKILL_META_FILE: &str = ".biliup-skill-meta.json";
+/// Maximum size allowed when reading a plugin-bundled `SKILL.md` or `plugin.json` (1 MiB).
+const MAX_PLUGIN_SKILL_BYTES: u64 = 1024 * 1024;
 
 /// Built-in skills embedded at compile time.
 const EMBEDDED_SKILLS: &[(&str, &str)] = &[
@@ -468,9 +470,7 @@ pub fn discover_plugin_skills_in(config_dir: &Path) -> Vec<SkillEntry> {
         let mut candidate_rel_paths = vec!["SKILL.md".to_string()];
         let mut plugin_version = "0.0.0".to_string();
         let manifest_path = plugin_dir.join("plugin.json");
-        if manifest_path.is_file()
-            && !is_symlink(&manifest_path)
-            && let Ok(raw) = std::fs::read_to_string(&manifest_path)
+        if let Some(raw) = read_file_to_string_bounded(&manifest_path, MAX_PLUGIN_SKILL_BYTES)
             && let Ok(manifest) = serde_json::from_str::<PluginManifestSkills>(&raw)
         {
             if let Some(v) = manifest.version
@@ -493,10 +493,8 @@ pub fn discover_plugin_skills_in(config_dir: &Path) -> Vec<SkillEntry> {
             else {
                 continue;
             };
-            if !skill_path.is_file() || is_symlink(&skill_path) {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&skill_path) else {
+            let Some(content) = read_file_to_string_bounded(&skill_path, MAX_PLUGIN_SKILL_BYTES)
+            else {
                 continue;
             };
             let Ok(fm) = parse_frontmatter(&content) else {
@@ -613,6 +611,15 @@ pub fn update_skills(
                 "refusing to update through symlink at {}",
                 dest_dir.display()
             )));
+        }
+        if !dest_dir.exists() {
+            if only_name.is_some() {
+                bail!(AppError::Custom(format!(
+                    "[NOT_FOUND] skill '{name}' is not installed in {}",
+                    target_dir.display()
+                )));
+            }
+            continue;
         }
         let Some(meta) = read_marker(&dest_meta) else {
             if only_name.is_some() {
@@ -753,9 +760,20 @@ pub fn verify_skills_against_command(
     let mut invalid_examples = Vec::new();
     let strict_root = root_cmd.clone().allow_external_subcommands(false);
     for skill in skills {
-        let examples = extract_biliup_command_examples(&skill.content);
-        for argv in examples {
+        let extracted = extract_biliup_command_examples_checked(&skill.content);
+        for item in extracted {
             examples_checked += 1;
+            let argv = match item {
+                Ok(tokens) => tokens,
+                Err((raw_line, parse_err)) => {
+                    invalid_examples.push(SkillVerifyFailure {
+                        skill: skill.name.clone(),
+                        command: vec![raw_line],
+                        error: parse_err,
+                    });
+                    continue;
+                }
+            };
             match strict_root.clone().try_get_matches_from(&argv) {
                 Ok(_) => valid_examples += 1,
                 Err(err) => {
@@ -790,29 +808,50 @@ pub fn verify_skills_against_command(
 /// Validates frontmatter and tokenizable `biliup` examples when no full `Command` tree is passed.
 pub fn verify_skills_syntax(skills: &[SkillEntry]) -> SkillVerifyReport {
     let mut examples_checked = 0usize;
+    let mut valid_examples = 0usize;
+    let mut invalid_examples = Vec::new();
     for skill in skills {
-        examples_checked += extract_biliup_command_examples(&skill.content).len();
+        for item in extract_biliup_command_examples_checked(&skill.content) {
+            examples_checked += 1;
+            match item {
+                Ok(_) => valid_examples += 1,
+                Err((raw_line, parse_err)) => invalid_examples.push(SkillVerifyFailure {
+                    skill: skill.name.clone(),
+                    command: vec![raw_line],
+                    error: parse_err,
+                }),
+            }
+        }
     }
     SkillVerifyReport {
         skills_checked: skills.len(),
         examples_checked,
-        valid_examples: examples_checked,
-        invalid_examples: Vec::new(),
-        ok: true,
+        valid_examples,
+        ok: invalid_examples.is_empty(),
+        invalid_examples,
     }
 }
 
-/// Extracts concrete `biliup ...` command invocations from fenced shell/bash code blocks.
+/// Extracts concrete `biliup ...` command invocations from fenced shell/bash/text code blocks.
 ///
 /// Lines containing angle-bracket placeholders (`<...>`), ellipses (`...`), shell variables
 /// (`$VAR`), or compound shell operators (`|`, `>`, `&&`, `||`, `;`, `$(`, trailing `&`)
 /// are skipped so callers receive standalone CLI argv vectors ready for Clap verification.
 pub fn extract_biliup_command_examples(markdown: &str) -> Vec<Vec<String>> {
+    extract_biliup_command_examples_checked(markdown)
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect()
+}
+
+fn extract_biliup_command_examples_checked(
+    markdown: &str,
+) -> Vec<Result<Vec<String>, (String, String)>> {
     let mut results = Vec::new();
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
-    let mut is_shell_block = false;
+    let mut is_command_block = false;
     let mut pending_line = String::new();
 
     for raw_line in markdown.lines() {
@@ -827,9 +866,16 @@ pub fn extract_biliup_command_examples(markdown: &str) -> Vec<Vec<String>> {
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                is_shell_block = matches!(
+                is_command_block = matches!(
                     lang.as_str(),
-                    "" | "bash" | "sh" | "shell" | "zsh" | "console" | "powershell" | "ps1"
+                    "" | "bash"
+                        | "sh"
+                        | "shell"
+                        | "zsh"
+                        | "console"
+                        | "powershell"
+                        | "ps1"
+                        | "text"
                 );
                 pending_line.clear();
             }
@@ -837,16 +883,16 @@ pub fn extract_biliup_command_examples(markdown: &str) -> Vec<Vec<String>> {
         }
 
         if is_fence_close(trimmed_start, fence_char, fence_len) {
-            if is_shell_block && !pending_line.trim().is_empty() {
+            if is_command_block && !pending_line.trim().is_empty() {
                 push_if_concrete_biliup_cmd(&pending_line, &mut results);
             }
             pending_line.clear();
             in_fence = false;
-            is_shell_block = false;
+            is_command_block = false;
             continue;
         }
 
-        if !is_shell_block {
+        if !is_command_block {
             continue;
         }
 
@@ -874,7 +920,7 @@ pub fn extract_biliup_command_examples(markdown: &str) -> Vec<Vec<String>> {
         }
     }
 
-    if is_shell_block && !pending_line.trim().is_empty() {
+    if is_command_block && !pending_line.trim().is_empty() {
         push_if_concrete_biliup_cmd(&pending_line, &mut results);
     }
 
@@ -915,7 +961,10 @@ fn strip_shell_comment(line: &str) -> &str {
     line
 }
 
-fn push_if_concrete_biliup_cmd(raw: &str, out: &mut Vec<Vec<String>>) {
+fn push_if_concrete_biliup_cmd(
+    raw: &str,
+    out: &mut Vec<Result<Vec<String>, (String, String)>>,
+) {
     let mut line = raw.trim();
     if let Some(stripped) = line.strip_prefix("$ ") {
         line = stripped.trim();
@@ -924,7 +973,16 @@ fn push_if_concrete_biliup_cmd(raw: &str, out: &mut Vec<Vec<String>>) {
     if line.is_empty() || contains_placeholder_or_shell_op(line) {
         return;
     }
+    let starts_with_biliup =
+        line == "biliup" || line.starts_with("biliup ") || line.starts_with("biliup\t");
+    if !starts_with_biliup {
+        return;
+    }
     let Some(tokens) = split_shell_words(line) else {
+        out.push(Err((
+            line.to_string(),
+            "unclosed quote or trailing escape in command example".to_string(),
+        )));
         return;
     };
     if tokens.first().map(String::as_str) != Some("biliup") {
@@ -936,7 +994,7 @@ fn push_if_concrete_biliup_cmd(raw: &str, out: &mut Vec<Vec<String>>) {
     {
         return;
     }
-    out.push(tokens);
+    out.push(Ok(tokens));
 }
 
 fn contains_placeholder_or_shell_op(line: &str) -> bool {
@@ -970,7 +1028,7 @@ fn contains_placeholder_or_shell_op(line: &str) -> bool {
         if in_double {
             continue;
         }
-        if matches!(ch, '|' | ';' | '<' | '>') {
+        if matches!(ch, '|' | ';' | '<' | '>' | '[' | ']') {
             return true;
         }
         if ch == '&' {
@@ -1091,7 +1149,7 @@ fn parse_frontmatter(markdown: &str) -> AppResult<Frontmatter> {
     })
 }
 
-/// Strict skill name check to prevent path traversal and ambiguous filenames.
+/// Strict skill name check to prevent path traversal, Windows reserved device names, and ambiguous filenames.
 pub fn validate_skill_name(name: &str) -> AppResult<()> {
     if name.is_empty() || name.len() > 64 {
         bail!(AppError::Custom(format!(
@@ -1112,7 +1170,58 @@ pub fn validate_skill_name(name: &str) -> AppResult<()> {
             "invalid skill name '{name}': only ASCII letters, digits, '-' and '_' are allowed"
         )));
     }
+    if is_windows_reserved_device_name(name) {
+        bail!(AppError::Custom(format!(
+            "invalid skill name '{name}': Windows reserved device names are not allowed"
+        )));
+    }
     Ok(())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn validate_target_root(target_dir: &Path) -> AppResult<()> {
@@ -1460,6 +1569,15 @@ mod tests {
             "foo bar",
             "foo.bar",
             "foo\0bar",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
         ] {
             assert!(validate_skill_name(bad).is_err(), "accepted invalid {bad}");
         }
@@ -1640,7 +1758,12 @@ biliup --json download https://example.com/v1 --list-formats
 ```
 
 ```text
-biliup --json ignored-text-block
+biliup --json concrete-text-cmd
+biliup --json template-text-cmd <placeholder>
+```
+
+```json
+{"note": "biliup --json ignored-json-block"}
 ```
 
 ```console
@@ -1661,6 +1784,7 @@ $ biliup --json skill list
                     "https://example.com/v1",
                     "--list-formats",
                 ],
+                vec!["biliup", "--json", "concrete-text-cmd"],
                 vec!["biliup", "--json", "skill", "list"],
             ]
         );
@@ -1888,5 +2012,60 @@ $ biliup --json skill list
         .unwrap();
         assert_eq!(rm_json["items"].as_array().unwrap().len(), 9);
         assert!(!target.join("biliup").exists());
+    }
+
+    #[test]
+    fn verify_reports_unclosed_quotes_update_missing_returns_not_found_and_plugin_size_capped() {
+        let cmd = Command::new("biliup")
+            .arg(Arg::new("json").long("json").global(true).action(clap::ArgAction::SetTrue))
+            .subcommand(Command::new("doctor"));
+
+        // 1. Unclosed quote in a command example must fail verify (never silently skipped).
+        let unclosed = make_skill(
+            "bad-quotes",
+            "1.0.0",
+            "---\nname: bad-quotes\ndescription: broken\n---\n```bash\nbiliup --json doctor \"unclosed\n```\n",
+        );
+        let rep = verify_skills_against_command(std::slice::from_ref(&unclosed), &cmd);
+        assert!(!rep.ok);
+        assert_eq!(rep.invalid_examples.len(), 1);
+        assert!(rep.invalid_examples[0].error.contains("unclosed quote"));
+
+        let syn = verify_skills_syntax(&[unclosed]);
+        assert!(!syn.ok);
+        assert_eq!(syn.invalid_examples.len(), 1);
+
+        // 2. Text block concrete command is verified against CLI command tree.
+        let bad_text = make_skill(
+            "bad-text",
+            "1.0.0",
+            "---\nname: bad-text\ndescription: text\n---\n```text\nbiliup --json bogus-subcmd\n```\n",
+        );
+        let text_rep = verify_skills_against_command(&[bad_text], &cmd);
+        assert!(!text_rep.ok);
+        assert_eq!(text_rep.invalid_examples.len(), 1);
+
+        // 3. `skill update <nonexistent>` returns [NOT_FOUND].
+        let tmp = tempfile::tempdir().unwrap();
+        let err = update_skills(&[], tmp.path(), Some("does-not-exist"), false).unwrap_err();
+        assert!(err.to_string().contains("[NOT_FOUND]"), "got: {err}");
+
+        // 4. Plugin SKILL.md larger than 1 MiB is ignored by discover_plugin_skills_in.
+        let plugin_dir = tmp.path().join("plugins/oversized-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let mut big = String::from("---\nname: oversized-skill\ndescription: too big\n---\n");
+        big.push_str(&"x".repeat((MAX_PLUGIN_SKILL_BYTES as usize) + 64));
+        std::fs::write(plugin_dir.join("SKILL.md"), big).unwrap();
+        let discovered = discover_plugin_skills_in(tmp.path());
+        assert!(
+            !discovered.iter().any(|s| s.name == "oversized-skill"),
+            "oversized plugin SKILL.md should be ignored"
+        );
+
+        // 5. biliup-video SKILL.md uses --from-config for `video draft save`.
+        let embedded = load_embedded_skills_with_version("1.5.0").unwrap();
+        let video_skill = embedded.iter().find(|s| s.name == "biliup-video").unwrap();
+        assert!(video_skill.content.contains("video draft save <name> --from-config <file>"));
+        assert!(!video_skill.content.contains("video draft save <name> --config <file>"));
     }
 }

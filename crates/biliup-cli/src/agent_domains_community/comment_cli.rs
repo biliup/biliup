@@ -1,6 +1,9 @@
 //! `biliup comment …`：评论查询、楼中楼、增删置顶、收件箱、导出与本地草稿箱。
 
-use super::{community_config_dir, outcome_to_pair, parse_vid, to_app_err, write_output};
+use super::{
+    community_config_dir, load_bili_readonly, load_bili_readonly_or_guest, outcome_to_pair,
+    parse_vid, to_app_err, write_output,
+};
 use crate::server::errors::{AppError, AppResult};
 use crate::uploader::login_by_cookies;
 use biliup::bilibili_api::comment::{
@@ -159,15 +162,39 @@ pub async fn run(
     gate: WriteGate,
 ) -> AppResult<(Value, String)> {
     let config_dir = community_config_dir();
+    run_with_config_dir(args, user_cookie, proxy, gate, &config_dir).await
+}
+
+pub async fn run_with_config_dir(
+    args: CommentArgs,
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+    gate: WriteGate,
+    config_dir: &Path,
+) -> AppResult<(Value, String)> {
     match &args.action {
         CommentAction::Draft {
             action: DraftAction::Create { .. } | DraftAction::List | DraftAction::Delete { .. },
-        } => execute_draft_local(&args, &config_dir),
+        } => execute_draft_local(&args, config_dir),
+        CommentAction::List { .. }
+        | CommentAction::Replies { .. }
+        | CommentAction::Export { .. } => {
+            let bili = load_bili_readonly_or_guest(user_cookie, proxy)?;
+            execute(&CommentApi::new(&bili), args, gate, config_dir).await
+        }
+        CommentAction::Inbox { .. } => {
+            let bili = load_bili_readonly(user_cookie, proxy)?;
+            execute(&CommentApi::new(&bili), args, gate, config_dir).await
+        }
         _ => {
-            let bili = login_by_cookies(user_cookie, proxy)
-                .await
-                .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
-            execute(&CommentApi::new(&bili), args, gate, &config_dir).await
+            let bili = if gate.dry_run {
+                load_bili_readonly_or_guest(user_cookie, proxy)?
+            } else {
+                login_by_cookies(user_cookie, proxy)
+                    .await
+                    .map_err(|e| Report::new(AppError::Custom(e.to_string())))?
+            };
+            execute(&CommentApi::new(&bili), args, gate, config_dir).await
         }
     }
 }
@@ -333,6 +360,21 @@ pub async fn execute(
             output,
         } => {
             let parsed = parse_vid(&vid)?;
+            if let Some(ref path) = output
+                && gate.dry_run
+            {
+                let preview = json!({
+                    "dry_run": true,
+                    "action": "comment.export",
+                    "target": path.display().to_string(),
+                    "params": { "vid": vid, "max_pages": max_pages, "format": format.as_str() },
+                    "effects": ["Writes exported video comments to local disk"]
+                });
+                return Ok((
+                    preview,
+                    format!("[dry-run] 将导出 {vid} 的评论至 {}", path.display()),
+                ));
+            }
             let items = api
                 .export(&parsed, max_pages, sort.into())
                 .await

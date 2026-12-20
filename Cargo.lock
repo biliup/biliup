@@ -580,6 +580,7 @@ dependencies = [
  "chrono",
  "clap",
  "cookie",
+ "flate2",
  "futures",
  "http",
  "libsm",

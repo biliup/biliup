@@ -66,10 +66,10 @@ pub enum VideoWriteAction {
     /// 使用已上传的视频清单（filename）与元数据直接发布稿件，无需重复传大视频
     Publish {
         /// 稿件配置文件（支持 .toml / .yaml / .yml / .json）
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", conflicts_with = "draft")]
         config: Option<PathBuf>,
         /// 使用本地草稿名称
-        #[arg(long)]
+        #[arg(long, conflicts_with = "config")]
         draft: Option<String>,
         /// 套用服务层投稿模板（ID 或模板名）
         #[arg(long)]
@@ -147,10 +147,10 @@ pub enum VideoWriteAction {
         #[arg()]
         video_paths: Vec<PathBuf>,
         /// 从配置文件加载元数据
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "draft")]
         config: Option<PathBuf>,
         /// 从本地草稿加载元数据
-        #[arg(long)]
+        #[arg(long, conflicts_with = "config")]
         draft: Option<String>,
         /// 套用投稿模板
         #[arg(long)]
@@ -535,7 +535,7 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
                 "studio": serde_json::to_value(&merged).unwrap_or_default(),
                 "precheck": report,
             });
-            if let Some(out) = ctx.check_write_gate("video.publish", &merged.title, false, preview)?
+            if let Some(out) = ctx.check_write_gate("video.publish", &merged.title, true, preview)?
             {
                 return Ok(out);
             }
@@ -567,6 +567,71 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
             studio,
         } => {
             let expanded: Vec<PathBuf> = video_paths.into_iter().map(expand_path).collect();
+            // 当 --config 已指定且未传位置 video_paths 时，校验配置并走配置化批量投稿链路。
+            if expanded.is_empty()
+                && let Some(cfg_path) = config.as_ref()
+            {
+                let cfg_path = expand_path(cfg_path.clone());
+                let meta = std::fs::metadata(&cfg_path).map_err(|e| {
+                    AppError::Custom(format!(
+                        "[NOT_FOUND] 投稿配置文件不存在或无法读取 {}: {e}",
+                        cfg_path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    bail!(AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 投稿配置路径不是普通文件: {}",
+                        cfg_path.display()
+                    )));
+                }
+                let parsed_cfg = biliup::uploader::load_config(&cfg_path).map_err(|e| {
+                    AppError::Custom(format!(
+                        "[INVALID_ARGUMENT] 解析投稿配置文件 {} 失败: {e}",
+                        cfg_path.display()
+                    ))
+                })?;
+                let mut patterns: Vec<String> = parsed_cfg.streamers.keys().cloned().collect();
+                patterns.sort();
+                let effective_submit = submit
+                    .clone()
+                    .unwrap_or_else(|| parsed_cfg.submit.clone());
+                let preview = json!({
+                    "mode": "config",
+                    "config": cfg_path.display().to_string(),
+                    "submit": format!("{effective_submit:?}"),
+                    "chunk_size": chunk_size.or(parsed_cfg.chunk_size),
+                    "streamers_count": patterns.len(),
+                    "patterns": patterns,
+                });
+                if let Some(out) = ctx.check_write_gate(
+                    "video.upload",
+                    &cfg_path.display().to_string(),
+                    true,
+                    preview,
+                )? {
+                    return Ok(out);
+                }
+                crate::uploader::upload_by_config(
+                    cfg_path.clone(),
+                    ctx.user_cookie.clone(),
+                    chunk_size,
+                    submit,
+                    ctx.proxy.as_deref(),
+                )
+                .await?;
+                let data = json!({
+                    "submitted": true,
+                    "mode": "config",
+                    "config": cfg_path.display().to_string(),
+                    "streamers_count": parsed_cfg.streamers.len(),
+                });
+                let human = format!(
+                    "已按配置文件完成投稿（共 {} 组匹配规则）: {}",
+                    parsed_cfg.streamers.len(),
+                    cfg_path.display()
+                );
+                return Ok((data, human));
+            }
             let mut merged = build_merged_studio(
                 ctx,
                 studio,
@@ -614,7 +679,7 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
                 "studio": serde_json::to_value(&merged).unwrap_or_default(),
                 "precheck": report,
             });
-            if let Some(out) = ctx.check_write_gate("video.upload", &merged.title, false, preview)?
+            if let Some(out) = ctx.check_write_gate("video.upload", &merged.title, true, preview)?
             {
                 return Ok(out);
             }
@@ -835,6 +900,14 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
             mut changes,
             to_end,
         } => {
+            if let Some(cover) = changes.cover.as_deref()
+                && !cover.trim().is_empty()
+                && !cover.starts_with("http://")
+                && !cover.starts_with("https://")
+            {
+                let path = expand_path(PathBuf::from(cover));
+                validate_cover_file(&path)?;
+            }
             let preview = json!({
                 "vid": vid.to_string(),
                 "to_end": to_end,
@@ -865,10 +938,12 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
                 changes.dtime = Some(next);
             }
             if let Some(cover) = &mut changes.cover
+                && !cover.trim().is_empty()
                 && !cover.starts_with("http://")
                 && !cover.starts_with("https://")
             {
                 let path = expand_path(PathBuf::from(cover.as_str()));
+                validate_cover_file(&path)?;
                 let bytes = std::fs::read(&path)
                     .map_err(|e| AppError::Custom(format!("读取封面 {} 失败: {e}", path.display())))?;
                 *cover = bili
@@ -888,14 +963,14 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
         VideoWriteAction::Visibility {
             vid,
             only_self,
-            public: _,
+            public,
         } => {
             let target_val: u8 = if only_self { 1 } else { 0 };
             let label = if only_self { "仅自己可见" } else { "公开可见" };
             if let Some(out) = ctx.check_write_gate(
                 "video.visibility",
                 &vid.to_string(),
-                false,
+                public,
                 json!({ "vid": vid.to_string(), "is_only_self": target_val, "visibility": label }),
             )? {
                 return Ok(out);
@@ -1237,7 +1312,7 @@ async fn run_draft(args: DraftArgs, ctx: &CreatorContext) -> AppResult<CommandOu
             if let Some(out) = ctx.check_write_gate(
                 "video.draft.publish",
                 &name,
-                false,
+                true,
                 json!({
                     "draft": name,
                     "submit": format!("{submit_opt:?}"),
@@ -1636,7 +1711,7 @@ pub fn compute_file_fingerprints(paths: &[PathBuf]) -> AppResult<Vec<FileFingerp
             .map_err(|e| AppError::Custom(format!("打开视频文件失败 {}: {e}", canonical.display())))?;
         let mut hasher = Sha256::new();
         hasher.update(size.to_le_bytes());
-        let mut buf = vec![0u8; SAMPLE_BYTES.min(size as usize)];
+        let mut buf = vec![0u8; size.min(SAMPLE_BYTES as u64) as usize];
         if !buf.is_empty() {
             file.read_exact(&mut buf).ok();
             hasher.update(&buf);
@@ -1704,6 +1779,11 @@ async fn build_merged_studio(
     draft_name: Option<&str>,
     template_ref: Option<&str>,
 ) -> AppResult<Studio> {
+    if config_path.is_some() && draft_name.is_some() {
+        bail!(AppError::Custom(
+            "[INVALID_ARGUMENT] `--config` 与 `--draft` 不能同时指定，请仅选择其一".into()
+        ));
+    }
     let mut base: Studio = if let Some(name) = draft_name {
         load_draft(&ctx.config_dir, name)?.studio
     } else if let Some(path) = config_path {
@@ -2319,5 +2399,213 @@ mod tests {
         let from_file = parse_videos_json_arg(manifest.to_str().unwrap()).unwrap();
         assert_eq!(from_file.len(), 1);
         assert_eq!(from_file[0].filename, "f2");
+    }
+
+    #[tokio::test]
+    async fn high_risk_gates_config_upload_draft_conflict_and_edit_cover_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("demo.mp4");
+        std::fs::write(&video, b"fake video bytes").unwrap();
+        let mut ctx = CreatorContext::with_dirs(
+            dir.path().to_path_buf(),
+            dir.path().join("cfg"),
+            dir.path().join("cookies.json"),
+        );
+
+        // 1. video publish with both --config and --draft fails with explicit conflict
+        let cfg_file = dir.path().join("upload.yaml");
+        std::fs::write(
+            &cfg_file,
+            "streamers:\n  \"*.mp4\":\n    title: \"配置投稿\"\n    tid: 171\n    tag: \"Rust\"\n",
+        )
+        .unwrap();
+        let conflict_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Publish {
+                    config: Some(cfg_file.clone()),
+                    draft: Some("d1".into()),
+                    template: None,
+                    videos_json: Some(r#"[{"filename":"k1","title":"P1","desc":""}]"#.into()),
+                    submit: None,
+                    force: false,
+                    studio: make_studio("冲突测试", 171, "Rust"),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(conflict_err.to_string().contains("--config"));
+        assert!(conflict_err.to_string().contains("--draft"));
+
+        // 2. video publish requires --yes (high_risk = true)
+        let pub_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Publish {
+                    config: None,
+                    draft: None,
+                    template: None,
+                    videos_json: Some(r#"[{"filename":"k1","title":"P1","desc":""}]"#.into()),
+                    submit: None,
+                    force: false,
+                    studio: make_studio("高风险发布", 171, "Rust"),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(pub_err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        // 3. video upload requires --yes (both positional and --config without positional video_paths)
+        let up_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Upload {
+                    submit: None,
+                    video_paths: vec![video.clone()],
+                    config: None,
+                    template: None,
+                    line: None,
+                    limit: 3,
+                    chunk_size: None,
+                    force: false,
+                    studio: make_studio("高风险上传", 171, "Rust"),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(up_err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        let cfg_up_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Upload {
+                    submit: None,
+                    video_paths: vec![],
+                    config: Some(cfg_file.clone()),
+                    template: None,
+                    line: None,
+                    limit: 3,
+                    chunk_size: None,
+                    force: false,
+                    studio: make_studio("", 171, ""),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(cfg_up_err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        // --dry-run on video upload --config <file> without positional paths succeeds with preview
+        ctx.dry_run = true;
+        let (cfg_preview, _) = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Upload {
+                    submit: None,
+                    video_paths: vec![],
+                    config: Some(cfg_file.clone()),
+                    template: None,
+                    line: None,
+                    limit: 3,
+                    chunk_size: None,
+                    force: false,
+                    studio: make_studio("", 171, ""),
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cfg_preview["dry_run"], true);
+        assert_eq!(cfg_preview["high_risk"], true);
+        assert_eq!(cfg_preview["preview"]["mode"], "config");
+        assert_eq!(cfg_preview["preview"]["streamers_count"], 1);
+        ctx.dry_run = false;
+
+        // 4. video visibility --public requires --yes, while --only-self previews as non-high-risk
+        let vis_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Visibility {
+                    vid: "BV1xx411c7mD".parse().unwrap(),
+                    only_self: false,
+                    public: true,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(vis_err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        ctx.dry_run = true;
+        let (vis_self_preview, _) = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Visibility {
+                    vid: "BV1xx411c7mD".parse().unwrap(),
+                    only_self: true,
+                    public: false,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vis_self_preview["high_risk"], false);
+        ctx.dry_run = false;
+
+        // 5. video draft publish requires --yes
+        let mut draft_studio = make_studio("草稿发布", 171, "Rust");
+        draft_studio.videos = parse_videos_json_arg(r#"[{"filename":"k1","title":"P1","desc":""}]"#).unwrap();
+        save_draft(
+            &ctx.config_dir,
+            &VideoDraft {
+                name: "pub-draft".into(),
+                studio: draft_studio,
+                video_paths: vec![],
+                submit: None,
+                line: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        let dp_err = run_draft(
+            DraftArgs {
+                action: DraftAction::Publish {
+                    name: "pub-draft".into(),
+                    submit: None,
+                    line: None,
+                    limit: 3,
+                    chunk_size: None,
+                    force: false,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(dp_err.to_string().contains("CONFIRMATION_REQUIRED"));
+
+        // 6. video edit validates local cover file (rejects missing/empty cover)
+        let empty_cover = dir.path().join("empty.jpg");
+        std::fs::write(&empty_cover, b"").unwrap();
+        let edit_err = run(
+            VideoWriteArgs {
+                action: VideoWriteAction::Edit {
+                    vid: "BV1xx411c7mD".parse().unwrap(),
+                    changes: ArchiveEdit {
+                        cover: Some(empty_cover.display().to_string()),
+                        ..Default::default()
+                    },
+                    to_end: false,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(edit_err.to_string().contains("封面文件为空"));
     }
 }

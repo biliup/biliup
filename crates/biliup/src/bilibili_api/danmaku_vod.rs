@@ -1,16 +1,19 @@
 //! 弹幕解析、过滤、历史弹幕拉取、高能密度分析与发送（二.6 Danmaku）。
 
 use super::library::{
-    DEFAULT_API_HOST, DEFAULT_TIMEOUT, WriteGate, WriteOutcome, call_bili, fetch_view,
-    now_unix_secs, require_csrf,
+    DEFAULT_API_HOST, DEFAULT_TIMEOUT, MAX_API_RESPONSE_BYTES, WriteGate, WriteOutcome, call_bili,
+    fetch_view, http_status_error, now_unix_secs, read_response_bytes_bounded, require_csrf,
 };
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
+use chrono::NaiveDate;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Read;
 
 pub const DEFAULT_COMMENT_HOST: &str = "https://comment.bilibili.com";
 const MAX_DENSITY_BUCKETS: usize = 60_480;
@@ -273,6 +276,202 @@ pub fn to_normalized_xml(items: &[VodDanmaku]) -> String {
     out
 }
 
+fn strip_bom_and_leading_ws(raw: &[u8]) -> &[u8] {
+    let without_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    without_bom
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &without_bom[i..])
+        .unwrap_or(&[])
+}
+
+/// 解压 B 站弹幕响应体（明文 XML、RFC 1951 raw deflate 或 zlib），并施加 16 MiB 防炸弹上限。
+pub fn decompress_danmaku_bytes(raw: &[u8]) -> Result<String> {
+    let trimmed = strip_bom_and_leading_ws(raw);
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.first() == Some(&b'<') {
+        let xml = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+        return String::from_utf8(xml.to_vec())
+            .map_err(|e| Kind::Custom(format!("invalid UTF-8 in danmaku XML: {e}")));
+    }
+    let limit = (MAX_API_RESPONSE_BYTES as u64).saturating_add(1);
+    let mut out = Vec::new();
+    if DeflateDecoder::new(raw)
+        .take(limit)
+        .read_to_end(&mut out)
+        .is_ok()
+    {
+        if out.len() > MAX_API_RESPONSE_BYTES {
+            return Err(Kind::Custom(format!(
+                "decompressed danmaku XML exceeded maximum size ({MAX_API_RESPONSE_BYTES} bytes)"
+            )));
+        }
+        if let Ok(text) = String::from_utf8(out)
+            && !text.is_empty()
+        {
+            return Ok(text);
+        }
+    }
+    let mut zout = Vec::new();
+    ZlibDecoder::new(raw)
+        .take(limit)
+        .read_to_end(&mut zout)
+        .map_err(|e| Kind::Custom(format!("failed to decompress danmaku XML (deflate/zlib): {e}")))?;
+    if zout.len() > MAX_API_RESPONSE_BYTES {
+        return Err(Kind::Custom(format!(
+            "decompressed danmaku XML exceeded maximum size ({MAX_API_RESPONSE_BYTES} bytes)"
+        )));
+    }
+    String::from_utf8(zout)
+        .map_err(|e| Kind::Custom(format!("invalid UTF-8 in decompressed danmaku XML: {e}")))
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let &byte = buf
+            .get(*pos)
+            .ok_or_else(|| Kind::Custom("truncated protobuf varint".into()))?;
+        *pos += 1;
+        result |= u64::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(Kind::Custom("protobuf varint overflow".into()))
+}
+
+fn read_len_delimited<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len_u64 = read_varint(buf, pos)?;
+    let len = usize::try_from(len_u64)
+        .map_err(|_| Kind::Custom("protobuf field length exceeds address space".into()))?;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| Kind::Custom("truncated protobuf length-delimited field".into()))?;
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> {
+    match wire_type {
+        0 => {
+            let _ = read_varint(buf, pos)?;
+            Ok(())
+        }
+        1 => {
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| Kind::Custom("truncated protobuf 64-bit field".into()))?;
+            *pos = end;
+            Ok(())
+        }
+        2 => {
+            let _ = read_len_delimited(buf, pos)?;
+            Ok(())
+        }
+        5 => {
+            let end = pos
+                .checked_add(4)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| Kind::Custom("truncated protobuf 32-bit field".into()))?;
+            *pos = end;
+            Ok(())
+        }
+        other => Err(Kind::Custom(format!(
+            "unsupported protobuf wire type {other}"
+        ))),
+    }
+}
+
+fn parse_danmaku_elem(buf: &[u8]) -> Result<VodDanmaku> {
+    let mut pos = 0usize;
+    let mut id = 0i64;
+    let mut progress_ms = 0i32;
+    let mut mode = 1u8;
+    let mut font_size = 25u32;
+    let mut color = 0xFF_FF_FFu32;
+    let mut sender_hash = String::new();
+    let mut text = String::new();
+    let mut timestamp = 0u64;
+    let mut pool = 0u8;
+    let mut id_str = String::new();
+
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire_type = tag & 0x07;
+        match (field, wire_type) {
+            (1, 0) => id = read_varint(buf, &mut pos)? as i64,
+            (2, 0) => progress_ms = (read_varint(buf, &mut pos)? as i64).clamp(0, i32::MAX as i64) as i32,
+            (3, 0) => mode = (read_varint(buf, &mut pos)? as u32).min(u8::MAX as u32) as u8,
+            (4, 0) => font_size = read_varint(buf, &mut pos)? as u32,
+            (5, 0) => color = (read_varint(buf, &mut pos)? as u32) & 0xFF_FF_FF,
+            (6, 2) => {
+                let s = read_len_delimited(buf, &mut pos)?;
+                sender_hash = String::from_utf8_lossy(s).into_owned();
+            }
+            (7, 2) => {
+                let s = read_len_delimited(buf, &mut pos)?;
+                text = String::from_utf8_lossy(s).into_owned();
+            }
+            (8, 0) => timestamp = read_varint(buf, &mut pos)?,
+            (11, 0) => pool = (read_varint(buf, &mut pos)? as u32).min(u8::MAX as u32) as u8,
+            (12, 2) => {
+                let s = read_len_delimited(buf, &mut pos)?;
+                id_str = String::from_utf8_lossy(s).into_owned();
+            }
+            _ => skip_pb_field(buf, &mut pos, wire_type)?,
+        }
+    }
+
+    let dmid = if !id_str.is_empty() {
+        id_str
+    } else if id != 0 {
+        id.to_string()
+    } else {
+        String::new()
+    };
+    Ok(VodDanmaku {
+        time_secs: f64::from(progress_ms.max(0)) / 1000.0,
+        mode,
+        mode_name: mode_label(mode).to_string(),
+        font_size,
+        color,
+        color_hex: format!("#{color:06X}"),
+        timestamp,
+        pool,
+        sender_hash,
+        dmid,
+        text,
+    })
+}
+
+/// 解析 B 站历史弹幕 Protobuf `DmSegMobileReply` 二进制响应体。
+pub fn parse_dm_seg_mobile_reply(buf: &[u8]) -> Result<Vec<VodDanmaku>> {
+    let mut pos = 0usize;
+    let mut items = Vec::new();
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field == 1 && wire_type == 2 {
+            let elem_bytes = read_len_delimited(buf, &mut pos)?;
+            items.push(parse_danmaku_elem(elem_bytes)?);
+        } else {
+            skip_pb_field(buf, &mut pos, wire_type)?;
+        }
+    }
+    items.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    Ok(items)
+}
+
 /// 分析弹幕密度曲线与高能峰值区间（均值、总体标准差、z-score 与 top 峰值桶）。
 pub fn analyze_density(items: &[VodDanmaku], bucket_secs: u64, top_n: usize) -> DensityReport {
     let bucket_secs = bucket_secs.max(1);
@@ -296,13 +495,15 @@ pub fn analyze_density(items: &[VodDanmaku], bucket_secs: u64, top_n: usize) -> 
         .fold(0.0_f64, f64::max)
         .max(0.0);
     let duration_secs = max_time.ceil() as u64;
-    let raw_count = (duration_secs / bucket_secs).saturating_add(1) as usize;
-    let bucket_count = raw_count.clamp(1, MAX_DENSITY_BUCKETS);
+    let bucket_count = (duration_secs / bucket_secs)
+        .saturating_add(1)
+        .clamp(1, MAX_DENSITY_BUCKETS as u64) as usize;
 
     let mut counts = vec![0usize; bucket_count];
     let mut freq: Vec<HashMap<&str, usize>> = vec![HashMap::new(); bucket_count];
     for d in items {
-        let idx = ((d.time_secs / bucket_secs as f64).floor() as usize).min(bucket_count - 1);
+        let idx = ((d.time_secs.max(0.0) / bucket_secs as f64).floor() as u64)
+            .min((bucket_count - 1) as u64) as usize;
         counts[idx] += 1;
         let trimmed = d.text.trim();
         if !trimmed.is_empty() {
@@ -370,7 +571,7 @@ pub fn analyze_density(items: &[VodDanmaku], bucket_secs: u64, top_n: usize) -> 
     }
 }
 
-/// 校验 `YYYY-MM-DD` 日期格式。
+/// 校验 `YYYY-MM-DD` 日期格式及真实日历日期合法性。
 pub fn validate_history_date(date: &str) -> Result<()> {
     let bytes = date.as_bytes();
     if bytes.len() != 10
@@ -380,9 +581,10 @@ pub fn validate_history_date(date: &str) -> Result<()> {
             .iter()
             .enumerate()
             .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err()
     {
         return Err(Kind::Custom(format!(
-            "invalid history date '{date}', expected YYYY-MM-DD"
+            "invalid history date '{date}', expected valid YYYY-MM-DD"
         )));
     }
     Ok(())
@@ -458,7 +660,7 @@ impl<'a> DanmakuApi<'a> {
         Ok((aid, bvid, cid))
     }
 
-    /// 下载 `comment.bilibili.com/{cid}.xml` 原始弹幕 XML。
+    /// 下载 `comment.bilibili.com/{cid}.xml` 原始弹幕 XML（支持明文、raw deflate 与 zlib 解压）。
     pub async fn fetch_xml_by_cid(&self, cid: u64) -> Result<String> {
         let resp = self
             .bili
@@ -466,13 +668,18 @@ impl<'a> DanmakuApi<'a> {
             .get(format!("{}/{cid}.xml", self.comment_host))
             .timeout(DEFAULT_TIMEOUT)
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.text().await?)
+            .await
+            .map_err(|e| Kind::Reqwest(e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(http_status_error(status, "fetch danmaku xml"));
+        }
+        let bytes = read_response_bytes_bounded(resp, MAX_API_RESPONSE_BYTES).await?;
+        decompress_danmaku_bytes(&bytes)
     }
 
-    /// 下载历史弹幕 XML（需要登录 Cookie）。
-    pub async fn fetch_history_xml(&self, cid: u64, date: &str) -> Result<String> {
+    /// 下载历史弹幕（需要登录 Cookie）：优先解码 Protobuf `DmSegMobileReply`，兼容 JSON 错误码与 XML。
+    pub async fn fetch_history(&self, cid: u64, date: &str) -> Result<Vec<VodDanmaku>> {
         validate_history_date(date)?;
         let resp = self
             .bili
@@ -485,16 +692,36 @@ impl<'a> DanmakuApi<'a> {
             ])
             .timeout(DEFAULT_TIMEOUT)
             .send()
-            .await?
-            .error_for_status()?;
-        let text = resp.text().await?;
-        // 历史接口未登录或日期异常时会返回 JSON `{code: ...}`
-        if text.trim_start().starts_with('{')
-            && let Ok(mut json_err) = serde_json::from_str::<Value>(&text)
+            .await
+            .map_err(|e| Kind::Reqwest(e.without_url()))?;
+        let status = resp.status();
+        let bytes = read_response_bytes_bounded(resp, MAX_API_RESPONSE_BYTES).await?;
+        let trimmed = strip_bom_and_leading_ws(&bytes);
+        // 历史接口未登录或日期/风控异常时会返回 JSON `{code: ...}`
+        if trimmed.first() == Some(&b'{')
+            && let Ok(mut json_err) = serde_json::from_slice::<Value>(trimmed)
         {
             super::library::check_bili_envelope(&mut json_err, "fetch history danmaku")?;
         }
-        Ok(text)
+        if !status.is_success() {
+            return Err(http_status_error(status, "fetch history danmaku"));
+        }
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed.first() == Some(&b'<') {
+            let xml = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let text = String::from_utf8(xml.to_vec())
+                .map_err(|e| Kind::Custom(format!("invalid UTF-8 in history danmaku XML: {e}")))?;
+            return parse_danmaku_xml(&text);
+        }
+        parse_dm_seg_mobile_reply(&bytes)
+    }
+
+    /// 下载历史弹幕并归一化为 XML 字符串（需要登录 Cookie）。
+    pub async fn fetch_history_xml(&self, cid: u64, date: &str) -> Result<String> {
+        let items = self.fetch_history(cid, date).await?;
+        Ok(to_normalized_xml(&items))
     }
 
     /// 发送弹幕（受 `WriteGate` 保护）。
@@ -631,6 +858,8 @@ mod tests {
 
         assert!(validate_history_date("2026-12-20").is_ok());
         assert!(validate_history_date("20261220").is_err());
+        assert!(validate_history_date("2026-99-99").is_err());
+        assert!(validate_history_date("2026-02-30").is_err());
         assert_eq!(parse_color_rgb("#ff8800").unwrap(), 0xFF8800);
         assert_eq!(parse_color_rgb("00FF00").unwrap(), 0x00FF00);
         assert!(parse_color_rgb("16777216").is_err());
@@ -707,5 +936,130 @@ mod tests {
         let parsed = parse_danmaku_xml(truncated).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].text, "完整");
+    }
+
+    fn pb_varint(out: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+        pb_varint(out, (field << 3) | 2);
+        pb_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+
+    fn pb_uint(out: &mut Vec<u8>, field: u64, val: u64) {
+        pb_varint(out, field << 3);
+        pb_varint(out, val);
+    }
+
+    fn encode_test_dm_reply() -> Vec<u8> {
+        let mut e1 = Vec::new();
+        pb_uint(&mut e1, 1, 9001);
+        pb_uint(&mut e1, 2, 12_500);
+        pb_uint(&mut e1, 3, 5);
+        pb_uint(&mut e1, 4, 25);
+        pb_uint(&mut e1, 5, 0xFF0000);
+        pb_bytes(&mut e1, 6, b"abc123");
+        pb_bytes(&mut e1, 7, "历史高能".as_bytes());
+        pb_uint(&mut e1, 8, 1_700_000_012);
+        // Unknown fixed64 field (9) & varint field (10) to verify skipping.
+        pb_varint(&mut e1, (9 << 3) | 1);
+        e1.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        pb_uint(&mut e1, 10, 42);
+        pb_uint(&mut e1, 11, 1);
+        pb_bytes(&mut e1, 12, b"9001000");
+
+        let mut e2 = Vec::new();
+        pb_uint(&mut e2, 1, 9002);
+        pb_uint(&mut e2, 2, 2_000);
+        pb_uint(&mut e2, 3, 1);
+        pb_uint(&mut e2, 4, 25);
+        pb_uint(&mut e2, 5, 0xFFFFFF);
+        pb_bytes(&mut e2, 6, b"def456");
+        pb_bytes(&mut e2, 7, "先出现的弹幕".as_bytes());
+        pb_uint(&mut e2, 8, 1_700_000_002);
+
+        let mut reply = Vec::new();
+        pb_bytes(&mut reply, 1, &e1);
+        pb_bytes(&mut reply, 1, &e2);
+        reply
+    }
+
+    #[tokio::test]
+    async fn fetches_raw_deflate_and_zlib_xml_and_decodes_protobuf_history() {
+        use flate2::Compression;
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let mut deflate_enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        deflate_enc.write_all(SAMPLE_XML.as_bytes()).unwrap();
+        let raw_deflate = deflate_enc.finish().unwrap();
+
+        let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib_enc.write_all(SAMPLE_XML.as_bytes()).unwrap();
+        let zlib_bytes = zlib_enc.finish().unwrap();
+
+        let pb_reply = encode_test_dm_reply();
+
+        async fn h(
+            State((deflate_b, zlib_b, pb_b)): State<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+            u: Uri,
+        ) -> Vec<u8> {
+            match u.path() {
+                "/1001.xml" => deflate_b,
+                "/1002.xml" => zlib_b,
+                "/x/v2/dm/history" => pb_b,
+                _ => br#"{"code":-404}"#.to_vec(),
+            }
+        }
+        let app = Router::new()
+            .fallback(h)
+            .with_state((raw_deflate, zlib_bytes, pb_reply));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let bili = BiliBili {
+            client: reqwest::Client::new(),
+            login_info: serde_json::from_value(json!({
+                "cookie_info": {"cookies": []},
+                "sso": [],
+                "token_info": {"access_token": "", "expires_in": 0, "mid": 0, "refresh_token": ""},
+                "platform": null
+            }))
+            .unwrap(),
+        };
+        let api = DanmakuApi::with_hosts(&bili, &base, &base);
+
+        let xml_deflate = api.fetch_xml_by_cid(1001).await.unwrap();
+        assert_eq!(parse_danmaku_xml(&xml_deflate).unwrap().len(), 7);
+
+        let xml_zlib = api.fetch_xml_by_cid(1002).await.unwrap();
+        assert_eq!(parse_danmaku_xml(&xml_zlib).unwrap().len(), 7);
+
+        let history = api.fetch_history(1001, "2026-12-20").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].time_secs, 2.0);
+        assert_eq!(history[0].text, "先出现的弹幕");
+        assert_eq!(history[0].dmid, "9002");
+        assert_eq!(history[1].time_secs, 12.5);
+        assert_eq!(history[1].mode_name, "top");
+        assert_eq!(history[1].color_hex, "#FF0000");
+        assert_eq!(history[1].sender_hash, "abc123");
+        assert_eq!(history[1].text, "历史高能");
+        assert_eq!(history[1].pool, 1);
+        assert_eq!(history[1].dmid, "9001000");
+
+        // Truncated protobuf must return Err.
+        assert!(parse_dm_seg_mobile_reply(&[0x0A, 0x10, 0x01]).is_err());
     }
 }

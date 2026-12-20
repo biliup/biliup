@@ -1,8 +1,7 @@
 //! `biliup history …`：观看历史查询、导出与本地全文检索索引。
 
-use super::{community_config_dir, to_app_err, write_output};
+use super::{community_config_dir, load_bili_readonly, to_app_err, write_output};
 use crate::server::errors::{AppError, AppResult};
-use crate::uploader::login_by_cookies;
 use biliup::bilibili_api::library::{
     HistoryApi, HistoryItem, HistoryKind, WriteGate, format_history_export, search_history_jsonl,
     sync_history_jsonl,
@@ -103,15 +102,25 @@ pub async fn run(
     gate: WriteGate,
 ) -> AppResult<(Value, String)> {
     let config_dir = community_config_dir();
+    run_with_config_dir(args, user_cookie, proxy, gate, &config_dir).await
+}
+
+pub async fn run_with_config_dir(
+    args: HistoryArgs,
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+    gate: WriteGate,
+    config_dir: &Path,
+) -> AppResult<(Value, String)> {
     match &args.action {
-        HistoryAction::SearchLocal { .. } => {
-            execute_local(&args, &config_dir)
+        HistoryAction::SearchLocal { .. } => execute_local(&args, config_dir),
+        HistoryAction::SyncIndex { .. } if gate.dry_run => {
+            let bili = super::load_bili_readonly_or_guest(user_cookie, proxy)?;
+            execute(&HistoryApi::new(&bili), args, gate, config_dir).await
         }
         _ => {
-            let bili = login_by_cookies(user_cookie, proxy)
-                .await
-                .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
-            execute(&HistoryApi::new(&bili), args, gate, &config_dir).await
+            let bili = load_bili_readonly(user_cookie, proxy)?;
+            execute(&HistoryApi::new(&bili), args, gate, config_dir).await
         }
     }
 }
@@ -150,13 +159,26 @@ pub async fn execute(
             format,
             output,
         } => {
-            let items = api
-                .fetch_history(HistoryKind::All, days, None, max_items, now)
-                .await
-                .map_err(to_app_err)?;
-            let rendered =
-                format_history_export(&items, format.as_str()).map_err(to_app_err)?;
             if let Some(ref path) = output {
+                if gate.dry_run {
+                    let preview = json!({
+                        "dry_run": true,
+                        "action": "history.export",
+                        "target": path.display().to_string(),
+                        "params": { "days": days, "max_items": max_items, "format": format.as_str() },
+                        "effects": ["Writes exported watch history file to local disk"]
+                    });
+                    return Ok((
+                        preview,
+                        format!("[dry-run] 将导出历史记录至 {}", path.display()),
+                    ));
+                }
+                let items = api
+                    .fetch_history(HistoryKind::All, days, None, max_items, now)
+                    .await
+                    .map_err(to_app_err)?;
+                let rendered =
+                    format_history_export(&items, format.as_str()).map_err(to_app_err)?;
                 write_output(path, &rendered)?;
                 let text = format!("已导出 {} 条历史记录至 {}", items.len(), path.display());
                 Ok((
@@ -164,6 +186,12 @@ pub async fn execute(
                     text,
                 ))
             } else {
+                let items = api
+                    .fetch_history(HistoryKind::All, days, None, max_items, now)
+                    .await
+                    .map_err(to_app_err)?;
+                let rendered =
+                    format_history_export(&items, format.as_str()).map_err(to_app_err)?;
                 Ok((
                     json!({ "count": items.len(), "format": format.as_str(), "content": rendered, "items": items }),
                     rendered,

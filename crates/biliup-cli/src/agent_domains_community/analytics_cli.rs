@@ -1,8 +1,10 @@
 //! `biliup analytics …`：创作者数据概览、单稿件深度分析、多稿件对比、快照趋势与导出。
 
-use super::{community_config_dir, parse_vid, to_app_err, write_output};
+use super::{
+    community_config_dir, load_bili_readonly, load_bili_readonly_or_guest, parse_vid, to_app_err,
+    write_output,
+};
 use crate::server::errors::{AppError, AppResult};
-use crate::uploader::login_by_cookies;
 use biliup::bilibili_api::analytics::{
     AnalyticsApi, diff_snapshots, export_analytics_csv, list_snapshots, save_snapshot,
 };
@@ -124,15 +126,26 @@ pub async fn run(
     proxy: Option<&str>,
 ) -> AppResult<(Value, String)> {
     let config_dir = community_config_dir();
+    run_with_config_dir(args, user_cookie, proxy, &config_dir).await
+}
+
+pub async fn run_with_config_dir(
+    args: AnalyticsArgs,
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+    config_dir: &Path,
+) -> AppResult<(Value, String)> {
     match &args.action {
         AnalyticsAction::Snapshot {
             action: SnapshotAction::List | SnapshotAction::Diff { .. },
-        } => execute_local(&args, &config_dir),
+        } => execute_local(&args, config_dir),
+        AnalyticsAction::Video { .. } | AnalyticsAction::Compare { .. } => {
+            let bili = load_bili_readonly_or_guest(user_cookie, proxy)?;
+            execute(&AnalyticsApi::new(&bili), args, config_dir).await
+        }
         _ => {
-            let bili = login_by_cookies(user_cookie, proxy)
-                .await
-                .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
-            execute(&AnalyticsApi::new(&bili), args, &config_dir).await
+            let bili = load_bili_readonly(user_cookie, proxy)?;
+            execute(&AnalyticsApi::new(&bili), args, config_dir).await
         }
     }
 }
@@ -379,6 +392,8 @@ mod tests {
 
         let c = TestCli::try_parse_from(["biliup", "message", "send", "123", "hello"]).unwrap();
         assert!(matches!(c.cmd, TestCmd::Message(MessageArgs { action: MessageAction::Send { talker_id: 123, .. } })));
+        let c = TestCli::try_parse_from(["biliup", "message", "ack", "123", "--ack-seqno", "55"]).unwrap();
+        assert!(matches!(c.cmd, TestCmd::Message(MessageArgs { action: MessageAction::Ack { talker_id: 123, ack_seqno: 55 } })));
 
         let c = TestCli::try_parse_from(["biliup", "analytics", "compare", "BV1a", "BV1b"]).unwrap();
         assert!(matches!(c.cmd, TestCmd::Analytics(AnalyticsArgs { action: AnalyticsAction::Compare { .. } })));
@@ -475,5 +490,75 @@ mod tests {
         assert!(TestCli::try_parse_from(["biliup", "analytics", "compare", "BV1a"]).is_err());
         assert!(TestCli::try_parse_from(["biliup", "favorite", "move", "1", "2"]).is_err());
         assert!(TestCli::try_parse_from(["biliup", "history", "export", "--format", "xml"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_with_config_dir_and_readonly_or_guest_cookie_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cookie = dir.path().join("missing_cookies.json");
+
+        // Private read must fail with [AUTH_REQUIRED] when cookie file is absent.
+        let err = super::super::load_bili_readonly(missing_cookie.clone(), None).unwrap_err();
+        assert!(err.to_string().contains("[AUTH_REQUIRED]"), "{err}");
+
+        // Public read helper must succeed in guest mode when cookie file is absent.
+        assert!(super::super::load_bili_readonly_or_guest(missing_cookie.clone(), None).is_ok());
+
+        // run_with_config_dir isolates drafts/snapshots/history index to the passed config_dir.
+        let (created, _) = super::super::comment_cli::run_with_config_dir(
+            CommentArgs {
+                action: CommentAction::Draft {
+                    action: DraftAction::Create {
+                        vid: "BV1cfg".into(),
+                        message: "hello".into(),
+                        rpid: None,
+                        target_user: None,
+                    },
+                },
+            },
+            missing_cookie.clone(),
+            None,
+            biliup::bilibili_api::WriteGate::unconfirmed(),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(dir.path().join("comment_drafts.json").is_file());
+        assert_eq!(created["vid"], "BV1cfg");
+
+        let (hist, _) = super::super::history_cli::run_with_config_dir(
+            HistoryArgs {
+                action: HistoryAction::SearchLocal {
+                    query: "none".into(),
+                    limit: 5,
+                },
+            },
+            missing_cookie.clone(),
+            None,
+            biliup::bilibili_api::WriteGate::unconfirmed(),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            hist["path"]
+                .as_str()
+                .unwrap()
+                .starts_with(dir.path().to_str().unwrap())
+        );
+
+        let (snaps, _) = run_with_config_dir(
+            AnalyticsArgs {
+                action: AnalyticsAction::Snapshot {
+                    action: SnapshotAction::List,
+                },
+            },
+            missing_cookie,
+            None,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snaps["count"], 0);
     }
 }

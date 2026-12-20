@@ -136,15 +136,13 @@ pub(crate) async fn run_with_bases(
         } => {
             if let Some(room_id) = parse_bilibili_room_id(&room_id_or_url) {
                 let client = build_live_http_client(ctx)?;
-                let room_resp: Value = client
+                let room_http = client
                     .get(format!("{live_base}/room/v1/Room/get_info"))
                     .query(&[("room_id", room_id.to_string())])
                     .send()
                     .await
-                    .map_err(|e| AppError::Custom(format!("查询 B 站直播间信息失败: {e}")))?
-                    .json()
-                    .await
-                    .map_err(|e| AppError::Custom(format!("解析直播间信息响应失败: {e}")))?;
+                    .map_err(|e| AppError::Custom(format!("查询 B 站直播间信息失败: {e}")))?;
+                let room_resp = decode_bili_live_json(room_http, "查询 B 站直播间信息").await?;
                 let data = unwrap_bili_data(&room_resp, "Room/get_info")?;
 
                 let uid = data.get("uid").and_then(Value::as_u64).unwrap_or(0);
@@ -155,6 +153,7 @@ pub(crate) async fn run_with_bases(
                         .query(&[("uid", uid.to_string())])
                         .send()
                         .await
+                    && r.status().is_success()
                     && let Ok(master) = r.json::<Value>().await
                     && let Some(name) = master.pointer("/data/info/uname").and_then(Value::as_str)
                 {
@@ -255,7 +254,7 @@ pub(crate) async fn run_with_bases(
             page_size,
         } => {
             let bili = login_by_cookies(ctx.user_cookie.clone(), ctx.proxy.as_deref()).await?;
-            let resp: Value = bili
+            let http = bili
                 .client
                 .get(format!("{live_base}/xlive/web-ucenter/user/following"))
                 .query(&[
@@ -264,10 +263,8 @@ pub(crate) async fn run_with_bases(
                 ])
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("查询关注直播列表失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析关注直播列表失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("查询关注直播列表失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "查询关注直播列表").await?;
             let data = unwrap_bili_data(&resp, "user/following")?;
             let total = data.get("totalPage").and_then(Value::as_u64).unwrap_or(0);
             let live_count = data.get("live_count").and_then(Value::as_u64).unwrap_or(0);
@@ -331,14 +328,12 @@ pub(crate) async fn run_with_bases(
         }
         LiveAction::Categories => {
             let client = build_live_http_client(ctx)?;
-            let resp: Value = client
+            let http = client
                 .get(format!("{live_base}/room/v1/Area/getList"))
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("获取直播分区失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析直播分区失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("获取直播分区失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "获取直播分区").await?;
             let data = unwrap_bili_data(&resp, "Area/getList")?;
             let mut areas = Vec::new();
             if let Some(parents) = data.as_array() {
@@ -379,7 +374,7 @@ pub(crate) async fn run_with_bases(
             page_size,
         } => {
             let client = build_live_http_client(ctx)?;
-            let resp: Value = client
+            let http = client
                 .get(format!("{live_base}/xlive/web-interface/v1/second/getList"))
                 .query(&[
                     ("platform", "web".to_string()),
@@ -390,10 +385,8 @@ pub(crate) async fn run_with_bases(
                 ])
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("获取热门直播失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析热门直播失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("获取热门直播失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "获取热门直播").await?;
             let data = unwrap_bili_data(&resp, "second/getList")?;
             let list: Vec<Value> = data
                 .get("list")
@@ -448,6 +441,7 @@ pub(crate) async fn run_with_bases(
                     .query(&[("room_id", id.to_string())])
                     .send()
                     .await
+                    && r.status().is_success()
                     && let Ok(v) = r.json::<Value>().await
                     && v.get("code").and_then(Value::as_i64) == Some(0)
                 {
@@ -472,6 +466,7 @@ pub(crate) async fn run_with_bases(
                     .query(&[("room_id", rid.to_string()), ("page", "1".to_string())])
                     .send()
                     .await
+                && r.status().is_success()
                 && let Ok(v) = r.json::<Value>().await
                 && v.get("code").and_then(Value::as_i64) == Some(0)
                 && let Some(list) = v.pointer("/data/list").and_then(Value::as_array)
@@ -502,6 +497,7 @@ pub(crate) async fn run_with_bases(
                 ])
                 .send()
                 .await
+                && r.status().is_success()
                 && let Ok(v) = r.json::<Value>().await
                 && v.get("code").and_then(Value::as_i64) == Some(0)
             {
@@ -614,16 +610,14 @@ pub(crate) async fn run_with_bases(
             if let Some(a) = area_id {
                 form.push(("area_id", a.to_string()));
             }
-            let resp: Value = bili
+            let http = bili
                 .client
                 .post(format!("{live_base}/room/v1/Room/update"))
                 .form(&form)
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("修改直播间信息失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析修改直播间响应失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("修改直播间信息失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "修改直播间信息").await?;
             let data = unwrap_bili_data(&resp, "Room/update")?;
             Ok((
                 json!({ "updated": true, "room_id": rid, "title": title, "area_id": area_id, "data": data }),
@@ -653,7 +647,7 @@ pub(crate) async fn run_with_bases(
                 None => fetch_own_room(&bili, live_base).await?.0,
             };
             let csrf = extract_csrf(&bili)?;
-            let resp: Value = bili
+            let http = bili
                 .client
                 .post(format!("{live_base}/room/v1/Room/startLive"))
                 .form(&[
@@ -665,16 +659,11 @@ pub(crate) async fn run_with_bases(
                 ])
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("开播请求失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析开播响应失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("开播请求失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "开播请求").await?;
             let mut data = unwrap_bili_data(&resp, "Room/startLive")?;
-            if !show_stream_key
-                && let Some(code) = data.pointer_mut("/rtmp/code")
-                && let Some(raw) = code.as_str()
-            {
-                *code = Value::String(mask_secret_str(raw));
+            if !show_stream_key {
+                mask_live_start_secrets(&mut data);
             }
             let rtmp_addr = data
                 .pointer("/rtmp/addr")
@@ -715,7 +704,7 @@ pub(crate) async fn run_with_bases(
                 None => fetch_own_room(&bili, live_base).await?.0,
             };
             let csrf = extract_csrf(&bili)?;
-            let resp: Value = bili
+            let http = bili
                 .client
                 .post(format!("{live_base}/room/v1/Room/stopLive"))
                 .form(&[
@@ -726,10 +715,8 @@ pub(crate) async fn run_with_bases(
                 ])
                 .send()
                 .await
-                .map_err(|e| AppError::Custom(format!("下播请求失败: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Custom(format!("解析下播响应失败: {e}")))?;
+                .map_err(|e| AppError::Custom(format!("下播请求失败: {e}")))?;
+            let resp = decode_bili_live_json(http, "下播请求").await?;
             let data = unwrap_bili_data(&resp, "Room/stopLive")?;
             Ok((
                 json!({ "stopped": true, "room_id": rid, "data": data }),
@@ -817,34 +804,81 @@ async fn fetch_own_room(bili: &BiliBili, live_base: &str) -> AppResult<(u64, Val
         .pointer("/data/mid")
         .and_then(Value::as_u64)
         .unwrap_or(bili.login_info.token_info.mid);
-    let old_resp: Value = bili
+    let old_http = bili
         .client
         .get(format!("{live_base}/room/v1/Room/getRoomInfoOld"))
         .query(&[("mid", mid.to_string())])
         .send()
         .await
-        .map_err(|e| AppError::Custom(format!("获取本人直播间 ID 失败: {e}")))?
-        .json()
-        .await
-        .map_err(|e| AppError::Custom(format!("解析本人直播间信息失败: {e}")))?;
+        .map_err(|e| AppError::Custom(format!("获取本人直播间 ID 失败: {e}")))?;
+    let old_resp = decode_bili_live_json(old_http, "获取本人直播间 ID").await?;
     let old_data = unwrap_bili_data(&old_resp, "Room/getRoomInfoOld")?;
     let room_id = old_data
         .get("roomid")
         .and_then(Value::as_u64)
         .filter(|&id| id > 0)
         .ok_or_else(|| AppError::Custom("[NOT_FOUND] 当前账号尚未开通 B 站直播间".into()))?;
-    let detail_resp: Value = bili
+    let detail_http = bili
         .client
         .get(format!("{live_base}/room/v1/Room/get_info"))
         .query(&[("room_id", room_id.to_string())])
         .send()
         .await
-        .map_err(|e| AppError::Custom(format!("获取直播间详情失败: {e}")))?
-        .json()
-        .await
-        .map_err(|e| AppError::Custom(format!("解析直播间详情失败: {e}")))?;
+        .map_err(|e| AppError::Custom(format!("获取直播间详情失败: {e}")))?;
+    let detail_resp = decode_bili_live_json(detail_http, "获取直播间详情").await?;
     let detail_data = unwrap_bili_data(&detail_resp, "Room/get_info")?;
     Ok((room_id, detail_data))
+}
+
+async fn decode_bili_live_json(resp: reqwest::Response, action_desc: &str) -> AppResult<Value> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(200).collect();
+        let tag = match status.as_u16() {
+            401 => "[AUTH_REQUIRED]",
+            403 => "[PERMISSION_DENIED]",
+            404 => "[NOT_FOUND]",
+            412 | 429 => "[RATE_LIMITED]",
+            _ => "[UPSTREAM_ERROR]",
+        };
+        bail!(AppError::Custom(format!(
+            "{tag} {action_desc} 返回 HTTP {}: {}",
+            status.as_u16(),
+            if snippet.is_empty() {
+                status.canonical_reason().unwrap_or("Error").to_string()
+            } else {
+                snippet
+            }
+        )));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| Report::new(AppError::Custom(format!("解析{action_desc}响应失败: {e}"))))
+}
+
+/// 掩码开播响应中的所有推流密钥字段（含 `rtmp`、`srt` 与 `protocols[*]` 中的 `code`/`new_link`）。
+fn mask_live_start_secrets(data: &mut Value) {
+    for ptr in ["/rtmp/code", "/rtmp/new_link", "/srt/code", "/srt/new_link"] {
+        if let Some(val) = data.pointer_mut(ptr)
+            && let Some(raw) = val.as_str()
+        {
+            *val = Value::String(mask_secret_str(raw));
+        }
+    }
+    if let Some(protocols) = data.get_mut("protocols").and_then(Value::as_array_mut) {
+        for proto in protocols {
+            if let Some(obj) = proto.as_object_mut() {
+                for key in ["code", "new_link"] {
+                    if let Some(val) = obj.get_mut(key)
+                        && let Some(raw) = val.as_str()
+                    {
+                        *val = Value::String(mask_secret_str(raw));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn build_live_http_client(ctx: &CreatorContext) -> AppResult<reqwest::Client> {
@@ -1065,5 +1099,67 @@ mod tests {
         .unwrap();
         assert_eq!(preview["dry_run"], true);
         assert_eq!(preview["action"], "live.start");
+    }
+
+    #[tokio::test]
+    async fn live_start_masks_all_stream_keys_and_http_412_surfaces_rate_limited() {
+        let mut data = json!({
+            "rtmp": {
+                "addr": "rtmp://live-push.bilivideo.com/live-bvc/",
+                "code": "?streamname=live_123456&key=super_secret_rtmp_key_999"
+            },
+            "srt": {
+                "addr": "srt://live-push.bilivideo.com:4000",
+                "code": "super_secret_srt_key_888"
+            },
+            "protocols": [
+                {
+                    "protocol": "rtmp",
+                    "addr": "rtmp://live-push.bilivideo.com/live-bvc/",
+                    "code": "proto_secret_code_777777",
+                    "new_link": "rtmp://push.example/live?key=proto_new_link_secret_666"
+                }
+            ]
+        });
+        mask_live_start_secrets(&mut data);
+        let serialized = data.to_string();
+        for secret in [
+            "super_secret_rtmp_key_999",
+            "super_secret_srt_key_888",
+            "proto_secret_code_777777",
+            "proto_new_link_secret_666",
+        ] {
+            assert!(!serialized.contains(secret), "secret leaked: {secret}");
+        }
+
+        // HTTP 412 HTML response surfaces [RATE_LIMITED] HTTP 412 rather than JSON parse failure.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = "<html><body>412 Precondition Failed</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 412 Precondition Failed\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let ctx = CreatorContext::default();
+        let err = run_with_bases(
+            LiveArgs {
+                action: LiveAction::Categories,
+            },
+            &ctx,
+            &base,
+            &base,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("RATE_LIMITED") && msg.contains("HTTP 412"), "got: {msg}");
     }
 }

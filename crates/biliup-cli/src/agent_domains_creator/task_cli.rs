@@ -152,7 +152,12 @@ pub async fn run(args: TaskArgs, ctx: &CreatorContext) -> AppResult<CommandOutpu
                 .await?
                 .ok_or_else(|| AppError::Custom(format!("[NOT_FOUND] 任务不存在: {id}")))?;
             let max_lines = lines.clamp(1, 500);
-            let log_lines = collect_task_log_lines(&ctx.work_dir, &task, max_lines);
+            let is_remote = bridge.is_remote();
+            let log_lines = if is_remote {
+                Vec::new()
+            } else {
+                collect_task_log_lines(&ctx.work_dir, &task, max_lines)
+            };
 
             let mut summary_lines = vec![format!(
                 "任务 {} [{}] 状态={} 创建={} 更新={}",
@@ -168,21 +173,52 @@ pub async fn run(args: TaskArgs, ctx: &CreatorContext) -> AppResult<CommandOutpu
             if let Some(out) = task.output_path.as_deref() {
                 summary_lines.push(format!("输出: {out}"));
             }
-            if log_lines.is_empty() {
+            let remote_note = if is_remote {
+                let note = "远端服务模式暂不直接拉取本地日志文件，仅展示任务元数据与错误信息";
+                summary_lines.push(format!("（{note}）"));
+                Some(note)
+            } else if log_lines.is_empty() {
                 summary_lines.push("（工作目录日志文件中暂无匹配行）".to_string());
+                None
             } else {
                 summary_lines.push(format!("--- 关联日志（最近 {} 行）---", log_lines.len()));
                 summary_lines.extend(log_lines.iter().cloned());
-            }
+                None
+            };
 
             let data = json!({
                 "task": task,
+                "remote": is_remote,
+                "note": remote_note,
                 "log_lines": log_lines,
                 "log_count": log_lines.len(),
             });
             Ok((data, summary_lines.join("\n")))
         }
     }
+}
+
+const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_file_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let truncated = len > max_bytes;
+    if truncated {
+        file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let slice = if truncated {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(idx) => &buf[idx + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
 }
 
 fn collect_task_log_lines(
@@ -207,7 +243,7 @@ fn collect_task_log_lines(
     let mut matched = Vec::new();
     for file_name in candidates {
         let path = work_dir.join(file_name);
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_file_tail_utf8(&path, MAX_LOG_TAIL_BYTES) else {
             continue;
         };
         for line in content.lines() {
@@ -241,7 +277,7 @@ fn contains_log_needle(line: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        offset = start + 1;
+        offset = start + line[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -362,5 +398,92 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(retried["status"], "queued");
+    }
+
+    #[test]
+    fn contains_log_needle_handles_multibyte_utf8_and_tail_reader_bounds_large_logs() {
+        // Multibyte UTF-8 needle adjacent to ASCII alphanumeric must advance by char_len_utf8 without panicking.
+        assert!(!contains_log_needle("a中 b中", "中"));
+        assert!(contains_log_needle("a中 中", "中"));
+        assert!(!contains_log_needle("a中1", "中"));
+        assert!(contains_log_needle("log id=7 done", "7"));
+        assert!(!contains_log_needle("2026-12-27 INFO ok", "7"));
+
+        // Large file > 2 MiB reads only bounded tail and finds recent lines while skipping ancient head.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ds_update.log");
+        let mut content = String::with_capacity(2_600_000);
+        content.push_str("2026-01-01 ANCIENT_MARKER_HEAD\n");
+        let filler = "2026-01-01 INFO filler padding line 0123456789abcdef\n";
+        while content.len() < 2_400_000 {
+            content.push_str(filler);
+        }
+        content.push_str("2026-12-20 RECENT_MARKER_TAIL\n");
+        std::fs::write(&log_path, &content).unwrap();
+
+        let tail = read_file_tail_utf8(&log_path, MAX_LOG_TAIL_BYTES).unwrap();
+        assert!(tail.len() <= MAX_LOG_TAIL_BYTES as usize);
+        assert!(!tail.contains("ANCIENT_MARKER_HEAD"));
+        assert!(tail.contains("RECENT_MARKER_TAIL"));
+    }
+
+    #[tokio::test]
+    async fn task_logs_in_remote_mode_does_not_read_local_work_dir_logs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = json!({
+                    "id": 77,
+                    "session_id": 5,
+                    "session_title": "远端任务",
+                    "state": "failed",
+                    "error": "remote ffmpeg failed",
+                    "created_at": 1700000000000_i64,
+                    "updated_at": 1700000010000_i64
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ds_update.log"),
+            "2026-12-20 LOCAL_SECRET_SHOULD_NOT_APPEAR render:77\n",
+        )
+        .unwrap();
+        let mut ctx = CreatorContext::remote(
+            url::Url::parse(&format!("http://{addr}")).unwrap(),
+            None,
+            dir.path().join("cookies.json"),
+            None,
+        );
+        ctx.work_dir = dir.path().to_path_buf();
+
+        let (data, human) = run(
+            TaskArgs {
+                action: TaskAction::Logs {
+                    id: "render:77".into(),
+                    kind: None,
+                    lines: 20,
+                },
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data["remote"], true);
+        assert_eq!(data["log_count"], 0);
+        assert!(!human.contains("LOCAL_SECRET_SHOULD_NOT_APPEAR"));
+        assert!(human.contains("remote ffmpeg failed"));
+        assert!(human.contains("远端"));
     }
 }

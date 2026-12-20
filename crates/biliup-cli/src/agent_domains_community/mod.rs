@@ -19,10 +19,11 @@ pub mod watchlater_cli;
 use crate::server::errors::{AppError, AppResult};
 use biliup::bilibili_api::library::{WriteOutcome, write_private_file};
 use biliup::error::Kind;
-use biliup::uploader::bilibili::Vid;
+use biliup::uploader::bilibili::{BiliBili, Vid};
+use biliup::uploader::credential::{LoginInfo, bilibili_from_cookies, bilibili_from_info};
 use error_stack::Report;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -36,16 +37,51 @@ pub use history_cli::HistoryArgs;
 pub use message_cli::MessageArgs;
 pub use watchlater_cli::WatchlaterArgs;
 
-/// 解析配置目录（优先 `BILIUP_CONFIG_DIR`，否则 `dirs::config_dir()/biliup`）。
+/// 解析配置目录（优先 `BILIUP_CONFIG_DIR`，支持 `trim` 与 `~` 展开，否则 `dirs::config_dir()/biliup`）。
 pub fn community_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("BILIUP_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+    if let Ok(dir) = std::env::var("BILIUP_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(shellexpand::tilde(trimmed).into_owned());
+        }
     }
     dirs::config_dir()
         .map(|d| d.join("biliup"))
         .unwrap_or_else(|| PathBuf::from(".biliup"))
+}
+
+/// 只读加载本地 Cookie 凭据（绝不刷新或覆写磁盘 `cookies.json`）。
+pub(crate) fn load_bili_readonly(user_cookie: PathBuf, proxy: Option<&str>) -> AppResult<BiliBili> {
+    if !user_cookie.is_file() {
+        return Err(Report::new(AppError::Custom(format!(
+            "[AUTH_REQUIRED] 未找到登录凭据文件: {}",
+            user_cookie.display()
+        ))));
+    }
+    bilibili_from_cookies(user_cookie, proxy).map_err(to_app_err)
+}
+
+/// 优先只读加载本地 Cookie；无凭据文件时以游客模式构造 `BiliBili` 客户端（用于公开只读查询与 dry-run）。
+pub(crate) fn load_bili_readonly_or_guest(
+    user_cookie: PathBuf,
+    proxy: Option<&str>,
+) -> AppResult<BiliBili> {
+    if user_cookie.is_file() {
+        return bilibili_from_cookies(user_cookie, proxy).map_err(to_app_err);
+    }
+    let guest: LoginInfo = serde_json::from_value(json!({
+        "cookie_info": { "cookies": [] },
+        "sso": [],
+        "token_info": {
+            "access_token": "",
+            "expires_in": 0,
+            "mid": 0,
+            "refresh_token": ""
+        },
+        "platform": null
+    }))
+    .map_err(|e| Report::new(AppError::Custom(e.to_string())))?;
+    bilibili_from_info(guest, proxy).map_err(to_app_err)
 }
 
 pub(crate) fn to_app_err(err: Kind) -> Report<AppError> {
