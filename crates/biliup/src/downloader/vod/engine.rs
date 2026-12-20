@@ -1618,6 +1618,7 @@ async fn download_hls_playlist_to_file(
         tasks_spec.push((seg_dir.join(format!("seg_{idx:08}.seg")), seg.clone()));
     }
 
+    let segment_paths: Vec<PathBuf> = tasks_spec.iter().map(|(p, _)| p.clone()).collect();
     let total_segments = tasks_spec.len();
     let concurrency = options.hls_concurrency.clamp(1, 8);
     let progress_state = Arc::new(std::sync::Mutex::new(HlsProgressState {
@@ -1627,21 +1628,27 @@ async fn download_hls_playlist_to_file(
     }));
 
     let download_res: VodResult<()> = {
-        let on_progress = options.on_progress.as_ref();
-        let cancel = &options.cancel;
-        let mut download_stream = stream::iter(tasks_spec.iter())
-            .map(|(seg_path, seg)| {
+        let client_owned = client.clone();
+        let headers_owned = Arc::new(headers.clone());
+        let cancel_owned = options.cancel.clone();
+        let on_progress_owned = options.on_progress.clone();
+        let mut download_stream = stream::iter(tasks_spec)
+            .map(move |(seg_path, seg)| {
+                let client = client_owned.clone();
+                let headers = Arc::clone(&headers_owned);
+                let cancel = cancel_owned.clone();
+                let on_progress = on_progress_owned.clone();
                 let progress_state = Arc::clone(&progress_state);
                 async move {
                     if cancel.is_cancelled() {
                         return Err(VodError::Cancelled);
                     }
                     let n = download_single_segment(
-                        client,
-                        seg,
-                        headers,
-                        seg_path,
-                        cancel,
+                        &client,
+                        &seg,
+                        &headers,
+                        &seg_path,
+                        &cancel,
                         max_retries,
                     )
                     .await?;
@@ -1655,7 +1662,7 @@ async fn download_hls_playlist_to_file(
                     let is_last = segments_done == total_segments;
                     let speed = st.meter.update_preserving_last(bytes_done, is_last);
                     emit_progress(
-                        on_progress,
+                        on_progress.as_ref(),
                         VodProgress {
                             stage: VodStage::DownloadingSegments,
                             downloaded_bytes: progress_offset.saturating_add(bytes_done),
@@ -1701,9 +1708,9 @@ async fn download_hls_playlist_to_file(
         let mut writer = tokio::io::BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
         let mut buf = vec![0u8; COPY_BUF_SIZE];
         let mut assembled_bytes = 0u64;
-        let mut seg_offsets = Vec::with_capacity(tasks_spec.len());
+        let mut seg_offsets = Vec::with_capacity(segment_paths.len());
 
-        for (seg_path, _) in &tasks_spec {
+        for seg_path in &segment_paths {
             if options.cancel.is_cancelled() {
                 return Err(VodError::Cancelled);
             }
