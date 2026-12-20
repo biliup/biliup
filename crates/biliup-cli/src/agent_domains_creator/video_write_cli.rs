@@ -400,6 +400,10 @@ pub struct PrecheckReport {
 }
 
 pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<CommandOutput> {
+    Box::pin(run_inner(args, ctx)).await
+}
+
+async fn run_inner(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<CommandOutput> {
     match args.action {
         VideoWriteAction::UploadFile {
             video_paths,
@@ -702,7 +706,7 @@ pub async fn run(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comman
             record_ledger_entry(&ctx.config_dir, mid, &merged.title, &resp, fingerprints, filenames);
             Ok(format_submit_output(&merged.title, &resp, merged.videos.len()))
         }
-        VideoWriteAction::Draft(draft_args) => run_draft(draft_args, ctx).await,
+        VideoWriteAction::Draft(draft_args) => Box::pin(run_draft(draft_args, ctx)).await,
         VideoWriteAction::List {
             is_pubing,
             pubed,

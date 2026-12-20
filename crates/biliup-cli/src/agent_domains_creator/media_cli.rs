@@ -334,6 +334,10 @@ pub struct HighlightCandidate {
 }
 
 pub async fn run(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutput> {
+    Box::pin(run_inner(args, ctx)).await
+}
+
+async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOutput> {
     match args.action {
         MediaAction::Info { file, pure_rust } => {
             let path = expand_path(file);

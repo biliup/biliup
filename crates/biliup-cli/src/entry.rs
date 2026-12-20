@@ -512,7 +512,7 @@ impl McpCommandExecutor for InProcessMcpExecutor {
             Some(self.config_dir.clone()),
             None,
         );
-        let outcome = with_timeout(timeout, Box::pin(fut)).await;
+        let outcome = with_timeout(timeout, fut).await;
         match outcome {
             Ok(CommandDispatchOutcome::Structured { data, .. }) => {
                 let projected = match fields.as_deref() {
@@ -698,7 +698,25 @@ impl ResolvedRuntime {
 }
 
 /// Core command execution function shared by `dispatch_agent` and [`InProcessMcpExecutor`].
-pub async fn execute_command(
+///
+/// Returns a heap-pinned [`BoxFuture`] so the returned future stays pointer-sized (16 bytes)
+/// instead of inlining all 44 subcommand state machines into callers' stack frames under
+/// unoptimized (`opt-level=0`) builds.
+pub fn execute_command(
+    cli: Cli,
+    log_handle: LogHandle,
+    config_dir_override: Option<PathBuf>,
+    stdin_params: Option<Map<String, Value>>,
+) -> BoxFuture<'static, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(execute_command_inner(
+        cli,
+        log_handle,
+        config_dir_override,
+        stdin_params,
+    ))
+}
+
+async fn execute_command_inner(
     mut cli: Cli,
     log_handle: LogHandle,
     config_dir_override: Option<PathBuf>,
@@ -710,664 +728,1047 @@ pub async fn execute_command(
 
     let rt = ResolvedRuntime::resolve(&cli, config_dir_override)?;
     let flags = cli.agent;
-    let proxy = rt.proxy.as_deref();
 
-    match cli.command {
-        // -------------------------------------------------------------------
+    let fut: BoxFuture<'_, AgentResult<CommandDispatchOutcome>> = match cli.command {
         // Core Agent Architecture (auth, context, commands, schema, doctor, self)
-        // -------------------------------------------------------------------
-        Commands::Auth(cmd) => {
-            let (data, human) = agent::run_auth_cmd(
-                &cmd,
-                &flags,
-                &rt.config_dir,
-                rt.explicit_cookie.as_deref(),
-                &rt.default_cookie,
-                proxy,
-            )
-            .await?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Context(cmd) => {
-            let (data, human) = agent::run_context_cmd(&cmd, &flags, &rt.config_dir).await?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Commands(args) => {
-            let root = Cli::command();
-            let (data, human) = agent::run_commands_list(&root, &args, &rt.config_dir)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Schema(args) => {
-            let root = Cli::command();
-            let (data, human) = agent::run_schema(&root, &args, &rt.config_dir)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Doctor(mut args) => {
-            if args.work_dir.is_none() {
-                args.work_dir = Some(rt.work_dir.clone());
-            }
-            let (data, human) = agent::run_doctor(
-                &args,
-                &flags,
-                &rt.config_dir,
-                rt.explicit_cookie.as_deref(),
-                &rt.default_cookie,
-                proxy,
-            )
-            .await?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::SelfCmd(cmd) => {
-            let root = Cli::command();
-            let (data, human) = agent::run_self_cmd(&cmd, &root, &flags, proxy).await?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
+        cmd @ (Commands::Auth(_)
+        | Commands::Context(_)
+        | Commands::Commands(_)
+        | Commands::Schema(_)
+        | Commands::Doctor(_)
+        | Commands::SelfCmd(_)) => dispatch_core(cmd, &rt, &flags),
+
+        // Discovery Domain (search, trending, video read/write, user bili + web admin)
+        cmd @ (Commands::Search(_)
+        | Commands::Trending(_)
+        | Commands::Video(_)
+        | Commands::User { .. }) => dispatch_discovery(cmd, &rt, &flags),
+
+        // Community & Analytics Domains
+        cmd @ (Commands::History(_)
+        | Commands::Watchlater(_)
+        | Commands::Favorite(_)
+        | Commands::Comment(_)
+        | Commands::Danmaku(_)
+        | Commands::Dynamic(_)
+        | Commands::Message(_)
+        | Commands::Analytics(_)) => dispatch_community(cmd, &rt, &flags),
+
+        // Creator / Service Bridge Domains
+        cmd @ (Commands::Template(_)
+        | Commands::Live(_)
+        | Commands::Record(_)
+        | Commands::Media(_)
+        | Commands::Task(_)
+        | Commands::Config(_)) => dispatch_creator(cmd, &rt, &flags),
+
+        // Agent Extension Subsystems & External Plugin Commands
+        cmd @ (Commands::Events(_)
+        | Commands::Workflow(_)
+        | Commands::Agent(_)
+        | Commands::Plugin(_)
+        | Commands::Skill(_)
+        | Commands::Mcp(_)
+        | Commands::External(_)) => dispatch_ext(cmd, &rt, &flags, log_handle),
+
+        // Server, Node & Season
+        cmd @ (Commands::Server { .. } | Commands::Node { .. } | Commands::Season(_)) => {
+            dispatch_infra(cmd, &rt, &flags, log_handle)
         }
 
-        // -------------------------------------------------------------------
-        // Discovery Domain (search, trending, video read, user bili + web admin)
-        // -------------------------------------------------------------------
-        Commands::Search(args) => {
-            let client = load_api_client(Some(&rt.user_cookie), proxy, true)
-                .map_err(AgentError::from)?;
-            let (data, human) = execute_search(&client, args)
-                .await
-                .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
+        // Legacy Top-Level Commands (Backward Compatible + Agent Safety/JSON)
+        cmd @ (Commands::Login
+        | Commands::Renew
+        | Commands::Upload { .. }
+        | Commands::Append { .. }
+        | Commands::Show { .. }
+        | Commands::Edit { .. }
+        | Commands::Comments { .. }
+        | Commands::Reply { .. }
+        | Commands::DumpFlv { .. }
+        | Commands::Download { .. }
+        | Commands::List { .. }) => dispatch_legacy(cmd, &rt, &flags),
+    };
+
+    fut.await
+}
+
+// ---------------------------------------------------------------------------
+// Domain Dispatchers (each returns a boxed Future to isolate opt-level=0 stack frames)
+// ---------------------------------------------------------------------------
+
+fn dispatch_core<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::Auth(cmd) => dispatch_core_auth(cmd, rt, flags),
+        Commands::Context(cmd) => dispatch_core_context(cmd, rt, flags),
+        Commands::Commands(args) => dispatch_core_commands(args, rt),
+        Commands::Schema(args) => dispatch_core_schema(args, rt),
+        Commands::Doctor(args) => dispatch_core_doctor(args, rt, flags),
+        Commands::SelfCmd(cmd) => dispatch_core_self(cmd, rt, flags),
+        _ => unreachable!("non-core command routed to dispatch_core"),
+    }
+}
+
+fn dispatch_core_auth<'a>(
+    cmd: agent::AuthCmd,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let (data, human) = Box::pin(agent::run_auth_cmd(
+            &cmd,
+            flags,
+            &rt.config_dir,
+            rt.explicit_cookie.as_deref(),
+            &rt.default_cookie,
+            proxy,
+        ))
+        .await?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_core_context<'a>(
+    cmd: agent::ContextCmd,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let (data, human) = Box::pin(agent::run_context_cmd(&cmd, flags, &rt.config_dir)).await?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_core_commands<'a>(
+    args: agent::CommandsListArgs,
+    rt: &'a ResolvedRuntime,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let root = Cli::command();
+        let (data, human) = agent::run_commands_list(&root, &args, &rt.config_dir)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_core_schema<'a>(
+    args: agent::SchemaArgs,
+    rt: &'a ResolvedRuntime,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let root = Cli::command();
+        let (data, human) = agent::run_schema(&root, &args, &rt.config_dir)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_core_doctor<'a>(
+    mut args: agent::DoctorArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if args.work_dir.is_none() {
+            args.work_dir = Some(rt.work_dir.clone());
         }
-        Commands::Trending(args) => {
-            let client = load_api_client(Some(&rt.user_cookie), proxy, true)
-                .map_err(AgentError::from)?;
-            let (data, human) = execute_trending(&client, args)
-                .await
-                .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        let (data, human) = Box::pin(agent::run_doctor(
+            &args,
+            flags,
+            &rt.config_dir,
+            rt.explicit_cookie.as_deref(),
+            &rt.default_cookie,
+            proxy,
+        ))
+        .await?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_core_self<'a>(
+    cmd: agent::SelfCmd,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let root = Cli::command();
+        let (data, human) = Box::pin(agent::run_self_cmd(&cmd, &root, flags, proxy)).await?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_discovery<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::Search(args) => dispatch_discovery_search(args, rt),
+        Commands::Trending(args) => dispatch_discovery_trending(args, rt),
         Commands::Video(video_args) => match video_args.action {
             UnifiedVideoSubcommand::Read(read_action) => {
-                if let VideoSubcommand::Subtitle {
-                    ref target,
-                    ref lang,
-                    page,
-                    list: false,
-                    output: Some(ref path),
-                    ..
-                } = read_action
-                {
-                    let spec = WriteActionSpec::new("video.subtitle", path.display().to_string())
-                        .with_params(json!({
-                            "target": target,
-                            "lang": lang,
-                            "page": page,
-                            "output": path.display().to_string(),
-                        }))
-                        .with_effect(format!(
-                            "Writes extracted video subtitle to {}",
-                            path.display()
-                        ));
-                    match check_write_gate(&flags, &spec) {
-                        Ok(WriteGateOutcome::DryRun(preview)) => {
-                            let pair = (preview.to_value(), preview.render_human());
-                            rt.log_audit(
-                                &flags,
-                                &spec.action,
-                                &spec.target,
-                                Some(spec.params),
-                                &Ok(pair.clone()),
-                                true,
-                            );
-                            return Ok(CommandDispatchOutcome::Structured {
-                                data: pair.0,
-                                human: pair.1,
-                            });
-                        }
-                        Ok(WriteGateOutcome::Proceed) => {
-                            let res = async {
-                                let client = load_api_client(Some(&rt.user_cookie), proxy, true)
-                                    .map_err(AgentError::from)?;
-                                execute_video(&client, VideoArgs { action: read_action })
-                                    .await
-                                    .map_err(AgentError::from)
-                            }
-                            .await;
-                            rt.log_audit(
-                                &flags,
-                                &spec.action,
-                                &spec.target,
-                                Some(spec.params),
-                                &res,
-                                false,
-                            );
-                            let (data, human) = res?;
-                            return Ok(CommandDispatchOutcome::Structured { data, human });
-                        }
-                        Err(err) => {
-                            rt.log_audit(
-                                &flags,
-                                &spec.action,
-                                &spec.target,
-                                Some(spec.params),
-                                &Err(err.clone()),
-                                false,
-                            );
-                            return Err(err);
-                        }
-                    }
-                }
-                let client = load_api_client(Some(&rt.user_cookie), proxy, true)
-                    .map_err(AgentError::from)?;
-                let (data, human) = execute_video(&client, VideoArgs { action: read_action })
-                    .await
-                    .map_err(AgentError::from)?;
-                Ok(CommandDispatchOutcome::Structured { data, human })
+                dispatch_discovery_video_read(read_action, rt, flags)
             }
             UnifiedVideoSubcommand::Write(write_action) => {
-                let audit_meta = video_write_audit_meta(&write_action);
-                let res = video_write_cli::run(
-                    VideoWriteArgs {
-                        action: write_action,
-                    },
-                    &rt.creator_ctx,
-                )
-                .await
-                .map_err(AgentError::from);
-                if let Some((act, target)) = audit_meta {
-                    rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-                }
-                let (data, human) = res?;
-                Ok(CommandDispatchOutcome::Structured { data, human })
+                dispatch_discovery_video_write(write_action, rt, flags)
             }
         },
-        Commands::User { action } => {
-            if is_web_admin_action(&action) {
-                let audit_meta = match &action {
-                    UserAction::ResetPassword { username } => {
-                        Some(("user.reset-password", username.clone()))
-                    }
-                    _ => None,
-                };
-                let res = crate::web_user_cli::run_structured(action, &rt.work_dir, &flags).await;
-                if let Some((act, target)) = audit_meta {
-                    rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-                }
-                let (data, human) = res?;
-                Ok(CommandDispatchOutcome::Structured { data, human })
-            } else {
-                let allow_guest = user_bili_allows_guest(&action);
-                let client = load_api_client(Some(&rt.user_cookie), proxy, allow_guest)
-                    .map_err(AgentError::from)?;
-                let (data, human) = execute_user_bili(&client, action)
-                    .await
-                    .map_err(AgentError::from)?;
-                Ok(CommandDispatchOutcome::Structured { data, human })
-            }
-        }
+        Commands::User { action } => dispatch_discovery_user(action, rt, flags),
+        _ => unreachable!("non-discovery command routed to dispatch_discovery"),
+    }
+}
 
-        // -------------------------------------------------------------------
-        // Community & Analytics Domains
-        // -------------------------------------------------------------------
-        Commands::History(args) => {
-            if let Some(spec) = history_write_spec(&args.action) {
-                match check_write_gate(&flags, &spec) {
-                    Ok(WriteGateOutcome::DryRun(preview)) => {
-                        let pair = (preview.to_value(), preview.render_human());
-                        let res = Ok(pair.clone());
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            true,
-                        );
-                        return Ok(CommandDispatchOutcome::Structured {
-                            data: pair.0,
-                            human: pair.1,
-                        });
-                    }
-                    Ok(WriteGateOutcome::Proceed) => {
-                        let res = history_cli::run_with_config_dir(
-                            args,
-                            rt.user_cookie.clone(),
-                            proxy,
-                            WriteGate::confirmed(),
-                            &rt.config_dir,
-                        )
-                        .await
-                        .map_err(AgentError::from);
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            false,
-                        );
-                        let (data, human) = res?;
-                        return Ok(CommandDispatchOutcome::Structured { data, human });
-                    }
-                    Err(err) => {
-                        let res: AgentResult<(Value, String)> = Err(err.clone());
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            false,
-                        );
-                        return Err(err);
-                    }
+fn dispatch_discovery_search<'a>(
+    args: crate::agent_domains_discovery::SearchArgs,
+    rt: &'a ResolvedRuntime,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let client =
+            load_api_client(Some(&rt.user_cookie), proxy, true).map_err(AgentError::from)?;
+        let (data, human) = Box::pin(execute_search(&client, args))
+            .await
+            .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_discovery_trending<'a>(
+    args: crate::agent_domains_discovery::TrendingArgs,
+    rt: &'a ResolvedRuntime,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let client =
+            load_api_client(Some(&rt.user_cookie), proxy, true).map_err(AgentError::from)?;
+        let (data, human) = Box::pin(execute_trending(&client, args))
+            .await
+            .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_discovery_video_read<'a>(
+    read_action: VideoSubcommand,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let VideoSubcommand::Subtitle {
+            ref target,
+            ref lang,
+            page,
+            list: false,
+            output: Some(ref path),
+            ..
+        } = read_action
+        {
+            let spec = WriteActionSpec::new("video.subtitle", path.display().to_string())
+                .with_params(json!({
+                    "target": target,
+                    "lang": lang,
+                    "page": page,
+                    "output": path.display().to_string(),
+                }))
+                .with_effect(format!(
+                    "Writes extracted video subtitle to {}",
+                    path.display()
+                ));
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &Ok(pair.clone()),
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
                 }
-            }
-            let (data, human) = if matches!(args.action, HistoryAction::SearchLocal { .. }) {
-                history_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
-            } else {
-                history_cli::run_with_config_dir(
-                    args,
-                    rt.user_cookie.clone(),
-                    proxy,
-                    WriteGate::default(),
-                    &rt.config_dir,
-                )
-                .await
-                .map_err(AgentError::from)?
-            };
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Watchlater(args) => {
-            if let Some(spec) = watchlater_write_spec(&args.action) {
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    watchlater_cli::run(args, user_cookie, proxy, gate)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) =
-                watchlater_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Favorite(args) => {
-            if let Some(spec) = favorite_write_spec(&args.action) {
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    favorite_cli::run(args, user_cookie, proxy, gate)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) =
-                favorite_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Comment(args) => {
-            if let Some(spec) = comment_write_spec(&args.action) {
-                let is_local_draft = matches!(
-                    args.action,
-                    CommentAction::Draft {
-                        action: DraftAction::Create { .. } | DraftAction::Delete { .. }
-                    }
-                );
-                let config_dir = rt.config_dir.clone();
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    if is_local_draft {
-                        comment_cli::execute_draft_local(&args, &config_dir)
+                Ok(WriteGateOutcome::Proceed) => {
+                    let res = async {
+                        let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                            .map_err(AgentError::from)?;
+                        Box::pin(execute_video(&client, VideoArgs { action: read_action }))
+                            .await
                             .map_err(AgentError::from)
-                    } else {
-                        comment_cli::run_with_config_dir(
-                            args,
-                            user_cookie,
-                            proxy,
-                            gate,
-                            &config_dir,
-                        )
-                        .await
-                        .map_err(AgentError::from)
                     }
-                })
-                .await;
-            }
-            let (data, human) = if matches!(
-                args.action,
-                CommentAction::Draft {
-                    action: DraftAction::List
+                    .await;
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        false,
+                    );
+                    let (data, human) = res?;
+                    return Ok(CommandDispatchOutcome::Structured { data, human });
                 }
-            ) {
-                comment_cli::execute_draft_local(&args, &rt.config_dir)
-                    .map_err(AgentError::from)?
-            } else {
-                comment_cli::run_with_config_dir(
-                    args,
-                    rt.user_cookie.clone(),
-                    proxy,
-                    WriteGate::default(),
-                    &rt.config_dir,
-                )
-                .await
-                .map_err(AgentError::from)?
-            };
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Danmaku(args) => {
-            if let Some(spec) = danmaku_write_spec(&args.action) {
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    danmaku_cli::run(args, user_cookie, proxy, gate)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) =
-                danmaku_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Dynamic(args) => {
-            if let Some(spec) = dynamic_write_spec(&args.action) {
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    dynamic_cli::run(args, user_cookie, proxy, gate)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) =
-                dynamic_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Message(args) => {
-            if let Some(spec) = message_write_spec(&args.action) {
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |gate| async move {
-                    message_cli::run(args, user_cookie, proxy, gate)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) =
-                message_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Analytics(args) => {
-            if let Some(spec) = analytics_write_spec(&args.action) {
-                let config_dir = rt.config_dir.clone();
-                let user_cookie = rt.user_cookie.clone();
-                return run_gated_community_write(&rt, &flags, spec, |_gate| async move {
-                    analytics_cli::run_with_config_dir(args, user_cookie, proxy, &config_dir)
-                        .await
-                        .map_err(AgentError::from)
-                })
-                .await;
-            }
-            let (data, human) = if matches!(
-                args.action,
-                AnalyticsAction::Snapshot {
-                    action: SnapshotAction::List | SnapshotAction::Diff { .. }
+                Err(err) => {
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &Err(err.clone()),
+                        false,
+                    );
+                    return Err(err);
                 }
-            ) {
-                analytics_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
-            } else {
-                analytics_cli::run_with_config_dir(
-                    args,
-                    rt.user_cookie.clone(),
-                    proxy,
-                    &rt.config_dir,
-                )
-                .await
-                .map_err(AgentError::from)?
-            };
-            Ok(CommandDispatchOutcome::Structured { data, human })
+            }
         }
+        let client =
+            load_api_client(Some(&rt.user_cookie), proxy, true).map_err(AgentError::from)?;
+        let (data, human) = Box::pin(execute_video(&client, VideoArgs { action: read_action }))
+            .await
+            .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
 
-        // -------------------------------------------------------------------
-        // Creator / Service Bridge Domains
-        // -------------------------------------------------------------------
-        Commands::Template(args) => {
-            let audit_meta = match &args.action {
-                TemplateAction::Create { template_name, .. } => {
-                    Some(("template.create", template_name.clone()))
-                }
-                TemplateAction::Update { id_or_name, .. } => {
-                    Some(("template.update", id_or_name.clone()))
-                }
-                TemplateAction::Delete { id_or_name } => {
-                    Some(("template.delete", id_or_name.clone()))
-                }
-                TemplateAction::Export {
-                    id_or_name,
-                    output: Some(_),
-                    ..
-                } => Some(("template.export", id_or_name.clone())),
-                _ => None,
-            };
-            let res = template_cli::run(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
+fn dispatch_discovery_video_write<'a>(
+    write_action: VideoWriteAction,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = video_write_audit_meta(&write_action);
+        let res = Box::pin(video_write_cli::run(
+            VideoWriteArgs {
+                action: write_action,
+            },
+            &rt.creator_ctx,
+        ))
+        .await
+        .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
         }
-        Commands::Live(args) => {
-            let audit_meta = match &args.action {
-                LiveAction::UpdateRoom { room_id, .. } => Some((
-                    "live.update-room",
-                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-                )),
-                LiveAction::Start { room_id, .. } => Some((
-                    "live.start",
-                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-                )),
-                LiveAction::Stop { room_id, .. } => Some((
-                    "live.stop",
-                    room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-                )),
-                _ => None,
-            };
-            let res = live_cli::run(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Record(args) => {
-            let audit_meta = match &args.action {
-                RecordAction::Add { url, .. } => Some(("record.add", url.clone())),
-                RecordAction::Update { id_or_url, .. } => {
-                    Some(("record.update", id_or_url.clone()))
-                }
-                RecordAction::Remove { id_or_url } => Some(("record.remove", id_or_url.clone())),
-                RecordAction::Pause { id_or_url } => Some(("record.pause", id_or_url.clone())),
-                RecordAction::Resume { id_or_url } => Some(("record.resume", id_or_url.clone())),
-                RecordAction::StartOnce { url, .. } => Some(("record.start-once", url.clone())),
-                RecordAction::Cleanup { older_than, .. } => {
-                    Some(("record.cleanup", older_than.clone()))
-                }
-                _ => None,
-            };
-            let res = record_cli::run(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Media(args) => {
-            let audit_meta = media_audit_meta(&args.action);
-            let res = media_cli::run(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Task(args) => {
-            let audit_meta = match &args.action {
-                TaskAction::Cancel { id, .. } => Some(("task.cancel", id.clone())),
-                TaskAction::Retry { id, .. } => Some(("task.retry", id.clone())),
-                _ => None,
-            };
-            let res = task_cli::run(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Config(args) => {
-            let audit_meta = match &args.action {
-                ConfigAction::Set { key, .. } => Some(("config.set", key.clone())),
-                ConfigAction::Init { output, .. } => Some((
-                    "config.init",
-                    output
-                        .as_ref()
-                        .map_or_else(|| "config.toml".into(), |p| p.display().to_string()),
-                )),
-                _ => None,
-            };
-            let res = config_cli::run_config(args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
 
-        // -------------------------------------------------------------------
-        // Agent Extension Subsystems (events, workflow, agent, plugin, skill, mcp)
-        // -------------------------------------------------------------------
-        Commands::Events(args) => {
-            let is_listen = matches!(args.action, EventsSubcommand::Listen { .. });
-            let audit_meta = match &args.action {
-                EventsSubcommand::Emit { event_type, .. } => {
-                    Some(("events.emit", event_type.clone()))
+fn dispatch_discovery_user<'a>(
+    action: UserAction,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if is_web_admin_action(&action) {
+            let audit_meta = match &action {
+                UserAction::ResetPassword { username } => {
+                    Some(("user.reset-password", username.clone()))
                 }
                 _ => None,
             };
-            let res = events::run(args, &rt.ext_ctx)
-                .await
-                .map_err(AgentError::from);
+            let res =
+                Box::pin(crate::web_user_cli::run_structured(action, &rt.work_dir, flags)).await;
             if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            if is_listen {
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
-            } else {
-                Ok(CommandDispatchOutcome::Structured { data, human })
-            }
-        }
-        Commands::Workflow(args) => {
-            let audit_meta = match &args.action {
-                WorkflowSubcommand::Run { target, .. } => Some(("workflow.run", target.clone())),
-                WorkflowSubcommand::Resume { run_id } => Some(("workflow.resume", run_id.clone())),
-                WorkflowSubcommand::Init { target, .. } => Some(("workflow.init", target.clone())),
-                _ => None,
-            };
-            let res = workflow::run(args, &rt.ext_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
+                rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
             }
             let (data, human) = res?;
             Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Agent(args) => {
-            let audit_meta = match &args.action {
-                AgentSubcommand::Profile { action } => match action {
-                    ProfileSubcommand::Set { account, .. } => {
-                        Some(("agent.profile.set", account.clone()))
-                    }
-                    ProfileSubcommand::Delete { account } => {
-                        Some(("agent.profile.delete", account.clone()))
-                    }
-                    _ => None,
-                },
-                AgentSubcommand::Kb { action } => match action {
-                    KbSubcommand::Add { title, .. } => Some(("agent.kb.add", title.clone())),
-                    KbSubcommand::Remove { id } => Some(("agent.kb.remove", id.clone())),
-                    _ => None,
-                },
-                AgentSubcommand::Approvals { action } => match action {
-                    ApprovalsSubcommand::Approve { id, .. } => {
-                        Some(("agent.approvals.approve", id.clone()))
-                    }
-                    ApprovalsSubcommand::Reject { id, .. } => {
-                        Some(("agent.approvals.reject", id.clone()))
-                    }
-                    _ => None,
-                },
-                AgentSubcommand::ContextPack { .. } => None,
-            };
-            let res = assistant::run(args, &rt.ext_ctx)
+        } else {
+            let allow_guest = user_bili_allows_guest(&action);
+            let client = load_api_client(Some(&rt.user_cookie), proxy, allow_guest)
+                .map_err(AgentError::from)?;
+            let (data, human) = Box::pin(execute_user_bili(&client, action))
                 .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
+                .map_err(AgentError::from)?;
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Plugin(args) => {
-            let audit_meta = match &args.action {
-                PluginSubcommand::Install { source, .. } => {
-                    Some(("plugin.install", source.clone()))
+    })
+}
+
+fn dispatch_community<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::History(args) => dispatch_community_history(args, rt, flags),
+        Commands::Watchlater(args) => dispatch_community_watchlater(args, rt, flags),
+        Commands::Favorite(args) => dispatch_community_favorite(args, rt, flags),
+        Commands::Comment(args) => dispatch_community_comment(args, rt, flags),
+        Commands::Danmaku(args) => dispatch_community_danmaku(args, rt, flags),
+        Commands::Dynamic(args) => dispatch_community_dynamic(args, rt, flags),
+        Commands::Message(args) => dispatch_community_message(args, rt, flags),
+        Commands::Analytics(args) => dispatch_community_analytics(args, rt, flags),
+        _ => unreachable!("non-community command routed to dispatch_community"),
+    }
+}
+
+fn dispatch_community_history<'a>(
+    args: crate::agent_domains_community::HistoryArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = history_write_spec(&args.action) {
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
+                    let pair = (preview.to_value(), preview.render_human());
+                    let res = Ok(pair.clone());
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        true,
+                    );
+                    return Ok(CommandDispatchOutcome::Structured {
+                        data: pair.0,
+                        human: pair.1,
+                    });
                 }
-                PluginSubcommand::Upgrade { name, .. } => Some(("plugin.upgrade", name.clone())),
-                PluginSubcommand::Remove { name } => Some(("plugin.remove", name.clone())),
-                PluginSubcommand::Enable { name } => Some(("plugin.enable", name.clone())),
-                PluginSubcommand::Disable { name } => Some(("plugin.disable", name.clone())),
-                PluginSubcommand::Run { name, .. } => Some(("plugin.run", name.clone())),
-                PluginSubcommand::Init { dir, .. } => {
-                    Some(("plugin.init", dir.display().to_string()))
+                Ok(WriteGateOutcome::Proceed) => {
+                    let res = Box::pin(history_cli::run_with_config_dir(
+                        args,
+                        rt.user_cookie.clone(),
+                        proxy,
+                        WriteGate::confirmed(),
+                        &rt.config_dir,
+                    ))
+                    .await
+                    .map_err(AgentError::from);
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        false,
+                    );
+                    let (data, human) = res?;
+                    return Ok(CommandDispatchOutcome::Structured { data, human });
                 }
-                _ => None,
-            };
-            let res = plugin::run(args, &rt.ext_ctx)
-                .await
-                .map_err(AgentError::from);
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Skill(args) => {
-            let skill_spec = skill_write_spec(&args.action);
-            if let Some(ref spec) = skill_spec {
-                if flags.read_only {
-                    let err = AgentError::read_only_mode(&spec.action);
+                Err(err) => {
                     let res: AgentResult<(Value, String)> = Err(err.clone());
                     rt.log_audit(
-                        &flags,
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        let (data, human) = if matches!(args.action, HistoryAction::SearchLocal { .. }) {
+            history_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
+        } else {
+            Box::pin(history_cli::run_with_config_dir(
+                args,
+                rt.user_cookie.clone(),
+                proxy,
+                WriteGate::default(),
+                &rt.config_dir,
+            ))
+            .await
+            .map_err(AgentError::from)?
+        };
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_watchlater<'a>(
+    args: crate::agent_domains_community::WatchlaterArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = watchlater_write_spec(&args.action) {
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                Box::pin(watchlater_cli::run(args, user_cookie, proxy, gate))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = Box::pin(watchlater_cli::run(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+            WriteGate::default(),
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_favorite<'a>(
+    args: crate::agent_domains_community::FavoriteArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = favorite_write_spec(&args.action) {
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                Box::pin(favorite_cli::run(args, user_cookie, proxy, gate))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = Box::pin(favorite_cli::run(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+            WriteGate::default(),
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_comment<'a>(
+    args: crate::agent_domains_community::CommentArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = comment_write_spec(&args.action) {
+            let is_local_draft = matches!(
+                args.action,
+                CommentAction::Draft {
+                    action: DraftAction::Create { .. } | DraftAction::Delete { .. }
+                }
+            );
+            let config_dir = rt.config_dir.clone();
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                if is_local_draft {
+                    comment_cli::execute_draft_local(&args, &config_dir).map_err(AgentError::from)
+                } else {
+                    Box::pin(comment_cli::run_with_config_dir(
+                        args,
+                        user_cookie,
+                        proxy,
+                        gate,
+                        &config_dir,
+                    ))
+                    .await
+                    .map_err(AgentError::from)
+                }
+            })
+            .await;
+        }
+        let (data, human) = if matches!(
+            args.action,
+            CommentAction::Draft {
+                action: DraftAction::List
+            }
+        ) {
+            comment_cli::execute_draft_local(&args, &rt.config_dir).map_err(AgentError::from)?
+        } else {
+            Box::pin(comment_cli::run_with_config_dir(
+                args,
+                rt.user_cookie.clone(),
+                proxy,
+                WriteGate::default(),
+                &rt.config_dir,
+            ))
+            .await
+            .map_err(AgentError::from)?
+        };
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_danmaku<'a>(
+    args: crate::agent_domains_community::DanmakuArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = danmaku_write_spec(&args.action) {
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                Box::pin(danmaku_cli::run(args, user_cookie, proxy, gate))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = Box::pin(danmaku_cli::run(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+            WriteGate::default(),
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_dynamic<'a>(
+    args: crate::agent_domains_community::DynamicArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = dynamic_write_spec(&args.action) {
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                Box::pin(dynamic_cli::run(args, user_cookie, proxy, gate))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = Box::pin(dynamic_cli::run(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+            WriteGate::default(),
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_message<'a>(
+    args: crate::agent_domains_community::MessageArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = message_write_spec(&args.action) {
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |gate| async move {
+                Box::pin(message_cli::run(args, user_cookie, proxy, gate))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = Box::pin(message_cli::run(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+            WriteGate::default(),
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_community_analytics<'a>(
+    args: crate::agent_domains_community::AnalyticsArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = analytics_write_spec(&args.action) {
+            let config_dir = rt.config_dir.clone();
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_community_write(rt, flags, spec, |_gate| async move {
+                Box::pin(analytics_cli::run_with_config_dir(
+                    args,
+                    user_cookie,
+                    proxy,
+                    &config_dir,
+                ))
+                .await
+                .map_err(AgentError::from)
+            })
+            .await;
+        }
+        let (data, human) = if matches!(
+            args.action,
+            AnalyticsAction::Snapshot {
+                action: SnapshotAction::List | SnapshotAction::Diff { .. }
+            }
+        ) {
+            analytics_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
+        } else {
+            Box::pin(analytics_cli::run_with_config_dir(
+                args,
+                rt.user_cookie.clone(),
+                proxy,
+                &rt.config_dir,
+            ))
+            .await
+            .map_err(AgentError::from)?
+        };
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::Template(args) => dispatch_creator_template(args, rt, flags),
+        Commands::Live(args) => dispatch_creator_live(args, rt, flags),
+        Commands::Record(args) => dispatch_creator_record(args, rt, flags),
+        Commands::Media(args) => dispatch_creator_media(args, rt, flags),
+        Commands::Task(args) => dispatch_creator_task(args, rt, flags),
+        Commands::Config(args) => dispatch_creator_config(args, rt, flags),
+        _ => unreachable!("non-creator command routed to dispatch_creator"),
+    }
+}
+
+fn dispatch_creator_template<'a>(
+    args: template_cli::TemplateArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            TemplateAction::Create { template_name, .. } => {
+                Some(("template.create", template_name.clone()))
+            }
+            TemplateAction::Update { id_or_name, .. } => {
+                Some(("template.update", id_or_name.clone()))
+            }
+            TemplateAction::Delete { id_or_name } => Some(("template.delete", id_or_name.clone())),
+            TemplateAction::Export {
+                id_or_name,
+                output: Some(_),
+                ..
+            } => Some(("template.export", id_or_name.clone())),
+            _ => None,
+        };
+        let res = Box::pin(template_cli::run(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator_live<'a>(
+    args: live_cli::LiveArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            LiveAction::UpdateRoom { room_id, .. } => Some((
+                "live.update-room",
+                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+            )),
+            LiveAction::Start { room_id, .. } => Some((
+                "live.start",
+                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+            )),
+            LiveAction::Stop { room_id, .. } => Some((
+                "live.stop",
+                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
+            )),
+            _ => None,
+        };
+        let res = Box::pin(live_cli::run(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator_record<'a>(
+    args: record_cli::RecordArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            RecordAction::Add { url, .. } => Some(("record.add", url.clone())),
+            RecordAction::Update { id_or_url, .. } => Some(("record.update", id_or_url.clone())),
+            RecordAction::Remove { id_or_url } => Some(("record.remove", id_or_url.clone())),
+            RecordAction::Pause { id_or_url } => Some(("record.pause", id_or_url.clone())),
+            RecordAction::Resume { id_or_url } => Some(("record.resume", id_or_url.clone())),
+            RecordAction::StartOnce { url, .. } => Some(("record.start-once", url.clone())),
+            RecordAction::Cleanup { older_than, .. } => {
+                Some(("record.cleanup", older_than.clone()))
+            }
+            _ => None,
+        };
+        let res = Box::pin(record_cli::run(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator_media<'a>(
+    args: media_cli::MediaArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = media_audit_meta(&args.action);
+        let res = Box::pin(media_cli::run(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator_task<'a>(
+    args: task_cli::TaskArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            TaskAction::Cancel { id, .. } => Some(("task.cancel", id.clone())),
+            TaskAction::Retry { id, .. } => Some(("task.retry", id.clone())),
+            _ => None,
+        };
+        let res = Box::pin(task_cli::run(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_creator_config<'a>(
+    args: config_cli::ConfigArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            ConfigAction::Set { key, .. } => Some(("config.set", key.clone())),
+            ConfigAction::Init { output, .. } => Some((
+                "config.init",
+                output
+                    .as_ref()
+                    .map_or_else(|| "config.toml".into(), |p| p.display().to_string()),
+            )),
+            _ => None,
+        };
+        let res = Box::pin(config_cli::run_config(args, &rt.creator_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+    log_handle: LogHandle,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::Events(args) => dispatch_ext_events(args, rt, flags),
+        Commands::Workflow(args) => dispatch_ext_workflow(args, rt, flags),
+        Commands::Agent(args) => dispatch_ext_assistant(args, rt, flags),
+        Commands::Plugin(args) => dispatch_ext_plugin(args, rt, flags),
+        Commands::Skill(args) => dispatch_ext_skill(args, rt, flags),
+        Commands::Mcp(args) => dispatch_ext_mcp(args, rt, log_handle),
+        Commands::External(raw_args) => dispatch_ext_external(raw_args, rt, flags),
+        _ => unreachable!("non-ext command routed to dispatch_ext"),
+    }
+}
+
+fn dispatch_ext_events<'a>(
+    args: events::EventsArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let is_listen = matches!(args.action, EventsSubcommand::Listen { .. });
+        let audit_meta = match &args.action {
+            EventsSubcommand::Emit { event_type, .. } => {
+                Some(("events.emit", event_type.clone()))
+            }
+            _ => None,
+        };
+        let res = Box::pin(events::run(args, &rt.ext_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        if is_listen {
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
+        } else {
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        }
+    })
+}
+
+fn dispatch_ext_workflow<'a>(
+    args: workflow::WorkflowArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            WorkflowSubcommand::Run { target, .. } => Some(("workflow.run", target.clone())),
+            WorkflowSubcommand::Resume { run_id } => Some(("workflow.resume", run_id.clone())),
+            WorkflowSubcommand::Init { target, .. } => Some(("workflow.init", target.clone())),
+            _ => None,
+        };
+        let res = Box::pin(workflow::run(args, &rt.ext_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext_assistant<'a>(
+    args: assistant::AgentArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            AgentSubcommand::Profile { action } => match action {
+                ProfileSubcommand::Set { account, .. } => {
+                    Some(("agent.profile.set", account.clone()))
+                }
+                ProfileSubcommand::Delete { account } => {
+                    Some(("agent.profile.delete", account.clone()))
+                }
+                _ => None,
+            },
+            AgentSubcommand::Kb { action } => match action {
+                KbSubcommand::Add { title, .. } => Some(("agent.kb.add", title.clone())),
+                KbSubcommand::Remove { id } => Some(("agent.kb.remove", id.clone())),
+                _ => None,
+            },
+            AgentSubcommand::Approvals { action } => match action {
+                ApprovalsSubcommand::Approve { id, .. } => {
+                    Some(("agent.approvals.approve", id.clone()))
+                }
+                ApprovalsSubcommand::Reject { id, .. } => {
+                    Some(("agent.approvals.reject", id.clone()))
+                }
+                _ => None,
+            },
+            AgentSubcommand::ContextPack { .. } => None,
+        };
+        let res = Box::pin(assistant::run(args, &rt.ext_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext_plugin<'a>(
+    args: plugin::PluginArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &args.action {
+            PluginSubcommand::Install { source, .. } => Some(("plugin.install", source.clone())),
+            PluginSubcommand::Upgrade { name, .. } => Some(("plugin.upgrade", name.clone())),
+            PluginSubcommand::Remove { name } => Some(("plugin.remove", name.clone())),
+            PluginSubcommand::Enable { name } => Some(("plugin.enable", name.clone())),
+            PluginSubcommand::Disable { name } => Some(("plugin.disable", name.clone())),
+            PluginSubcommand::Run { name, .. } => Some(("plugin.run", name.clone())),
+            PluginSubcommand::Init { dir, .. } => Some(("plugin.init", dir.display().to_string())),
+            _ => None,
+        };
+        let res = Box::pin(plugin::run(args, &rt.ext_ctx))
+            .await
+            .map_err(AgentError::from);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext_skill<'a>(
+    args: agent_skill_cli::SkillArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let skill_spec = skill_write_spec(&args.action);
+        if let Some(ref spec) = skill_spec {
+            if flags.read_only {
+                let err = AgentError::read_only_mode(&spec.action);
+                let res: AgentResult<(Value, String)> = Err(err.clone());
+                rt.log_audit(
+                    flags,
+                    &spec.action,
+                    &spec.target,
+                    Some(spec.params.clone()),
+                    &res,
+                    false,
+                );
+                return Err(err);
+            }
+            if !flags.dry_run && spec.high_risk {
+                // Enforce non-interactive confirmation for destructive skill removals
+                if let Err(err) = check_write_gate(flags, spec) {
+                    let res: AgentResult<(Value, String)> = Err(err.clone());
+                    rt.log_audit(
+                        flags,
                         &spec.action,
                         &spec.target,
                         Some(spec.params.clone()),
@@ -1376,75 +1777,152 @@ pub async fn execute_command(
                     );
                     return Err(err);
                 }
-                if !flags.dry_run && spec.high_risk {
-                    // Enforce non-interactive confirmation for destructive skill removals
-                    if let Err(err) = check_write_gate(&flags, spec) {
-                        let res: AgentResult<(Value, String)> = Err(err.clone());
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params.clone()),
-                            &res,
-                            false,
-                        );
-                        return Err(err);
-                    }
-                }
             }
-            let root = Cli::command();
-            let res = agent_skill_cli::execute_with_options(
-                args,
-                Some(&rt.config_dir),
-                Some(&root),
+        }
+        let root = Cli::command();
+        let res = agent_skill_cli::execute_with_options(
+            args,
+            Some(&rt.config_dir),
+            Some(&root),
+            flags.dry_run,
+        )
+        .map_err(AgentError::from);
+        if let Some(spec) = skill_spec {
+            rt.log_audit(
+                flags,
+                &spec.action,
+                &spec.target,
+                Some(spec.params),
+                &res,
                 flags.dry_run,
-            )
-            .map_err(AgentError::from);
-            if let Some(spec) = skill_spec {
-                rt.log_audit(
-                    &flags,
-                    &spec.action,
-                    &spec.target,
-                    Some(spec.params),
-                    &res,
-                    flags.dry_run,
-                );
-            }
-            let (data, human) = res?;
+            );
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext_mcp<'a>(
+    args: mcp::McpArgs,
+    rt: &'a ResolvedRuntime,
+    log_handle: LogHandle,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let is_serve = matches!(args.action, McpSubcommand::Serve(_));
+        let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
+            account: rt.account_name.clone(),
+            context: Some(rt.context_name.clone()),
+            explicit_cookie: rt.explicit_cookie.clone(),
+            proxy: rt.proxy.clone(),
+            config_dir: rt.config_dir.clone(),
+            log_handle,
+        });
+        let (data, human) = Box::pin(mcp::run_with_executor(args, &rt.ext_ctx, executor))
+            .await
+            .map_err(AgentError::from)?;
+        if is_serve {
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
+        } else {
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
-        Commands::Mcp(args) => {
-            let is_serve = matches!(args.action, McpSubcommand::Serve(_));
-            let executor: Arc<dyn McpCommandExecutor> = Arc::new(InProcessMcpExecutor {
-                account: rt.account_name.clone(),
-                context: Some(rt.context_name.clone()),
-                explicit_cookie: rt.explicit_cookie.clone(),
-                proxy: rt.proxy.clone(),
-                config_dir: rt.config_dir.clone(),
-                log_handle,
-            });
-            let (data, human) = mcp::run_with_executor(args, &rt.ext_ctx, executor)
-                .await
-                .map_err(AgentError::from)?;
-            if is_serve {
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
-            } else {
-                Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_ext_external<'a>(
+    raw_args: Vec<OsString>,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let Some(first_os) = raw_args.first() else {
+            return Err(AgentError::invalid_argument("No subcommand specified"));
+        };
+        let cmd_name = first_os.to_string_lossy().into_owned();
+        let rest: Vec<String> = raw_args[1..]
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+        let mgr = PluginManager::new(&rt.config_dir);
+        let installed = mgr.list_installed().map_err(AgentError::from)?;
+
+        let mut matched: Option<(String, Vec<String>, bool)> = None;
+        for (manifest, state) in installed {
+            let enabled = state.as_ref().is_none_or(|s| s.enabled);
+            if !enabled || manifest.kind != PluginKind::Command {
+                continue;
+            }
+            if manifest.name == cmd_name {
+                let is_mutating = manifest.commands.iter().any(|c| c.mutating);
+                matched = Some((manifest.name, rest.clone(), is_mutating));
+                break;
+            }
+            if let Some(cmd_spec) = manifest.commands.iter().find(|c| c.name == cmd_name) {
+                let mut forwarded = Vec::with_capacity(rest.len() + 1);
+                forwarded.push(cmd_name.clone());
+                forwarded.extend(rest.clone());
+                matched = Some((manifest.name, forwarded, cmd_spec.mutating));
+                break;
             }
         }
 
-        // -------------------------------------------------------------------
-        // Server (start HTTP server OR `biliup server status`) & Node & Season
-        // -------------------------------------------------------------------
+        let Some((plugin_name, forwarded_args, is_mutating)) = matched else {
+            return Err(AgentError::invalid_argument(format!(
+                "Unknown command '{cmd_name}'"
+            ))
+            .with_hint(
+                "Run `biliup commands` or `biliup --help` to list available built-in and plugin commands.",
+            ));
+        };
+
+        if is_mutating && flags.read_only {
+            let err = AgentError::read_only_mode(format!("plugin:{plugin_name}"));
+            rt.log_audit(
+                flags,
+                "plugin.external",
+                &plugin_name,
+                None,
+                &Err(err.clone()),
+                false,
+            );
+            return Err(err);
+        }
+
+        let res = Box::pin(mgr.run_plugin(&plugin_name, &forwarded_args, &rt.ext_ctx))
+            .await
+            .map(|val| {
+                let human = val
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
+                (val, human)
+            })
+            .map_err(AgentError::from);
+        rt.log_audit(
+            flags,
+            "plugin.external",
+            &plugin_name,
+            Some(json!({ "args": forwarded_args })),
+            &res,
+            flags.dry_run,
+        );
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_infra<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+    log_handle: LogHandle,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
         Commands::Server {
             action: Some(ServerAction::Status(status_args)),
             ..
-        } => {
-            let (data, human) = config_cli::run_server_status(status_args, &rt.creator_ctx)
-                .await
-                .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        } => dispatch_infra_server_status(status_args, rt),
         Commands::Server {
             action: None,
             bind,
@@ -1455,15 +1933,15 @@ pub async fn execute_command(
             controller,
             relay_listen,
             relay_url,
-        } => {
-            serve(ServeOptions {
+        } => dispatch_infra_server_start(
+            ServeOptions {
                 bind,
                 port,
                 auth,
                 secure_session_cookie,
                 config,
-                user_cookie: rt.user_cookie,
-                work_dir: rt.configured_work_dir,
+                user_cookie: rt.user_cookie.clone(),
+                work_dir: rt.configured_work_dir.clone(),
                 log_handle,
                 listener: None,
                 shutdown: None,
@@ -1474,154 +1952,132 @@ pub async fn execute_command(
                     relay_listen,
                     relay_urls: relay_url,
                 },
-            })
+            },
+        ),
+        Commands::Node { action } => dispatch_infra_node(action, rt, flags),
+        Commands::Season(args) => dispatch_infra_season(args, rt, flags),
+        _ => unreachable!("non-infra command routed to dispatch_infra"),
+    }
+}
+
+fn dispatch_infra_server_status<'a>(
+    status_args: config_cli::ServerStatusArgs,
+    rt: &'a ResolvedRuntime,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let (data, human) = Box::pin(config_cli::run_server_status(status_args, &rt.creator_ctx))
             .await
             .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::AlreadyEmitted)
-        }
-        Commands::Node { action } => {
-            let audit_meta = match &action {
-                NodeAction::Join { .. } => Some(("node.join", "data/node.json".to_string())),
-                NodeAction::Leave => Some(("node.leave", "data/node.json".to_string())),
-                NodeAction::Status => None,
-            };
-            let res = crate::node_cli::run_structured(action, &rt.work_dir, &flags).await;
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(&flags, act, &target, None, &res, flags.dry_run);
-            }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Season(args) => {
-            if let Some(spec) = season_write_spec(&args.action) {
-                match check_write_gate(&flags, &spec) {
-                    Ok(WriteGateOutcome::DryRun(preview)) => {
-                        let pair = (preview.to_value(), preview.render_human());
-                        let res = Ok(pair.clone());
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            true,
-                        );
-                        return Ok(CommandDispatchOutcome::Structured {
-                            data: pair.0,
-                            human: pair.1,
-                        });
-                    }
-                    Ok(WriteGateOutcome::Proceed) => {
-                        let res = season_cli::run_structured(args, rt.user_cookie.clone(), proxy)
-                            .await
-                            .map_err(AgentError::from);
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            false,
-                        );
-                        let (data, human) = res?;
-                        return Ok(CommandDispatchOutcome::Structured { data, human });
-                    }
-                    Err(err) => {
-                        let res: AgentResult<(Value, String)> = Err(err.clone());
-                        rt.log_audit(
-                            &flags,
-                            &spec.action,
-                            &spec.target,
-                            Some(spec.params),
-                            &res,
-                            false,
-                        );
-                        return Err(err);
-                    }
-                }
-            }
-            let (data, human) = season_cli::run_structured(args, rt.user_cookie.clone(), proxy)
-                .await
-                .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
 
-        // -------------------------------------------------------------------
-        // Legacy Top-Level Commands (Backward Compatible + Agent Safety/JSON)
-        // -------------------------------------------------------------------
-        Commands::Login => {
-            let target = redact_credential_path(&rt.user_cookie);
-            let spec = WriteActionSpec::new("login", target.clone())
-                .with_effect(format!("Authenticates interactively and writes {target}"));
-            match check_write_gate(&flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
+fn dispatch_infra_server_start<'a>(
+    opts: ServeOptions,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        Box::pin(serve(opts)).await.map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::AlreadyEmitted)
+    })
+}
+
+fn dispatch_infra_node<'a>(
+    action: NodeAction,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let audit_meta = match &action {
+            NodeAction::Join { .. } => Some(("node.join", "data/node.json".to_string())),
+            NodeAction::Leave => Some(("node.leave", "data/node.json".to_string())),
+            NodeAction::Status => None,
+        };
+        let res = Box::pin(crate::node_cli::run_structured(action, &rt.work_dir, flags)).await;
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_infra_season<'a>(
+    args: season_cli::SeasonArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if let Some(spec) = season_write_spec(&args.action) {
+            match check_write_gate(flags, &spec) {
+                Ok(WriteGateOutcome::DryRun(preview)) => {
                     let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(&flags, "login", &target, None, &Ok(pair.clone()), true);
+                    let res = Ok(pair.clone());
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        true,
+                    );
                     return Ok(CommandDispatchOutcome::Structured {
                         data: pair.0,
                         human: pair.1,
                     });
                 }
-                WriteGateOutcome::Proceed => {}
-            }
-            if flags.is_non_interactive() {
-                return Err(AgentError::interaction_required(
-                    "Interactive `biliup login` requires a terminal; use `biliup auth import` in non-interactive mode",
-                ));
-            }
-            let res = login(rt.user_cookie.clone(), proxy)
-                .await
-                .map(|()| {
-                    (
-                        json!({ "logged_in": true, "credential_file": target }),
-                        format!("登录成功，凭据已保存到 {target}"),
-                    )
-                })
-                .map_err(AgentError::from);
-            rt.log_audit(&flags, "login", &target, None, &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Renew => {
-            let target = redact_credential_path(&rt.user_cookie);
-            let spec = WriteActionSpec::new("renew", target.clone())
-                .with_effect(format!("Refreshes Bilibili login credentials in {target}"));
-            match check_write_gate(&flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(&flags, "renew", &target, None, &Ok(pair.clone()), true);
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
+                Ok(WriteGateOutcome::Proceed) => {
+                    let res = Box::pin(season_cli::run_structured(
+                        args,
+                        rt.user_cookie.clone(),
+                        proxy,
+                    ))
+                    .await
+                    .map_err(AgentError::from);
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        false,
+                    );
+                    let (data, human) = res?;
+                    return Ok(CommandDispatchOutcome::Structured { data, human });
                 }
-                WriteGateOutcome::Proceed => {}
+                Err(err) => {
+                    let res: AgentResult<(Value, String)> = Err(err.clone());
+                    rt.log_audit(
+                        flags,
+                        &spec.action,
+                        &spec.target,
+                        Some(spec.params),
+                        &res,
+                        false,
+                    );
+                    return Err(err);
+                }
             }
-            let res = if flags.is_machine_output() {
-                credential::renew_login_info_file(&rt.user_cookie, proxy)
-                    .await
-                    .map(|_| {
-                        (
-                            json!({ "refreshed": true, "credential_file": target }),
-                            "登录凭据刷新成功".to_string(),
-                        )
-                    })
-                    .map_err(AgentError::from)
-            } else {
-                renew(rt.user_cookie.clone(), proxy)
-                    .await
-                    .map(|()| {
-                        (
-                            json!({ "refreshed": true, "credential_file": target }),
-                            "登录凭据刷新成功".to_string(),
-                        )
-                    })
-                    .map_err(AgentError::from)
-            };
-            rt.log_audit(&flags, "renew", &target, None, &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
         }
+        let (data, human) = Box::pin(season_cli::run_structured(
+            args,
+            rt.user_cookie.clone(),
+            proxy,
+        ))
+        .await
+        .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_legacy<'a>(
+    cmd: Commands,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    match cmd {
+        Commands::Login => dispatch_legacy_login(rt, flags),
+        Commands::Renew => dispatch_legacy_renew(rt, flags),
         Commands::Upload {
             video_path,
             config,
@@ -1630,87 +2086,17 @@ pub async fn execute_command(
             chunk_size,
             studio,
             submit,
-        } => {
-            let target = config
-                .as_ref()
-                .map(|c| c.display().to_string())
-                .unwrap_or_else(|| {
-                    video_path
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                });
-            let spec = WriteActionSpec::new("upload", target.clone())
-                .with_params(json!({
-                    "title": studio.title,
-                    "tid": studio.tid,
-                    "config": config.as_ref().map(|p| p.display().to_string()),
-                    "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-                }))
-                .with_effect("Uploads video files and submits a new Bilibili archive")
-                .high_risk(true);
-            match check_write_gate(&flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(
-                        &flags,
-                        "upload",
-                        &target,
-                        Some(spec.params),
-                        &Ok(pair.clone()),
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {}
-                Err(err) => {
-                    rt.log_audit(
-                        &flags,
-                        "upload",
-                        &target,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
-            let res = match config {
-                None => {
-                    let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
-                    upload_by_command(
-                        studio,
-                        rt.user_cookie.clone(),
-                        video_path,
-                        line,
-                        limit,
-                        chunk_size,
-                        submit.unwrap_or(SubmitOption::App),
-                        proxy,
-                    )
-                    .await
-                    .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
-                    .map_err(AgentError::from)
-                }
-                Some(cfg) => upload_by_config(
-                    expand_path(cfg),
-                    rt.user_cookie.clone(),
-                    chunk_size,
-                    submit,
-                    proxy,
-                )
-                .await
-                .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
-                .map_err(AgentError::from),
-            };
-            rt.log_audit(&flags, "upload", &target, Some(spec.params), &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        } => dispatch_legacy_upload(
+            video_path,
+            config,
+            line,
+            limit,
+            chunk_size,
+            studio,
+            submit,
+            rt,
+            flags,
+        ),
         Commands::Append {
             video_path,
             vid,
@@ -1719,277 +2105,23 @@ pub async fn execute_command(
             chunk_size,
             studio: _,
             submit,
-        } => {
-            let target = vid.to_string();
-            let spec = WriteActionSpec::new("append", target.clone())
-                .with_params(json!({
-                    "vid": target,
-                    "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-                }))
-                .with_effect(format!("Uploads and appends video parts to archive {vid}"))
-                .high_risk(true);
-            match check_write_gate(&flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(
-                        &flags,
-                        "append",
-                        &target,
-                        Some(spec.params),
-                        &Ok(pair.clone()),
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {}
-                Err(err) => {
-                    rt.log_audit(
-                        &flags,
-                        "append",
-                        &target,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
-            let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
-            let res = append(
-                rt.user_cookie.clone(),
-                vid,
-                video_path,
-                line,
-                limit,
-                chunk_size,
-                submit.unwrap_or(SubmitOption::App),
-                proxy,
-            )
-            .await
-            .map(|()| (json!({ "appended": true, "vid": target }), String::new()))
-            .map_err(AgentError::from);
-            rt.log_audit(&flags, "append", &target, Some(spec.params), &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Commands::Show { vid } => {
-            if flags.is_machine_output() {
-                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                let info = bili
-                    .video_data(&vid, proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                let data = serde_json::to_value(&info).map_err(AgentError::from)?;
-                let human = serde_json::to_string_pretty(&info).unwrap_or_default();
-                Ok(CommandDispatchOutcome::Structured { data, human })
-            } else {
-                show(rt.user_cookie.clone(), vid, proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
-            }
-        }
+        } => dispatch_legacy_append(video_path, vid, line, limit, chunk_size, submit, rt, flags),
+        Commands::Show { vid } => dispatch_legacy_show(vid, rt, flags),
         Commands::Edit {
             vid,
             changes,
             to_end,
-        } => {
-            let target = vid.to_string();
-            let spec = WriteActionSpec::new("edit", target.clone())
-                .with_params(json!({ "vid": target, "to_end": to_end }))
-                .with_effect(format!("Updates metadata of Bilibili archive {vid}"));
-            match check_write_gate(&flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(
-                        &flags,
-                        "edit",
-                        &target,
-                        Some(spec.params),
-                        &Ok(pair.clone()),
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {}
-                Err(err) => {
-                    rt.log_audit(
-                        &flags,
-                        "edit",
-                        &target,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
-            let res = edit(rt.user_cookie.clone(), vid, changes, to_end, proxy)
-                .await
-                .map(|()| {
-                    (
-                        json!({ "edited": true, "vid": target }),
-                        format!("已更新稿件 {target}"),
-                    )
-                })
-                .map_err(AgentError::from);
-            rt.log_audit(&flags, "edit", &target, Some(spec.params), &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        } => dispatch_legacy_edit(vid, changes, to_end, rt, flags),
         Commands::Comments { vid, sort, pn, ps } => {
-            if flags.is_machine_output() {
-                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                let reply_list = bili
-                    .comments(&vid, sort, pn, ps, proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                let replies = reply_list.replies.unwrap_or_default();
-                let items: Vec<Value> = replies
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "rpid": r.rpid,
-                            "uname": r.member.uname,
-                            "message": r.content.message,
-                        })
-                    })
-                    .collect();
-                let data = json!({
-                    "vid": vid.to_string(),
-                    "sort": sort,
-                    "page": pn,
-                    "page_size": ps,
-                    "total": items.len(),
-                    "items": items,
-                });
-                Ok(CommandDispatchOutcome::Structured {
-                    data,
-                    human: String::new(),
-                })
-            } else {
-                comments(rt.user_cookie.clone(), vid, sort, pn, ps, proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
-            }
+            dispatch_legacy_comments(vid, sort, pn, ps, rt, flags)
         }
         Commands::Reply {
             vid,
             rpid,
             message,
             execute,
-        } => {
-            let target = format!("{vid}#rpid={rpid}");
-            let is_dry = !execute || flags.dry_run;
-            if execute && flags.read_only {
-                let err = AgentError::read_only_mode("reply");
-                rt.log_audit(&flags, "reply", &target, None, &Err(err.clone()), false);
-                return Err(err);
-            }
-            if is_dry {
-                let preview = agent::DryRunPreview::new(
-                    "reply",
-                    target.clone(),
-                    json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }),
-                    vec![format!("Posts reply to comment {rpid} on {vid}")],
-                );
-                let human = format!(
-                    "dry-run: reply to {vid} rpid={rpid}\n{message}\nuse --execute to send"
-                );
-                let pair = (preview.to_value(), human);
-                rt.log_audit(&flags, "reply", &target, None, &Ok(pair.clone()), true);
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            let spec = WriteActionSpec::new("reply", target.clone())
-                .with_params(json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }))
-                .with_effect(format!("Posts public reply to comment {rpid} on {vid}"))
-                .high_risk(true);
-            // Legacy `--execute` already expresses explicit intent in human mode, while
-            // `--json` / `--no-interactive` still enforces `--yes` unless confirmed.
-            if flags.is_machine_output() || flags.no_interactive {
-                if let Err(err) = check_write_gate(&flags, &spec) {
-                    rt.log_audit(
-                        &flags,
-                        "reply",
-                        &target,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
-            if flags.is_machine_output() {
-                let res = async {
-                    let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
-                        .await
-                        .map_err(AgentError::from)?;
-                    let ret = bili
-                        .reply_comment(&vid, rpid, &message, proxy)
-                        .await
-                        .map_err(AgentError::from)?;
-                    Ok((ret, format!("已回复 {vid} rpid={rpid}")))
-                }
-                .await;
-                rt.log_audit(&flags, "reply", &target, Some(spec.params), &res, false);
-                let (data, human) = res?;
-                Ok(CommandDispatchOutcome::Structured { data, human })
-            } else {
-                let res = reply(rt.user_cookie.clone(), vid, rpid, message, true, proxy)
-                    .await
-                    .map(|()| (json!({ "replied": true }), String::new()))
-                    .map_err(AgentError::from);
-                rt.log_audit(&flags, "reply", &target, Some(spec.params), &res, false);
-                res?;
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
-            }
-        }
-        Commands::DumpFlv { file_name } => {
-            let expanded = expand_path(file_name);
-            let target = expanded.display().to_string();
-            let spec = WriteActionSpec::new("dump-flv", target.clone())
-                .with_effect(format!("Writes FLV metadata JSON next to {target}"));
-            match check_write_gate(&flags, &spec)? {
-                WriteGateOutcome::DryRun(preview) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(&flags, "dump-flv", &target, None, &Ok(pair.clone()), true);
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                WriteGateOutcome::Proceed => {}
-            }
-            let res = generate_json(expanded.clone())
-                .map(|()| {
-                    let out_path = expanded.with_extension("json");
-                    (
-                        json!({
-                            "input": target,
-                            "output": out_path.display().to_string(),
-                        }),
-                        format!("FLV metadata written to {}", out_path.display()),
-                    )
-                })
-                .map_err(AgentError::from);
-            rt.log_audit(&flags, "dump-flv", &target, None, &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        } => dispatch_legacy_reply(vid, rpid, message, execute, rt, flags),
+        Commands::DumpFlv { file_name } => dispatch_legacy_dump_flv(file_name, rt, flags),
         Commands::Download {
             url,
             output,
@@ -2001,237 +2133,710 @@ pub async fn execute_command(
             vod,
             live,
             extra,
-        } => {
-            if list_formats {
-                let (data, human) = probe_vod_formats_structured(
-                    &url,
-                    Some(rt.user_cookie.as_path()),
-                    proxy,
-                    page,
-                )
-                .await
-                .map_err(AgentError::from)?;
-                return Ok(CommandDispatchOutcome::Structured { data, human });
-            }
-
-            let spec = WriteActionSpec::new("download", url.clone())
-                .with_params(json!({
-                    "url": url,
-                    "output": output,
-                    "quality": quality,
-                    "page": page,
-                    "vod": vod,
-                    "live": live,
-                    "audio_only": extra.audio_only,
-                    "cover_only": extra.cover_only,
-                    "subtitle_only": extra.subtitle_only,
-                    "all_pages": extra.all_pages,
-                    "pages": extra.pages,
-                    "subtitle_lang": extra.subtitle_lang,
-                }))
-                .with_effect(format!("Downloads media from {url} to '{output}'"));
-
-            match check_write_gate(&flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(
-                        &flags,
-                        "download",
-                        &url,
-                        Some(spec.params),
-                        &Ok(pair.clone()),
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {}
-                Err(err) => {
-                    rt.log_audit(
-                        &flags,
-                        "download",
-                        &url,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
-
-            let opts = DownloadCliOptions {
-                quality,
-                list_formats: false,
-                page,
-                force_vod: vod,
-                force_live: live,
-            }
-            .with_extra(extra);
-            let res = download_with_extended_options(
-                &url,
-                output.clone(),
-                split_size,
-                split_time,
-                Some(rt.user_cookie.as_path()),
-                proxy,
-                opts,
-            )
-            .await
-            .map(|()| {
-                (
-                    json!({ "downloaded": true, "url": url, "output": output }),
-                    String::new(),
-                )
-            })
-            .map_err(AgentError::from);
-            rt.log_audit(&flags, "download", &url, Some(spec.params), &res, false);
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+        } => dispatch_legacy_download(
+            url,
+            output,
+            split_size,
+            split_time,
+            quality,
+            list_formats,
+            page,
+            vod,
+            live,
+            extra,
+            rt,
+            flags,
+        ),
         Commands::List {
             is_pubing,
             pubed,
             not_pubed,
             from_page,
             max_pages,
-        } => {
-            if flags.is_machine_output() {
-                let status = match (is_pubing, pubed, not_pubed) {
-                    (true, false, false) => "is_pubing",
-                    (false, true, false) => "pubed",
-                    (false, false, true) => "not_pubed",
-                    _ => "is_pubing,pubed,not_pubed",
-                };
-                let bili = login_by_cookies(rt.user_cookie.clone(), proxy)
-                    .await
-                    .map_err(AgentError::from)?;
-                let archives = bili
-                    .recent_archives(status, from_page, max_pages)
-                    .await
-                    .map_err(AgentError::from)?;
-                let items: Vec<Value> = archives
-                    .iter()
-                    .map(|arc| {
-                        json!({
-                            "aid": arc.aid,
-                            "bvid": arc.bvid,
-                            "title": arc.title,
-                            "state": arc.state,
-                            "state_desc": arc.state_desc,
-                            "dtime": arc.dtime,
-                        })
-                    })
-                    .collect();
-                let data = json!({
-                    "status": status,
-                    "from_page": from_page,
-                    "total": items.len(),
-                    "items": items,
+        } => dispatch_legacy_list(is_pubing, pubed, not_pubed, from_page, max_pages, rt, flags),
+        _ => unreachable!("non-legacy command routed to dispatch_legacy"),
+    }
+}
+
+fn dispatch_legacy_login<'a>(
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = redact_credential_path(&rt.user_cookie);
+        let spec = WriteActionSpec::new("login", target.clone())
+            .with_effect(format!("Authenticates interactively and writes {target}"));
+        match check_write_gate(flags, &spec)? {
+            WriteGateOutcome::DryRun(preview) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(flags, "login", &target, None, &Ok(pair.clone()), true);
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
                 });
-                Ok(CommandDispatchOutcome::Structured {
-                    data,
-                    human: String::new(),
-                })
-            } else {
-                list(
-                    rt.user_cookie.clone(),
-                    is_pubing,
-                    pubed,
-                    not_pubed,
-                    proxy,
-                    from_page,
-                    max_pages,
-                )
-                .await
-                .map_err(AgentError::from)?;
-                Ok(CommandDispatchOutcome::AlreadyEmitted)
             }
+            WriteGateOutcome::Proceed => {}
         }
+        if flags.is_non_interactive() {
+            return Err(AgentError::interaction_required(
+                "Interactive `biliup login` requires a terminal; use `biliup auth import` in non-interactive mode",
+            ));
+        }
+        let res = Box::pin(login(rt.user_cookie.clone(), proxy))
+            .await
+            .map(|()| {
+                (
+                    json!({ "logged_in": true, "credential_file": target }),
+                    format!("登录成功，凭据已保存到 {target}"),
+                )
+            })
+            .map_err(AgentError::from);
+        rt.log_audit(flags, "login", &target, None, &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
 
-        // -------------------------------------------------------------------
-        // External Command Plugin Subcommand Resolution
-        // -------------------------------------------------------------------
-        Commands::External(raw_args) => {
-            let Some(first_os) = raw_args.first() else {
-                return Err(AgentError::invalid_argument("No subcommand specified"));
-            };
-            let cmd_name = first_os.to_string_lossy().into_owned();
-            let rest: Vec<String> = raw_args[1..]
-                .iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect();
-
-            let mgr = PluginManager::new(&rt.config_dir);
-            let installed = mgr.list_installed().map_err(AgentError::from)?;
-
-            let mut matched: Option<(String, Vec<String>, bool)> = None;
-            for (manifest, state) in installed {
-                let enabled = state.as_ref().is_none_or(|s| s.enabled);
-                if !enabled || manifest.kind != PluginKind::Command {
-                    continue;
-                }
-                if manifest.name == cmd_name {
-                    let is_mutating = manifest.commands.iter().any(|c| c.mutating);
-                    matched = Some((manifest.name, rest.clone(), is_mutating));
-                    break;
-                }
-                if let Some(cmd_spec) = manifest.commands.iter().find(|c| c.name == cmd_name) {
-                    let mut forwarded = Vec::with_capacity(rest.len() + 1);
-                    forwarded.push(cmd_name.clone());
-                    forwarded.extend(rest.clone());
-                    matched = Some((manifest.name, forwarded, cmd_spec.mutating));
-                    break;
-                }
+fn dispatch_legacy_renew<'a>(
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = redact_credential_path(&rt.user_cookie);
+        let spec = WriteActionSpec::new("renew", target.clone())
+            .with_effect(format!("Refreshes Bilibili login credentials in {target}"));
+        match check_write_gate(flags, &spec)? {
+            WriteGateOutcome::DryRun(preview) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(flags, "renew", &target, None, &Ok(pair.clone()), true);
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
             }
+            WriteGateOutcome::Proceed => {}
+        }
+        let res = if flags.is_machine_output() {
+            Box::pin(credential::renew_login_info_file(&rt.user_cookie, proxy))
+                .await
+                .map(|_| {
+                    (
+                        json!({ "refreshed": true, "credential_file": target }),
+                        "登录凭据刷新成功".to_string(),
+                    )
+                })
+                .map_err(AgentError::from)
+        } else {
+            Box::pin(renew(rt.user_cookie.clone(), proxy))
+                .await
+                .map(|()| {
+                    (
+                        json!({ "refreshed": true, "credential_file": target }),
+                        "登录凭据刷新成功".to_string(),
+                    )
+                })
+                .map_err(AgentError::from)
+        };
+        rt.log_audit(flags, "renew", &target, None, &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
 
-            let Some((plugin_name, forwarded_args, is_mutating)) = matched else {
-                return Err(AgentError::invalid_argument(format!(
-                    "Unknown command '{cmd_name}'"
-                ))
-                .with_hint(
-                    "Run `biliup commands` or `biliup --help` to list available built-in and plugin commands.",
-                ));
-            };
-
-            if is_mutating && flags.read_only {
-                let err = AgentError::read_only_mode(format!("plugin:{plugin_name}"));
+#[allow(clippy::too_many_arguments)]
+fn dispatch_legacy_upload<'a>(
+    video_path: Vec<PathBuf>,
+    config: Option<PathBuf>,
+    line: Option<crate::UploadLine>,
+    limit: usize,
+    chunk_size: Option<usize>,
+    studio: biliup::uploader::bilibili::Studio,
+    submit: Option<SubmitOption>,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = config
+            .as_ref()
+            .map(|c| c.display().to_string())
+            .unwrap_or_else(|| {
+                video_path
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let spec = WriteActionSpec::new("upload", target.clone())
+            .with_params(json!({
+                "title": studio.title,
+                "tid": studio.tid,
+                "config": config.as_ref().map(|p| p.display().to_string()),
+                "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            }))
+            .with_effect("Uploads video files and submits a new Bilibili archive")
+            .high_risk(true);
+        match check_write_gate(flags, &spec) {
+            Ok(WriteGateOutcome::DryRun(preview)) => {
+                let pair = (preview.to_value(), preview.render_human());
                 rt.log_audit(
-                    &flags,
-                    "plugin.external",
-                    &plugin_name,
-                    None,
+                    flags,
+                    "upload",
+                    &target,
+                    Some(spec.params),
+                    &Ok(pair.clone()),
+                    true,
+                );
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            Ok(WriteGateOutcome::Proceed) => {}
+            Err(err) => {
+                rt.log_audit(
+                    flags,
+                    "upload",
+                    &target,
+                    Some(spec.params),
                     &Err(err.clone()),
                     false,
                 );
                 return Err(err);
             }
-
-            let res = mgr
-                .run_plugin(&plugin_name, &forwarded_args, &rt.ext_ctx)
+        }
+        let res = match config {
+            None => {
+                let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
+                Box::pin(upload_by_command(
+                    studio,
+                    rt.user_cookie.clone(),
+                    video_path,
+                    line,
+                    limit,
+                    chunk_size,
+                    submit.unwrap_or(SubmitOption::App),
+                    proxy,
+                ))
                 .await
-                .map(|val| {
-                    let human = val
-                        .get("stdout")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
-                    (val, human)
+                .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
+                .map_err(AgentError::from)
+            }
+            Some(cfg) => Box::pin(upload_by_config(
+                expand_path(cfg),
+                rt.user_cookie.clone(),
+                chunk_size,
+                submit,
+                proxy,
+            ))
+            .await
+            .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
+            .map_err(AgentError::from),
+        };
+        rt.log_audit(flags, "upload", &target, Some(spec.params), &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_legacy_append<'a>(
+    video_path: Vec<PathBuf>,
+    vid: biliup::uploader::bilibili::Vid,
+    line: Option<crate::UploadLine>,
+    limit: usize,
+    chunk_size: Option<usize>,
+    submit: Option<SubmitOption>,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = vid.to_string();
+        let spec = WriteActionSpec::new("append", target.clone())
+            .with_params(json!({
+                "vid": target,
+                "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            }))
+            .with_effect(format!("Uploads and appends video parts to archive {vid}"))
+            .high_risk(true);
+        match check_write_gate(flags, &spec) {
+            Ok(WriteGateOutcome::DryRun(preview)) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(
+                    flags,
+                    "append",
+                    &target,
+                    Some(spec.params),
+                    &Ok(pair.clone()),
+                    true,
+                );
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            Ok(WriteGateOutcome::Proceed) => {}
+            Err(err) => {
+                rt.log_audit(
+                    flags,
+                    "append",
+                    &target,
+                    Some(spec.params),
+                    &Err(err.clone()),
+                    false,
+                );
+                return Err(err);
+            }
+        }
+        let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
+        let res = Box::pin(append(
+            rt.user_cookie.clone(),
+            vid,
+            video_path,
+            line,
+            limit,
+            chunk_size,
+            submit.unwrap_or(SubmitOption::App),
+            proxy,
+        ))
+        .await
+        .map(|()| (json!({ "appended": true, "vid": target }), String::new()))
+        .map_err(AgentError::from);
+        rt.log_audit(flags, "append", &target, Some(spec.params), &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_legacy_show<'a>(
+    vid: biliup::uploader::bilibili::Vid,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if flags.is_machine_output() {
+            let bili = Box::pin(login_by_cookies(rt.user_cookie.clone(), proxy))
+                .await
+                .map_err(AgentError::from)?;
+            let info = Box::pin(bili.video_data(&vid, proxy))
+                .await
+                .map_err(AgentError::from)?;
+            let data = serde_json::to_value(&info).map_err(AgentError::from)?;
+            let human = serde_json::to_string_pretty(&info).unwrap_or_default();
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        } else {
+            Box::pin(show(rt.user_cookie.clone(), vid, proxy))
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
+        }
+    })
+}
+
+fn dispatch_legacy_edit<'a>(
+    vid: biliup::uploader::bilibili::Vid,
+    changes: biliup::uploader::bilibili::ArchiveEdit,
+    to_end: bool,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = vid.to_string();
+        let spec = WriteActionSpec::new("edit", target.clone())
+            .with_params(json!({ "vid": target, "to_end": to_end }))
+            .with_effect(format!("Updates metadata of Bilibili archive {vid}"));
+        match check_write_gate(flags, &spec) {
+            Ok(WriteGateOutcome::DryRun(preview)) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(
+                    flags,
+                    "edit",
+                    &target,
+                    Some(spec.params),
+                    &Ok(pair.clone()),
+                    true,
+                );
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            Ok(WriteGateOutcome::Proceed) => {}
+            Err(err) => {
+                rt.log_audit(
+                    flags,
+                    "edit",
+                    &target,
+                    Some(spec.params),
+                    &Err(err.clone()),
+                    false,
+                );
+                return Err(err);
+            }
+        }
+        let res = Box::pin(edit(rt.user_cookie.clone(), vid, changes, to_end, proxy))
+            .await
+            .map(|()| {
+                (
+                    json!({ "edited": true, "vid": target }),
+                    format!("已更新稿件 {target}"),
+                )
+            })
+            .map_err(AgentError::from);
+        rt.log_audit(flags, "edit", &target, Some(spec.params), &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_legacy_comments<'a>(
+    vid: biliup::uploader::bilibili::Vid,
+    sort: u8,
+    pn: u32,
+    ps: u32,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if flags.is_machine_output() {
+            let bili = Box::pin(login_by_cookies(rt.user_cookie.clone(), proxy))
+                .await
+                .map_err(AgentError::from)?;
+            let reply_list = Box::pin(bili.comments(&vid, sort, pn, ps, proxy))
+                .await
+                .map_err(AgentError::from)?;
+            let replies = reply_list.replies.unwrap_or_default();
+            let items: Vec<Value> = replies
+                .iter()
+                .map(|r| {
+                    json!({
+                        "rpid": r.rpid,
+                        "uname": r.member.uname,
+                        "message": r.content.message,
+                    })
                 })
-                .map_err(AgentError::from);
-            rt.log_audit(
-                &flags,
-                "plugin.external",
-                &plugin_name,
-                Some(json!({ "args": forwarded_args })),
-                &res,
-                flags.dry_run,
+                .collect();
+            let data = json!({
+                "vid": vid.to_string(),
+                "sort": sort,
+                "page": pn,
+                "page_size": ps,
+                "total": items.len(),
+                "items": items,
+            });
+            Ok(CommandDispatchOutcome::Structured {
+                data,
+                human: String::new(),
+            })
+        } else {
+            Box::pin(comments(rt.user_cookie.clone(), vid, sort, pn, ps, proxy))
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
+        }
+    })
+}
+
+fn dispatch_legacy_reply<'a>(
+    vid: biliup::uploader::bilibili::Vid,
+    rpid: u64,
+    message: String,
+    execute: bool,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        let target = format!("{vid}#rpid={rpid}");
+        let is_dry = !execute || flags.dry_run;
+        if execute && flags.read_only {
+            let err = AgentError::read_only_mode("reply");
+            rt.log_audit(flags, "reply", &target, None, &Err(err.clone()), false);
+            return Err(err);
+        }
+        if is_dry {
+            let preview = agent::DryRunPreview::new(
+                "reply",
+                target.clone(),
+                json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }),
+                vec![format!("Posts reply to comment {rpid} on {vid}")],
             );
+            let human = format!(
+                "dry-run: reply to {vid} rpid={rpid}\n{message}\nuse --execute to send"
+            );
+            let pair = (preview.to_value(), human);
+            rt.log_audit(flags, "reply", &target, None, &Ok(pair.clone()), true);
+            return Ok(CommandDispatchOutcome::Structured {
+                data: pair.0,
+                human: pair.1,
+            });
+        }
+        let spec = WriteActionSpec::new("reply", target.clone())
+            .with_params(json!({ "vid": vid.to_string(), "rpid": rpid, "message": message }))
+            .with_effect(format!("Posts public reply to comment {rpid} on {vid}"))
+            .high_risk(true);
+        // Legacy `--execute` already expresses explicit intent in human mode, while
+        // `--json` / `--no-interactive` still enforces `--yes` unless confirmed.
+        if flags.is_machine_output() || flags.no_interactive {
+            if let Err(err) = check_write_gate(flags, &spec) {
+                rt.log_audit(
+                    flags,
+                    "reply",
+                    &target,
+                    Some(spec.params),
+                    &Err(err.clone()),
+                    false,
+                );
+                return Err(err);
+            }
+        }
+        if flags.is_machine_output() {
+            let res = async {
+                let bili = Box::pin(login_by_cookies(rt.user_cookie.clone(), proxy))
+                    .await
+                    .map_err(AgentError::from)?;
+                let ret = Box::pin(bili.reply_comment(&vid, rpid, &message, proxy))
+                    .await
+                    .map_err(AgentError::from)?;
+                Ok((ret, format!("已回复 {vid} rpid={rpid}")))
+            }
+            .await;
+            rt.log_audit(flags, "reply", &target, Some(spec.params), &res, false);
             let (data, human) = res?;
             Ok(CommandDispatchOutcome::Structured { data, human })
+        } else {
+            let res = Box::pin(reply(
+                rt.user_cookie.clone(),
+                vid,
+                rpid,
+                message,
+                true,
+                proxy,
+            ))
+            .await
+            .map(|()| (json!({ "replied": true }), String::new()))
+            .map_err(AgentError::from);
+            rt.log_audit(flags, "reply", &target, Some(spec.params), &res, false);
+            res?;
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
         }
-    }
+    })
+}
+
+fn dispatch_legacy_dump_flv<'a>(
+    file_name: PathBuf,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let expanded = expand_path(file_name);
+        let target = expanded.display().to_string();
+        let spec = WriteActionSpec::new("dump-flv", target.clone())
+            .with_effect(format!("Writes FLV metadata JSON next to {target}"));
+        match check_write_gate(flags, &spec)? {
+            WriteGateOutcome::DryRun(preview) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(flags, "dump-flv", &target, None, &Ok(pair.clone()), true);
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            WriteGateOutcome::Proceed => {}
+        }
+        let res = generate_json(expanded.clone())
+            .map(|()| {
+                let out_path = expanded.with_extension("json");
+                (
+                    json!({
+                        "input": target,
+                        "output": out_path.display().to_string(),
+                    }),
+                    format!("FLV metadata written to {}", out_path.display()),
+                )
+            })
+            .map_err(AgentError::from);
+        rt.log_audit(flags, "dump-flv", &target, None, &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_legacy_download<'a>(
+    url: String,
+    output: String,
+    split_size: Option<u64>,
+    split_time: Option<humantime::Duration>,
+    quality: Option<String>,
+    list_formats: bool,
+    page: Option<usize>,
+    vod: bool,
+    live: bool,
+    extra: crate::downloader::DownloadExtraArgs,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if list_formats {
+            let (data, human) = Box::pin(probe_vod_formats_structured(
+                &url,
+                Some(rt.user_cookie.as_path()),
+                proxy,
+                page,
+            ))
+            .await
+            .map_err(AgentError::from)?;
+            return Ok(CommandDispatchOutcome::Structured { data, human });
+        }
+
+        let spec = WriteActionSpec::new("download", url.clone())
+            .with_params(json!({
+                "url": url,
+                "output": output,
+                "quality": quality,
+                "page": page,
+                "vod": vod,
+                "live": live,
+                "audio_only": extra.audio_only,
+                "cover_only": extra.cover_only,
+                "subtitle_only": extra.subtitle_only,
+                "all_pages": extra.all_pages,
+                "pages": extra.pages,
+                "subtitle_lang": extra.subtitle_lang,
+            }))
+            .with_effect(format!("Downloads media from {url} to '{output}'"));
+
+        match check_write_gate(flags, &spec) {
+            Ok(WriteGateOutcome::DryRun(preview)) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(
+                    flags,
+                    "download",
+                    &url,
+                    Some(spec.params),
+                    &Ok(pair.clone()),
+                    true,
+                );
+                return Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                });
+            }
+            Ok(WriteGateOutcome::Proceed) => {}
+            Err(err) => {
+                rt.log_audit(
+                    flags,
+                    "download",
+                    &url,
+                    Some(spec.params),
+                    &Err(err.clone()),
+                    false,
+                );
+                return Err(err);
+            }
+        }
+
+        let opts = DownloadCliOptions {
+            quality,
+            list_formats: false,
+            page,
+            force_vod: vod,
+            force_live: live,
+        }
+        .with_extra(extra);
+        let res = Box::pin(download_with_extended_options(
+            &url,
+            output.clone(),
+            split_size,
+            split_time,
+            Some(rt.user_cookie.as_path()),
+            proxy,
+            opts,
+        ))
+        .await
+        .map(|()| {
+            (
+                json!({ "downloaded": true, "url": url, "output": output }),
+                String::new(),
+            )
+        })
+        .map_err(AgentError::from);
+        rt.log_audit(flags, "download", &url, Some(spec.params), &res, false);
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn dispatch_legacy_list<'a>(
+    is_pubing: bool,
+    pubed: bool,
+    not_pubed: bool,
+    from_page: u32,
+    max_pages: Option<u32>,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    Box::pin(async move {
+        let proxy = rt.proxy.as_deref();
+        if flags.is_machine_output() {
+            let status = match (is_pubing, pubed, not_pubed) {
+                (true, false, false) => "is_pubing",
+                (false, true, false) => "pubed",
+                (false, false, true) => "not_pubed",
+                _ => "is_pubing,pubed,not_pubed",
+            };
+            let bili = Box::pin(login_by_cookies(rt.user_cookie.clone(), proxy))
+                .await
+                .map_err(AgentError::from)?;
+            let archives = Box::pin(bili.recent_archives(status, from_page, max_pages))
+                .await
+                .map_err(AgentError::from)?;
+            let items: Vec<Value> = archives
+                .iter()
+                .map(|arc| {
+                    json!({
+                        "aid": arc.aid,
+                        "bvid": arc.bvid,
+                        "title": arc.title,
+                        "state": arc.state,
+                        "state_desc": arc.state_desc,
+                        "dtime": arc.dtime,
+                    })
+                })
+                .collect();
+            let data = json!({
+                "status": status,
+                "from_page": from_page,
+                "total": items.len(),
+                "items": items,
+            });
+            Ok(CommandDispatchOutcome::Structured {
+                data,
+                human: String::new(),
+            })
+        } else {
+            Box::pin(list(
+                rt.user_cookie.clone(),
+                is_pubing,
+                pubed,
+                not_pubed,
+                proxy,
+                from_page,
+                max_pages,
+            ))
+            .await
+            .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::AlreadyEmitted)
+        }
+    })
 }
 
 /// Applies validated `--stdin-json` object fields to matching CLI command parameters.
@@ -3429,6 +4034,26 @@ mod tests {
         assert_ne!(
             code, "CONFIRMATION_REQUIRED",
             "allow_write=true must pass --yes and not fail with CONFIRMATION_REQUIRED: {resp}"
+        );
+    }
+
+    #[test]
+    fn execute_command_future_is_small_to_prevent_debug_stack_overflow() {
+        let logging = init_tracing_with("warn", false);
+        let cli = parse(["biliup", "--json", "commands", "--flat"]).unwrap();
+        let fut = execute_command(cli, logging.handle(), None, None);
+        let fut_size = std::mem::size_of_val(&fut);
+        assert!(
+            fut_size <= 512,
+            "execute_command returned Future is too large ({fut_size} bytes > 512); keep top-level dispatch boxed"
+        );
+
+        let cli_inner = parse(["biliup", "--json", "commands", "--flat"]).unwrap();
+        let inner_fut = execute_command_inner(cli_inner, logging.handle(), None, None);
+        let inner_size = std::mem::size_of_val(&inner_fut);
+        assert!(
+            inner_size <= 8192,
+            "execute_command_inner Future is too large ({inner_size} bytes > 8192); keep domain dispatchers boxed"
         );
     }
 }
