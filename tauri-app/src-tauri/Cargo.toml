@@ -18,12 +18,17 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-biliup-cli = { path = "../../crates/biliup-cli" }
+biliup-cli = { path = "../../crates/biliup-cli", default-features = false }
 dunce = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 tracing = "0.1"
+
+# 非 iOS 平台（Windows / Linux / macOS / Android）保持完整多机 Fleet 能力；
+# iOS 单机版关闭 fleet-net，避免上游 n0-dns-resolver / netdev 链接 iPhoneOS.sdk 不存在的 macOS SystemConfiguration 符号。
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+biliup-cli = { path = "../../crates/biliup-cli", features = ["fleet-net"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

@@ -1,18 +1,11 @@
 name: npm
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   release:
     types: [published]
-  workflow_call:
-    inputs:
-      tag:
-        description: 'Release tag，如 v1.2.9'
-        required: true
-        type: string
-      dry_run:
-        description: '只打包、冒烟测试并 npm publish --dry-run，不发布（不需要 NPM_TOKEN）'
-        type: boolean
-        default: false
   # 补发某个已有 Release（如本工作流加入之前的 v1.2.9），或勾选 dry_run 只打包验证
   workflow_dispatch:
     inputs:
@@ -28,8 +21,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: npm-publish-${{ github.event.release.tag_name || inputs.tag }}
-  cancel-in-progress: false
+  group: npm-publish-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  # gh release create 会同时触发 push(tag) 与 release(published)；允许新事件取消刚启动的重复运行，
+  # 既确保推 tag 发版时以顶层工作流身份通过 npm OIDC Trusted Publishing，又避免同一版本跑两遍。
+  cancel-in-progress: true
 
 jobs:
   publish:
@@ -44,8 +39,8 @@ jobs:
       # trusted publishing（OIDC）与 npm publish --provenance
       id-token: write
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.dry_run }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
 

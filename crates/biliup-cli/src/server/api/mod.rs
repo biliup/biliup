@@ -24,12 +24,19 @@ pub mod editor;
 pub mod endpoints;
 pub mod files;
 /// 控制面的节点与加入票据（默认控制面角色下注册）
+#[cfg(feature = "fleet-net")]
 pub mod fleet;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_alerts;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_config;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_ha;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_handback;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_local;
+#[cfg(feature = "fleet-net")]
 pub mod fleet_rooms;
 /// 录制中直播间的封面 / 头像图片代理
 pub mod live_media;

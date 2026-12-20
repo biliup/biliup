@@ -10,53 +10,166 @@
 //! 被移除的节点把原受管主播转成本地并暂停，等管理员确认后恢复（[`revoked`]）。
 //! 控制面自己也可以在「节点」页启用一个「本机」节点，与远端节点一样接收分派（[`local`]，F5）。
 
+#[cfg(feature = "fleet-net")]
 pub mod accounts;
+#[cfg(feature = "fleet-net")]
 pub mod alerts;
+#[cfg(feature = "fleet-net")]
 pub mod assignments;
+#[cfg(feature = "fleet-net")]
 pub mod config_store;
+#[cfg(feature = "fleet-net")]
 pub mod controller;
-#[cfg(test)]
+#[cfg(all(test, feature = "fleet-net"))]
 mod e2e_tests;
 pub mod events;
+#[cfg(feature = "fleet-net")]
 pub mod guard;
+#[cfg(feature = "fleet-net")]
 pub mod ha;
+#[cfg(feature = "fleet-net")]
 pub mod intake;
+#[cfg(feature = "fleet-net")]
 pub mod labels;
+#[cfg(feature = "fleet-net")]
 pub mod layers;
+#[cfg(feature = "fleet-net")]
 pub mod local;
+#[cfg(feature = "fleet-net")]
 pub mod model;
+#[cfg(feature = "fleet-net")]
 pub mod net;
+#[cfg(feature = "fleet-net")]
 pub mod node;
+#[cfg(feature = "fleet-net")]
 pub mod node_config;
+#[cfg(feature = "fleet-net")]
 pub mod placement;
+#[cfg(feature = "fleet-net")]
 pub mod protocol;
+#[cfg(feature = "fleet-net")]
 pub mod reconcile;
+#[cfg(feature = "fleet-net")]
 pub mod relay;
+#[cfg(feature = "fleet-net")]
 pub mod revoked;
+#[cfg(feature = "fleet-net")]
 pub mod store;
+#[cfg(feature = "fleet-net")]
 pub mod ticket;
 
+#[cfg(not(feature = "fleet-net"))]
+pub mod ha {
+    //! 无 `fleet-net` 构建（如 iOS 单机版）下的 HA 空实现：单机不参与主备配对，全部钩子零开销放行。
+
+    use crate::server::core::downloader::SegmentInfo;
+    use crate::server::errors::AppResult;
+    use crate::server::infrastructure::context::Context;
+    use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
+    use async_channel::Receiver;
+    use futures::stream::Inspect;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct UnitOutput {
+        pub seen: usize,
+        pub sent: usize,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Hold {
+        pub reason: String,
+        pub quick: bool,
+    }
+
+    pub struct Plan;
+
+    impl Plan {
+        pub async fn run<F>(
+            self,
+            _rx: Inspect<Receiver<SegmentInfo>, F>,
+            _ctx: &Context,
+            _upload_config: &UploadStreamer,
+        ) -> AppResult<()>
+        where
+            F: FnMut(&SegmentInfo),
+        {
+            Ok(())
+        }
+    }
+
+    pub fn config_changed() {}
+
+    pub fn hold_recording(_url: &str) -> Option<Hold> {
+        None
+    }
+
+    pub fn unit_started(_ctx: &Context) {}
+
+    pub fn unit_ended(_ctx: &Context, _output: UnitOutput) {}
+
+    pub fn yield_recording(_ctx: &Context) -> bool {
+        false
+    }
+
+    pub async fn stop_requested(_ctx: &Context) {
+        std::future::pending::<()>().await;
+    }
+
+    pub fn auto_clip_allowed(_ctx: &Context) -> bool {
+        true
+    }
+
+    pub async fn upload_plan(_ctx: &Context) -> Option<Plan> {
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    }
+}
+
 use crate::server::errors::{AppError, AppResult};
+#[cfg(feature = "fleet-net")]
 use crate::server::infrastructure::connection_pool::ConnectionManager;
 use crate::server::infrastructure::service_register::ServiceRegister;
+#[cfg(feature = "fleet-net")]
 use controller::{Controller, RelaySetup};
-use error_stack::{ResultExt, bail};
+#[cfg(feature = "fleet-net")]
+use error_stack::ResultExt;
+use error_stack::bail;
+#[cfg(feature = "fleet-net")]
 use guard::ManagedHandle;
+#[cfg(feature = "fleet-net")]
 use iroh::endpoint::{Connection, PortmapperConfig, QuicTransportConfig, VarInt, presets};
+#[cfg(feature = "fleet-net")]
 use iroh::{Endpoint, RelayMap, RelayMode, SecretKey};
+#[cfg(feature = "fleet-net")]
 use protocol::CloseCode;
+#[cfg(feature = "fleet-net")]
 use relay::{EmbeddedRelay, FleetAccess};
+#[cfg(feature = "fleet-net")]
 use revoked::{Revoked, RevokedHandle};
+#[cfg(feature = "fleet-net")]
 use sqlx::migrate::Migrator;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "fleet-net")]
+use std::path::PathBuf;
 use std::str::FromStr;
+#[cfg(feature = "fleet-net")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "fleet-net")]
 use std::time::Duration;
+#[cfg(feature = "fleet-net")]
 use tracing::{error, info, warn};
+#[cfg(not(feature = "fleet-net"))]
+use tracing::info;
 use url::Url;
 
 /// 控制面独立库的迁移，与主库 `migrations/` 各自编号
+#[cfg(feature = "fleet-net")]
 pub static FLEET_MIGRATOR: Migrator = sqlx::migrate!("./fleet_migrations");
 
 pub const FLEET_DB: &str = "data/fleet.sqlite3";
@@ -67,7 +180,9 @@ pub const JOIN_TICKET_ENV: &str = "BILIUP_JOIN_TICKET";
 /// 配合 [`JOIN_TICKET_ENV`]：为 `1` / `true` 时等同 `biliup node join --allow-hooks`
 pub const JOIN_ALLOW_HOOKS_ENV: &str = "BILIUP_JOIN_ALLOW_HOOKS";
 
+#[cfg(feature = "fleet-net")]
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
+#[cfg(feature = "fleet-net")]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `--relay-listen <addr|off>`
@@ -118,6 +233,7 @@ pub struct FleetOptions {
 }
 
 /// A config-file restart must not recreate monitors already transferred to the cluster.
+#[cfg(feature = "fleet-net")]
 pub async fn persisted_room_mode() -> AppResult<bool> {
     if !Path::new(FLEET_DB)
         .try_exists()
@@ -138,6 +254,7 @@ pub async fn persisted_room_mode() -> AppResult<bool> {
 }
 
 /// `/v1/me` 里的能力标记，前端据此显示任务平台中的节点管理与托管提示
+#[cfg(feature = "fleet-net")]
 #[derive(Debug, Clone, Default)]
 pub struct FleetCapability {
     pub controller: bool,
@@ -148,8 +265,10 @@ pub struct FleetCapability {
     pub revoked: Option<RevokedHandle>,
 }
 
+#[cfg(feature = "fleet-net")]
 const MODE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM fleet_nodes WHERE revoked_at IS NULL AND local_member=0) OR EXISTS(SELECT 1 FROM fleet_rooms) OR EXISTS(SELECT 1 FROM fleet_room_intake)";
 
+#[cfg(feature = "fleet-net")]
 impl FleetCapability {
     /// Registration, not connectivity: the last offline worker still belongs to the fleet.
     pub async fn rooms_managed(&self) -> Result<bool, sqlx::Error> {
@@ -195,6 +314,7 @@ impl FleetCapability {
 }
 
 /// 本进程在 Fleet 里的角色，以及被移除后等确认恢复的主播
+#[cfg(feature = "fleet-net")]
 #[derive(Clone, Default)]
 pub struct Fleet {
     role: Role,
@@ -203,6 +323,7 @@ pub struct Fleet {
     services: Option<ServiceRegister>,
 }
 
+#[cfg(feature = "fleet-net")]
 #[derive(Clone, Default)]
 enum Role {
     #[default]
@@ -211,6 +332,7 @@ enum Role {
     Node(Arc<Mutex<Option<node::NodeAgent>>>, ManagedHandle),
 }
 
+#[cfg(feature = "fleet-net")]
 impl Fleet {
     /// 控制面：「本机」节点随时可能被启用、关闭，被移除清单与它共用并一直挂着，
     /// 运行中关闭「本机」时暂停的主播马上出现在 `/v1/me` 与「全部恢复」里，不用等重启
@@ -337,6 +459,7 @@ impl Fleet {
 }
 
 /// 默认开启控制面，已加入或正在加入其他控制面时保留节点角色。
+#[cfg(feature = "fleet-net")]
 pub async fn start(options: &FleetOptions, services: &ServiceRegister) -> AppResult<Fleet> {
     let allow_hooks = std::env::var(JOIN_ALLOW_HOOKS_ENV)
         .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
@@ -351,6 +474,7 @@ pub async fn start(options: &FleetOptions, services: &ServiceRegister) -> AppRes
 }
 
 // Explicit paths also let startup be exercised without changing the process working directory.
+#[cfg(feature = "fleet-net")]
 async fn start_with(
     options: &FleetOptions,
     services: &ServiceRegister,
@@ -421,6 +545,7 @@ async fn start_with(
     }
 }
 
+#[cfg(feature = "fleet-net")]
 fn join_ticket_env() -> Option<String> {
     std::env::var(JOIN_TICKET_ENV)
         .ok()
@@ -429,6 +554,7 @@ fn join_ticket_env() -> Option<String> {
 
 /// 已加入（或即将按 [`JOIN_TICKET_ENV`] 加入）控制面的节点不能用 `--config` 启动：
 /// 房间与模板归控制面管，配置文件里的主播会与托管行打架（D7）。
+#[cfg(feature = "fleet-net")]
 pub fn reject_config_file(config_path: Option<&Path>) -> AppResult<()> {
     let Some(path) = config_path else {
         return Ok(());
@@ -451,6 +577,7 @@ pub fn reject_config_file(config_path: Option<&Path>) -> AppResult<()> {
 }
 
 /// 控制面，以及启用过的「本机」节点。没启用时 [`local::LocalNode`] 只是个空壳，不读写任何文件。
+#[cfg(feature = "fleet-net")]
 async fn start_controller_role(
     options: &FleetOptions,
     services: &ServiceRegister,
@@ -476,6 +603,7 @@ async fn start_controller_role(
     Ok(Fleet::controller(controller, local, managed, revoked))
 }
 
+#[cfg(feature = "fleet-net")]
 async fn start_controller(options: &FleetOptions, database: &Path) -> AppResult<Arc<Controller>> {
     let pool = ConnectionManager::new_pool_with(&database.to_string_lossy(), &FLEET_MIGRATOR)
         .await
@@ -541,6 +669,7 @@ async fn start_controller(options: &FleetOptions, database: &Path) -> AppResult<
 
 /// 控制面与节点共用的 iroh 端点配置：`presets::Minimal`、不做端口映射、不用 n0 的 relay 与 DNS 发现，
 /// 只连给定的 relay；keep-alive 5 s、空闲 30 s 断开。`accept` 为真时接受 `biliup/fleet/1` 连接。
+#[cfg(feature = "fleet-net")]
 pub(crate) async fn bind_endpoint(
     secret: SecretKey,
     relays: RelayMap,
@@ -568,10 +697,79 @@ pub(crate) async fn bind_endpoint(
         .change_context(AppError::Custom("could not bind the iroh endpoint".into()))
 }
 
+#[cfg(feature = "fleet-net")]
 pub(crate) fn close_with(connection: &Connection, code: CloseCode) {
     connection.close(VarInt::from_u32(code as u32), code.as_str().as_bytes());
 }
 
+#[cfg(not(feature = "fleet-net"))]
+pub async fn persisted_room_mode() -> AppResult<bool> {
+    Ok(false)
+}
+
+#[cfg(not(feature = "fleet-net"))]
+#[derive(Debug, Clone, Default)]
+pub struct FleetCapability {
+    pub controller: bool,
+}
+
+#[cfg(not(feature = "fleet-net"))]
+impl FleetCapability {
+    pub async fn rooms_managed(&self) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+
+    pub fn is_paired_node(&self) -> bool {
+        false
+    }
+
+    pub fn managed_view(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    pub fn revoked_view(&self) -> Option<serde_json::Value> {
+        None
+    }
+}
+
+#[cfg(not(feature = "fleet-net"))]
+#[derive(Clone, Default)]
+pub struct Fleet;
+
+#[cfg(not(feature = "fleet-net"))]
+impl Fleet {
+    pub fn capability(&self) -> FleetCapability {
+        FleetCapability::default()
+    }
+
+    pub fn guard(&self, router: axum::Router<()>) -> axum::Router<()> {
+        router
+    }
+
+    pub fn router(&self) -> Option<axum::Router<()>> {
+        None
+    }
+
+    pub async fn shutdown(&self) {}
+}
+
+#[cfg(not(feature = "fleet-net"))]
+pub async fn start(options: &FleetOptions, _services: &ServiceRegister) -> AppResult<Fleet> {
+    if options.controller {
+        bail!(AppError::Custom(
+            "当前构建未启用多机 Fleet 控制面功能（fleet-net）".into()
+        ));
+    }
+    info!("fleet-net feature disabled; running in standalone single-device mode");
+    Ok(Fleet)
+}
+
+#[cfg(not(feature = "fleet-net"))]
+pub fn reject_config_file(_config_path: Option<&Path>) -> AppResult<()> {
+    Ok(())
+}
+
+#[cfg(feature = "fleet-net")]
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -601,6 +799,7 @@ mod tests {
 
     /// 已发布的 Fleet 迁移同样是只读历史，规矩与主库的 `shipped_migration_checksums_are_frozen` 相同：
     /// 修 SQL 只能新增迁移文件。
+    #[cfg(feature = "fleet-net")]
     #[test]
     fn shipped_fleet_migration_checksums_are_frozen() {
         const FROZEN: &[(i64, &str)] = &[
@@ -652,6 +851,7 @@ mod tests {
         assert_eq!(embedded, frozen);
     }
 
+    #[cfg(feature = "fleet-net")]
     #[tokio::test]
     async fn fleet_database_is_separate_and_numbered_from_one() {
         let dir = tempfile::tempdir().unwrap();

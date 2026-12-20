@@ -9,6 +9,11 @@ on:
         description: '要构建并上传桌面安装包的 Release tag，如 v1.3.8'
         required: true
         type: string
+      upload_release:
+        description: '将构建出的安装包上传到指定 tag 的已有 Release'
+        required: false
+        type: boolean
+        default: true
   # 手动触发默认只构建并作为 artifact 上传；仅在显式提供 tag 且勾选 upload_release 时上传至对应 Release
   workflow_dispatch:
     inputs:
@@ -188,10 +193,11 @@ jobs:
   publish:
     name: Upload to release
     needs: build
+    # 注意：被 workflow_call 调用时 github.event_name 是调用方事件（如 push / workflow_dispatch），
+    # 不会等于 'workflow_call'；统一通过 inputs.tag && inputs.upload_release（workflow_call 默认 true）控制。
     if: >-
       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-      github.event_name == 'workflow_call' ||
-      (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.upload_release)
+      (inputs.tag != '' && inputs.upload_release)
     permissions:
       contents: write
     runs-on: ubuntu-latest
