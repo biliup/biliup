@@ -67,8 +67,19 @@ for i in "${!dirs[@]}"; do
     continue
   fi
 
-  # 发布前的查询可能读到 registry 缓存的旧数据，失败后再查一次：已在 registry 上就等同跳过
-  if is_published "$name" "$version"; then
+  # 发布前的查询可能读到 registry 缓存的旧数据，大包也可能处于 npm 异步入库队列中，
+  # 失败后按短退避重试查询：一旦在 registry 上可见就等同跳过
+  already_visible=false
+  for delay in ${NPM_PUBLISH_RECHECK_DELAYS:-0 5 10 15}; do
+    if [ "$delay" -gt 0 ]; then
+      sleep "$delay"
+    fi
+    if is_published "$name" "$version"; then
+      already_visible=true
+      break
+    fi
+  done
+  if [ "$already_visible" = true ]; then
     echo "skip $name@$version: already published (npm publish failed, but the version is on the registry)"
     skipped+=("$name@$version")
     continue

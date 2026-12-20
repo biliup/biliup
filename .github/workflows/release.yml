@@ -259,23 +259,15 @@ jobs:
           tag: ${{ needs.prepare.outputs.tag }}
           overwrite: true
 
-  # GITHUB_TOKEN 创建/更新的 Release 不会触发独立的 on: release 工作流，由发版流水线直接串联下游发布
+  # GITHUB_TOKEN 创建/更新的 Release 不会触发独立的 on: release 工作流，由发版流水线直接串联桌面安装包发布。
+  # npm 发布使用 OIDC Trusted Publishing，npmjs.org 严格校验顶层调用方工作流文件名（已绑定 npm-publish.yml）；
+  # 若由 release.yml 通过 workflow_call 串联，顶层 workflow_ref 会变为 release.yml 导致 PUT 报 E404，
+  # 因此 npm-publish.yml 保持由独立的 on: release (published) 或手动 workflow_dispatch 触发。
   desktop:
     name: Desktop (Windows)
     needs: [prepare, publish]
     permissions:
       contents: write
     uses: ./.github/workflows/desktop-publish.yml
-    with:
-      tag: ${{ needs.prepare.outputs.tag }}
-
-  npm:
-    name: Publish to npm
-    needs: [prepare, publish]
-    permissions:
-      contents: read
-      id-token: write
-    secrets: inherit
-    uses: ./.github/workflows/npm-publish.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}

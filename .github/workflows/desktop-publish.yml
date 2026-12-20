@@ -209,12 +209,15 @@ jobs:
     - name: Upload installers and update release notes
       shell: bash
       run: |
-        shopt -s nullglob
-        files=(installers/*.exe installers/*.msi)
+        # upload-artifact@v7 同时打包 nsis/*.exe 和 msi/*.msi 时会保留 nsis/ 与 msi/ 子目录，需递归查找
+        mapfile -d '' files < <(find installers -type f \( -name '*.exe' -o -name '*.msi' \) -print0 | sort -z)
         if [ "${#files[@]}" -eq 0 ]; then
           echo "::error::No desktop installer artifacts found in installers/"
+          find installers -maxdepth 3 -ls || true
           exit 1
         fi
+        printf 'Uploading desktop installers:\n'
+        printf '  %s\n' "${files[@]}"
         gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
         body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
         if ! grep -q 'biliup-desktop-notes' <<<"$body"; then
