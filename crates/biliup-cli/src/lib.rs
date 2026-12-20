@@ -1,3 +1,4 @@
+pub mod agent_skill_cli;
 pub mod cli;
 pub mod downloader;
 pub mod entry;
