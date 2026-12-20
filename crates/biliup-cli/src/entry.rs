@@ -925,11 +925,12 @@ pub async fn execute_command(
                         });
                     }
                     Ok(WriteGateOutcome::Proceed) => {
-                        let res = history_cli::run(
+                        let res = history_cli::run_with_config_dir(
                             args,
                             rt.user_cookie.clone(),
                             proxy,
                             WriteGate::confirmed(),
+                            &rt.config_dir,
                         )
                         .await
                         .map_err(AgentError::from);
@@ -961,9 +962,15 @@ pub async fn execute_command(
             let (data, human) = if matches!(args.action, HistoryAction::SearchLocal { .. }) {
                 history_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
             } else {
-                history_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?
+                history_cli::run_with_config_dir(
+                    args,
+                    rt.user_cookie.clone(),
+                    proxy,
+                    WriteGate::default(),
+                    &rt.config_dir,
+                )
+                .await
+                .map_err(AgentError::from)?
             };
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
@@ -1014,9 +1021,15 @@ pub async fn execute_command(
                         comment_cli::execute_draft_local(&args, &config_dir)
                             .map_err(AgentError::from)
                     } else {
-                        comment_cli::run(args, user_cookie, proxy, gate)
-                            .await
-                            .map_err(AgentError::from)
+                        comment_cli::run_with_config_dir(
+                            args,
+                            user_cookie,
+                            proxy,
+                            gate,
+                            &config_dir,
+                        )
+                        .await
+                        .map_err(AgentError::from)
                     }
                 })
                 .await;
@@ -1030,9 +1043,15 @@ pub async fn execute_command(
                 comment_cli::execute_draft_local(&args, &rt.config_dir)
                     .map_err(AgentError::from)?
             } else {
-                comment_cli::run(args, rt.user_cookie.clone(), proxy, WriteGate::default())
-                    .await
-                    .map_err(AgentError::from)?
+                comment_cli::run_with_config_dir(
+                    args,
+                    rt.user_cookie.clone(),
+                    proxy,
+                    WriteGate::default(),
+                    &rt.config_dir,
+                )
+                .await
+                .map_err(AgentError::from)?
             };
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
@@ -1086,9 +1105,10 @@ pub async fn execute_command(
         }
         Commands::Analytics(args) => {
             if let Some(spec) = analytics_write_spec(&args.action) {
+                let config_dir = rt.config_dir.clone();
                 let user_cookie = rt.user_cookie.clone();
                 return run_gated_community_write(&rt, &flags, spec, |_gate| async move {
-                    analytics_cli::run(args, user_cookie, proxy)
+                    analytics_cli::run_with_config_dir(args, user_cookie, proxy, &config_dir)
                         .await
                         .map_err(AgentError::from)
                 })
@@ -1102,9 +1122,14 @@ pub async fn execute_command(
             ) {
                 analytics_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
             } else {
-                analytics_cli::run(args, rt.user_cookie.clone(), proxy)
-                    .await
-                    .map_err(AgentError::from)?
+                analytics_cli::run_with_config_dir(
+                    args,
+                    rt.user_cookie.clone(),
+                    proxy,
+                    &rt.config_dir,
+                )
+                .await
+                .map_err(AgentError::from)?
             };
             Ok(CommandDispatchOutcome::Structured { data, human })
         }
@@ -2753,6 +2778,16 @@ fn message_write_spec(action: &MessageAction) -> Option<WriteActionSpec> {
                 .with_params(json!({ "talker_id": talker_id, "text": text }))
                 .with_effect(format!("Sends private direct message to uid {talker_id}"))
                 .high_risk(true),
+        ),
+        MessageAction::Ack {
+            talker_id,
+            ack_seqno,
+        } => Some(
+            WriteActionSpec::new("message.ack", talker_id.to_string())
+                .with_params(json!({ "talker_id": talker_id, "ack_seqno": ack_seqno }))
+                .with_effect(format!(
+                    "Marks private message session with user {talker_id} as read up to seqno {ack_seqno}"
+                )),
         ),
         _ => None,
     }

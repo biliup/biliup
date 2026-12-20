@@ -1675,6 +1675,21 @@ pub fn builtin_descriptors() -> BTreeMap<&'static str, CommandDescriptor> {
             ],
         ),
         desc(
+            "message ack",
+            true,
+            "write",
+            true,
+            false,
+            &["Marks a private direct message session as read up to the given sequence number"],
+            &["biliup --json --dry-run message ack 12345 --ack-seqno 99"],
+            json!({"type": "object"}),
+            &[
+                ErrorCode::AuthRequired,
+                ErrorCode::AuthExpired,
+                ErrorCode::ReadOnlyMode,
+            ],
+        ),
+        desc(
             "live start",
             true,
             "admin",

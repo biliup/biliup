@@ -2265,7 +2265,7 @@ mod tests {
         assert!(manifest.sha256.is_some());
         assert!(src_dir.join("SKILL.md").exists());
 
-        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        let mgr = PluginManager::new(&cfg_dir);
 
         // Wrong --sha256 must fail installation.
         let wrong_sha = "0".repeat(64);
@@ -2333,7 +2333,7 @@ mod tests {
         )
         .unwrap();
 
-        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        let mgr = PluginManager::new(&cfg_dir);
         // Without --grant credentials, must return CONFIRMATION_REQUIRED.
         let err = mgr
             .install(src_dir.to_str().unwrap(), None, &[], None, false, &ctx)
@@ -2391,7 +2391,7 @@ mod tests {
         ctx.yes = true;
 
         scaffold_plugin(&src_dir, Some("lifecycle-demo"), PluginKind::Command).unwrap();
-        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        let mgr = PluginManager::new(&cfg_dir);
         mgr.install(src_dir.to_str().unwrap(), None, &[], None, false, &ctx)
             .await
             .unwrap();
@@ -2586,7 +2586,7 @@ mod tests {
         )
         .unwrap();
 
-        let mgr = PluginManager::with_version(&cfg_dir, "1.4.0");
+        let mgr = PluginManager::new(&cfg_dir);
         mgr.install(src_dir.to_str().unwrap(), None, &[], None, false, &ctx)
             .await
             .unwrap();

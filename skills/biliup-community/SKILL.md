@@ -90,6 +90,7 @@ biliup --json dynamic delete <dynamic_id> --dry-run
 biliup --json message sessions
 biliup --json message history <talker_id>
 biliup --json message send <talker_id> <text> --dry-run
+biliup --json message ack <talker_id> --ack-seqno <seqno> --dry-run
 ```
 
 ## Write Safety & Confirmation Rules

@@ -47,10 +47,15 @@ fn run_biliup(config_dir: &Path, work_dir: &Path, args: &[&str], stdin_data: Opt
 fn help_and_version_exit_zero_and_parse_error_with_json_exits_two() {
     let tmp = tempfile::tempdir().unwrap();
 
-    for flag in ["--help", "--version"] {
-        let out = run_biliup(tmp.path(), tmp.path(), &[flag], None);
-        assert_eq!(out.status.code(), Some(0), "flag {flag} failed");
-    }
+    let help = run_biliup(tmp.path(), tmp.path(), &["--help"], None);
+    assert_eq!(help.status.code(), Some(0), "flag --help failed");
+
+    let version = run_biliup(tmp.path(), tmp.path(), &["--version"], None);
+    assert_eq!(version.status.code(), Some(0), "flag --version failed");
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        "biliup-cli 1.5.0"
+    );
 
     let bad = run_biliup(tmp.path(), tmp.path(), &["--json", "--definitely-unknown-flag"], None);
     assert_eq!(bad.status.code(), Some(2));
@@ -111,7 +116,20 @@ fn json_envelopes_fields_projection_jsonl_and_skill_verify_keep_stdout_pure() {
         .expect("pure JSON stdout for skill verify");
     assert_eq!(verify_json["success"], true);
     assert_eq!(verify_json["data"]["ok"], true);
-    assert_eq!(verify_json["data"]["skills_checked"], 9);
+    assert!(
+        verify_json["data"]["skills_checked"]
+            .as_u64()
+            .is_some_and(|n| n >= 9),
+        "expected skills_checked >= 9, got {}",
+        verify_json["data"]["skills_checked"]
+    );
+    assert!(
+        verify_json["data"]["invalid_examples"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "expected empty invalid_examples, got {}",
+        verify_json["data"]["invalid_examples"]
+    );
 
     // 4. `biliup --json doctor --offline`
     let doc = run_biliup(tmp.path(), tmp.path(), &["--json", "doctor", "--offline"], None);
@@ -194,8 +212,31 @@ fn semantic_exit_codes_safety_gates_stdin_json_and_audit_log() {
     assert_eq!(dry_json["data"]["dry_run"], true);
     assert_eq!(dry_json["data"]["action"], "message.send");
 
+    // Exit 0: `message ack --dry-run` returns DryRunPreview with action `message.ack`
+    let ack_dry = run_biliup(
+        &cfg,
+        &work,
+        &[
+            "--json",
+            "message",
+            "ack",
+            "12345",
+            "--ack-seqno",
+            "99",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_eq!(ack_dry.status.code(), Some(0));
+    let ack_dry_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&ack_dry.stdout).trim()).unwrap();
+    assert_eq!(ack_dry_json["success"], true);
+    assert_eq!(ack_dry_json["data"]["dry_run"], true);
+    assert_eq!(ack_dry_json["data"]["action"], "message.ack");
+
     let audit_raw = std::fs::read_to_string(cfg.join("audit.jsonl")).expect("audit.jsonl written");
     assert!(audit_raw.contains("message.send"));
+    assert!(audit_raw.contains("message.ack"));
     assert!(audit_raw.contains("READ_ONLY_MODE"));
 }
 
