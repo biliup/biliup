@@ -7,6 +7,7 @@ pub mod index_tap;
 pub mod live;
 pub mod preview;
 pub mod util;
+pub mod vod;
 
 // fn retry<O, E: std::fmt::Display>(mut f: impl FnMut() -> Result<O, E>) -> Result<O, E> {
 //     let mut retries = 0;
