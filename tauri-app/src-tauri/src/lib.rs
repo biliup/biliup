@@ -2,6 +2,7 @@
 //! its Web UI in a WebView.
 
 mod data_dir;
+mod mobile;
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -27,9 +28,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_PUMP_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_LABEL: &str = "main";
 /// Where Tauri serves the bundled `static/` directory.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 const STARTUP_PAGE: &str = "http://tauri.localhost/";
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 const STARTUP_PAGE: &str = "tauri://localhost/";
 /// Where the installer puts ffmpeg under the resource directory; the release
 /// workflow adds it through `tauri.ffmpeg.conf.json`.
@@ -60,6 +61,7 @@ enum StartupWorkdir {
     Deferred {
         install_dir: PathBuf,
     },
+    #[cfg(desktop)]
     NeedsPrompt {
         install_dir: PathBuf,
     },
@@ -74,6 +76,7 @@ fn switch_working_dir(data_dir: &Path) -> Result<(), String> {
 
 /// Resolves and switches into the data directory before `tauri::Builder` creates
 /// any plugin, runtime or WebView threads, avoiding multi-threaded `chdir`.
+#[cfg(desktop)]
 fn prepare_workdir_before_runtime(identifier: &str) -> StartupWorkdir {
     let Some(install_dir) = install_dir() else {
         return StartupWorkdir::Failed("无法确定程序所在目录".into());
@@ -96,11 +99,18 @@ fn prepare_workdir_before_runtime(identifier: &str) -> StartupWorkdir {
     }
 }
 
+#[cfg(mobile)]
+fn prepare_workdir_before_runtime(_identifier: &str) -> StartupWorkdir {
+    StartupWorkdir::Deferred {
+        install_dir: PathBuf::new(),
+    }
+}
+
 fn build_main_window<M: Manager<tauri::Wry>>(manager: &M) -> tauri::Result<WebviewWindow> {
-    WebviewWindowBuilder::new(manager, WINDOW_LABEL, WebviewUrl::default())
-        .title("biliup")
-        .inner_size(1280.0, 800.0)
-        .build()
+    let builder = WebviewWindowBuilder::new(manager, WINDOW_LABEL, WebviewUrl::default());
+    #[cfg(desktop)]
+    let builder = builder.title("biliup").inner_size(1280.0, 800.0);
+    builder.build()
 }
 
 fn spawn_server_startup(
@@ -108,10 +118,14 @@ fn spawn_server_startup(
     window: WebviewWindow,
     install_dir: PathBuf,
     data_dir: PathBuf,
+    downloads_dir: PathBuf,
 ) {
     let resource_dir = app.path().resource_dir().ok();
     let ffmpeg = bundled_ffmpeg(resource_dir.clone());
     let render_tools = bundled_render_tools(resource_dir);
+    if let Some(state) = app.try_state::<mobile::RuntimeState>() {
+        state.set_paths(&data_dir, &downloads_dir, ffmpeg.is_some());
+    }
     std::thread::spawn(move || {
         let legacy_roots = data_dir::legacy_roots(&install_dir);
         start(
@@ -131,14 +145,34 @@ pub fn run() {
     let context = tauri::generate_context!();
     let startup_dir = prepare_workdir_before_runtime(&context.config().identifier);
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_or_reopen_main_window(app);
         }))
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+
+    let app = builder
+        .manage(mobile::RuntimeState::new(mobile::initial_runtime_info()))
+        .invoke_handler(tauri::generate_handler![mobile::get_runtime_info])
         .setup(move |app| {
             let startup_dir = match startup_dir {
                 StartupWorkdir::Deferred { install_dir } => {
+                    #[cfg(mobile)]
+                    {
+                        match data_dir::resolve_mobile_data_dir(app.handle()) {
+                            Ok((data_dir, _downloads_dir)) => match switch_working_dir(&data_dir) {
+                                Ok(()) => StartupWorkdir::Ready {
+                                    install_dir,
+                                    data_dir,
+                                },
+                                Err(message) => StartupWorkdir::Failed(message),
+                            },
+                            Err(message) => StartupWorkdir::Failed(message),
+                        }
+                    }
+                    #[cfg(desktop)]
                     match data_dir::resolve_with_app(app.handle(), &install_dir) {
                         Ok(data_dir::InitialDataDir::Ready(data_dir)) => {
                             match switch_working_dir(&data_dir) {
@@ -163,13 +197,21 @@ pub fn run() {
                     install_dir,
                     data_dir,
                 } => {
+                    let downloads_dir = data_dir::downloads_dir_for(&data_dir);
                     let window = build_main_window(app)?;
-                    spawn_server_startup(app.handle().clone(), window, install_dir, data_dir);
+                    spawn_server_startup(
+                        app.handle().clone(),
+                        window,
+                        install_dir,
+                        data_dir,
+                        downloads_dir,
+                    );
                 }
                 StartupWorkdir::Failed(message) => {
                     let window = build_main_window(app)?;
                     show_error(&window, &message);
                 }
+                #[cfg(desktop)]
                 StartupWorkdir::NeedsPrompt { install_dir } => {
                     // Prompt before creating any WebView window; apply `set_current_dir`
                     // on the main thread prior to building the WebView and starting the server.
@@ -182,12 +224,14 @@ pub fn run() {
                         let _ = app_handle.run_on_main_thread(move || match picked {
                             Ok(Some(data_dir)) => match switch_working_dir(&data_dir) {
                                 Ok(()) => {
+                                    let downloads_dir = data_dir::downloads_dir_for(&data_dir);
                                     if let Ok(window) = build_main_window(&main_app) {
                                         spawn_server_startup(
                                             main_app,
                                             window,
                                             install_dir,
                                             data_dir,
+                                            downloads_dir,
                                         );
                                     }
                                 }
@@ -214,6 +258,7 @@ pub fn run() {
 
     match app {
         Ok(app) => app.run(|app, event| match event {
+            #[cfg(desktop)]
             RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::CloseRequested { api, .. },
@@ -223,6 +268,7 @@ pub fn run() {
                     api.prevent_close();
                 }
             }
+            #[cfg(desktop)]
             RunEvent::ExitRequested {
                 code: None, api, ..
             } => {
@@ -230,13 +276,18 @@ pub fn run() {
                     api.prevent_exit();
                 }
             }
+            #[cfg(mobile)]
+            RunEvent::Resumed => {
+                mobile::handle_mobile_resume(app);
+            }
             RunEvent::Exit => {
                 stop_server(app);
             }
             _ => {}
         }),
         Err(err) => {
-            eprintln!("[biliup] failed to start the desktop app: {err}");
+            eprintln!("[biliup] failed to start the app: {err}");
+            #[cfg(desktop)]
             std::process::exit(1);
         }
     }
@@ -314,6 +365,9 @@ fn start(
             port,
             "port {DEFAULT_PORT} is in use, using a free port instead"
         );
+    }
+    if let Some(state) = app.try_state::<mobile::RuntimeState>() {
+        state.set_server_port(port);
     }
 
     let session_token = entry::generate_desktop_session_token();
@@ -404,6 +458,7 @@ fn start(
 /// Starts asynchronous server shutdown without blocking the main UI message pump.
 /// Returns `true` when an embedded server is active and exit should wait for
 /// the background shutdown task to call `app.exit(0)`.
+#[cfg(desktop)]
 fn request_async_shutdown(app: &AppHandle) -> bool {
     let Some(server) = app.try_state::<Server>() else {
         return false;
@@ -435,6 +490,7 @@ fn request_async_shutdown(app: &AppHandle) -> bool {
     true
 }
 
+#[cfg(desktop)]
 async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
     let Some(server) = app.try_state::<Server>() else {
         return;
@@ -524,10 +580,17 @@ async fn web_ui_ready(port: u16) -> bool {
 }
 
 fn bundled_ffmpeg(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
-    // On Windows resource_dir() is a `\\?\` path; this one ends up in logs and GET /v1/tools.
-    let mut path = dunce::simplified(&resource_dir?).to_path_buf();
-    path.extend(BUNDLED_FFMPEG);
-    Some(path).filter(|path| path.is_file())
+    #[cfg(target_os = "android")]
+    {
+        mobile::discover_android_ffmpeg(resource_dir.as_deref())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // On Windows resource_dir() is a `\\?\` path; this one ends up in logs and GET /v1/tools.
+        let mut path = dunce::simplified(&resource_dir?).to_path_buf();
+        path.extend(BUNDLED_FFMPEG);
+        Some(path).filter(|path| path.is_file())
+    }
 }
 
 fn bundled_render_tools(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
@@ -539,6 +602,7 @@ fn bundled_render_tools(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
 
 /// Where this executable lives. The old PyInstaller sidecar used it as its
 /// working directory, so an older install may have left data/ there.
+#[cfg(desktop)]
 fn install_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -586,6 +650,7 @@ fn should_rebootstrap_window_url(current: Option<&Url>, port: u16) -> bool {
     matches!(url.path().trim_end_matches('/'), "/login" | "/login.html")
 }
 
+#[cfg(desktop)]
 fn focus_or_reopen_main_window(app: &AppHandle) {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
@@ -783,5 +848,100 @@ mod tests {
         assert!(directives["connect-src"]
             .split_whitespace()
             .any(|t| t == "http:"));
+    }
+
+    #[test]
+    fn startup_page_matches_platform_convention() {
+        #[cfg(any(windows, target_os = "android"))]
+        assert_eq!(STARTUP_PAGE, "http://tauri.localhost/");
+        #[cfg(not(any(windows, target_os = "android")))]
+        assert_eq!(STARTUP_PAGE, "tauri://localhost/");
+    }
+
+    #[test]
+    fn mobile_data_dir_prefers_documents_on_ios_and_app_data_on_android() {
+        let ios_doc = PathBuf::from("/var/mobile/Documents");
+        let ios_data = PathBuf::from("/var/mobile/Library/Application Support/com.biliup.app");
+        let android_data = PathBuf::from("/data/user/0/com.biliup.app/files");
+
+        assert_eq!(
+            data_dir::select_mobile_base_dir(true, Some(ios_doc.clone()), Some(ios_data.clone()))
+                .unwrap(),
+            ios_doc
+        );
+        assert_eq!(
+            data_dir::select_mobile_base_dir(true, None, Some(ios_data.clone())).unwrap(),
+            ios_data
+        );
+        assert_eq!(
+            data_dir::select_mobile_base_dir(
+                false,
+                Some(ios_doc),
+                Some(android_data.clone())
+            )
+            .unwrap(),
+            android_data
+        );
+        assert!(data_dir::select_mobile_base_dir(false, None, None).is_err());
+        assert_eq!(
+            data_dir::downloads_dir_for(&android_data),
+            android_data.join("downloads")
+        );
+    }
+
+    #[test]
+    fn runtime_info_serializes_expected_fields() {
+        let info = mobile::RuntimeInfo {
+            platform: mobile::current_platform().to_string(),
+            is_mobile: mobile::is_mobile_platform(),
+            data_dir: Some("/data/app".into()),
+            downloads_dir: Some("/data/app/downloads".into()),
+            server_port: Some(19159),
+            bundled_ffmpeg: true,
+        };
+        let state = mobile::RuntimeState::new(mobile::initial_runtime_info());
+        state.set_paths(Path::new("/data/app"), Path::new("/data/app/downloads"), true);
+        state.set_server_port(19159);
+        assert_eq!(state.snapshot(), info);
+
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["platform"], mobile::current_platform());
+        assert_eq!(json["is_mobile"], mobile::is_mobile_platform());
+        assert_eq!(json["data_dir"], "/data/app");
+        assert_eq!(json["downloads_dir"], "/data/app/downloads");
+        assert_eq!(json["server_port"], 19159);
+        assert_eq!(json["bundled_ffmpeg"], true);
+    }
+
+    #[test]
+    fn android_ffmpeg_discovery_parses_proc_maps_and_checks_candidates() {
+        let maps = "\
+7a12340000-7a12350000 r-xp 00000000 fd:00 123 /system/lib64/libc.so\n\
+7b12340000-7b12350000 r-xp 00000000 fd:00 456 /data/app/~~xyz/com.biliup.app-abc/lib/arm64/libbiliup_desktop_lib.so\n\
+7c12340000-7c12350000 r-xp 00000000 fd:00 789 /data/app/~~other/lib/arm64/libother.so\n";
+        assert_eq!(
+            mobile::parse_native_lib_dir_from_proc_maps(maps),
+            Some(PathBuf::from("/data/app/~~xyz/com.biliup.app-abc/lib/arm64"))
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "biliup-android-ffmpeg-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let native_dir = root.join("native");
+        let resource_dir = root.join("res");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::create_dir_all(&resource_dir).unwrap();
+
+        let candidates =
+            mobile::android_ffmpeg_candidates(Some(&native_dir), None, Some(&resource_dir));
+        assert_eq!(mobile::find_existing_ffmpeg(&candidates), None);
+        assert_eq!(candidates[0], native_dir.join("libffmpeg.so"));
+
+        let libffmpeg = native_dir.join("libffmpeg.so");
+        fs::write(&libffmpeg, b"").unwrap();
+        assert_eq!(mobile::find_existing_ffmpeg(&candidates), Some(libffmpeg));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
