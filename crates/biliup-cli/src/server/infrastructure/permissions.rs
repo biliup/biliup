@@ -325,6 +325,25 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/login_by_qrcode" if method == Method::POST => AccountManage,
         "/bili/archive/pre" if get => UploadSubmit,
         "/v1/uploads" if method == Method::POST => UploadSubmit,
+        // 多平台通用视频 (VOD) 下载路由
+        "/v1/vod/platforms"
+        | "/v1/vod/tasks"
+        | "/v1/vod/tasks/{id}"
+        | "/v1/vod/tasks/{id}/file"
+            if get =>
+        {
+            FileView
+        }
+        "/v1/vod/probe"
+        | "/v1/vod/tasks"
+        | "/v1/vod/tasks/{id}/cancel"
+        | "/v1/vod/tasks/{id}/retry"
+            if method == Method::POST =>
+        {
+            RecordingControl
+        }
+        "/v1/vod/tasks/{id}" if method == Method::DELETE => RecordingControl,
+        "/v1/vod/tasks/{id}/upload" if method == Method::POST => UploadSubmit,
         "/v1/videos"
         | "/v1/activity-events"
         | "/v1/upload-queue"

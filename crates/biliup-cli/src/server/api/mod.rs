@@ -56,6 +56,8 @@ pub mod streamer_listing;
 /// 控制台首页的系统状态（CPU / 内存 / 磁盘 / 网速）
 pub mod system_stats;
 pub mod upload_queue;
+/// 多平台通用视频 (VOD) 下载 API
+pub mod vod;
 /// Web 用户管理与 /v1/me
 pub mod web_users;
 pub mod ws;

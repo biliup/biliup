@@ -9,6 +9,7 @@ use crate::server::infrastructure::context::Worker;
 use crate::server::infrastructure::models::live_streamer::LiveStreamer;
 use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
 use crate::server::services::douyu_keeper::DouyuCookieKeeper;
+use crate::server::vod::VodDownloadManager;
 use crate::server::workbench::clips::export::ClipExports;
 use crate::server::workbench::clips::publish::queue::{BiliBackend, ClipPublisher};
 use crate::server::workbench::renders::RenderJobs;
@@ -52,6 +53,8 @@ pub struct ServiceRegister {
     pub upload_observations: Arc<UploadObservations>,
     /// 本机斗鱼登录 Cookie 的持久化续期与运行时读取。
     pub douyu_keeper: Arc<DouyuCookieKeeper>,
+    /// 多平台通用视频 (VOD) 持久化下载管理器。
+    pub vod: Arc<VodDownloadManager>,
     /// 房间封面的后台刷新任务，与服务一起停止。
     pub room_cover_refresh: Option<Arc<tokio::task::JoinHandle<()>>>,
 }
@@ -108,6 +111,11 @@ impl ServiceRegister {
             tracing::warn!("斗鱼续期状态恢复失败，将在后台重试");
         }
 
+        let vod = Arc::new(VodDownloadManager::new(pool.clone(), config.clone()));
+        if let Err(error) = vod.initialize().await {
+            tracing::warn!(%error, "VOD 下载任务恢复失败");
+        }
+
         info!("feature services successfully initialized!");
         let managers = Arc::new(download_manager);
         let room_cover_refresh = Some(Arc::new(spawn_room_cover_refresh(&managers, pool.clone())));
@@ -117,6 +125,7 @@ impl ServiceRegister {
             publisher,
             upload_observations,
             douyu_keeper,
+            vod,
             room_cover_refresh,
             pool,
             managers,
@@ -147,6 +156,7 @@ impl ServiceRegister {
             task.abort();
         }
         self.renders.shutdown().await;
+        self.vod.shutdown().await;
         self.douyu_keeper.stop();
         self.managers.cleanup().await;
         self.upload_observations.flush().await;

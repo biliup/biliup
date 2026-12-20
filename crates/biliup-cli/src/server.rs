@@ -9,5 +9,6 @@ pub mod fleet;
 pub mod infrastructure;
 mod router;
 pub mod services;
+pub mod vod;
 pub mod workbench;
 // use tokio::sync::mpsc::Receiver;

@@ -11,20 +11,37 @@ use biliup::downloader::live::{
     DownloaderHint, LiveCredentials, LiveOptions, LiveRequest, LiveStatus, builtin_plugins,
 };
 use biliup::downloader::util::{LifecycleFile, Segmentable};
+use biliup::downloader::vod::{
+    ExternalMuxHook, VodCredentials, VodDownloadOptions, VodError, VodInfo, VodRequest,
+    VodStage, VodStreamKind, builtin_vod_plugins, download_format, matches_specific_vod_url,
+    probe_vod, select_format,
+};
 use biliup::downloader::{hls, live};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use error_stack::{Report, ResultExt};
+use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LoadedCookie {
-    header_value: String,
-    is_bilibili_login_file: bool,
+pub(crate) struct LoadedCookie {
+    pub(crate) header_value: String,
+    pub(crate) is_bilibili_login_file: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadCliOptions {
+    pub quality: Option<String>,
+    pub list_formats: bool,
+    pub page: Option<usize>,
+    pub force_vod: bool,
+    pub force_live: bool,
 }
 
 pub async fn download(
@@ -44,17 +61,66 @@ pub async fn download_with_options(
     user_cookie: Option<&Path>,
     proxy: Option<&str>,
 ) -> AppResult<()> {
-    let segmentable = Segmentable::new(split_time.map(|t| t.into()), split_size);
+    download_with_cli_options(
+        url,
+        output,
+        split_size,
+        split_time,
+        user_cookie,
+        proxy,
+        DownloadCliOptions::default(),
+    )
+    .await
+}
+
+pub async fn download_with_cli_options(
+    url: &str,
+    output: String,
+    split_size: Option<u64>,
+    split_time: Option<humantime::Duration>,
+    user_cookie: Option<&Path>,
+    proxy: Option<&str>,
+    cli_opts: DownloadCliOptions,
+) -> AppResult<()> {
+    if cli_opts.page == Some(0) {
+        return Err(Report::new(AppError::Custom(
+            "--page 必须从 1 开始".to_string(),
+        )));
+    }
+    if cli_opts.force_vod && cli_opts.force_live {
+        return Err(Report::new(AppError::Custom(
+            "--vod 与 --live 不能同时指定".to_string(),
+        )));
+    }
+
     let check_client = build_stateless_client(HeaderMap::new(), proxy)?;
 
-    let Some(plugin) = builtin_plugins()
+    if cli_opts.list_formats || cli_opts.force_vod {
+        return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts).await;
+    }
+
+    if !cli_opts.force_live && matches_specific_vod_url(url) {
+        return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts).await;
+    }
+
+    let live_plugin = builtin_plugins()
         .into_iter()
-        .find(|plugin| plugin.matches(url))
-    else {
+        .find(|plugin| plugin.matches(url));
+
+    let Some(plugin) = live_plugin else {
+        if !cli_opts.force_live
+            && builtin_vod_plugins()
+                .into_iter()
+                .any(|plugin| plugin.matches(url))
+        {
+            return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts)
+                .await;
+        }
         warn!("not find extractor for {url}");
         return Ok(());
     };
 
+    let segmentable = Segmentable::new(split_time.map(|t| t.into()), split_size);
     let loaded_cookie = load_user_cookie(user_cookie, url);
     let mut options = LiveOptions::default();
     let mut credentials = LiveCredentials::default();
@@ -67,7 +133,7 @@ pub async fn download_with_options(
     );
 
     let request = LiveRequest {
-        client: check_client.client,
+        client: check_client.client.clone(),
         url: url.to_string(),
         name: url.to_string(),
         options,
@@ -79,6 +145,25 @@ pub async fn download_with_options(
         .await
         .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
     let LiveStatus::Live { mut stream } = status else {
+        if !cli_opts.force_live
+            && builtin_vod_plugins()
+                .into_iter()
+                .any(|plugin| plugin.matches(url))
+        {
+            match try_probe_vod(check_client.client.clone(), url, user_cookie, cli_opts.page).await
+            {
+                Ok(info) if !info.formats.is_empty() => {
+                    return download_probed_vod(
+                        check_client.client,
+                        info,
+                        &output,
+                        cli_opts.quality.as_deref(),
+                    )
+                    .await;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
         warn!("stream is offline: {url}");
         return Ok(());
     };
@@ -114,7 +199,301 @@ pub async fn download_with_options(
     }
 }
 
-fn load_user_cookie(user_cookie: Option<&Path>, target_url: &str) -> Option<LoadedCookie> {
+async fn try_probe_vod(
+    client: reqwest::Client,
+    url: &str,
+    user_cookie: Option<&Path>,
+    page: Option<usize>,
+) -> biliup::downloader::vod::VodResult<VodInfo> {
+    let loaded = load_user_cookie(user_cookie, url);
+    let mut credentials = VodCredentials::default();
+    apply_cookie_to_vod_credentials(url, user_cookie, loaded.as_ref(), &mut credentials);
+    probe_vod(VodRequest {
+        client,
+        url: url.to_string(),
+        page,
+        credentials,
+    })
+    .await
+}
+
+async fn run_vod_download(
+    client: reqwest::Client,
+    url: &str,
+    output: &str,
+    user_cookie: Option<&Path>,
+    cli_opts: &DownloadCliOptions,
+) -> AppResult<()> {
+    let info = try_probe_vod(client.clone(), url, user_cookie, cli_opts.page)
+        .await
+        .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
+    if cli_opts.list_formats {
+        println!("{}", format_vod_table(&info));
+        return Ok(());
+    }
+    download_probed_vod(client, info, output, cli_opts.quality.as_deref()).await
+}
+
+async fn download_probed_vod(
+    client: reqwest::Client,
+    info: VodInfo,
+    output: &str,
+    quality: Option<&str>,
+) -> AppResult<()> {
+    let selected = select_format(&info.formats, quality)
+        .map_err(|err| Report::new(AppError::Custom(err.to_string())))?
+        .clone();
+    let output_path = resolve_vod_output_path(output, &info.title, &selected.ext);
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .change_context_lazy(|| AppError::Custom(format!("无法创建输出目录: {}", parent.display())))?;
+    }
+
+    info!(
+        platform = %info.platform,
+        title = %info.title,
+        format_id = %selected.format_id,
+        quality = %selected.label,
+        output = %output_path.display(),
+        "开始下载 VOD 视频"
+    );
+
+    let pb = ProgressBar::new(selected.filesize.unwrap_or(0));
+    if let Ok(style) = ProgressStyle::with_template(
+        "{spinner:.green} [{elapsed_precise}] {msg} [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+    ) {
+        pb.set_style(style.progress_chars("#>-"));
+    }
+    pb.set_message("准备中");
+
+    let pb_cb = pb.clone();
+    let mut opts = VodDownloadOptions::new(output_path.clone());
+    opts.on_progress = Some(Arc::new(move |progress| {
+        let stage_label = match progress.stage {
+            VodStage::Probing => "解析中",
+            VodStage::DownloadingVideo => "下载视频",
+            VodStage::DownloadingAudio => "下载音频",
+            VodStage::DownloadingSegments => "下载分片",
+            VodStage::Muxing => "封装中",
+            VodStage::Completed => "已完成",
+        };
+        if let (Some(done), Some(total)) = (progress.segments_done, progress.segments_total) {
+            pb_cb.set_message(format!("{stage_label} ({done}/{total})"));
+        } else {
+            pb_cb.set_message(stage_label);
+        }
+        if let Some(total) = progress.total_bytes
+            && total > 0
+        {
+            pb_cb.set_length(total);
+        }
+        pb_cb.set_position(progress.downloaded_bytes);
+    }));
+    opts.external_mux = resolve_ffmpeg_external_mux_hook(false).await;
+
+    let result = download_format(&client, &selected, opts).await;
+    match result {
+        Ok(done) => {
+            pb.finish_with_message(format!("下载完成: {}", done.output_path.display()));
+            info!(
+                output = %done.output_path.display(),
+                bytes = done.bytes_written,
+                muxed_in_process = done.muxed_in_process,
+                "VOD 下载完成"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            pb.abandon_with_message(format!("下载失败: {err}"));
+            Err(Report::new(AppError::Custom(err.to_string())))
+        }
+    }
+}
+
+pub(crate) fn format_vod_table(info: &VodInfo) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("平台: {} | 标题: {}\n", info.platform, info.title));
+    if let Some(uploader) = info.uploader.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("作者: {uploader}\n"));
+    }
+    if info.pages.len() > 1 {
+        out.push_str(&format!(
+            "分P: {} P（当前第 {} P）\n",
+            info.pages.len(),
+            info.current_page.unwrap_or(1)
+        ));
+    }
+    out.push_str("ID | 清晰度 | 分辨率 | 编码 | 大小 | 类型\n");
+    for fmt in &info.formats {
+        let res = match (fmt.width, fmt.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            (None, Some(h)) => format!("{h}p"),
+            _ => "-".to_string(),
+        };
+        let codec = match (fmt.vcodec.as_deref(), fmt.acodec.as_deref()) {
+            (Some(v), Some(a)) => format!("{v}/{a}"),
+            (Some(v), None) => v.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => "-".to_string(),
+        };
+        let size = fmt
+            .filesize
+            .map(human_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        let kind = if fmt.audio_only {
+            "audio"
+        } else {
+            match fmt.kind {
+                VodStreamKind::Progressive { .. } => "progressive",
+                VodStreamKind::Dash { .. } => "dash",
+                VodStreamKind::Hls { .. } => "hls",
+            }
+        };
+        out.push_str(&format!(
+            "{} | {} | {} | {} | {} | {}\n",
+            fmt.format_id, fmt.label, res, codec, size, kind
+        ));
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn resolve_vod_output_path(output: &str, title: &str, ext: &str) -> PathBuf {
+    let expanded = expand_download_output(output, title);
+    let formatted = biliup::downloader::util::format_filename(&expanded);
+    let clean_ext = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let clean_ext = if clean_ext.is_empty() {
+        "mp4".to_string()
+    } else {
+        clean_ext
+    };
+    let path = PathBuf::from(&formatted);
+    let already_has_media_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|e| {
+            e == clean_ext
+                || matches!(
+                    e.as_str(),
+                    "mp4" | "mkv" | "webm" | "flv" | "ts" | "m4a" | "mp3" | "aac" | "opus" | "flac"
+                )
+        });
+    if already_has_media_ext {
+        path
+    } else {
+        PathBuf::from(format!("{}.{clean_ext}", formatted.trim_end_matches('.')))
+    }
+}
+
+pub(crate) fn apply_cookie_to_vod_credentials(
+    target_url: &str,
+    cookie_path: Option<&Path>,
+    loaded: Option<&LoadedCookie>,
+    credentials: &mut VodCredentials,
+) {
+    let matched_id = builtin_vod_plugins()
+        .into_iter()
+        .find(|p| p.matches(target_url))
+        .map(|p| p.meta().id);
+    if matched_id == Some("bilibili") {
+        if let Some(path) = cookie_path.filter(|p| p.is_file()) {
+            credentials.bilibili_cookie_file = Some(path.to_path_buf());
+        }
+        if let Some(cookie) = loaded {
+            credentials.bilibili_cookie = Some(cookie.header_value.clone());
+        }
+        return;
+    }
+    let Some(cookie) = loaded.filter(|c| !c.is_bilibili_login_file) else {
+        return;
+    };
+    let val = cookie.header_value.clone();
+    match matched_id {
+        Some("youtube") => credentials.youtube_cookie = Some(val),
+        Some("douyin") => credentials.douyin_cookie = Some(val),
+        Some("tiktok") => credentials.tiktok_cookie = Some(val),
+        Some("kuaishou") => credentials.kuaishou_cookie = Some(val),
+        Some("xiaohongshu") => credentials.xiaohongshu_cookie = Some(val),
+        Some("weibo") => credentials.weibo_cookie = Some(val),
+        Some("twitter") => credentials.twitter_cookie = Some(val),
+        Some("twitch") => credentials.twitch_cookie = Some(val),
+        Some("acfun") => credentials.acfun_cookie = Some(val),
+        _ => credentials.raw_cookie = Some(val),
+    }
+}
+
+pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
+    if cfg!(target_os = "ios") {
+        return None;
+    }
+    if !crate::tools::ffmpeg_status().await.available {
+        return None;
+    }
+    Some(Arc::new(
+        move |video_path: PathBuf, audio_path: Option<PathBuf>, output_path: PathBuf| {
+            Box::pin(async move {
+                let mut cmd = if low_priority {
+                    crate::tools::low_priority_ffmpeg_command()
+                } else {
+                    crate::tools::ffmpeg_command()
+                };
+                cmd.arg("-y").arg("-i").arg(&video_path);
+                if let Some(audio) = &audio_path {
+                    cmd.arg("-i").arg(audio);
+                }
+                cmd.arg("-c")
+                    .arg("copy")
+                    .arg(&output_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let output = cmd.output().await.map_err(|err| {
+                    VodError::Mux(format!("启动 FFmpeg 失败: {err}"))
+                })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let tail = stderr.trim();
+                    let snippet = if tail.len() > 400 {
+                        &tail[tail.len() - 400..]
+                    } else {
+                        tail
+                    };
+                    return Err(VodError::Mux(format!(
+                        "FFmpeg 封装退出码 {}: {}",
+                        output.status, snippet
+                    )));
+                }
+                Ok(())
+            })
+        },
+    ))
+}
+
+pub(crate) fn load_user_cookie(user_cookie: Option<&Path>, target_url: &str) -> Option<LoadedCookie> {
     let path = user_cookie?;
     if !path.exists() {
         if path != Path::new("cookies.json") {
@@ -126,7 +505,7 @@ fn load_user_cookie(user_cookie: Option<&Path>, target_url: &str) -> Option<Load
     parse_cookie_content(&text, target_url)
 }
 
-fn parse_cookie_content(raw: &str, target_url: &str) -> Option<LoadedCookie> {
+pub(crate) fn parse_cookie_content(raw: &str, target_url: &str) -> Option<LoadedCookie> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -459,7 +838,7 @@ pub fn generate_json(mut file_name: PathBuf) -> AppResult<()> {
     Ok(())
 }
 
-fn sanitize_download_title(title: &str) -> String {
+pub(crate) fn sanitize_download_title(title: &str) -> String {
     let mut sanitized = String::with_capacity(title.len());
     for ch in title.chars() {
         match ch {
@@ -926,5 +1305,76 @@ mod tests {
             dy_creds.douyin_cookie.as_deref(),
             Some("ttwid=1%7Cabc; odin_tt=xyz")
         );
+    }
+
+    #[test]
+    fn vod_table_and_output_path_and_credentials_work_safely() {
+        let info = VodInfo {
+            platform: "bilibili".into(),
+            id: "BV1xx411c7mD".into(),
+            title: "测试/视频:100% v1.2".into(),
+            uploader: Some("UP主".into()),
+            duration_secs: Some(120.0),
+            cover_url: None,
+            webpage_url: "https://www.bilibili.com/video/BV1xx411c7mD".into(),
+            description: None,
+            current_page: Some(1),
+            pages: vec![],
+            formats: vec![biliup::downloader::vod::VodFormat {
+                format_id: "80".into(),
+                label: "1080P 高清".into(),
+                quality_rank: 108030,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                vcodec: Some("AVC".into()),
+                acodec: Some("AAC".into()),
+                bitrate_kbps: Some(4000),
+                filesize: Some(10 * 1024 * 1024),
+                ext: "mp4".into(),
+                kind: VodStreamKind::Dash {
+                    video_url: "https://example.invalid/v.m4s".into(),
+                    video_backup_urls: vec![],
+                    audio_url: Some("https://example.invalid/a.m4s".into()),
+                    audio_backup_urls: vec![],
+                },
+                headers: HashMap::new(),
+                requires_login: false,
+                audio_only: false,
+            }],
+        };
+
+        let table = format_vod_table(&info);
+        assert!(table.contains("ID | 清晰度 | 分辨率 | 编码 | 大小 | 类型"));
+        assert!(table.contains("80 | 1080P 高清 | 1920x1080 | AVC/AAC | 10.0 MiB | dash"));
+
+        let out = resolve_vod_output_path("{title}", &info.title, "mp4");
+        assert_eq!(out, PathBuf::from("测试_视频_100% v1.2.mp4"));
+
+        let out_with_ext = resolve_vod_output_path("out/custom.mp4", &info.title, "mp4");
+        assert_eq!(out_with_ext, PathBuf::from("out/custom.mp4"));
+
+        let bili_cookie = LoadedCookie {
+            header_value: "SESSDATA=abc".into(),
+            is_bilibili_login_file: true,
+        };
+        let mut creds = VodCredentials::default();
+        apply_cookie_to_vod_credentials(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            None,
+            Some(&bili_cookie),
+            &mut creds,
+        );
+        assert_eq!(creds.bilibili_cookie.as_deref(), Some("SESSDATA=abc"));
+
+        let mut other_creds = VodCredentials::default();
+        apply_cookie_to_vod_credentials(
+            "https://www.douyin.com/video/123456",
+            None,
+            Some(&bili_cookie),
+            &mut other_creds,
+        );
+        assert!(other_creds.douyin_cookie.is_none());
+        assert!(other_creds.raw_cookie.is_none());
     }
 }

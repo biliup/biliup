@@ -267,6 +267,10 @@ mod tests {
                 pool.clone(),
                 config.clone(),
             ),
+            vod: Arc::new(crate::server::vod::VodDownloadManager::new(
+                pool.clone(),
+                config.clone(),
+            )),
             clips,
             publisher,
             pool,

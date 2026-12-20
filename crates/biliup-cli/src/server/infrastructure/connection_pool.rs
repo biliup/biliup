@@ -581,6 +581,10 @@ mod tests {
                 19,
                 "517da1681f3b9277489924d659e02874800b5c59a97f014e7fbd86eadf11634b90db7e5aaff398147157244d7afde462",
             ),
+            (
+                20,
+                "2b5dfd4145fea4d7fb7bb6e6a7b65b8eb8314164a574013925aad85254bb93cb39081d928729a57965588716f4ad1aa3",
+            ),
         ];
         let embedded = sqlx::migrate!();
         let actual: Vec<(i64, String)> = embedded

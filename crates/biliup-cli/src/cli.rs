@@ -182,6 +182,26 @@ pub enum Commands {
         /// 按照时间分割视频
         #[arg(long)]
         split_time: Option<humantime::Duration>,
+
+        /// 选择清晰度，如 best、4k、1080p、720p、audio 或具体 format_id
+        #[arg(short, long)]
+        quality: Option<String>,
+
+        /// 仅列出可用清晰度与格式信息后退出
+        #[arg(short = 'l', long, alias = "list-qualities")]
+        list_formats: bool,
+
+        /// 多 P 视频的分 P 序号（从 1 开始）
+        #[arg(short, long)]
+        page: Option<usize>,
+
+        /// 强制使用通用视频 (VOD) 下载链路
+        #[arg(long, conflicts_with = "live")]
+        vod: bool,
+
+        /// 强制使用直播流下载链路
+        #[arg(long, conflicts_with = "vod")]
+        live: bool,
     },
     /// 启动web服务，默认端口19159
     Server {
@@ -352,6 +372,90 @@ mod tests {
         assert_eq!(changes.title.as_deref(), Some("新标题"));
         assert_eq!(changes.lossless_music, Some(0));
         assert!(changes.desc.is_none() && changes.dtime.is_none() && !to_end);
+    }
+
+    #[test]
+    fn download_vod_flags_parse_and_conflict_correctly() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "download",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "-q",
+            "1080p",
+            "-p",
+            "2",
+            "--vod",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Download {
+                ref quality,
+                list_formats: false,
+                page: Some(2),
+                vod: true,
+                live: false,
+                ..
+            } if quality.as_deref() == Some("1080p")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "-p",
+            "http://127.0.0.1:7890",
+            "download",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "--quality",
+            "4k",
+            "--page",
+            "3",
+            "--list-qualities",
+        ])
+        .unwrap();
+        assert_eq!(cli.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(matches!(
+            cli.command,
+            Commands::Download {
+                ref quality,
+                list_formats: true,
+                page: Some(3),
+                vod: false,
+                live: false,
+                ..
+            } if quality.as_deref() == Some("4k")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "download",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "-l",
+            "--live",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Download {
+                list_formats: true,
+                live: true,
+                vod: false,
+                ..
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "biliup",
+                "download",
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                "--vod",
+                "--live",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
