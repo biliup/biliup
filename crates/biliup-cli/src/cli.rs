@@ -184,15 +184,15 @@ pub enum Commands {
         split_time: Option<humantime::Duration>,
 
         /// 选择清晰度，如 best、4k、1080p、720p、audio 或具体 format_id
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "live")]
         quality: Option<String>,
 
         /// 仅列出可用清晰度与格式信息后退出
-        #[arg(short = 'l', long, alias = "list-qualities")]
+        #[arg(short = 'l', long, alias = "list-qualities", conflicts_with = "live")]
         list_formats: bool,
 
         /// 多 P 视频的分 P 序号（从 1 开始）
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "live")]
         page: Option<usize>,
 
         /// 强制使用通用视频 (VOD) 下载链路
@@ -428,34 +428,18 @@ mod tests {
             } if quality.as_deref() == Some("4k")
         ));
 
-        let cli = Cli::try_parse_from([
-            "biliup",
-            "download",
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            "-l",
-            "--live",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Download {
-                list_formats: true,
-                live: true,
-                vod: false,
-                ..
-            }
-        ));
-
-        assert!(
-            Cli::try_parse_from([
-                "biliup",
-                "download",
-                "https://www.bilibili.com/video/BV1xx411c7mD",
-                "--vod",
-                "--live",
-            ])
-            .is_err()
-        );
+        for conflicting in [
+            &["biliup", "download", "https://www.bilibili.com/video/BV1xx411c7mD", "--vod", "--live"][..],
+            &["biliup", "download", "https://www.bilibili.com/video/BV1xx411c7mD", "-l", "--live"][..],
+            &["biliup", "download", "https://www.bilibili.com/video/BV1xx411c7mD", "--list-qualities", "--live"][..],
+            &["biliup", "download", "https://www.bilibili.com/video/BV1xx411c7mD", "-q", "1080p", "--live"][..],
+            &["biliup", "download", "https://www.bilibili.com/video/BV1xx411c7mD", "-p", "2", "--live"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflicting).is_err(),
+                "expected conflict error for {conflicting:?}"
+            );
+        }
     }
 
     #[test]

@@ -29,10 +29,19 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LoadedCookie {
     pub(crate) header_value: String,
     pub(crate) is_bilibili_login_file: bool,
+}
+
+impl std::fmt::Debug for LoadedCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedCookie")
+            .field("header_value", &"<redacted>")
+            .field("is_bilibili_login_file", &self.is_bilibili_login_file)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +101,13 @@ pub async fn download_with_cli_options(
             "--vod 与 --live 不能同时指定".to_string(),
         )));
     }
+    if cli_opts.force_live
+        && (cli_opts.list_formats || cli_opts.quality.is_some() || cli_opts.page.is_some())
+    {
+        return Err(Report::new(AppError::Custom(
+            "--live 不能与 -l/--list-formats、-q/--quality 或 -p/--page 同时指定".to_string(),
+        )));
+    }
 
     let check_client = build_stateless_client(HeaderMap::new(), proxy)?;
 
@@ -100,12 +116,40 @@ pub async fn download_with_cli_options(
     }
 
     if !cli_opts.force_live && matches_specific_vod_url(url) {
-        return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts).await;
+        match try_probe_vod(check_client.client.clone(), url, user_cookie, cli_opts.page).await {
+            Ok(info) => {
+                return download_probed_vod(
+                    check_client.client,
+                    info,
+                    &output,
+                    cli_opts.quality.as_deref(),
+                )
+                .await;
+            }
+            Err(VodError::UnsupportedUrl(reason)) => {
+                let has_dedicated_live = builtin_plugins()
+                    .into_iter()
+                    .any(|plugin| plugin.name() != "General" && plugin.matches(url));
+                if !has_dedicated_live {
+                    return Err(Report::new(AppError::Custom(
+                        VodError::UnsupportedUrl(reason).to_string(),
+                    )));
+                }
+                info!(
+                    url = %url,
+                    reason = %reason,
+                    "VOD 解析判定并非点播视频，自动回退直播插件检测"
+                );
+            }
+            Err(err) => {
+                return Err(Report::new(AppError::Custom(err.to_string())));
+            }
+        }
     }
 
     let live_plugin = builtin_plugins()
         .into_iter()
-        .find(|plugin| plugin.matches(url));
+        .find(|plugin| (cli_opts.force_live || plugin.name() != "General") && plugin.matches(url));
 
     let Some(plugin) = live_plugin else {
         if !cli_opts.force_live
@@ -113,8 +157,38 @@ pub async fn download_with_cli_options(
                 .into_iter()
                 .any(|plugin| plugin.matches(url))
         {
-            return run_vod_download(check_client.client, url, &output, user_cookie, &cli_opts)
-                .await;
+            match try_probe_vod(check_client.client.clone(), url, user_cookie, cli_opts.page).await
+            {
+                Ok(info) => {
+                    return download_probed_vod(
+                        check_client.client,
+                        info,
+                        &output,
+                        cli_opts.quality.as_deref(),
+                    )
+                    .await;
+                }
+                Err(vod_err) => {
+                    if let Some(general_plugin) = builtin_plugins()
+                        .into_iter()
+                        .find(|p| p.name() == "General" && p.matches(url))
+                        && let Ok(true) = try_live_plugin_download(
+                            general_plugin,
+                            &check_client.client,
+                            url,
+                            &output,
+                            split_size,
+                            split_time,
+                            user_cookie,
+                            proxy,
+                        )
+                        .await
+                    {
+                        return Ok(());
+                    }
+                    return Err(Report::new(AppError::Custom(vod_err.to_string())));
+                }
+            }
         }
         warn!("not find extractor for {url}");
         return Ok(());
@@ -196,6 +270,68 @@ pub async fn download_with_cli_options(
                 stream.platform, stream.downloader_hint
             ))))
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_live_plugin_download(
+    plugin: Arc<dyn live::LivePlugin>,
+    client: &reqwest::Client,
+    url: &str,
+    output: &str,
+    split_size: Option<u64>,
+    split_time: Option<humantime::Duration>,
+    user_cookie: Option<&Path>,
+    proxy: Option<&str>,
+) -> AppResult<bool> {
+    let segmentable = Segmentable::new(split_time.map(|t| t.into()), split_size);
+    let loaded_cookie = load_user_cookie(user_cookie, url);
+    let mut options = LiveOptions::default();
+    let mut credentials = LiveCredentials::default();
+    apply_cookie_to_plugin(
+        plugin.name(),
+        user_cookie,
+        loaded_cookie.as_ref(),
+        &mut options,
+        &mut credentials,
+    );
+    let request = LiveRequest {
+        client: client.clone(),
+        url: url.to_string(),
+        name: url.to_string(),
+        options,
+        credentials,
+    };
+    let status = plugin
+        .check_stream(request)
+        .await
+        .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
+    let LiveStatus::Live { mut stream } = status else {
+        return Ok(false);
+    };
+    if plugin.name() != "Bilibili"
+        && let Some(cookie) = loaded_cookie.as_ref().filter(|c| !c.is_bilibili_login_file)
+        && !has_cookie_header(&stream.stream_headers)
+        && same_host(url, &stream.raw_stream_url)
+    {
+        stream
+            .stream_headers
+            .insert("cookie".to_string(), cookie.header_value.clone());
+    }
+    match stream.downloader_hint {
+        DownloaderHint::StreamGears | DownloaderHint::Ffmpeg => {
+            download_stream(
+                &stream.raw_stream_url,
+                &stream.stream_headers,
+                &stream.title,
+                output,
+                segmentable,
+                proxy,
+            )
+            .await?;
+            Ok(true)
+        }
+        DownloaderHint::Streamlink | DownloaderHint::YtDlp => Ok(false),
     }
 }
 
@@ -445,6 +581,48 @@ pub(crate) fn apply_cookie_to_vod_credentials(
     }
 }
 
+pub(crate) fn safe_ffmpeg_path_arg(path: &Path) -> PathBuf {
+    if path.is_relative() && !path.starts_with(".") {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub(crate) fn build_mux_temp_path(output_path: &Path) -> PathBuf {
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vod");
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
+    let tmp_name = format!("{stem}.muxing.{ext}");
+    match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+struct TempMuxGuard(Option<PathBuf>);
+
+impl TempMuxGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempMuxGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
     if cfg!(target_os = "ios") {
         return None;
@@ -455,18 +633,24 @@ pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Opti
     Some(Arc::new(
         move |video_path: PathBuf, audio_path: Option<PathBuf>, output_path: PathBuf| {
             Box::pin(async move {
+                let mux_tmp_path = build_mux_temp_path(&output_path);
+                let _ = tokio::fs::remove_file(&mux_tmp_path).await;
+                let mut temp_guard = TempMuxGuard(Some(mux_tmp_path.clone()));
+
                 let mut cmd = if low_priority {
                     crate::tools::low_priority_ffmpeg_command()
                 } else {
                     crate::tools::ffmpeg_command()
                 };
-                cmd.arg("-y").arg("-i").arg(&video_path);
+                cmd.arg("-y")
+                    .arg("-i")
+                    .arg(safe_ffmpeg_path_arg(&video_path));
                 if let Some(audio) = &audio_path {
-                    cmd.arg("-i").arg(audio);
+                    cmd.arg("-i").arg(safe_ffmpeg_path_arg(audio));
                 }
                 cmd.arg("-c")
                     .arg("copy")
-                    .arg(&output_path)
+                    .arg(safe_ffmpeg_path_arg(&mux_tmp_path))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
@@ -487,6 +671,10 @@ pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Opti
                         output.status, snippet
                     )));
                 }
+                tokio::fs::rename(&mux_tmp_path, &output_path)
+                    .await
+                    .map_err(VodError::Io)?;
+                temp_guard.disarm();
                 Ok(())
             })
         },
@@ -605,6 +793,9 @@ pub(crate) fn parse_cookie_content(raw: &str, target_url: &str) -> Option<Loaded
     if !single_line.is_empty()
         && !single_line.contains('\n')
         && !single_line.contains('\r')
+        && !single_line.contains('\t')
+        && !single_line.starts_with('{')
+        && !single_line.starts_with('[')
         && single_line.contains('=')
         && HeaderValue::from_str(single_line).is_ok()
     {
@@ -621,8 +812,46 @@ fn cookie_domain_matches(host: &str, cookie_domain: &str) -> bool {
     let domain = cookie_domain
         .trim()
         .trim_start_matches('.')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    if domain.is_empty() {
+        return false;
+    }
+    let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let matches_one =
+        |h: &str| h == domain || h.ends_with(&format!(".{domain}"));
+    if matches_one(&clean_host) {
+        return true;
+    }
+    if let Some(alias) = cookie_host_alias(&clean_host) {
+        return matches_one(alias);
+    }
+    false
+}
+
+fn cookie_host_alias(host: &str) -> Option<&'static str> {
+    if host == "b23.tv" || host.ends_with(".b23.tv") {
+        Some("www.bilibili.com")
+    } else if host == "youtu.be" || host.ends_with(".youtu.be") {
+        Some("www.youtube.com")
+    } else if host == "v.douyin.com"
+        || host == "iesdouyin.com"
+        || host.ends_with(".iesdouyin.com")
+    {
+        Some("www.douyin.com")
+    } else if host == "vm.tiktok.com" || host == "vt.tiktok.com" {
+        Some("www.tiktok.com")
+    } else if host == "xhslink.com" || host.ends_with(".xhslink.com") {
+        Some("www.xiaohongshu.com")
+    } else if host == "x.com" || host.ends_with(".x.com") {
+        Some("twitter.com")
+    } else if host == "twitter.com" || host.ends_with(".twitter.com") {
+        Some("x.com")
+    } else if host == "v.kuaishou.com" {
+        Some("www.kuaishou.com")
+    } else {
+        None
+    }
 }
 
 fn same_host(a: &str, b: &str) -> bool {
@@ -854,7 +1083,7 @@ pub(crate) fn sanitize_download_title(title: &str) -> String {
     if trimmed.is_empty() || trimmed == "." {
         return "_".to_string();
     }
-    if is_windows_reserved_device_name(trimmed) {
+    if trimmed.starts_with('-') || is_windows_reserved_device_name(trimmed) {
         return format!("_{trimmed}");
     }
     trimmed.to_string()
@@ -1376,5 +1605,156 @@ mod tests {
         );
         assert!(other_creds.douyin_cookie.is_none());
         assert!(other_creds.raw_cookie.is_none());
+    }
+
+    #[test]
+    fn leading_dash_title_and_ffmpeg_arg_and_mux_temp_path_safety() {
+        assert_eq!(sanitize_download_title("-vcodec copy"), "_-vcodec copy");
+        assert_eq!(sanitize_download_title("   -i evil.mp4"), "_-i evil.mp4");
+
+        let rel_dash = safe_ffmpeg_path_arg(Path::new("-injected.webm"));
+        let rel_dash_str = rel_dash.to_string_lossy();
+        assert!(
+            rel_dash_str.starts_with("./") || rel_dash_str.starts_with(".\\"),
+            "expected leading ./ or .\\ prefix, got {rel_dash_str}"
+        );
+        assert!(!rel_dash_str.starts_with('-'));
+
+        let already_prefixed = safe_ffmpeg_path_arg(Path::new("./normal.webm"));
+        assert_eq!(already_prefixed, PathBuf::from("./normal.webm"));
+
+        assert_eq!(
+            build_mux_temp_path(Path::new("downloads/clip.webm")),
+            PathBuf::from("downloads/clip.muxing.webm")
+        );
+        assert_eq!(
+            build_mux_temp_path(Path::new("-dash.mkv")),
+            PathBuf::from("-dash.muxing.mkv")
+        );
+    }
+
+    #[test]
+    fn short_link_cookie_domains_match_and_loaded_cookie_debug_redacts_secrets() {
+        let cases = [
+            ("https://b23.tv/abc123", ".bilibili.com", "SESSDATA=bili_ok"),
+            ("https://youtu.be/dQw4w9WgXcQ", ".youtube.com", "LOGIN_INFO=yt_ok"),
+            ("https://v.douyin.com/iJ123/", ".douyin.com", "sessionid=dy_ok"),
+            (
+                "https://www.iesdouyin.com/share/video/123/",
+                ".douyin.com",
+                "sessionid=ies_ok",
+            ),
+            ("https://vm.tiktok.com/ZM123/", ".tiktok.com", "sessionid=tt_ok"),
+            ("https://vt.tiktok.com/ZS123/", ".tiktok.com", "sessionid=vt_ok"),
+            (
+                "https://xhslink.com/a/xyz",
+                ".xiaohongshu.com",
+                "web_session=xhs_ok",
+            ),
+            ("https://x.com/user/status/1", ".twitter.com", "auth_token=tw_ok"),
+            (
+                "https://twitter.com/user/status/1",
+                ".x.com",
+                "auth_token=x_ok",
+            ),
+            ("https://v.kuaishou.com/abc", ".kuaishou.com", "userId=ks_ok"),
+        ];
+
+        for (target_url, domain, expected_pair) in cases {
+            let (name, val) = expected_pair.split_once('=').unwrap();
+            let json_export = format!(
+                r#"[{{"domain":"{domain}","name":"{name}","value":"{val}"}}]"#
+            );
+            let parsed = parse_cookie_content(&json_export, target_url)
+                .unwrap_or_else(|| panic!("expected domain {domain} to match {target_url}"));
+            assert_eq!(parsed.header_value, expected_pair);
+            let debug_repr = format!("{parsed:?}");
+            assert!(
+                !debug_repr.contains(val),
+                "LoadedCookie Debug leaked secret: {debug_repr}"
+            );
+            assert!(debug_repr.contains("<redacted>"));
+        }
+
+        // Cross-site JSON export with 0 matching domains must return None.
+        let bili_json = r#"[{"domain":".bilibili.com","name":"SESSDATA","value":"topsecret"}]"#;
+        assert!(parse_cookie_content(bili_json, "https://www.youtube.com/watch?v=abc").is_none());
+        assert!(parse_cookie_content(bili_json, "https://example.com/video.mp4").is_none());
+    }
+
+    #[tokio::test]
+    async fn cli_auto_routes_direct_mp4_to_direct_vod_and_rejects_live_vod_flag_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Programmatic conflict guards when force_live == true.
+        for bad_opts in [
+            DownloadCliOptions {
+                force_live: true,
+                list_formats: true,
+                ..Default::default()
+            },
+            DownloadCliOptions {
+                force_live: true,
+                quality: Some("1080p".into()),
+                ..Default::default()
+            },
+            DownloadCliOptions {
+                force_live: true,
+                page: Some(2),
+                ..Default::default()
+            },
+        ] {
+            let res = download_with_cli_options(
+                "https://live.bilibili.com/1",
+                "{title}".into(),
+                None,
+                None,
+                None,
+                None,
+                bad_opts,
+            )
+            .await;
+            assert!(res.is_err(), "expected conflict error for live + vod option");
+        }
+
+        // Spawn a local HTTP MP4 server and verify unforced auto-routing reaches DirectVod!
+        let mp4_payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08mdat".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_clone = mp4_payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let data = body_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req_line.starts_with("HEAD ");
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    if !is_head {
+                        let _ = stream.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        let out_file = dir.path().join("auto_direct.mp4");
+        download_with_cli_options(
+            &format!("http://{addr}/sample_clip.mp4"),
+            out_file.to_string_lossy().into_owned(),
+            None,
+            None,
+            None,
+            None,
+            DownloadCliOptions::default(),
+        )
+        .await
+        .expect("direct .mp4 URL should auto-route to DirectVod without --vod");
+
+        assert_eq!(std::fs::read(&out_file).unwrap(), mp4_payload);
     }
 }

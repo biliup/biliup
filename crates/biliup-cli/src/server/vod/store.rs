@@ -159,7 +159,7 @@ pub async fn update_status(
     Ok(())
 }
 
-pub async fn update_status_if_not_cancelled(
+pub async fn update_status_if_not_canceled(
     pool: &ConnectionPool,
     id: i64,
     status: &str,
@@ -171,12 +171,26 @@ pub async fn update_status_if_not_cancelled(
         "UPDATE vod_downloads
          SET status = ?, error = ?, updated_at = ?,
              completed_at = COALESCE(?, completed_at)
-         WHERE id = ? AND status != 'cancelled'",
+         WHERE id = ? AND status NOT IN ('canceled', 'cancelled', 'completed')",
     )
     .bind(status)
     .bind(error)
     .bind(&now)
     .bind(completed_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn mark_canceled(pool: &ConnectionPool, id: i64) -> Result<bool, sqlx::Error> {
+    let now = now_rfc3339();
+    let result = sqlx::query(
+        "UPDATE vod_downloads
+         SET status = 'canceled', error = NULL, updated_at = ?
+         WHERE id = ? AND status != 'completed'",
+    )
+    .bind(&now)
     .bind(id)
     .execute(pool)
     .await?;
@@ -189,14 +203,17 @@ pub async fn update_progress(
     status: &str,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
+    if !matches!(status, "queued" | "probing" | "downloading" | "muxing") {
+        return Ok(false);
+    }
     let now = now_rfc3339();
     let dl = i64::try_from(downloaded_bytes).unwrap_or(i64::MAX);
     let total = total_bytes.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE vod_downloads
          SET status = ?, downloaded_bytes = ?, total_bytes = COALESCE(?, total_bytes), updated_at = ?
-         WHERE id = ? AND status != 'cancelled'",
+         WHERE id = ? AND status IN ('queued', 'probing', 'downloading', 'muxing')",
     )
     .bind(status)
     .bind(dl)
@@ -205,7 +222,7 @@ pub async fn update_progress(
     .bind(id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -277,13 +294,21 @@ pub async fn mark_completed(
 ) -> Result<bool, sqlx::Error> {
     let now = now_rfc3339();
     let bytes = i64::try_from(bytes_written).unwrap_or(i64::MAX);
+    let ext = std::path::Path::new(output_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let result = sqlx::query(
         "UPDATE vod_downloads
-         SET status = 'completed', output_path = ?, downloaded_bytes = ?, total_bytes = ?,
+         SET status = 'completed', output_path = ?, ext = COALESCE(?, ext),
+             downloaded_bytes = ?, total_bytes = ?,
              error = NULL, updated_at = ?, completed_at = ?
-         WHERE id = ? AND status != 'cancelled'",
+         WHERE id = ? AND status NOT IN ('canceled', 'cancelled', 'failed')",
     )
     .bind(output_path)
+    .bind(ext)
     .bind(bytes)
     .bind(bytes)
     .bind(&now)
@@ -294,17 +319,17 @@ pub async fn mark_completed(
     Ok(result.rows_affected() > 0)
 }
 
-pub async fn reset_for_retry(pool: &ConnectionPool, id: i64) -> Result<(), sqlx::Error> {
+pub async fn reset_for_retry(pool: &ConnectionPool, id: i64) -> Result<bool, sqlx::Error> {
     let now = now_rfc3339();
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE vod_downloads
          SET status = 'queued', downloaded_bytes = 0, error = NULL,
-             output_path = NULL, completed_at = NULL, updated_at = ?
-         WHERE id = ?",
+             completed_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('failed', 'canceled', 'cancelled')",
     )
     .bind(&now)
     .bind(id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }

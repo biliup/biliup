@@ -1,27 +1,40 @@
 use super::store::{self, NewVodTaskRecord, VodTaskRecord};
 use crate::downloader::{
-    apply_cookie_to_vod_credentials, load_user_cookie, parse_cookie_content,
+    apply_cookie_to_vod_credentials, build_mux_temp_path, load_user_cookie, parse_cookie_content,
     resolve_ffmpeg_external_mux_hook, sanitize_download_title,
+};
+use crate::server::common::live_image::{
+    is_disallowed_hostname, is_public_ip, validate_public_http_url,
 };
 use crate::server::config::Config;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
-use crate::uploader::build_stateless_client;
+use crate::uploader::{build_stateless_client, normalize_proxy};
 use biliup::downloader::vod::{
     CancelToken, VodCredentials, VodDownloadOptions, VodError, VodFormat, VodInfo, VodRequest,
-    VodStage, download_format, probe_vod, select_format,
+    VodStage, VodStreamKind, download_format, probe_vod, select_format,
 };
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 pub const STALE_RESTART_ERROR: &str = "服务重启导致下载中断，可点击重试继续";
+pub const ENV_VOD_DOWNLOADS_DIR: &str = "BILIUP_VOD_DOWNLOADS_DIR";
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const PROGRESS_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const VOD_DNS_TIMEOUT: Duration = Duration::from_secs(15);
+const VOD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const VOD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const VOD_MAX_REDIRECT_HOPS: usize = 10;
+const VOD_CLIENT_UA: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:60.1) Gecko/20100101 Firefox/60.1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum VodManagerError {
@@ -39,7 +52,7 @@ pub enum VodManagerError {
     Internal(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CreateVodTaskRequest {
     pub url: String,
     #[serde(default)]
@@ -52,6 +65,22 @@ pub struct CreateVodTaskRequest {
     pub filename: Option<String>,
     #[serde(default)]
     pub cookie: Option<String>,
+}
+
+impl std::fmt::Debug for CreateVodTaskRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateVodTaskRequest")
+            .field("url", &self.url)
+            .field("quality", &self.quality)
+            .field("format_id", &self.format_id)
+            .field("page", &self.page)
+            .field("filename", &self.filename)
+            .field(
+                "has_cookie",
+                &self.cookie.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -83,6 +112,7 @@ pub struct VodTaskView {
 }
 
 struct LiveTaskState {
+    attempt_id: u64,
     cancel: CancelToken,
     stage: Option<String>,
     downloaded_bytes: u64,
@@ -95,8 +125,9 @@ struct LiveTaskState {
 }
 
 impl LiveTaskState {
-    fn new(cancel: CancelToken, total_bytes: Option<u64>) -> Self {
+    fn new(attempt_id: u64, cancel: CancelToken, total_bytes: Option<u64>) -> Self {
         Self {
+            attempt_id,
             cancel,
             stage: None,
             downloaded_bytes: 0,
@@ -110,11 +141,106 @@ impl LiveTaskState {
     }
 }
 
+struct ReservedDownloadPath {
+    path: PathBuf,
+    reserved: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl ReservedDownloadPath {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReservedDownloadPath {
+    fn drop(&mut self) {
+        let mut guard = self
+            .reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&self.path);
+    }
+}
+
+#[cfg(test)]
+static TEST_VOD_DNS_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Vec<IpAddr>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn register_test_vod_dns_records(host: &str, ips: Vec<IpAddr>) {
+    TEST_VOD_DNS_RECORDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(host.trim_end_matches('.').to_ascii_lowercase(), ips);
+}
+
+async fn resolve_public_vod_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("地址不能指向本机、内网或保留网络".to_string());
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if is_disallowed_hostname(host) {
+        return Err("地址不能指向本机、内网或保留网络".to_string());
+    }
+
+    #[cfg(test)]
+    {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(ips) = TEST_VOD_DNS_RECORDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            if ips.is_empty() || ips.iter().any(|&ip| !is_public_ip(ip)) {
+                return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
+            }
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect());
+        }
+    }
+
+    let resolved: Vec<SocketAddr> =
+        tokio::time::timeout(VOD_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| "DNS 解析超时".to_string())?
+            .map_err(|_| "无法解析上游主机地址".to_string())?
+            .collect();
+
+    if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
+    }
+    Ok(resolved)
+}
+
+struct PublicVodDnsResolver;
+
+impl Resolve for PublicVodDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = resolve_public_vod_host(&host, 0)
+                .await
+                .map_err(std::io::Error::other)?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub struct VodDownloadManager {
     pool: ConnectionPool,
     config: Arc<RwLock<Config>>,
     semaphore: Arc<Semaphore>,
     live: Arc<Mutex<HashMap<i64, LiveTaskState>>>,
+    reserved_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    next_attempt_id: AtomicU64,
+    #[cfg(test)]
+    allow_private_urls: std::sync::atomic::AtomicBool,
 }
 
 impl VodDownloadManager {
@@ -124,7 +250,16 @@ impl VodDownloadManager {
             config,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             live: Arc::new(Mutex::new(HashMap::new())),
+            reserved_paths: Arc::new(Mutex::new(HashSet::new())),
+            next_attempt_id: AtomicU64::new(1),
+            #[cfg(test)]
+            allow_private_urls: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_private_urls_for_test(&self, allow: bool) {
+        self.allow_private_urls.store(allow, Ordering::Relaxed);
     }
 
     pub async fn initialize(&self) -> Result<u64, sqlx::Error> {
@@ -146,7 +281,9 @@ impl VodDownloadManager {
     }
 
     pub fn downloads_dir(&self) -> PathBuf {
-        self.config.read().unwrap().recording_root().join("downloads")
+        let env_val = std::env::var(ENV_VOD_DOWNLOADS_DIR).ok();
+        let cfg = self.config.read().unwrap();
+        resolve_vod_downloads_dir(env_val.as_deref(), &cfg)
     }
 
     pub fn pool(&self) -> &ConnectionPool {
@@ -165,16 +302,130 @@ impl VodDownloadManager {
             .map(ToOwned::to_owned)
     }
 
+    fn should_enforce_public_urls(&self, proxy: Option<&str>) -> bool {
+        let normalized = proxy.map(str::trim).filter(|s| !s.is_empty());
+        if normalized.is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        if self.allow_private_urls.load(Ordering::Relaxed) {
+            return false;
+        }
+        true
+    }
+
+    async fn ensure_public_vod_url(
+        &self,
+        raw: &str,
+        proxy: Option<&str>,
+    ) -> Result<(), VodManagerError> {
+        if !self.should_enforce_public_urls(proxy) {
+            return Ok(());
+        }
+        let parsed = validate_public_http_url(raw).map_err(VodManagerError::BadRequest)?;
+        if let Some(url::Host::Domain(domain)) = parsed.host() {
+            let port = parsed
+                .port_or_known_default()
+                .ok_or_else(|| VodManagerError::BadRequest("请求地址端口无效".into()))?;
+            resolve_public_vod_host(domain, port)
+                .await
+                .map_err(VodManagerError::BadRequest)?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_public_vod_info(
+        &self,
+        info: &VodInfo,
+        proxy: Option<&str>,
+    ) -> Result<(), VodManagerError> {
+        if !self.should_enforce_public_urls(proxy) {
+            return Ok(());
+        }
+        let mut urls_to_check: Vec<&str> = Vec::new();
+        if !info.webpage_url.trim().is_empty() {
+            urls_to_check.push(info.webpage_url.trim());
+        }
+        for fmt in &info.formats {
+            collect_format_urls(fmt, &mut urls_to_check);
+        }
+
+        let mut domains_to_resolve: HashSet<(String, u16)> = HashSet::new();
+        for raw_url in urls_to_check {
+            let parsed = validate_public_http_url(raw_url).map_err(VodManagerError::BadRequest)?;
+            if let Some(url::Host::Domain(domain)) = parsed.host() {
+                let port = parsed
+                    .port_or_known_default()
+                    .ok_or_else(|| VodManagerError::BadRequest("请求地址端口无效".into()))?;
+                domains_to_resolve.insert((domain.to_ascii_lowercase(), port));
+            }
+        }
+        for (domain, port) in domains_to_resolve {
+            resolve_public_vod_host(&domain, port)
+                .await
+                .map_err(VodManagerError::BadRequest)?;
+        }
+        Ok(())
+    }
+
     fn credentials_for(&self, url: &str, request_cookie: Option<&str>) -> VodCredentials {
         let cfg = self.config.read().unwrap().clone();
         build_vod_credentials(&cfg, url, request_cookie)
     }
 
-    fn build_client(&self) -> Result<reqwest::Client, VodManagerError> {
-        let proxy = self.effective_proxy();
-        build_stateless_client(HeaderMap::new(), proxy.as_deref())
-            .map(|c| c.client)
-            .map_err(|err| VodManagerError::Internal(err.to_string()))
+    fn build_client(&self) -> Result<(reqwest::Client, Option<String>), VodManagerError> {
+        let raw_proxy = self.effective_proxy();
+        let proxy = normalize_proxy(raw_proxy.as_deref())
+            .map_err(|err| VodManagerError::Internal(err.to_string()))?
+            .map(ToOwned::to_owned);
+        if !self.should_enforce_public_urls(proxy.as_deref()) {
+            let client = build_stateless_client(HeaderMap::new(), proxy.as_deref())
+                .map(|c| c.client)
+                .map_err(|err| VodManagerError::Internal(err.to_string()))?;
+            return Ok((client, proxy));
+        }
+
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= VOD_MAX_REDIRECT_HOPS {
+                return attempt.error("上游重定向次数过多");
+            }
+            match validate_public_http_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent(VOD_CLIENT_UA)
+            .connect_timeout(VOD_CONNECT_TIMEOUT)
+            .read_timeout(VOD_READ_TIMEOUT)
+            .redirect(redirect_policy)
+            .dns_resolver(Arc::new(PublicVodDnsResolver))
+            .build()
+            .map_err(|err| VodManagerError::Internal(format!("初始化 HTTP 客户端失败: {err}")))?;
+        Ok((client, None))
+    }
+
+    async fn probe_with_client(
+        &self,
+        client: &reqwest::Client,
+        proxy: Option<&str>,
+        url: &str,
+        page: Option<usize>,
+        cookie: Option<&str>,
+    ) -> Result<VodInfo, VodManagerError> {
+        self.ensure_public_vod_url(url, proxy).await?;
+        let credentials = self.credentials_for(url, cookie);
+        let info = probe_vod(VodRequest {
+            client: client.clone(),
+            url: url.to_string(),
+            page,
+            credentials,
+        })
+        .await?;
+        self.ensure_public_vod_info(&info, proxy).await?;
+        Ok(info)
     }
 
     pub async fn probe(
@@ -190,16 +441,9 @@ impl VodDownloadManager {
         if page == Some(0) {
             return Err(VodManagerError::BadRequest("分 P 序号必须从 1 开始".into()));
         }
-        let client = self.build_client()?;
-        let credentials = self.credentials_for(trimmed, cookie);
-        let info = probe_vod(VodRequest {
-            client,
-            url: trimmed.to_string(),
-            page,
-            credentials,
-        })
-        .await?;
-        Ok(info)
+        let (client, proxy) = self.build_client()?;
+        self.probe_with_client(&client, proxy.as_deref(), trimmed, page, cookie)
+            .await
     }
 
     pub async fn list_tasks(&self) -> Result<Vec<VodTaskView>, VodManagerError> {
@@ -271,25 +515,44 @@ impl VodDownloadManager {
         )
         .await?;
 
+        let preferred_filename = req
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref custom_name) = preferred_filename {
+            let clean_stem = sanitize_preferred_vod_stem(custom_name, &format.ext);
+            let clean_ext = sanitize_ext(&format.ext);
+            let seeded = self
+                .downloads_dir()
+                .join(format!("{clean_stem}.{clean_ext}"));
+            let seeded_str = seeded.to_string_lossy().into_owned();
+            store::set_output_path(&self.pool, record.id, &seeded_str).await?;
+        }
+
         let cancel = CancelToken::new();
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             guard.insert(
                 record.id,
-                LiveTaskState::new(cancel.clone(), format.filesize),
+                LiveTaskState::new(attempt_id, cancel.clone(), format.filesize),
             );
         }
 
         let manager = Arc::clone(self);
-        let preferred_filename = req.filename;
         let task_id = record.id;
         tokio::spawn(async move {
             manager
                 .run_download_job(
                     task_id,
+                    attempt_id,
                     Some((info, format)),
                     preferred_filename,
                     None,
+                    false,
                     cancel,
                 )
                 .await;
@@ -300,7 +563,10 @@ impl VodDownloadManager {
 
     pub async fn cancel_task(&self, id: i64) -> Result<VodTaskView, VodManagerError> {
         let row = self.get_task_record(id).await?;
-        if matches!(row.status.as_str(), "completed" | "failed" | "cancelled") {
+        if matches!(
+            row.status.as_str(),
+            "completed" | "failed" | "canceled" | "cancelled"
+        ) {
             return self.get_task(id).await;
         }
         if let Some(state) = self
@@ -311,29 +577,33 @@ impl VodDownloadManager {
         {
             state.cancel.cancel();
         }
-        store::update_status(&self.pool, id, "cancelled", None).await?;
+        store::mark_canceled(&self.pool, id).await?;
         self.get_task(id).await
     }
 
     pub async fn retry_task(self: &Arc<Self>, id: i64) -> Result<VodTaskView, VodManagerError> {
         let row = self.get_task_record(id).await?;
-        if matches!(
-            row.status.as_str(),
-            "queued" | "probing" | "downloading" | "muxing"
-        ) {
+        let had_partial_bytes = row.downloaded_bytes > 0;
+        let reset = store::reset_for_retry(&self.pool, id).await?;
+        if !reset {
+            let latest = self.get_task_record(id).await?;
+            if latest.status == "completed" {
+                return Err(VodManagerError::Conflict("任务已完成，无需重试".into()));
+            }
             return Err(VodManagerError::Conflict("任务正在进行中，无法重试".into()));
         }
-        if row.status == "completed" {
-            return Err(VodManagerError::Conflict("任务已完成，无需重试".into()));
-        }
-        store::reset_for_retry(&self.pool, id).await?;
 
         let cancel = CancelToken::new();
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = guard.get(&id) {
+                prev.cancel.cancel();
+            }
             guard.insert(
                 id,
                 LiveTaskState::new(
+                    attempt_id,
                     cancel.clone(),
                     row.total_bytes.and_then(|b| u64::try_from(b).ok()),
                 ),
@@ -342,7 +612,17 @@ impl VodDownloadManager {
 
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            manager.run_download_job(id, None, None, None, cancel).await;
+            manager
+                .run_download_job(
+                    id,
+                    attempt_id,
+                    None,
+                    None,
+                    None,
+                    had_partial_bytes,
+                    cancel,
+                )
+                .await;
         });
 
         self.get_task(id).await
@@ -367,98 +647,118 @@ impl VodDownloadManager {
         if delete_file
             && let Some(output_path) = row.output_path.as_deref().filter(|s| !s.trim().is_empty())
         {
-            match self.resolve_task_file(output_path) {
-                Ok(canonical) => {
-                    if let Err(err) = tokio::fs::remove_file(&canonical).await
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        warn!(task_id = id, path = %canonical.display(), %err, "删除 VOD 文件失败");
-                    }
-                }
-                Err(err) => {
-                    warn!(task_id = id, %err, "跳过越界或不存在的 VOD 文件删除");
-                }
-            }
+            cleanup_task_files_under_root(&self.downloads_dir(), output_path, id).await;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_download_job(
         self: Arc<Self>,
         task_id: i64,
+        attempt_id: u64,
         preprobed: Option<(VodInfo, VodFormat)>,
         preferred_filename: Option<String>,
         request_cookie: Option<String>,
+        had_partial_bytes: bool,
         cancel: CancelToken,
     ) {
         let permit = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
-                self.finish_cancelled(task_id).await;
+                self.finish_canceled(task_id, attempt_id).await;
                 return;
             }
             permit = self.semaphore.clone().acquire_owned() => match permit {
                 Ok(p) => p,
                 Err(_) => {
-                    self.finish_failed(task_id, "下载调度器已关闭").await;
+                    self.finish_failed(task_id, attempt_id, "下载调度器已关闭").await;
                     return;
                 }
             }
         };
         let _permit = permit;
 
-        if cancel.is_cancelled() {
-            self.finish_cancelled(task_id).await;
+        if cancel.is_cancelled() || !self.is_current_attempt(task_id, attempt_id) {
+            self.finish_canceled(task_id, attempt_id).await;
             return;
         }
 
-        let client = match self.build_client() {
-            Ok(c) => c,
+        let (client, proxy) = match self.build_client() {
+            Ok(pair) => pair,
             Err(err) => {
-                self.finish_failed(task_id, &err.to_string()).await;
+                self.finish_failed(task_id, attempt_id, &err.to_string())
+                    .await;
                 return;
             }
         };
 
+        let mut persisted_output_path: Option<String> = None;
+
         let (info, format) = match preprobed {
-            Some(pair) => pair,
+            Some((info, fmt)) => {
+                if let Err(err) = self.ensure_public_vod_info(&info, proxy.as_deref()).await {
+                    self.finish_failed(task_id, attempt_id, &err.to_string())
+                        .await;
+                    return;
+                }
+                (info, fmt)
+            }
             None => {
                 let row = match store::get_task(&self.pool, task_id).await {
                     Ok(Some(r)) => r,
                     _ => {
-                        self.remove_live(task_id);
+                        self.remove_live_if_attempt(task_id, attempt_id);
                         return;
                     }
                 };
-                let _ = store::update_status_if_not_cancelled(&self.pool, task_id, "probing", None)
+                persisted_output_path = row.output_path.clone();
+                if !self.is_current_attempt(task_id, attempt_id) {
+                    return;
+                }
+                let _ = store::update_status_if_not_canceled(&self.pool, task_id, "probing", None)
                     .await;
-                self.set_live_stage(task_id, "probing");
+                self.set_live_stage(task_id, attempt_id, "probing");
                 let page = row.page_index.and_then(|p| usize::try_from(p).ok());
-                let creds = self.credentials_for(&row.url, request_cookie.as_deref());
-                let info = match probe_vod(VodRequest {
-                    client: client.clone(),
-                    url: row.url.clone(),
-                    page,
-                    credentials: creds,
-                })
-                .await
-                {
+                let probed = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(VodManagerError::Vod(VodError::Cancelled)),
+                    res = self.probe_with_client(
+                        &client,
+                        proxy.as_deref(),
+                        &row.url,
+                        page,
+                        request_cookie.as_deref(),
+                    ) => res,
+                };
+                let info = match probed {
                     Ok(info) => info,
-                    Err(VodError::Cancelled) => {
-                        self.finish_cancelled(task_id).await;
+                    Err(VodManagerError::Vod(VodError::Cancelled)) => {
+                        self.finish_canceled(task_id, attempt_id).await;
                         return;
                     }
                     Err(err) => {
-                        self.finish_failed(task_id, &err.to_string()).await;
+                        if cancel.is_cancelled() {
+                            self.finish_canceled(task_id, attempt_id).await;
+                        } else {
+                            self.finish_failed(task_id, attempt_id, &err.to_string())
+                                .await;
+                        }
                         return;
                     }
                 };
                 let selected = match select_format(&info.formats, Some(&row.format_id)) {
                     Ok(fmt) => fmt.clone(),
                     Err(err) => {
-                        self.finish_failed(task_id, &err.to_string()).await;
+                        self.finish_failed(task_id, attempt_id, &err.to_string())
+                            .await;
                         return;
                     }
                 };
+                if !self.is_current_attempt(task_id, attempt_id) || cancel.is_cancelled() {
+                    self.finish_canceled(task_id, attempt_id).await;
+                    return;
+                }
                 let _ = store::update_metadata_after_probe(
                     &self.pool,
                     task_id,
@@ -478,28 +778,49 @@ impl VodDownloadManager {
             }
         };
 
-        if cancel.is_cancelled() {
-            self.finish_cancelled(task_id).await;
+        if cancel.is_cancelled() || !self.is_current_attempt(task_id, attempt_id) {
+            self.finish_canceled(task_id, attempt_id).await;
             return;
         }
 
         let downloads_dir = self.downloads_dir();
         if let Err(err) = tokio::fs::create_dir_all(&downloads_dir).await {
-            self.finish_failed(task_id, &format!("无法创建下载目录: {err}"))
+            self.finish_failed(task_id, attempt_id, &format!("无法创建下载目录: {err}"))
                 .await;
             return;
         }
+
+        let persisted_stem = persisted_output_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let stem_source = preferred_filename
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&info.title);
-        let output_path = build_unique_download_path(&downloads_dir, stem_source, &format.ext, task_id);
+            .map(|custom| sanitize_preferred_vod_stem(custom, &format.ext))
+            .or_else(|| persisted_stem.map(ToOwned::to_owned))
+            .unwrap_or_else(|| info.title.clone());
+
+        let own_resumable = persisted_output_path
+            .as_deref()
+            .filter(|_| had_partial_bytes)
+            .map(Path::new);
+
+        let reserved_output =
+            self.reserve_download_path(&downloads_dir, &stem_source, &format.ext, task_id, own_resumable);
+        let output_path = reserved_output.path().to_path_buf();
         let output_path_str = output_path.to_string_lossy().into_owned();
+        if !self.is_current_attempt(task_id, attempt_id) || cancel.is_cancelled() {
+            self.finish_canceled(task_id, attempt_id).await;
+            return;
+        }
         let _ = store::set_output_path(&self.pool, task_id, &output_path_str).await;
-        let _ = store::update_status_if_not_cancelled(&self.pool, task_id, "downloading", None)
-            .await;
+        let _ =
+            store::update_status_if_not_canceled(&self.pool, task_id, "downloading", None).await;
 
         let live_ref = Arc::clone(&self.live);
         let pool_ref = self.pool.clone();
@@ -518,7 +839,10 @@ impl VodDownloadManager {
             };
             let should_flush = {
                 let mut guard = live_ref.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(state) = guard.get_mut(&task_id) {
+                if let Some(state) = guard
+                    .get_mut(&task_id)
+                    .filter(|s| s.attempt_id == attempt_id)
+                {
                     state.stage = Some(stage_name.to_string());
                     state.downloaded_bytes = progress.downloaded_bytes;
                     if progress.total_bytes.is_some() {
@@ -527,15 +851,18 @@ impl VodDownloadManager {
                     state.speed_bytes_per_sec = progress.speed_bytes_per_sec;
                     state.segments_done = progress.segments_done;
                     state.segments_total = progress.segments_total;
-                    let stage_changed =
-                        state.last_stage_name.as_deref() != Some(stage_name);
-                    let elapsed = state.last_db_flush.elapsed() >= PROGRESS_DB_FLUSH_INTERVAL;
-                    if stage_changed || elapsed {
-                        state.last_stage_name = Some(stage_name.to_string());
-                        state.last_db_flush = Instant::now();
-                        true
-                    } else {
+                    if progress.stage == VodStage::Completed {
                         false
+                    } else {
+                        let stage_changed = state.last_stage_name.as_deref() != Some(stage_name);
+                        let elapsed = state.last_db_flush.elapsed() >= PROGRESS_DB_FLUSH_INTERVAL;
+                        if stage_changed || elapsed {
+                            state.last_stage_name = Some(stage_name.to_string());
+                            state.last_db_flush = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
                     }
                 } else {
                     false
@@ -554,9 +881,9 @@ impl VodDownloadManager {
         match download_format(&client, &format, opts).await {
             Ok(res) => {
                 let final_path = res.output_path.to_string_lossy().into_owned();
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || !self.is_current_attempt(task_id, attempt_id) {
                     let _ = tokio::fs::remove_file(&res.output_path).await;
-                    self.finish_cancelled(task_id).await;
+                    self.finish_canceled(task_id, attempt_id).await;
                     return;
                 }
                 let updated = store::mark_completed(
@@ -570,7 +897,8 @@ impl VodDownloadManager {
                 if !updated {
                     let _ = tokio::fs::remove_file(&res.output_path).await;
                 }
-                self.remove_live(task_id);
+                self.remove_live_if_attempt(task_id, attempt_id);
+                drop(reserved_output);
                 info!(
                     task_id,
                     output = %final_path,
@@ -581,44 +909,95 @@ impl VodDownloadManager {
             }
             Err(VodError::Cancelled) => {
                 let _ = tokio::fs::remove_file(&output_path).await;
-                self.finish_cancelled(task_id).await;
+                self.finish_canceled(task_id, attempt_id).await;
             }
             Err(err) => {
                 if cancel.is_cancelled() {
-                    self.finish_cancelled(task_id).await;
+                    self.finish_canceled(task_id, attempt_id).await;
                 } else {
                     warn!(task_id, %err, "VOD 下载任务失败");
-                    self.finish_failed(task_id, &err.to_string()).await;
+                    self.finish_failed(task_id, attempt_id, &err.to_string())
+                        .await;
                 }
             }
         }
     }
 
-    fn set_live_stage(&self, task_id: i64, stage: &str) {
+    fn reserve_download_path(
+        &self,
+        dir: &Path,
+        stem_source: &str,
+        ext: &str,
+        task_id: i64,
+        own_resumable: Option<&Path>,
+    ) -> ReservedDownloadPath {
+        let mut guard = self
+            .reserved_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let chosen = build_unique_download_path_inner(
+            dir,
+            stem_source,
+            ext,
+            task_id,
+            &guard,
+            own_resumable,
+        );
+        guard.insert(chosen.clone());
+        ReservedDownloadPath {
+            path: chosen,
+            reserved: Arc::clone(&self.reserved_paths),
+        }
+    }
+
+    fn is_current_attempt(&self, task_id: i64, attempt_id: u64) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&task_id)
+            .is_some_and(|s| s.attempt_id == attempt_id)
+    }
+
+    fn set_live_stage(&self, task_id: i64, attempt_id: u64, stage: &str) {
         let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(state) = guard.get_mut(&task_id) {
+        if let Some(state) = guard
+            .get_mut(&task_id)
+            .filter(|s| s.attempt_id == attempt_id)
+        {
             state.stage = Some(stage.to_string());
             state.last_stage_name = Some(stage.to_string());
         }
     }
 
-    fn remove_live(&self, task_id: i64) {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&task_id);
+    fn remove_live_if_attempt(&self, task_id: i64, attempt_id: u64) -> bool {
+        let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .get(&task_id)
+            .is_some_and(|s| s.attempt_id == attempt_id)
+        {
+            guard.remove(&task_id);
+            true
+        } else {
+            false
+        }
     }
 
-    async fn finish_cancelled(&self, task_id: i64) {
-        let _ = store::update_status(&self.pool, task_id, "cancelled", None).await;
-        self.remove_live(task_id);
+    async fn finish_canceled(&self, task_id: i64, attempt_id: u64) {
+        if self.remove_live_if_attempt(task_id, attempt_id) {
+            let _ = store::mark_canceled(&self.pool, task_id).await;
+        }
     }
 
-    async fn finish_failed(&self, task_id: i64, message: &str) {
-        let _ =
-            store::update_status_if_not_cancelled(&self.pool, task_id, "failed", Some(message))
-                .await;
-        self.remove_live(task_id);
+    async fn finish_failed(&self, task_id: i64, attempt_id: u64, message: &str) {
+        if self.remove_live_if_attempt(task_id, attempt_id) {
+            let _ = store::update_status_if_not_canceled(
+                &self.pool,
+                task_id,
+                "failed",
+                Some(message),
+            )
+            .await;
+        }
     }
 }
 
@@ -634,27 +1013,37 @@ fn vod_stage_str(stage: VodStage) -> &'static str {
 }
 
 fn merge_live_state(row: VodTaskRecord, live: Option<&LiveTaskState>) -> VodTaskView {
+    let status = if row.status == "cancelled" {
+        "canceled".to_string()
+    } else {
+        row.status
+    };
+    let is_terminal = matches!(status.as_str(), "completed" | "failed" | "canceled");
+    let active_live = if is_terminal { None } else { live };
+
     let file_name = row.output_path.as_deref().and_then(|p| {
         Path::new(p)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
     });
-    let downloaded_bytes = live
+    let downloaded_bytes = active_live
         .map(|s| s.downloaded_bytes)
         .unwrap_or_else(|| u64::try_from(row.downloaded_bytes.max(0)).unwrap_or(0));
-    let total_bytes = live
+    let total_bytes = active_live
         .and_then(|s| s.total_bytes)
         .or_else(|| row.total_bytes.and_then(|b| u64::try_from(b).ok()));
-    let speed_bytes_per_sec = live.map(|s| s.speed_bytes_per_sec).unwrap_or(0);
-    let stage = live.and_then(|s| s.stage.clone()).or_else(|| match row.status.as_str() {
-        "completed" => Some("completed".to_string()),
-        "probing" => Some("probing".to_string()),
-        "muxing" => Some("muxing".to_string()),
-        _ => None,
-    });
-    let segments_done = live.and_then(|s| s.segments_done);
-    let segments_total = live.and_then(|s| s.segments_total);
+    let speed_bytes_per_sec = active_live.map(|s| s.speed_bytes_per_sec).unwrap_or(0);
+    let stage = active_live
+        .and_then(|s| s.stage.clone())
+        .or_else(|| match status.as_str() {
+            "completed" => Some("completed".to_string()),
+            "probing" => Some("probing".to_string()),
+            "muxing" => Some("muxing".to_string()),
+            _ => None,
+        });
+    let segments_done = active_live.and_then(|s| s.segments_done);
+    let segments_total = active_live.and_then(|s| s.segments_total);
 
     VodTaskView {
         id: row.id,
@@ -668,7 +1057,7 @@ fn merge_live_state(row: VodTaskRecord, live: Option<&LiveTaskState>) -> VodTask
         format_id: row.format_id,
         format_label: row.format_label,
         ext: row.ext,
-        status: row.status,
+        status,
         stage,
         downloaded_bytes,
         total_bytes,
@@ -681,6 +1070,69 @@ fn merge_live_state(row: VodTaskRecord, live: Option<&LiveTaskState>) -> VodTask
         created_at: row.created_at,
         updated_at: row.updated_at,
         completed_at: row.completed_at,
+    }
+}
+
+pub(crate) fn resolve_vod_downloads_dir(env_override: Option<&str>, config: &Config) -> PathBuf {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    config.recording_root().join("downloads")
+}
+
+fn collect_format_urls<'a>(fmt: &'a VodFormat, out: &mut Vec<&'a str>) {
+    match &fmt.kind {
+        VodStreamKind::Progressive { url, backup_urls } => {
+            if !url.trim().is_empty() {
+                out.push(url.trim());
+            }
+            for b in backup_urls {
+                if !b.trim().is_empty() {
+                    out.push(b.trim());
+                }
+            }
+        }
+        VodStreamKind::Dash {
+            video_url,
+            video_backup_urls,
+            audio_url,
+            audio_backup_urls,
+        } => {
+            if !video_url.trim().is_empty() {
+                out.push(video_url.trim());
+            }
+            for b in video_backup_urls {
+                if !b.trim().is_empty() {
+                    out.push(b.trim());
+                }
+            }
+            if let Some(aud) = audio_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(aud);
+            }
+            for b in audio_backup_urls {
+                if !b.trim().is_empty() {
+                    out.push(b.trim());
+                }
+            }
+        }
+        VodStreamKind::Hls {
+            manifest_url,
+            audio_manifest_url,
+        } => {
+            if !manifest_url.trim().is_empty() {
+                out.push(manifest_url.trim());
+            }
+            if let Some(aud) = audio_manifest_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(aud);
+            }
+        }
     }
 }
 
@@ -752,19 +1204,27 @@ pub fn build_vod_credentials(
         }
     }
 
-    if let Some(req_cookie) = request_cookie.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(loaded) = parse_cookie_content(req_cookie, url) {
-            if loaded.is_bilibili_login_file {
-                creds.bilibili_cookie = Some(loaded.header_value);
-            } else {
-                apply_cookie_to_vod_credentials(url, None, Some(&loaded), &mut creds);
-            }
-        } else {
-            creds.raw_cookie = Some(req_cookie.to_string());
-        }
+    if let Some(req_cookie) = request_cookie.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(loaded) = parse_cookie_content(req_cookie, url)
+    {
+        apply_cookie_to_vod_credentials(url, None, Some(&loaded), &mut creds);
     }
 
     creds
+}
+
+fn sanitize_preferred_vod_stem(raw: &str, ext: &str) -> String {
+    let trimmed = raw.trim();
+    let clean_ext = sanitize_ext(ext);
+    let suffix = format!(".{clean_ext}");
+    let without_ext = if trimmed.len() > suffix.len()
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else {
+        trimmed
+    };
+    sanitize_vod_filename_stem(without_ext)
 }
 
 pub fn sanitize_vod_filename_stem(raw: &str) -> String {
@@ -793,20 +1253,197 @@ fn sanitize_ext(raw: &str) -> String {
     }
 }
 
-pub fn build_unique_download_path(dir: &Path, title: &str, ext: &str, task_id: i64) -> PathBuf {
+fn part_path_for(output_path: &Path) -> PathBuf {
+    let mut os = output_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn sibling_part_path(output_path: &Path, suffix: &str) -> PathBuf {
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vod");
+    let name = format!("{stem}.{suffix}");
+    match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn is_matching_part_filename(entry_name: &str, file_name: &str, stem: &str) -> bool {
+    entry_name == format!("{file_name}.part")
+        || entry_name == format!("{stem}.video.part")
+        || entry_name == format!("{stem}.audio.part")
+        || (entry_name.starts_with(&format!("{file_name}.")) && entry_name.ends_with(".part"))
+}
+
+fn dir_has_matching_part_files(dir: &Path, candidate: &Path) -> bool {
+    let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = candidate.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && is_matching_part_filename(name, file_name, stem)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_has_artifacts(candidate: &Path, own_resumable: Option<&Path>) -> bool {
+    if candidate.exists() || candidate.with_extension("ts").exists() {
+        return true;
+    }
+    if build_mux_temp_path(candidate).exists() {
+        return true;
+    }
+    if own_resumable.is_some_and(|own| own == candidate) {
+        return false;
+    }
+    if part_path_for(candidate).exists()
+        || sibling_part_path(candidate, "video.part").exists()
+        || sibling_part_path(candidate, "audio.part").exists()
+    {
+        return true;
+    }
+    candidate
+        .parent()
+        .is_some_and(|dir| dir_has_matching_part_files(dir, candidate))
+}
+
+fn reserved_conflicts(reserved: &HashSet<PathBuf>, candidate: &Path) -> bool {
+    if reserved.contains(candidate) {
+        return true;
+    }
+    let cand_parent = candidate.parent();
+    let cand_stem = candidate.file_stem();
+    reserved.iter().any(|r| {
+        r.parent() == cand_parent && cand_stem.is_some() && r.file_stem() == cand_stem
+    })
+}
+
+fn build_unique_download_path_inner(
+    dir: &Path,
+    title: &str,
+    ext: &str,
+    task_id: i64,
+    reserved: &HashSet<PathBuf>,
+    own_resumable: Option<&Path>,
+) -> PathBuf {
     let stem = sanitize_vod_filename_stem(title);
     let ext = sanitize_ext(ext);
     let candidate = dir.join(format!("{stem}.{ext}"));
-    if !candidate.exists() {
+    if !reserved_conflicts(reserved, &candidate)
+        && !candidate_has_artifacts(&candidate, own_resumable)
+    {
         return candidate;
     }
     for n in 1..=99 {
         let numbered = dir.join(format!("{stem} ({n}).{ext}"));
-        if !numbered.exists() {
+        if !reserved_conflicts(reserved, &numbered)
+            && !candidate_has_artifacts(&numbered, None)
+        {
             return numbered;
         }
     }
-    dir.join(format!("{stem}-{task_id}.{ext}"))
+    let fallback = dir.join(format!("{stem}-{task_id}.{ext}"));
+    if !reserved_conflicts(reserved, &fallback) && !candidate_has_artifacts(&fallback, None) {
+        return fallback;
+    }
+    for n in 1..=999 {
+        let extra = dir.join(format!("{stem}-{task_id}-{n}.{ext}"));
+        if !reserved_conflicts(reserved, &extra) && !candidate_has_artifacts(&extra, None) {
+            return extra;
+        }
+    }
+    fallback
+}
+
+pub fn build_unique_download_path(dir: &Path, title: &str, ext: &str, task_id: i64) -> PathBuf {
+    build_unique_download_path_inner(dir, title, ext, task_id, &HashSet::new(), None)
+}
+
+async fn cleanup_task_files_under_root(downloads_root: &Path, output_path: &str, task_id: i64) {
+    if let Ok(canonical) = resolve_download_file_under_root(downloads_root, output_path)
+        && let Err(err) = tokio::fs::remove_file(&canonical).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(task_id, path = %canonical.display(), %err, "删除 VOD 文件失败");
+    }
+
+    let Ok(root) = downloads_root.canonicalize() else {
+        return;
+    };
+    let trimmed = output_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let requested = Path::new(trimmed);
+    if requested
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return;
+    }
+    let Some(file_name) = requested.file_name().filter(|n| !n.is_empty()) else {
+        return;
+    };
+    let confined_base = if requested.is_absolute() {
+        let Some(parent) = requested.parent().and_then(|p| p.canonicalize().ok()) else {
+            return;
+        };
+        if !parent.starts_with(&root) {
+            return;
+        }
+        parent.join(file_name)
+    } else {
+        root.join(file_name)
+    };
+
+    let mut siblings = vec![
+        part_path_for(&confined_base),
+        sibling_part_path(&confined_base, "video.part"),
+        sibling_part_path(&confined_base, "audio.part"),
+        build_mux_temp_path(&confined_base),
+    ];
+    if let (Some(parent_dir), Some(fname_str), Some(stem_str)) = (
+        confined_base.parent(),
+        confined_base.file_name().and_then(|n| n.to_str()),
+        confined_base.file_stem().and_then(|s| s.to_str()),
+    ) && let Ok(entries) = std::fs::read_dir(parent_dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && is_matching_part_filename(name, fname_str, stem_str)
+            {
+                siblings.push(entry.path());
+            }
+        }
+    }
+
+    for sib in siblings {
+        let is_regular = tokio::fs::symlink_metadata(&sib)
+            .await
+            .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+        if !is_regular {
+            continue;
+        }
+        if let Ok(canon) = sib.canonicalize()
+            && canon.starts_with(&root)
+            && canon.is_file()
+        {
+            let _ = tokio::fs::remove_file(&canon).await;
+        }
+    }
 }
 
 /// Strictly resolves `output_path` as an existing regular file confined inside `downloads_root`.
@@ -993,5 +1630,388 @@ mod tests {
             Some("SESSDATA=req"),
         );
         assert_eq!(overridden.bilibili_cookie.as_deref(), Some("SESSDATA=req"));
+
+        // Cross-site JSON/Netscape exports with 0 domain matches MUST NOT fall back to raw_cookie!
+        let bili_json = r#"[{"domain":".bilibili.com","name":"SESSDATA","value":"secret_sess"}]"#;
+        let yt_creds = build_vod_credentials(
+            &Config::default(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some(bili_json),
+        );
+        assert!(yt_creds.raw_cookie.is_none());
+        assert!(yt_creds.youtube_cookie.is_none());
+
+        let netscape_bili =
+            ".bilibili.com\tTRUE\t/\tTRUE\t2000000000\tSESSDATA\tsecret_netscape";
+        let direct_creds = build_vod_credentials(
+            &Config::default(),
+            "https://cdn.example.com/video.mp4",
+            Some(netscape_bili),
+        );
+        assert!(direct_creds.raw_cookie.is_none());
+
+        // Redacted Debug on CreateVodTaskRequest never prints cookie secret.
+        let create_req = CreateVodTaskRequest {
+            url: "https://example.com/v.mp4".into(),
+            quality: None,
+            format_id: None,
+            page: None,
+            filename: Some("demo".into()),
+            cookie: Some("SESSDATA=ultra_secret_token".into()),
+        };
+        let dbg = format!("{create_req:?}");
+        assert!(!dbg.contains("ultra_secret_token"), "{dbg}");
+        assert!(dbg.contains("has_cookie: true"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn ssrf_rejects_private_loopback_metadata_and_dns_rebinding_urls() {
+        let (dir, pool) = temp_pool().await;
+        let config = Arc::new(RwLock::new(Config {
+            recording_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let manager = Arc::new(VodDownloadManager::new(pool, config));
+
+        for blocked in [
+            "http://127.0.0.1:8080/video.mp4",
+            "http://[::1]:8080/video.mp4",
+            "http://localhost:8080/video.mp4",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal.mp4",
+            "http://192.168.1.1/router.mp4",
+            "http://100.64.0.1/cgnat.mp4",
+            "file:///etc/passwd",
+        ] {
+            let err = manager.probe(blocked, None, None).await.unwrap_err();
+            assert!(
+                matches!(err, VodManagerError::BadRequest(_)),
+                "expected BadRequest SSRF block for {blocked}, got {err:?}"
+            );
+        }
+
+        // Domain resolving to loopback / metadata IP is also blocked.
+        register_test_vod_dns_records(
+            "rebind-vod.example",
+            vec!["169.254.169.254".parse().unwrap()],
+        );
+        let rebind_err = manager
+            .probe("https://rebind-vod.example/video.mp4", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(rebind_err, VodManagerError::BadRequest(_)));
+
+        // Post-probe format URL validation also blocks private stream / backup URLs.
+        let poisoned_info = VodInfo {
+            platform: "direct".into(),
+            id: "1".into(),
+            title: "poison".into(),
+            uploader: None,
+            duration_secs: None,
+            cover_url: None,
+            webpage_url: "https://93.184.216.34/watch".into(),
+            description: None,
+            current_page: None,
+            pages: vec![],
+            formats: vec![VodFormat {
+                format_id: "1".into(),
+                label: "1080P".into(),
+                quality_rank: 1080,
+                width: Some(1920),
+                height: Some(1080),
+                fps: None,
+                vcodec: None,
+                acodec: None,
+                bitrate_kbps: None,
+                filesize: None,
+                ext: "mp4".into(),
+                kind: VodStreamKind::Dash {
+                    video_url: "https://93.184.216.34/v.m4s".into(),
+                    video_backup_urls: vec!["http://127.0.0.1:9000/internal".into()],
+                    audio_url: None,
+                    audio_backup_urls: vec![],
+                },
+                headers: HashMap::new(),
+                requires_login: false,
+                audio_only: false,
+            }],
+        };
+        assert!(matches!(
+            manager.ensure_public_vod_info(&poisoned_info, None).await,
+            Err(VodManagerError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn canceled_status_progress_terminal_guard_and_ext_update_work() {
+        let (dir, pool) = temp_pool().await;
+        let config = Arc::new(RwLock::new(Config {
+            recording_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let manager = Arc::new(VodDownloadManager::new(pool.clone(), config));
+
+        let task = store::insert_task(
+            &pool,
+            &NewVodTaskRecord {
+                url: "https://www.bilibili.com/video/BV1xx411c7mD".into(),
+                platform: "bilibili".into(),
+                title: "进度竞态测试".into(),
+                uploader: None,
+                cover_url: None,
+                duration_secs: None,
+                page_index: None,
+                format_id: "80".into(),
+                format_label: "1080P".into(),
+                ext: "mp4".into(),
+                status: "downloading".into(),
+                total_bytes: Some(1000),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Active task accepts progress updates.
+        assert!(
+            store::update_progress(&pool, task.id, "downloading", 500, Some(1000))
+                .await
+                .unwrap()
+        );
+
+        // Mark completed with .ts extension rewrite (e.g. single-stream MPEG-TS HLS).
+        assert!(
+            store::mark_completed(&pool, task.id, "downloads/rewritten_stream.ts", 1000)
+                .await
+                .unwrap()
+        );
+
+        // Delayed update_progress MUST NOT overwrite 'completed' back to 'downloading' or 'muxing'!
+        assert!(
+            !store::update_progress(&pool, task.id, "downloading", 600, Some(1000))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store::update_progress(&pool, task.id, "muxing", 1000, Some(1000))
+                .await
+                .unwrap()
+        );
+
+        let completed_view = manager.get_task(task.id).await.unwrap();
+        assert_eq!(completed_view.status, "completed");
+        assert_eq!(completed_view.ext, "ts");
+        assert_eq!(completed_view.file_name.as_deref(), Some("rewritten_stream.ts"));
+        assert_eq!(completed_view.downloaded_bytes, 1000);
+        assert!(completed_view.completed_at.is_some());
+
+        // Canceled spelling is strictly single-'l' "canceled", and legacy 'cancelled' normalizes too.
+        let task2 = store::insert_task(
+            &pool,
+            &NewVodTaskRecord {
+                url: "https://www.bilibili.com/video/BV2xx411c7mD".into(),
+                platform: "bilibili".into(),
+                title: "取消测试".into(),
+                uploader: None,
+                cover_url: None,
+                duration_secs: None,
+                page_index: None,
+                format_id: "80".into(),
+                format_label: "1080P".into(),
+                ext: "mp4".into(),
+                status: "downloading".into(),
+                total_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let canceled_view = manager.cancel_task(task2.id).await.unwrap();
+        assert_eq!(canceled_view.status, "canceled");
+        assert!(
+            !store::update_progress(&pool, task2.id, "downloading", 100, None)
+                .await
+                .unwrap()
+        );
+
+        store::update_status(&pool, task2.id, "cancelled", None)
+            .await
+            .unwrap();
+        assert_eq!(manager.get_task(task2.id).await.unwrap().status, "canceled");
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_returns_conflict_and_stale_attempt_cannot_clobber_new_attempt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (dir, pool) = temp_pool().await;
+        let config = Arc::new(RwLock::new(Config {
+            recording_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let manager = Arc::new(VodDownloadManager::new(pool.clone(), config));
+        manager.set_allow_private_urls_for_test(true);
+
+        let payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomdata".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_clone = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = payload_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let is_head = String::from_utf8_lossy(&buf[..n]).starts_with("HEAD ");
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = stream.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let created = manager
+            .create_task(CreateVodTaskRequest {
+                url: format!("http://{addr}/lecture.mp4"),
+                quality: None,
+                format_id: None,
+                page: None,
+                filename: Some("my_custom_lecture".into()),
+                cookie: None,
+            })
+            .await
+            .unwrap();
+
+        // Wait briefly or force failed state to test concurrent retry + custom filename preservation.
+        for _ in 0..50 {
+            let cur = manager.get_task(created.id).await.unwrap();
+            if cur.status == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let first_done = manager.get_task(created.id).await.unwrap();
+        assert_eq!(first_done.status, "completed");
+        assert_eq!(first_done.file_name.as_deref(), Some("my_custom_lecture.mp4"));
+
+        // Remove the first completed file and simulate a failed task before retry.
+        let first_file = PathBuf::from(first_done.output_path.as_deref().unwrap());
+        std::fs::remove_file(&first_file).unwrap();
+        store::update_status(&pool, created.id, "failed", Some("network glitch"))
+            .await
+            .unwrap();
+
+        // Fire two concurrent retry_task calls: exactly ONE wins, the other returns Conflict!
+        let m1 = Arc::clone(&manager);
+        let m2 = Arc::clone(&manager);
+        let (r1, r2) = tokio::join!(m1.retry_task(created.id), m2.retry_task(created.id));
+        let successes = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+        let conflicts = [&r1, &r2]
+            .iter()
+            .filter(|r| matches!(r, Err(VodManagerError::Conflict(_))))
+            .count();
+        assert_eq!(successes, 1, "expected 1 retry winner: {r1:?} vs {r2:?}");
+        assert_eq!(conflicts, 1, "expected 1 retry 409 conflict: {r1:?} vs {r2:?}");
+
+        // Simulate stale attempt_id 1 finishing canceled/failed AFTER attempt 2 is active: must be ignored!
+        manager.finish_canceled(created.id, 1).await;
+        manager.finish_failed(created.id, 1, "stale error").await;
+
+        for _ in 0..50 {
+            let cur = manager.get_task(created.id).await.unwrap();
+            if cur.status == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let retried_done = manager.get_task(created.id).await.unwrap();
+        assert_eq!(retried_done.status, "completed");
+        assert_eq!(
+            retried_done.file_name.as_deref(),
+            Some("my_custom_lecture.mp4"),
+            "preferred custom filename must survive retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_reservation_delete_part_cleanup_and_downloads_dir_env_override() {
+        let (dir, pool) = temp_pool().await;
+        let cfg = Config {
+            recording_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        let manager = VodDownloadManager::new(pool.clone(), config);
+        let downloads = manager.downloads_dir();
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        // 1. Concurrent reservations for the same title never collide even before files exist.
+        let r1 = manager.reserve_download_path(&downloads, "Same Title", "mp4", 10, None);
+        let r2 = manager.reserve_download_path(&downloads, "Same Title", "mp4", 11, None);
+        assert_eq!(r1.path(), downloads.join("Same Title.mp4"));
+        assert_eq!(r2.path(), downloads.join("Same Title (1).mp4"));
+        drop(r1);
+        drop(r2);
+
+        // 2. Existing .part / .video.part / .audio.part siblings prevent collision too,
+        // and delete_task(id, true) removes confined .part siblings while sparing outside files.
+        let base = downloads.join("Partial Video.mp4");
+        let part1 = downloads.join("Partial Video.mp4.part");
+        let part2 = downloads.join("Partial Video.video.part");
+        let part3 = downloads.join("Partial Video.audio.part");
+        let part4 = downloads.join("Partial Video.mp4.deadbeef.part");
+        let mux_tmp = downloads.join("Partial Video.muxing.mp4");
+        for p in [&part1, &part2, &part3, &part4, &mux_tmp] {
+            std::fs::write(p, b"partial").unwrap();
+        }
+        let next = build_unique_download_path(&downloads, "Partial Video", "mp4", 12);
+        assert_eq!(next, downloads.join("Partial Video (1).mp4"));
+
+        let row = store::insert_task(
+            &pool,
+            &NewVodTaskRecord {
+                url: "https://www.bilibili.com/video/BV9xx411c7mD".into(),
+                platform: "bilibili".into(),
+                title: "Partial Video".into(),
+                uploader: None,
+                cover_url: None,
+                duration_secs: None,
+                page_index: None,
+                format_id: "80".into(),
+                format_label: "1080P".into(),
+                ext: "mp4".into(),
+                status: "failed".into(),
+                total_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        store::set_output_path(&pool, row.id, base.to_str().unwrap())
+            .await
+            .unwrap();
+
+        manager.delete_task(row.id, true).await.unwrap();
+        for p in [&part1, &part2, &part3, &part4, &mux_tmp] {
+            assert!(!p.exists(), "expected {} to be deleted", p.display());
+        }
+
+        // 3. BILIUP_VOD_DOWNLOADS_DIR honors absolute non-empty paths and ignores relative/empty.
+        let abs_override = dir.path().join("ios_documents_downloads");
+        assert_eq!(
+            resolve_vod_downloads_dir(abs_override.to_str(), &cfg),
+            abs_override
+        );
+        assert_eq!(
+            resolve_vod_downloads_dir(Some("relative/downloads"), &cfg),
+            cfg.recording_root().join("downloads")
+        );
+        assert_eq!(
+            resolve_vod_downloads_dir(Some("   "), &cfg),
+            cfg.recording_root().join("downloads")
+        );
     }
 }
