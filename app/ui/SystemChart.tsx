@@ -32,14 +32,15 @@ interface Props {
 
 function themeRgb(name: string, fallback: string): string {
   if (typeof document === 'undefined') return fallback
-  const v = getComputedStyle(document.body).getPropertyValue(name).trim()
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    || getComputedStyle(document.body).getPropertyValue(name).trim()
   return v || fallback
 }
-const cpuLine = () => `rgba(${themeRgb('--semi-blue-5', '0,100,250')}, 1)`
-const cpuFill = () => `rgba(${themeRgb('--semi-blue-5', '0,100,250')}, 0.14)`
-const rxLine = () => `rgba(${themeRgb('--semi-cyan-5', '5,164,182')}, 1)`
-const rxFill = () => `rgba(${themeRgb('--semi-cyan-5', '5,164,182')}, 0.12)`
-const txLine = () => `rgba(${themeRgb('--semi-violet-5', '114,46,209')}, 1)`
+const cpuLine = () => `rgba(${themeRgb('--biliup-accent-rgb', '0, 113, 227')}, 1)`
+const cpuFill = () => `rgba(${themeRgb('--biliup-accent-rgb', '0, 113, 227')}, 0.14)`
+const rxLine = () => `rgba(${themeRgb('--biliup-status-info-rgb', '0, 102, 204')}, 1)`
+const rxFill = () => `rgba(${themeRgb('--biliup-status-info-rgb', '0, 102, 204')}, 0.12)`
+const txLine = () => `rgba(${themeRgb('--biliup-status-ok-rgb', '30, 126, 52')}, 1)`
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n)

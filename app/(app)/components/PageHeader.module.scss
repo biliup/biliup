@@ -1,19 +1,25 @@
+/* 吸顶页头：Apple Web Regular Glass 功能层（webui-design.md §3.1 / §5.4） */
 .header {
   position: sticky;
   top: 0;
   z-index: 10;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 16px 24px;
-  background: var(--semi-color-bg-1);
-  border-bottom: 1px solid var(--semi-color-border);
+  gap: 12px;
+  min-height: 64px;
+  padding: 12px 28px;
+  box-sizing: border-box;
+  background: var(--biliup-glass-regular-bg);
+  -webkit-backdrop-filter: var(--biliup-glass-blur);
+  backdrop-filter: var(--biliup-glass-blur);
+  border-bottom: 1px solid var(--biliup-glass-regular-border);
 }
 
 /* 窄屏左上角固定着菜单按钮（left 12 + 36 宽），页头内容从它右边开始，图标 / 返回按钮不被盖住 */
 @media (max-width: 640px) {
   .header {
-    padding-left: 60px;
+    padding: 12px 16px 12px 60px;
   }
 }
 
@@ -23,9 +29,9 @@
   justify-content: center;
   width: 36px;
   height: 36px;
-  border-radius: var(--semi-border-radius-large);
-  background: var(--semi-color-primary-light-default);
-  color: var(--semi-color-primary);
+  border-radius: var(--biliup-radius-md);
+  background: var(--biliup-accent-soft);
+  color: var(--biliup-accent);
   flex-shrink: 0;
 }
 
@@ -37,6 +43,15 @@
   min-width: 0;
 }
 
+.titles :global(.semi-typography-h4) {
+  font-size: var(--biliup-type-page-title);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  text-wrap: balance;
+  color: var(--biliup-text-primary);
+}
+
 .actions {
   display: flex;
   align-items: center;
@@ -44,8 +59,34 @@
   flex-shrink: 0;
 }
 
-.breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; list-style: none; padding: 0; margin: 0; }
-.breadcrumbs li { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.breadcrumbs a { color: var(--semi-color-text-2); font-size: 14px; text-decoration: none; }
-.breadcrumbs a:hover { color: var(--semi-color-primary); }
-.breadcrumbs li > span { color: var(--semi-color-text-3); }
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.breadcrumbs li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.breadcrumbs a {
+  color: var(--biliup-text-secondary);
+  font-size: var(--biliup-type-body);
+  text-decoration: none;
+  transition: color var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+
+.breadcrumbs a:hover {
+  color: var(--biliup-accent);
+}
+
+.breadcrumbs li > span {
+  color: var(--biliup-text-tertiary);
+}

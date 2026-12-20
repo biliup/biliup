@@ -69,7 +69,7 @@ export default function LiveView({ streamerId }: { streamerId: number }) {
       description={
         streamer ? (
           <span className={styles.headMeta}>
-            <Tag size="small" color="green">
+            <Tag size="small" color="grey">
               {platformName(streamer.url)}
             </Tag>
             {format ? (

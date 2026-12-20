@@ -6,12 +6,12 @@
   min-width: 0;
 }
 
-.remote { color: var(--semi-color-text-3); font-size: 11px; }
+.remote { color: var(--biliup-text-tertiary); font-size: var(--biliup-type-micro); }
 .path {
   max-width: min(100%, 320px);
   overflow: hidden;
-  color: var(--semi-color-text-3);
-  font-size: 11px;
+  color: var(--biliup-text-tertiary);
+  font-size: var(--biliup-type-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

@@ -12,6 +12,31 @@ const { Text } = Typography
 const MAX_REGIONS = MAX_MOSAIC_REGIONS
 type Rectangle = Pick<MosaicRegion, 'x' | 'y' | 'width' | 'height'>
 
+const FALLBACK_MOSAIC_COLORS = {
+  danger: '#c41d1d',
+  accent: '#0071e3',
+  ok: '#1e7e34',
+  warn: '#9a5b00',
+  fontSans:
+    '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif',
+}
+
+function readToken(name: string, fallback: string): string {
+  if (typeof document === 'undefined') return fallback
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback
+}
+
+function colorWithAlpha(color: string, alpha: number): string {
+  const hex = color.match(/^#([0-9a-f]{6})$/i)
+  if (hex) {
+    const n = parseInt(hex[1], 16)
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`
+  }
+  const rgb = color.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+  if (rgb) return `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})`
+  return color
+}
+
 interface MosaicEditorProps {
   config: MosaicConfig
   streamerId?: number
@@ -134,25 +159,30 @@ export function MosaicEditor({ config, streamerId, active = false, onChange }: M
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(currentFrame.image, 0, 0, canvas.width, canvas.height)
     const scale = canvas.width / Math.max(1, canvas.getBoundingClientRect().width)
+    const dangerColor = readToken('--biliup-status-danger', FALLBACK_MOSAIC_COLORS.danger)
+    const accentColor = readToken('--biliup-accent', FALLBACK_MOSAIC_COLORS.accent)
+    const okColor = readToken('--biliup-status-ok', FALLBACK_MOSAIC_COLORS.ok)
+    const warnColor = readToken('--biliup-status-warn', FALLBACK_MOSAIC_COLORS.warn)
+    const fontSans = readToken('--biliup-font-sans', FALLBACK_MOSAIC_COLORS.fontSans)
     regions.forEach((region, index) => {
-      const color = hoveredRegion === region.id ? '#ff4d4f' :
-        region.effectType === 'mosaic' ? '#1890ff' : region.effectType === 'blur' ? '#52c41a' : '#faad14'
+      const color = hoveredRegion === region.id ? dangerColor :
+        region.effectType === 'mosaic' ? accentColor : region.effectType === 'blur' ? okColor : warnColor
       const x = region.x * canvas.width
       const y = region.y * canvas.height
       const width = region.width * canvas.width
       const height = region.height * canvas.height
-      ctx.fillStyle = region.effectType === 'solid' ? region.color ?? '#000000' : `${color}33`
+      ctx.fillStyle = region.effectType === 'solid' ? region.color ?? '#000000' : colorWithAlpha(color, 0.2)
       ctx.fillRect(x, y, width, height)
       ctx.strokeStyle = color
       ctx.lineWidth = (hoveredRegion === region.id ? 3 : 2) * scale
       ctx.strokeRect(x, y, width, height)
       ctx.fillStyle = color
-      ctx.font = `${14 * scale}px sans-serif`
+      ctx.font = `${14 * scale}px ${fontSans}`
       ctx.fillText(`${index + 1}: ${region.effectType}`, x + 5 * scale, y + 20 * scale)
     })
     if (enabled && draftRef.current) {
       const draft = draftRef.current
-      ctx.strokeStyle = '#ff4d4f'
+      ctx.strokeStyle = dangerColor
       ctx.lineWidth = 2 * scale
       ctx.setLineDash([5 * scale, 5 * scale])
       ctx.strokeRect(draft.x * canvas.width, draft.y * canvas.height,
@@ -284,7 +314,7 @@ export function MosaicEditor({ config, streamerId, active = false, onChange }: M
     },
     {
       title: '位置 / 大小', width: 150,
-      render: (_value, region) => <Text size="small" type="tertiary">
+      render: (_value, region) => <Text size="small" type="tertiary" style={{ fontVariantNumeric: 'tabular-nums' }}>
         ({(region.x * 100).toFixed(1)}%, {(region.y * 100).toFixed(1)}%)<br />
         {(region.width * 100).toFixed(1)}% × {(region.height * 100).toFixed(1)}%
       </Text>,
@@ -309,13 +339,13 @@ export function MosaicEditor({ config, streamerId, active = false, onChange }: M
         >
           {currentError ? '重试抓帧' : '刷新画面'}
         </Button>
-        {currentFrame && <Text size="small" type="tertiary">
+        {currentFrame && <Text size="small" type="tertiary" style={{ fontVariantNumeric: 'tabular-nums' }}>
           {currentFrame.width} × {currentFrame.height} · 获取于 {new Date(currentFrame.capturedAt).toLocaleTimeString('zh-CN')}
         </Text>}
       </div>
       {currentFrame ? <div ref={containerRef} style={{
         position: 'relative', width: '100%', aspectRatio: frameAspectRatio(currentFrame) ?? undefined,
-        borderRadius: 4, overflow: 'hidden', cursor: enabled ? 'crosshair' : 'not-allowed',
+        borderRadius: 'var(--biliup-radius-md)', overflow: 'hidden', cursor: enabled ? 'crosshair' : 'not-allowed',
       }}>
         <canvas
           ref={canvasRef}
@@ -324,13 +354,13 @@ export function MosaicEditor({ config, streamerId, active = false, onChange }: M
           onPointerCancel={cancelDrawing} onLostPointerCapture={cancelDrawing}
           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', touchAction: 'none' }}
         />
-        {!enabled && <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', background: '#0006', color: '#fff', pointerEvents: 'none' }}>
+        {!enabled && <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', background: 'var(--biliup-scrim)', color: '#ffffff', pointerEvents: 'none' }}>
           先开启画面遮挡，再在直播画面上拖拽圈选
         </div>}
       </div> : <div
         role="status"
         aria-live="polite"
-        style={{ minHeight: 160, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, padding: 16, border: '1px solid var(--semi-color-border)', borderRadius: 4 }}
+        style={{ minHeight: 160, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, padding: 16, border: '1px solid var(--biliup-border-subtle)', borderRadius: 'var(--biliup-radius-md)' }}
       >
         {frameLoading ? <><Spin /><Text>正在抓取当前直播画面…</Text></> :
           <Text type={currentError ? 'danger' : 'tertiary'}>

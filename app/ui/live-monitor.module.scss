@@ -25,11 +25,13 @@
   align-items: baseline;
   gap: 12px;
   flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .controls {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -38,6 +40,7 @@
   align-items: center;
   gap: 6px;
   margin-right: 8px;
+  white-space: nowrap;
 }
 
 .hint {
@@ -54,15 +57,15 @@
 .tile {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
-  background: var(--semi-color-bg-1);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
+  background: var(--biliup-bg-surface);
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(var(--semi-grey-9), 0.04), 0 2px 6px rgba(var(--semi-grey-9), 0.03);
-  transition: border-color 0.15s ease;
+  box-shadow: var(--biliup-shadow-sm);
+  transition: border-color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .tilePlaying {
-  border-color: rgba(var(--semi-green-4), 0.6);
+  border-color: rgba(var(--biliup-status-recording-rgb), 0.55);
 }
 
 .tileHead {
@@ -74,9 +77,9 @@
 }
 
 .tileName {
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--semi-color-text-0);
+  font-size: var(--biliup-type-body);
+  font-weight: 600;
+  color: var(--biliup-text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -85,14 +88,14 @@
 }
 
 .tileRate {
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
   font-weight: 600;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--semi-color-fill-0);
+  border-radius: var(--biliup-radius-pill);
+  background: var(--biliup-bg-subtle);
 }
 
 /* 未播放：封面 + 说明，整块可点 */
@@ -106,7 +109,7 @@
   border: 0;
   padding: 0;
   margin: 0;
-  background: var(--semi-color-fill-1);
+  background: var(--biliup-bg-subtle);
   color: #fff;
   cursor: pointer;
   overflow: hidden;
@@ -116,7 +119,7 @@
   cursor: not-allowed;
 }
 .idle:focus-visible {
-  outline: 2px solid var(--semi-color-primary);
+  outline: 2px solid var(--biliup-accent);
   outline-offset: -2px;
 }
 
@@ -127,7 +130,7 @@
   height: 100%;
   object-fit: cover;
   opacity: 0.55;
-  transition: opacity 0.15s ease;
+  transition: opacity var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .idle:not(:disabled):hover .idleCover {
   opacity: 0.4;
@@ -142,10 +145,10 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   font-weight: 600;
   padding: 6px 12px;
-  border-radius: 999px;
+  border-radius: var(--biliup-radius-pill);
   background: rgba(0, 0, 0, 0.55);
   max-width: 90%;
   line-height: 1.4;
@@ -163,8 +166,8 @@
 
 .tileFoot {
   padding: 7px 12px 9px;
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

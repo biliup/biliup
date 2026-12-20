@@ -1,7 +1,7 @@
 'use client'
 
 import React, {useState, useRef} from 'react';
-import {Form, Checkbox, Button, Toast, Banner} from '@douyinfe/semi-ui';
+import {Form, Checkbox, Button, Toast, Banner, Spin} from '@douyinfe/semi-ui';
 import styles from './index.module.scss';
 import {apiFetch} from "../../lib/api-streamer";
 import {resolveLoginDestination} from "../../lib/login-redirect";
@@ -122,7 +122,7 @@ const Component = () => {
                 <div className={styles.main}>
                     <div className={styles.login}>
                         <div style={{ textAlign: 'center', padding: '50px' }}>
-                            加载中...
+                            <Spin size="large" tip="加载中…" />
                         </div>
                     </div>
                 </div>
@@ -245,16 +245,6 @@ const Component = () => {
                             <div style={{ marginTop: '16px', textAlign: 'center', color: 'var(--semi-color-text-2)', fontSize: '13px' }}>
                                 忘记密码？请超级管理员在「用户管理」中重置，或在服务器上运行
                                 <code style={{ margin: '0 4px' }}>biliup user reset-password 用户名</code>
-                            </div>
-                        )}
-                        {isRegisterMode && (
-                            <div style={{ marginTop: '16px', textAlign: 'center', color: 'var(--semi-color-text-2)' }}>
-                                <span style={{ fontSize: '14px' }}>
-                                    注册即表示同意
-                                    <a href="/terms" style={{ color: 'var(--semi-color-primary)' }}>用户协议</a>
-                                    和
-                                    <a href="/privacy" style={{ color: 'var(--semi-color-primary)' }}>隐私政策</a>
-                                </span>
                             </div>
                         )}
                     </div>

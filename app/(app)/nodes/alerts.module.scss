@@ -1,8 +1,8 @@
 .memo {
   margin-bottom: 12px;
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
   line-height: 1.6;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
 }
 .toolbar {
   display: flex;
@@ -34,15 +34,16 @@
   gap: 6px;
   min-width: 0;
   padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--semi-color-bg-1);
-  border: 1px solid var(--semi-color-fill-2);
-  border-left: 3px solid var(--semi-color-danger);
+  border-radius: var(--biliup-radius-md);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-left: 3px solid var(--biliup-status-danger);
+  box-shadow: var(--biliup-shadow-sm);
 }
 .resolved {
-  border-left-color: var(--semi-color-success);
+  border-left-color: var(--biliup-status-ok);
   .message {
-    color: var(--semi-color-text-2);
+    color: var(--biliup-text-tertiary);
   }
 }
 .head {
@@ -53,10 +54,10 @@
   min-width: 0;
 }
 .iconBad {
-  color: var(--semi-color-danger);
+  color: var(--biliup-status-danger);
 }
 .iconOk {
-  color: var(--semi-color-success);
+  color: var(--biliup-status-ok);
 }
 .nodeName {
   max-width: 220px;
@@ -67,9 +68,9 @@
   flex: 0 1 auto;
 }
 .message {
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   line-height: 1.55;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
   word-break: break-word;
   white-space: pre-wrap;
 }
@@ -85,9 +86,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .url {
-  font-family: var(--semi-font-family-mono, monospace);
+  font-family: var(--biliup-font-mono);
 }
 .ack {
   flex: none;
@@ -100,10 +102,10 @@
   padding: 0;
   background: none;
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: var(--biliup-radius-xs);
   &:focus-visible {
-    outline: 2px solid var(--semi-color-primary);
-    outline-offset: 1px;
+    outline: 2px solid var(--biliup-accent);
+    outline-offset: 2px;
   }
 }
 

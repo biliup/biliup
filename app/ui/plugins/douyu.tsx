@@ -1,6 +1,7 @@
 'use client'
 import React, { useEffect } from 'react'
 import { Form, Radio, RadioGroup, Select, useFormApi, useFormState } from '@douyinfe/semi-ui'
+import { BookOpen, CheckCircle2, Search, XCircle } from 'lucide-react'
 import { usePathname } from 'next/navigation'
 import { useMe } from '../../lib/use-me'
 import {
@@ -126,9 +127,10 @@ const Douyu: React.FC<Props> = props => {
                   href="https://biliup.github.io/biliup/docs/tutorials/douyu-cookie-guide/"
                   target="_blank"
                   rel="noopener noreferrer"
-                  style={{ color: '#1890ff' }}
+                  style={{ color: 'var(--biliup-accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
                 >
-                  📖 查看详细Cookie获取教程
+                  <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+                  查看详细Cookie获取教程
                 </a>
               </div>
             }
@@ -140,26 +142,38 @@ const Douyu: React.FC<Props> = props => {
               onClick={handleTestCookie}
               disabled={testingCookie}
               style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
                 padding: '6px 16px',
-                backgroundColor: '#1890ff',
-                color: 'white',
+                backgroundColor: 'var(--biliup-accent-solid-bg, var(--biliup-accent))',
+                color: 'var(--biliup-accent-fg)',
                 border: 'none',
-                borderRadius: '4px',
+                borderRadius: 'var(--biliup-radius-md)',
                 cursor: testingCookie ? 'not-allowed' : 'pointer',
                 opacity: testingCookie ? 0.6 : 1,
                 fontSize: '14px',
               }}
             >
-              {testingCookie ? '测试中...' : '🔍 测试Cookie'}
+              {!testingCookie && <Search size={14} strokeWidth={1.75} aria-hidden="true" />}
+              {testingCookie ? '测试中...' : '测试Cookie'}
             </button>
             {testResult && (
               <span
                 style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
                   fontSize: '14px',
-                  color: testResult.success ? '#52c41a' : '#ff4d4f',
+                  color: testResult.success ? 'var(--biliup-status-ok)' : 'var(--biliup-status-danger)',
                 }}
               >
-                {testResult.success ? '✅' : '❌'} {testResult.message}
+                {testResult.success ? (
+                  <CheckCircle2 size={15} strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <XCircle size={15} strokeWidth={1.75} aria-hidden="true" />
+                )}
+                {testResult.message}
               </span>
             )}
           </div>}

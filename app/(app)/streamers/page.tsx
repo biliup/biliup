@@ -24,6 +24,7 @@ import {
   IconPause,
   IconPlay,
 } from '@douyinfe/semi-icons'
+import { LayoutGrid, List } from 'lucide-react'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import useSWR from 'swr'
 import useSWRMutation from 'swr/mutation'
@@ -437,14 +438,14 @@ export default function StreamersPage() {
                   onClick={() => setLayout('grid')}
                   aria-label="网格视图"
                 >
-                  ▦ 网格
+                  <LayoutGrid size={14} aria-hidden="true" /> 网格
                 </button>
                 <button
                   className={layout === 'list' ? styles.segActive : ''}
                   onClick={() => setLayout('list')}
                   aria-label="列表视图"
                 >
-                  ☰ 列表
+                  <List size={14} aria-hidden="true" /> 列表
                 </button>
               </div>
             </div>

@@ -33,7 +33,16 @@ export default function ArchivesPage() {
       title: 'BV号',
       dataIndex: 'bvid',
       render: (bvid: string) => (
-        <a href={`https://www.bilibili.com/video/${bvid}`} target="_blank" rel="noreferrer">
+        <a
+          href={`https://www.bilibili.com/video/${bvid}`}
+          target="_blank"
+          rel="noreferrer"
+          style={{
+            color: 'var(--biliup-accent)',
+            textDecoration: 'none',
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
           {bvid}
         </a>
       ),
@@ -52,14 +61,22 @@ export default function ArchivesPage() {
     {
       title: '时长',
       dataIndex: 'duration',
-      render: (duration: number) => `${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')}`,
+      render: (duration: number) => (
+        <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+          {`${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')}`}
+        </span>
+      ),
     },
     {
       title: '发布时间',
       dataIndex: 'ptime',
       render: (ptime: number, archive: BiliArchive) => {
         const timestamp = ptime || archive.ctime
-        return timestamp ? humDate(timestamp) : '-'
+        return (
+          <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+            {timestamp ? humDate(timestamp) : '-'}
+          </span>
+        )
       },
     },
   ]

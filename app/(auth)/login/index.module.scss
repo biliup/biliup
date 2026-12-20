@@ -2,13 +2,14 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  background: rgb(var(--semi-grey-0));
+  background: var(--biliup-bg-canvas);
+  color: var(--biliup-text-primary);
   width: 100%;
   min-height: 100vh;
   min-height: 100dvh;
   overflow-x: hidden;
   overflow-y: auto;
-  font-family: "PingFang SC";
+  font-family: var(--biliup-font-sans);
 
   .main {
     display: flex;
@@ -22,30 +23,27 @@
     align-items: center;
     align-self: stretch;
     justify-content: center;
-    padding: 10px;
-    row-gap: 10px;
+    padding: 24px 16px;
+    row-gap: 12px;
 
     .login {
       display: flex;
       flex-direction: column;
       flex-shrink: 0;
       align-items: center;
-      border-radius: 8px;
-      box-shadow: var(
-                      --shadow-elevated,
-                      0px 0px 1px 0px #0000004d,
-                      0px 4px 14px 0px #0000001a
-      );
-      background: var(--semi-color-bg-0);
+      border: 1px solid var(--biliup-border-subtle);
+      border-radius: var(--biliup-radius-xl);
+      box-shadow: var(--biliup-shadow-lg);
+      background: var(--biliup-bg-surface);
       padding: 48px 56px;
-      row-gap: 30px;
+      row-gap: 32px;
       // 卡片宽度以前由输入框的固定 440px 撑出来(440 + 56×2 = 552),窄于 552 的屏幕上两侧会被
       // .frame 的 overflow: hidden 裁掉。改为卡片定宽 552 并允许收窄到视口宽度,输入框跟随卡片
       width: 552px;
       max-width: 100%;
       box-sizing: border-box;
 
-      @media (max-width: 480px) {
+      @media (max-width: 640px) {
         padding: 32px 24px;
       }
 
@@ -54,13 +52,14 @@
         flex-direction: column;
         flex-shrink: 0;
         align-items: center;
-        border-radius: 8px;
+        border-radius: var(--biliup-radius-md);
         row-gap: 24px;
 
         .logo {
           flex-shrink: 0;
           width: 72px;
           height: 72px;
+          border-radius: var(--biliup-radius-xl);
         }
 
         .header {
@@ -69,31 +68,32 @@
           flex-shrink: 0;
           align-items: center;
           justify-content: center;
-          row-gap: 6px;
+          row-gap: 8px;
 
           .title {
             flex-shrink: 0;
-            min-width: 128px;
-            line-height: 44px;
-            letter-spacing: 0;
-            color: var(--semi-color-text-0);
-            font-size: 32px;
+            margin: 0;
+            text-align: center;
+            line-height: 1.2;
+            letter-spacing: -0.02em;
+            color: var(--biliup-text-primary);
+            font-size: var(--biliup-type-display);
             font-weight: 600;
           }
 
           .text3 {
             flex-shrink: 0;
-            line-height: 22px;
-            color: var(--semi-color-text-2);
-            font-size: 16px;
+            margin: 0;
+            line-height: 1.45;
+            color: var(--biliup-text-tertiary);
+            font-size: var(--biliup-type-section);
 
             .text {
               letter-spacing: 0;
             }
 
             .text2 {
-              letter-spacing: -0.32px;
-              font-family: Inter;
+              letter-spacing: -0.01em;
             }
           }
         }
@@ -105,7 +105,19 @@
         flex-shrink: 0;
         align-items: flex-start;
         align-self: stretch;
-        row-gap: 28px;
+        row-gap: 24px;
+
+        code {
+          display: inline-block;
+          max-width: 100%;
+          margin-top: 4px;
+          font-family: var(--biliup-font-mono);
+          font-size: var(--biliup-type-caption);
+          padding: 2px 6px;
+          border-radius: var(--biliup-radius-xs);
+          background: var(--biliup-bg-subtle);
+          color: var(--biliup-text-primary);
+        }
 
         .inputs {
           display: flex;

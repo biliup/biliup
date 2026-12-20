@@ -53,7 +53,7 @@
 .frameAutoClip {
   margin-top: 24px;
   padding-top: 24px;
-  border-top: 1px solid var(--semi-color-border);
+  border-top: 1px solid var(--biliup-border-subtle);
 }
 
 /* 自动切片（实验）：默认折叠，标题行整行可点 */
@@ -67,18 +67,22 @@
   align-items: center;
   gap: 12px;
   cursor: pointer;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-tertiary);
   text-align: left;
+  transition: color var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+.collapseHead:hover {
+  color: var(--biliup-text-primary);
 }
 .collapseHead:focus-visible {
-  outline: 2px solid var(--semi-color-primary);
+  outline: 2px solid var(--biliup-accent);
   outline-offset: 4px;
-  border-radius: 4px;
+  border-radius: var(--biliup-radius-xs);
 }
 .collapseSummary {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -92,9 +96,9 @@
 }
 .subTitle {
   margin-top: 12px;
-  font-size: 14px;
+  font-size: var(--biliup-type-body);
   font-weight: 600;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
 }
 .autoClipTest {
   display: flex;
@@ -116,8 +120,9 @@
     align-items: baseline;
     gap: 4px 8px;
     padding: 8px 12px;
-    border-radius: 6px;
-    background: var(--semi-color-fill-0);
+    border-radius: var(--biliup-radius-sm);
+    background: var(--biliup-bg-subtle);
+    border: 1px solid var(--biliup-border-subtle);
     :global(.semi-icon) {
       align-self: center;
     }
@@ -125,8 +130,8 @@
 }
 .autoClipMessage {
   flex-basis: 100%;
-  font-size: 13px;
-  color: var(--semi-color-text-1);
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-text-secondary);
   word-break: break-word;
 }
 
@@ -150,8 +155,8 @@
   flex-direction: column;
   gap: 4px;
   padding: 4px;
-  background: var(--semi-color-fill-0);
-  border-radius: 8px;
+  background: var(--biliup-bg-subtle);
+  border-radius: var(--biliup-radius-md);
 }
 .platformNavItem {
   appearance: none;
@@ -159,20 +164,24 @@
   text-align: left;
   cursor: pointer;
   padding: 8px 12px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--semi-color-text-1);
+  border-radius: var(--biliup-radius-sm);
+  font-size: var(--biliup-type-ui);
+  font-weight: 500;
+  color: var(--biliup-text-secondary);
   background: transparent;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .platformNavItem:hover {
-  background: var(--semi-color-fill-1);
-  color: var(--semi-color-text-0);
+  background: var(--biliup-bg-hover);
+  color: var(--biliup-text-primary);
 }
 .platformNavItemActive,
 .platformNavItemActive:hover {
-  background: var(--semi-color-primary);
-  color: var(--semi-color-white);
+  background: var(--biliup-accent-solid-bg);
+  color: var(--biliup-accent-fg);
+  font-weight: 600;
 }
 .platformBody {
   flex: 1;
@@ -186,15 +195,15 @@
   padding: 4px 16px 8px 8px;
 }
 
-/* 自定义背景开启时表单直接铺在背景图上，给滚动面板垫一层半透明底色保证可读 */
+/* 自定义背景开启时表单直接铺在背景图上，给滚动面板垫一层高不透明度表面保证可读 */
 :global(body.app-has-bg) .pane,
 :global(body.app-has-bg) .platformBody {
-  background: color-mix(in srgb, var(--semi-color-bg-1) 75%, transparent);
-  border-radius: 12px;
+  background: var(--biliup-bg-card-wallpaper);
+  border-radius: var(--biliup-radius-lg);
 }
 
 /* 移动端：两栏改为上下堆叠，平台列表变成横向滑动的标签行，仍不随内容滚走 */
-@media (max-width: 680px) {
+@media (max-width: 640px) {
   .page {
     padding: 8px 12px 12px;
   }

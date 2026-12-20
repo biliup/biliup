@@ -31,14 +31,14 @@ export function isPaused(status?: string): boolean {
 /** 直播状态 → 徽章视觉配置 */
 export interface StatusVisual {
   label: string
-  /** 样式类:badgeLive(绿,录制中)/ badgePause(橙,人为或规则暂停)/ badgeIdle(灰,其余) */
+  /** 样式类:badgeLive(广播红,录制中)/ badgePause(深琥珀,人为或规则暂停)/ badgeIdle(中性灰,其余) */
   cls: 'badgeLive' | 'badgePause' | 'badgeIdle'
 }
 
 /**
  * 与 master 上原 streamers 页的 switch 保持同一组文案:
  * Working 直播中 / Pending 检测中 / Idle 空闲(未开播) / OutOfSchedule 非录播时间 /
- * TitleExcluded 标题已排除 / Pause 暂停中。绿色只给真正在录的 Working。
+ * TitleExcluded 标题已排除 / Pause 暂停中。广播红只给真正在录的 Working。
  */
 export function streamerStatusMeta(status?: string): StatusVisual {
   if (isLiveStatus(status)) return { label: '直播中', cls: 'badgeLive' }
@@ -60,9 +60,9 @@ export function uploadStatusTag(uploadStatus?: string): React.ReactNode {
   // Idle / 空 表示没有上传活动,不是"上传完成";不配置上传时就是这个状态。
   // 因此只有真正有上传任务时才显示 Tag,避免没配上传却显示"待上传"/"上传完成"。
   const map: Record<string, { text: string; bg: string; color: string }> = {
-    Working: { text: '上传中', bg: 'rgba(var(--semi-blue-4), 1)', color: '#fff' },
-    Pending: { text: '待上传', bg: 'rgba(var(--semi-grey-3), 1)', color: 'var(--semi-color-text-0)' },
-    Pause: { text: '上传暂停', bg: 'rgba(var(--semi-yellow-4), 1)', color: 'var(--semi-color-text-0)' },
+    Working: { text: '上传中', bg: 'var(--biliup-status-info-bg)', color: 'var(--biliup-status-info)' },
+    Pending: { text: '待上传', bg: 'var(--biliup-status-idle-bg)', color: 'var(--biliup-status-idle)' },
+    Pause: { text: '上传暂停', bg: 'var(--biliup-status-warn-bg)', color: 'var(--biliup-status-warn)' },
   }
   const cfg = map[uploadStatus ?? '']
   if (!cfg) return null
@@ -80,9 +80,9 @@ export function uploadStatusTag(uploadStatus?: string): React.ReactNode {
 export function streamerStatusTag(status?: string): React.ReactNode {
   const m = streamerStatusMeta(status)
   const palette: Record<StatusVisual['cls'], { bg: string; color: string }> = {
-    badgeLive: { bg: 'rgba(var(--semi-green-4), 0.13)', color: 'rgb(var(--semi-green-5))' },
-    badgePause: { bg: 'rgba(var(--semi-orange-4), 0.14)', color: 'rgb(var(--semi-orange-5))' },
-    badgeIdle: { bg: 'var(--semi-color-fill-1)', color: 'var(--semi-color-text-1)' },
+    badgeLive: { bg: 'var(--biliup-status-recording-bg)', color: 'var(--biliup-status-recording)' },
+    badgePause: { bg: 'var(--biliup-status-warn-bg)', color: 'var(--biliup-status-warn)' },
+    badgeIdle: { bg: 'var(--biliup-status-idle-bg)', color: 'var(--biliup-status-idle)' },
   }
   const c = palette[m.cls]
   return (

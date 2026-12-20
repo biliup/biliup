@@ -1,69 +1,204 @@
-.cinema {
+/* Domain B：Studio Dark 沉浸式媒体回放画布（webui-design.md §1.3 & §10） */
+.cinema,
+.cinema:global(.semi-always-dark) {
   min-height: 100dvh;
-  background: #0d1116;
-  color: #e7edf1;
+  background: var(--biliup-bg-canvas);
+  color: var(--biliup-text-primary);
+  font-family: var(--biliup-font-sans);
   color-scheme: dark;
-  --semi-color-text-0: #f1f5f7;
-  --semi-color-text-1: #cbd4da;
-  --semi-color-text-2: #a5b4bd;
-  --semi-color-bg-0: #10161b;
-  --semi-color-bg-1: #182026;
-  --semi-color-border: #334047;
-  --semi-color-fill-0: #ffffff0c;
-  --semi-color-primary: #74ddc6;
-  --semi-color-primary-light-active: #437b74;
-  --semi-color-link: #85ddcc;
+
+  /* 与 NLE / 主站深色同源的中性 Studio Dark 语义 Token 完整覆写 */
+  --biliup-bg-canvas: #0d0d0f;
+  --biliup-bg-surface: #151518;
+  --biliup-bg-elevated: #1c1c20;
+  --biliup-bg-sidebar: #151518;
+  --biliup-bg-subtle: #242429;
+  --biliup-bg-hover: rgba(255, 255, 255, 0.07);
+  --biliup-bg-active: rgba(255, 255, 255, 0.12);
+  --biliup-bg-card-wallpaper: rgba(21, 21, 24, 0.90);
+
+  --biliup-text-primary: #f5f5f7;
+  --biliup-text-secondary: #b0b0b6;
+  --biliup-text-tertiary: #8e8e93;
+  --biliup-text-disabled: #5c5c61;
+
+  --biliup-border-subtle: rgba(255, 255, 255, 0.09);
+  --biliup-border-strong: rgba(255, 255, 255, 0.16);
+
+  --biliup-accent: #2997ff;
+  --biliup-accent-rgb: 41, 151, 255;
+  --biliup-accent-hover: #47a6ff;
+  --biliup-accent-active: #147ce5;
+  --biliup-accent-soft: rgba(41, 151, 255, 0.16);
+  --biliup-accent-soft-hover: rgba(41, 151, 255, 0.24);
+  --biliup-accent-fg: #ffffff;
+  --biliup-accent-solid-bg: #0071e3;
+  --biliup-accent-solid-hover: #0077ed;
+  --biliup-accent-solid-active: #0064cc;
+
+  --biliup-status-recording: #ff453a;
+  --biliup-status-recording-rgb: 255, 69, 58;
+  --biliup-status-recording-bg: rgba(255, 69, 58, 0.16);
+  --biliup-status-ok: #30d158;
+  --biliup-status-ok-rgb: 48, 209, 88;
+  --biliup-status-ok-bg: rgba(48, 209, 88, 0.16);
+  --biliup-status-warn: #ffd60a;
+  --biliup-status-warn-rgb: 255, 214, 10;
+  --biliup-status-warn-bg: rgba(255, 214, 10, 0.16);
+  --biliup-status-danger: #ff6961;
+  --biliup-status-danger-rgb: 255, 105, 97;
+  --biliup-status-danger-bg: rgba(255, 69, 58, 0.16);
+  --biliup-status-info: #64d2ff;
+  --biliup-status-info-rgb: 100, 210, 255;
+  --biliup-status-info-bg: rgba(100, 210, 255, 0.16);
+  --biliup-status-idle: #98989d;
+  --biliup-status-idle-bg: rgba(152, 152, 157, 0.16);
+
+  --biliup-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.40);
+  --biliup-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.52);
+  --biliup-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.68);
+  --biliup-scrim: rgba(0, 0, 0, 0.66);
+
+  --biliup-glass-regular-bg: rgba(21, 21, 24, 0.80);
+  --biliup-glass-sidebar-bg: rgba(21, 21, 24, 0.78);
+  --biliup-glass-regular-border: rgba(255, 255, 255, 0.09);
+
+  /* Semi Design 暗色变量完整覆写（含 RateChart、按钮、表单与弹层） */
+  --semi-primary-5: 41, 151, 255;
+  --semi-green-5: 48, 209, 88;
+  --semi-color-primary: #2997ff;
+  --semi-color-primary-hover: #47a6ff;
+  --semi-color-primary-active: #147ce5;
+  --semi-color-primary-light-default: rgba(41, 151, 255, 0.16);
+  --semi-color-primary-light-hover: rgba(41, 151, 255, 0.24);
+  --semi-color-primary-light-active: rgba(41, 151, 255, 0.32);
+  --semi-color-link: #2997ff;
+  --semi-color-link-hover: #47a6ff;
+  --semi-color-link-active: #147ce5;
+  --semi-color-focus-border: #2997ff;
+  --semi-color-bg-0: #0d0d0f;
+  --semi-color-bg-1: #151518;
+  --semi-color-bg-2: #1c1c20;
+  --semi-color-bg-3: #242429;
+  --semi-color-bg-4: #2c2c32;
+  --semi-color-text-0: #f5f5f7;
+  --semi-color-text-1: #b0b0b6;
+  --semi-color-text-2: #8e8e93;
+  --semi-color-text-3: #5c5c61;
+  --semi-color-border: rgba(255, 255, 255, 0.09);
+  --semi-color-fill-0: rgba(255, 255, 255, 0.07);
+  --semi-color-fill-1: rgba(255, 255, 255, 0.12);
+  --semi-color-fill-2: rgba(255, 255, 255, 0.18);
+  --semi-color-tertiary: #8e8e93;
+  --semi-color-tertiary-light-default: rgba(255, 255, 255, 0.08);
+  --semi-color-tertiary-light-hover: rgba(255, 255, 255, 0.14);
+  --semi-color-tertiary-light-active: rgba(255, 255, 255, 0.20);
+  --semi-shadow-elevated: var(--biliup-shadow-md);
 }
+
+/* 外层 body 为浅色模式时，仍确保 /replay 实心主按钮具备 4.7:1 高对比度 */
+.cinema :global(.semi-button-primary.semi-button-solid:not(.semi-button-disabled)) {
+  background-color: #0071e3;
+  color: #ffffff;
+}
+.cinema :global(.semi-button-primary.semi-button-solid:not(.semi-button-disabled):hover) {
+  background-color: #0077ed;
+}
+.cinema :global(.semi-button-primary.semi-button-solid:not(.semi-button-disabled):active) {
+  background-color: #0064cc;
+}
+
 .wrap {
   width: min(1440px, 100%);
   margin: auto;
   padding: 0 clamp(12px, 3vw, 48px) 48px;
   box-sizing: border-box;
 }
+.cinema > div > p {
+  margin: 0;
+  padding: 24px;
+  font-size: var(--biliup-type-body);
+  color: var(--biliup-text-secondary);
+}
 .row,
 .pill {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 .cinema a {
-  color: #91dfd1;
+  color: var(--biliup-accent);
+}
+.cinema a:hover {
+  color: var(--biliup-accent-hover);
 }
 .pill {
   display: inline-flex;
-  border: 1px solid #78908c66;
-  border-radius: 100px;
-  padding: 7px 15px;
-  color: #dbf7ef;
-  background: #27393a;
+  border: 1px solid var(--biliup-border-strong);
+  border-radius: var(--biliup-radius-pill);
+  padding: 7px 16px;
+  color: var(--biliup-text-primary);
+  background: var(--biliup-bg-elevated);
   cursor: pointer;
   font: inherit;
+  font-size: var(--biliup-type-ui);
+  font-weight: 500;
+  line-height: 1.4;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
-.pill:hover,
+.pill:hover:not(:disabled) {
+  background: var(--biliup-bg-subtle);
+  border-color: rgba(255, 255, 255, 0.24);
+}
 .pill[aria-pressed='true'] {
-  background: #345b54;
+  background: #0071e3;
+  border-color: #0071e3;
+  color: #ffffff;
+}
+.pill[aria-pressed='true']:hover:not(:disabled) {
+  background: #0077ed;
+  border-color: #0077ed;
+}
+.pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.pill:focus-visible {
+  outline: 2px solid var(--biliup-accent);
+  outline-offset: 2px;
 }
 .list {
-  border-top: 1px solid #304149;
+  border-top: 1px solid var(--biliup-border-subtle);
 }
 .row {
   padding: 12px 4px;
-  border-bottom: 1px solid #304149;
+  border-bottom: 1px solid var(--biliup-border-subtle);
   flex-wrap: wrap;
+  font-size: var(--biliup-type-ui);
+}
+.row strong {
+  font-weight: 600;
+  color: var(--biliup-text-primary);
+  font-variant-numeric: tabular-nums;
 }
 .row span {
-  color: #aebfc5;
+  color: var(--biliup-text-secondary);
 }
 .dialog {
-  color: #e9f0f1;
-  background: #192429;
-  border: 1px solid #50616a;
-  border-radius: 16px;
+  color: var(--biliup-text-primary);
+  background: var(--biliup-bg-elevated);
+  border: 1px solid var(--biliup-border-strong);
+  border-radius: var(--biliup-radius-xl);
+  box-shadow: var(--biliup-shadow-lg);
   width: min(90vw, 460px);
   max-height: 90dvh;
   overflow: auto;
   padding: 24px;
   box-sizing: border-box;
+  font-family: var(--biliup-font-sans);
 }
 .dialogHeader {
   display: flex;
@@ -74,37 +209,68 @@
 .dialogHeader button {
   margin: -10px -10px -10px 0;
 }
+.feedback {
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-text-secondary);
+}
 .feedback:empty {
   margin: 0;
 }
 .dialog::backdrop {
-  background: #05090cc9;
+  background: var(--biliup-scrim, rgba(0, 0, 0, 0.66));
+}
+.dialog label {
+  display: block;
+  font-size: var(--biliup-type-ui);
+  font-weight: 500;
+  color: var(--biliup-text-secondary);
 }
 .dialog input {
   display: block;
   width: 100%;
   box-sizing: border-box;
-  margin: 6px 0 14px;
-  background: #0f171b;
-  color: white;
-  padding: 9px;
-  border: 1px solid #64777c;
-  border-radius: 6px;
+  margin: 8px 0 16px;
+  background: var(--biliup-bg-canvas);
+  color: var(--biliup-text-primary);
+  padding: 8px 12px;
+  border: 1px solid var(--biliup-border-strong);
+  border-radius: var(--biliup-radius-md);
+  font-family: var(--biliup-font-mono);
+  font-size: var(--biliup-type-ui);
+  line-height: 1.4;
+}
+.dialog input:focus-visible {
+  outline: none;
+  border-color: var(--biliup-accent);
+  box-shadow: 0 0 0 3px var(--biliup-accent-soft);
 }
 .dialog hr {
-  margin: 18px 0;
+  margin: 20px 0;
   border: 0;
-  border-top: 1px solid #405056;
+  border-top: 1px solid var(--biliup-border-subtle);
 }
 .dialog p {
-  color: #c2ced2;
+  color: var(--biliup-text-secondary);
+  font-size: var(--biliup-type-body);
+  line-height: 1.5;
 }
-.dialog h2,
+.dialog h2 {
+  margin: 0;
+  font-size: var(--biliup-type-section);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--biliup-text-primary);
+}
 .dialog h3 {
   margin: 0;
+  font-size: var(--biliup-type-card-title);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--biliup-text-primary);
 }
 .cinema :global(.art-video-player) {
-  --art-theme: #6adcc2;
+  --art-theme: #2997ff;
 }
 
 .unavailable {
@@ -114,6 +280,7 @@
   box-sizing: border-box;
   margin: auto;
   padding: 80px 24px 24px;
+  color: var(--biliup-text-secondary);
 }
 .error {
   position: absolute;
@@ -121,4 +288,45 @@
   bottom: 80px;
   text-align: center;
   pointer-events: none;
+  color: var(--biliup-status-danger);
+  font-size: var(--biliup-type-ui);
+  font-weight: 500;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+}
+
+@media (max-width: 640px) {
+  .wrap {
+    padding: 0 0 36px;
+  }
+  .cinema[data-member-player] > div > p {
+    padding: 16px 16px 16px 60px;
+    min-height: 60px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    box-sizing: border-box;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .cinema,
+  .cinema:global(.semi-always-dark) {
+    --biliup-glass-regular-bg: var(--biliup-bg-surface);
+    --biliup-glass-sidebar-bg: var(--biliup-bg-surface);
+    --biliup-glass-blur: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .cinema,
+  .cinema:global(.semi-always-dark) {
+    --biliup-border-subtle: rgba(255, 255, 255, 0.28);
+    --biliup-border-strong: rgba(255, 255, 255, 0.50);
+    --biliup-text-secondary: #f5f5f7;
+    --biliup-text-tertiary: #d1d1d6;
+    --semi-color-border: rgba(255, 255, 255, 0.28);
+    --semi-color-text-1: #f5f5f7;
+    --semi-color-text-2: #d1d1d6;
+  }
 }

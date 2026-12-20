@@ -15,10 +15,12 @@
 }
 
 .replayLink {
-  color: var(--semi-color-link);
+  color: var(--biliup-accent);
   text-decoration: none;
+  transition: color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .replayLink:hover {
+  color: var(--biliup-accent-hover);
   text-decoration: underline;
 }
 
@@ -29,23 +31,25 @@
   justify-content: space-between;
   gap: 12px;
   padding: 14px 16px;
-  color: var(--semi-color-text-2);
-  font-size: 12px;
+  color: var(--biliup-text-tertiary);
+  font-size: var(--biliup-type-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .filePager label { display: inline-flex; align-items: center; gap: 7px; }
 .filePager select {
   min-width: 64px;
   padding: 6px 8px;
-  color: var(--semi-color-text-0);
-  background: var(--semi-color-bg-0);
-  border: 1px solid var(--semi-color-border);
-  border-radius: 6px;
+  color: var(--biliup-text-primary);
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-sm);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 录制文件的播放器：16:9 画面，贴满沉浸式弹窗的宽度 */
 .playerStage {
   width: 100%;
   aspect-ratio: 16 / 9;
-  background: #000;
+  background: #0d0d0f;
 }

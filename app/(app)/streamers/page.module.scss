@@ -30,24 +30,27 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 8px;
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-md);
   padding: 6px 12px;
-  background: var(--semi-color-bg-1);
+  background: var(--biliup-bg-surface);
   width: 240px;
   max-width: 100%;
-  color: var(--semi-color-text-2);
-  transition: border-color 0.15s ease;
+  color: var(--biliup-text-tertiary);
+  transition:
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    box-shadow var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .search:focus-within {
-  border-color: var(--semi-color-primary);
+  border-color: var(--biliup-accent);
+  box-shadow: 0 0 0 2px var(--biliup-accent-soft);
 }
 .search input {
   border: none;
   outline: none;
   background: transparent;
-  color: var(--semi-color-text-0);
-  font-size: 13px;
+  color: var(--biliup-text-primary);
+  font-size: var(--biliup-type-ui);
   width: 100%;
 }
 .filterChips {
@@ -56,22 +59,27 @@
   flex-wrap: wrap;
 }
 .fchip {
-  font-size: 12.5px;
+  font-size: var(--biliup-type-caption);
+  font-weight: 500;
   padding: 4px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--semi-color-fill-2);
-  background: var(--semi-color-bg-1);
-  color: var(--semi-color-text-1);
-  transition: all 0.12s ease;
+  border-radius: var(--biliup-radius-pill);
+  border: 1px solid var(--biliup-border-subtle);
+  background: var(--biliup-bg-surface);
+  color: var(--biliup-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    border-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .fchip:hover {
-  border-color: var(--semi-color-primary);
-  color: var(--semi-color-primary);
+  border-color: var(--biliup-accent);
+  color: var(--biliup-accent);
 }
 .fchipActive {
-  background: rgba(var(--semi-primary-5), 0.1);
-  border-color: var(--semi-color-primary);
-  color: var(--semi-color-primary);
+  background: var(--biliup-accent-soft);
+  border-color: var(--biliup-accent);
+  color: var(--biliup-accent);
   font-weight: 600;
 }
 /* 工具栏「码率图」开关（网格视图） */
@@ -84,27 +92,35 @@
 }
 .seg {
   display: inline-flex;
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 8px;
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-md);
   overflow: hidden;
 }
 .seg button {
   border: none;
-  background: var(--semi-color-bg-1);
-  color: var(--semi-color-text-1);
+  background: var(--biliup-bg-surface);
+  color: var(--biliup-text-secondary);
   padding: 5px 12px;
-  font-size: 12.5px;
+  font-size: var(--biliup-type-caption);
+  font-weight: 500;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: all 0.12s ease;
+  transition:
+    background-color var(--biliup-duration-fast) var(--biliup-ease-standard),
+    color var(--biliup-duration-fast) var(--biliup-ease-standard);
+}
+.seg button:hover {
+  background: var(--biliup-bg-hover);
+  color: var(--biliup-text-primary);
 }
 .seg button + button {
-  border-left: 1px solid var(--semi-color-fill-2);
+  border-left: 1px solid var(--biliup-border-subtle);
 }
 .segActive {
-  background: rgba(var(--semi-primary-5), 0.1) !important;
-  color: var(--semi-color-primary) !important;
+  background: var(--biliup-accent-soft) !important;
+  color: var(--biliup-accent) !important;
   font-weight: 600;
 }
 
@@ -115,11 +131,11 @@
   gap: 10px;
   padding: 8px 14px;
   margin-bottom: 14px;
-  background: rgba(var(--semi-primary-5), 0.08);
-  border: 1px solid var(--semi-color-primary);
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--semi-color-primary);
+  background: var(--biliup-accent-soft);
+  border: 1px solid var(--biliup-accent);
+  border-radius: var(--biliup-radius-md);
+  font-size: var(--biliup-type-ui);
+  color: var(--biliup-accent);
   font-weight: 600;
 }
 .batchbar b {
@@ -139,33 +155,34 @@
 
 /* ===== 列表视图 ===== */
 .tableWrap {
-  background: var(--semi-color-bg-1);
-  border: 1px solid var(--semi-color-fill-2);
-  border-radius: 12px;
+  background: var(--biliup-bg-surface);
+  border: 1px solid var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-lg);
   overflow-x: auto;
   overflow-y: hidden;
-  box-shadow: 0 1px 2px rgba(var(--semi-grey-9), 0.04), 0 2px 6px rgba(var(--semi-grey-9), 0.03);
+  box-shadow: var(--biliup-shadow-sm);
 }
 .listTable {
   width: 100%;
   min-width: 640px;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: var(--biliup-type-ui);
+  font-variant-numeric: tabular-nums;
 }
 .listTable th {
   text-align: left;
-  font-size: 11.5px;
+  font-size: var(--biliup-type-caption);
   font-weight: 600;
-  color: var(--semi-color-text-2);
+  color: var(--biliup-text-secondary);
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.03em;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--semi-color-border);
-  background: var(--semi-color-bg-2);
+  border-bottom: 1px solid var(--biliup-border-subtle);
+  background: var(--biliup-bg-subtle);
 }
 .listTable td {
   padding: 9px 14px;
-  border-bottom: 1px solid var(--semi-color-border);
+  border-bottom: 1px solid var(--biliup-border-subtle);
   vertical-align: middle;
 }
 .listTable tr:last-child td {
@@ -173,18 +190,18 @@
 }
 .listTable tbody tr {
   cursor: pointer;
-  transition: background 0.1s ease;
+  transition: background-color var(--biliup-duration-fast) var(--biliup-ease-standard);
 }
 .listTable tbody tr:hover td {
-  background: var(--semi-color-fill-0);
+  background: var(--biliup-bg-hover);
 }
 .rowSel td {
-  background: rgba(var(--semi-primary-5), 0.08) !important;
+  background: var(--biliup-accent-soft) !important;
 }
 .chk {
   width: 15px;
   height: 15px;
-  accent-color: var(--semi-color-primary);
+  accent-color: var(--biliup-accent);
   cursor: pointer;
 }
 .cellNameRow {
@@ -194,7 +211,7 @@
 }
 .cellName {
   font-weight: 600;
-  color: var(--semi-color-text-0);
+  color: var(--biliup-text-primary);
 }
 /* 列表视图的写盘速率:等宽数字,无采样时为「—」 */
 .cellRate {
@@ -202,8 +219,8 @@
   white-space: nowrap;
 }
 .cellSub {
-  font-size: 12px;
-  color: var(--semi-color-text-2);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
   max-width: 280px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -233,8 +250,9 @@
   flex-wrap: wrap;
   gap: 16px;
   margin-top: 24px;
-  color: var(--semi-color-text-2);
-  font-size: 13px;
+  color: var(--biliup-text-tertiary);
+  font-size: var(--biliup-type-ui);
+  font-variant-numeric: tabular-nums;
 }
 @media (max-width: 600px) {
   .pagination { justify-content: center; }

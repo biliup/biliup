@@ -29,24 +29,6 @@ export interface StreamerCardProps {
   actions?: React.ReactNode
 }
 
-/** 平台品牌色:用于封面右下角的平台标识,打破卡片单调并提供平台识别 */
-const PLAT_COLORS: Record<string, string> = {
-  哔哩哔哩: '#fb7299',
-  虎牙直播: '#ff6a00',
-  斗鱼直播: '#ff6b35',
-  抖音直播: '#22c1c3',
-  YouTube: '#ff0000',
-  Twitch: '#9146ff',
-  CC直播: '#3aac5f',
-  快手直播: '#ff4906',
-}
-const DEFAULT_PLAT_COLOR = '#6b6c75'
-
-/** 平台色 → 10% 淡底(hex + alpha 后缀) */
-function platTint(color: string): string {
-  return color + '1a'
-}
-
 /** 仅放行显式 http:// 或 https:// 协议且带有效主机名的外部地址，阻断危险协议注入 */
 export function safeHttpHref(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null
@@ -241,7 +223,6 @@ export default function StreamerCard({
     ) : null
 
   const plat = platformName(streamer.url)
-  const platColor = PLAT_COLORS[plat] ?? DEFAULT_PLAT_COLOR
   const safeUrl = safeHttpHref(streamer.url)
   const streamerName = (
     <div className={styles.nameWrap}>
@@ -258,7 +239,7 @@ export default function StreamerCard({
     </span>
   )
   const platformTag = (
-    <span className={styles.platChip} style={{ backgroundColor: platTint(platColor), color: platColor }} title={streamer.url}>
+    <span className={styles.platChip} title={streamer.url}>
       <span className={styles.platName}>{plat}</span>
     </span>
   )

@@ -9,7 +9,7 @@
   font-family: inherit;
 }
 .host :global(.u-cursor-x) {
-  border-right: 1px dashed var(--semi-color-text-3);
+  border-right: 1px dashed var(--biliup-text-disabled);
 }
 
 /* hover 读数：贴在图区顶部，随光标横向移动 */
@@ -19,14 +19,14 @@
   left: 0;
   z-index: 2;
   padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11px;
+  border-radius: var(--biliup-radius-xs);
+  font-size: var(--biliup-type-micro);
   line-height: 16px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  color: var(--semi-color-text-0);
-  background: var(--semi-color-bg-3);
-  border: 1px solid var(--semi-color-border);
-  box-shadow: 0 1px 4px rgba(var(--semi-grey-9), 0.12);
+  color: var(--biliup-text-primary);
+  background: var(--biliup-bg-elevated);
+  border: 1px solid var(--biliup-border-subtle);
+  box-shadow: var(--biliup-shadow-sm);
   pointer-events: none;
 }

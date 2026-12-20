@@ -1,9 +1,9 @@
 .components {
   .semi-icon-close {
     opacity: 0;
-    color: var(--semi-color-danger);
+    color: var(--biliup-status-danger);
     pointer-events: none;
-    transition: opacity 0.12s ease;
+    transition: opacity var(--biliup-duration-fast) var(--biliup-ease-standard);
   }
   &:hover,
   &:focus-within {
@@ -30,19 +30,20 @@
   justify-content: space-between;
   padding: 10px 12px;
   &:hover {
-    background-color: var(--semi-color-fill-0);
+    background-color: var(--biliup-bg-hover);
   }
   .info {
     margin-left: 8px;
     flex-grow: 1;
   }
   .name {
-    font-size: 14px;
+    font-size: var(--biliup-type-body);
     line-height: 20px;
+    color: var(--biliup-text-primary);
   }
   .email {
-    font-size: 12px;
+    font-size: var(--biliup-type-caption);
     line-height: 16px;
-    color: var(--semi-color-text-2);
+    color: var(--biliup-text-tertiary);
   }
 }

@@ -16,7 +16,7 @@
 }
 /* 光标线与点用主题色 */
 .plotHost :global(.u-cursor-x) {
-  border-right: 1px dashed var(--semi-color-text-3);
+  border-right: 1px dashed var(--biliup-text-disabled);
 }
 
 /* hover 读数：贴在图区顶部，随光标横向移动 */
@@ -26,15 +26,15 @@
   left: 0;
   z-index: 2;
   padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11px;
+  border-radius: var(--biliup-radius-xs);
+  font-size: var(--biliup-type-micro);
   line-height: 16px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  color: var(--semi-color-text-0);
-  background: var(--semi-color-bg-3);
-  border: 1px solid var(--semi-color-border);
-  box-shadow: 0 1px 4px rgba(var(--semi-grey-9), 0.12);
+  color: var(--biliup-text-primary);
+  background: var(--biliup-bg-elevated);
+  border: 1px solid var(--biliup-border-subtle);
+  box-shadow: var(--biliup-shadow-sm);
   pointer-events: none;
 }
 .plotHost[data-variant='sparkline'] .readout {
@@ -51,18 +51,18 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--semi-color-text-3);
+  color: var(--biliup-text-disabled);
   font-variant-numeric: tabular-nums;
 }
 .chart[data-variant='full'][data-state='empty'],
 .chart[data-variant='full'][data-state='error'] {
-  border: 1px dashed var(--semi-color-border);
-  border-radius: 8px;
-  font-size: 13px;
+  border: 1px dashed var(--biliup-border-subtle);
+  border-radius: var(--biliup-radius-md);
+  font-size: var(--biliup-type-ui);
 }
 .chart[data-variant='sparkline'][data-state='empty'],
 .chart[data-variant='sparkline'][data-state='error'] {
-  font-size: 12px;
+  font-size: var(--biliup-type-caption);
 }
 /* 叠在封面上的占位：白字、不加边框 */
 .chart[data-overlay][data-state='empty'],
