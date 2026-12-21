@@ -15,6 +15,7 @@ const KEY_MAP: [usize; 64] = [
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 const UPDATE_INTERVAL: u64 = 2 * 60 * 60;
+const DEFAULT_NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
 
 #[derive(Debug, Deserialize)]
 struct NavResponse {
@@ -40,14 +41,32 @@ struct WbiState {
 
 /// WBI 签名器。key 状态放在 `Arc` 内共享：插件结构体持有一份，
 /// 每次 `check_stream` 克隆句柄即可跨轮询复用，使 2 小时更新间隔真正生效。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WbiSigner {
     state: Arc<RwLock<WbiState>>,
+    nav_url: Arc<str>,
+}
+
+impl Default for WbiSigner {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WbiSigner {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Arc::new(RwLock::new(WbiState::default())),
+            nav_url: Arc::from(DEFAULT_NAV_URL),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_nav_url(nav_url: impl Into<String>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(WbiState::default())),
+            nav_url: Arc::from(nav_url.into()),
+        }
     }
 
     fn extract_key(url: &str) -> Option<String> {
@@ -89,11 +108,12 @@ impl WbiSigner {
         debug!("Updating WBI key...");
 
         let resp: NavResponse = client
-            .get("https://api.bilibili.com/x/web-interface/nav")
+            .get(self.nav_url.as_ref())
             .headers(headers.clone())
             .timeout(Duration::from_secs(5))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
 

@@ -54,7 +54,7 @@ fn help_and_version_exit_zero_and_parse_error_with_json_exits_two() {
     assert_eq!(version.status.code(), Some(0), "flag --version failed");
     assert_eq!(
         String::from_utf8_lossy(&version.stdout).trim(),
-        "biliup-cli 1.5.0"
+        concat!("biliup-cli ", env!("CARGO_PKG_VERSION"))
     );
 
     let bad = run_biliup(tmp.path(), tmp.path(), &["--json", "--definitely-unknown-flag"], None);

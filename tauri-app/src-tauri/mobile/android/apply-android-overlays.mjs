@@ -303,8 +303,12 @@ function patchProguardRules(existing, pkgName) {
   const endMarker = "# END biliup-android-overlay-proguard";
   const block = [
     beginMarker,
+    "-keepattributes *Annotation*",
     "-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }",
     `-keep class ${pkgName}.MainActivity { native <methods>; }`,
+    "-keepclassmembers class * {",
+    "    @android.webkit.JavascriptInterface <methods>;",
+    "}",
     endMarker,
   ].join("\n");
 

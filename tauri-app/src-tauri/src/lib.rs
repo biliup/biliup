@@ -14,6 +14,7 @@ use std::{fs, io};
 
 use biliup_cli::entry::{self, Logging, ServeOptions};
 use biliup_cli::server::api::desktop_session::DESKTOP_SESSION_PATH;
+use serde::Serialize;
 use tauri::async_runtime::{self, JoinHandle};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +22,7 @@ use tokio::sync::oneshot;
 
 const DEFAULT_PORT: u16 = 19159;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const STARTUP_NAVIGATE_THROTTLE: Duration = Duration::from_millis(1500);
 #[cfg(desktop)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Synchronous fallback bound inside `RunEvent::Exit` when the event loop is
@@ -68,15 +70,160 @@ struct StartupParams {
 #[derive(Default)]
 struct StartupState(Mutex<Option<StartupParams>>);
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum StartupPhase {
+    #[default]
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct StartupPhaseState {
+    phase: StartupPhase,
+    last_navigation: Option<Instant>,
+}
+
+#[derive(Default)]
+struct StartupPhaseSlot(Mutex<StartupPhaseState>);
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum StartupPollResult {
+    Starting,
+    Navigating,
+    Failed { message: String },
+    Ignored,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupPollDecision {
+    Ignore,
+    Starting,
+    Navigate(Url),
+    AlreadyNavigating,
+    Failed(String),
+}
+
+/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider`
+/// even when both `aws-lc-rs` and `ring` features are unified in the dependency graph.
+pub(crate) fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn set_startup_phase(app: &AppHandle, phase: StartupPhase) {
+    if let Some(slot) = app.try_state::<StartupPhaseSlot>() {
+        let mut state = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(phase, StartupPhase::Starting | StartupPhase::Failed(_)) {
+            state.last_navigation = None;
+        }
+        state.phase = phase;
+    }
+}
+
+pub(crate) fn record_startup_navigation(app: &AppHandle) {
+    if let Some(slot) = app.try_state::<StartupPhaseSlot>() {
+        slot.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_navigation = Some(Instant::now());
+    }
+}
+
+fn should_throttle_startup_navigation(last_navigation: Option<Instant>, now: Instant) -> bool {
+    last_navigation
+        .is_some_and(|last| now.saturating_duration_since(last) < STARTUP_NAVIGATE_THROTTLE)
+}
+
+pub(crate) fn report_startup_error(app: &AppHandle, window: &WebviewWindow, message: &str) {
+    set_startup_phase(app, StartupPhase::Failed(message.to_string()));
+    show_error(window, message);
+}
+
+pub(crate) fn is_trusted_startup_origin(url: &Url) -> bool {
+    if url.port().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    }
+}
+
+fn is_retry_startup_allowed(current_url: Option<&Url>) -> bool {
+    current_url.is_some_and(is_trusted_startup_origin)
+}
+
+fn decide_startup_poll(
+    current_url: Option<&Url>,
+    phase: StartupPhase,
+    active_bootstrap_url: Option<Url>,
+    last_navigation: Option<Instant>,
+    now: Instant,
+) -> StartupPollDecision {
+    if !current_url.is_some_and(is_trusted_startup_origin) {
+        return StartupPollDecision::Ignore;
+    }
+    match phase {
+        StartupPhase::Failed(message) => StartupPollDecision::Failed(message),
+        StartupPhase::Starting | StartupPhase::Ready => match active_bootstrap_url {
+            Some(bootstrap_url) => {
+                if should_throttle_startup_navigation(last_navigation, now) {
+                    StartupPollDecision::AlreadyNavigating
+                } else {
+                    StartupPollDecision::Navigate(bootstrap_url)
+                }
+            }
+            None => StartupPollDecision::Starting,
+        },
+    }
+}
+
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static STARTING: AtomicBool = AtomicBool::new(false);
 
-struct StartingGuard;
+#[cfg(mobile)]
+pub(crate) fn is_startup_in_progress() -> bool {
+    STARTING.load(Ordering::SeqCst)
+}
+
+#[derive(Debug)]
+struct StartingGuard {
+    flag: &'static AtomicBool,
+}
+
+impl StartingGuard {
+    fn try_acquire() -> Option<Self> {
+        Self::try_acquire_flag(&STARTING)
+    }
+
+    fn try_acquire_flag(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
 
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        STARTING.store(false, Ordering::SeqCst);
+        self.flag.store(false, Ordering::SeqCst);
     }
+}
+
+#[cfg(any(mobile, test))]
+fn try_spawn_guarded<B, F>(
+    flag: &'static AtomicBool,
+    before_spawn: B,
+    work: F,
+) -> Option<std::thread::JoinHandle<()>>
+where
+    B: FnOnce(),
+    F: FnOnce(StartingGuard) + Send + 'static,
+{
+    let guard = StartingGuard::try_acquire_flag(flag)?;
+    before_spawn();
+    Some(std::thread::spawn(move || work(guard)))
 }
 
 enum StartupWorkdir {
@@ -154,6 +301,65 @@ fn build_main_window<M: Manager<tauri::Wry>>(manager: &M) -> tauri::Result<Webvi
     builder.build()
 }
 
+fn spawn_server_startup_inner(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    install_dir: &Path,
+    data_dir: &Path,
+    downloads_dir: &Path,
+    starting_guard: StartingGuard,
+) {
+    if let Some(startup_state) = app.try_state::<StartupState>() {
+        *startup_state
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(StartupParams {
+            install_dir: install_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            downloads_dir: downloads_dir.to_path_buf(),
+        });
+    }
+    set_startup_phase(app, StartupPhase::Starting);
+
+    let resource_dir = app.path().resource_dir().ok();
+    let ffmpeg = bundled_ffmpeg(resource_dir.clone());
+    let render_tools = bundled_render_tools(resource_dir);
+    if let Some(state) = app.try_state::<mobile::RuntimeState>() {
+        state.set_paths(data_dir, downloads_dir, ffmpeg.is_some());
+    }
+    let legacy_roots = data_dir::legacy_roots(install_dir);
+    start(
+        app,
+        window,
+        data_dir,
+        &legacy_roots,
+        ffmpeg,
+        render_tools,
+        starting_guard,
+    );
+}
+
+fn spawn_server_startup_with_guard(
+    app: AppHandle,
+    window: WebviewWindow,
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    starting_guard: StartingGuard,
+) {
+    set_startup_phase(&app, StartupPhase::Starting);
+    std::thread::spawn(move || {
+        spawn_server_startup_inner(
+            &app,
+            &window,
+            &install_dir,
+            &data_dir,
+            &downloads_dir,
+            starting_guard,
+        );
+    });
+}
+
 fn spawn_server_startup(
     app: AppHandle,
     window: WebviewWindow,
@@ -161,39 +367,17 @@ fn spawn_server_startup(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) {
-    if let Some(startup_state) = app.try_state::<StartupState>() {
-        *startup_state.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(StartupParams {
-            install_dir: install_dir.clone(),
-            data_dir: data_dir.clone(),
-            downloads_dir: downloads_dir.clone(),
-        });
-    }
-    if STARTING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(starting_guard) = StartingGuard::try_acquire() else {
         return;
-    }
-    let starting_guard = StartingGuard;
-
-    let resource_dir = app.path().resource_dir().ok();
-    let ffmpeg = bundled_ffmpeg(resource_dir.clone());
-    let render_tools = bundled_render_tools(resource_dir);
-    if let Some(state) = app.try_state::<mobile::RuntimeState>() {
-        state.set_paths(&data_dir, &downloads_dir, ffmpeg.is_some());
-    }
-    std::thread::spawn(move || {
-        let legacy_roots = data_dir::legacy_roots(&install_dir);
-        start(
-            &app,
-            &window,
-            &data_dir,
-            &legacy_roots,
-            ffmpeg,
-            render_tools,
-            starting_guard,
-        );
-    });
+    };
+    spawn_server_startup_with_guard(
+        app,
+        window,
+        install_dir,
+        data_dir,
+        downloads_dir,
+        starting_guard,
+    );
 }
 
 pub(crate) fn active_server_endpoint(app: &AppHandle) -> Option<(u16, Url)> {
@@ -253,36 +437,104 @@ fn resolve_retry_params(app: &AppHandle) -> Result<StartupParams, String> {
     }
 }
 
+/// Self-healing startup probe invoked by the bundled `static/index.html` page.
+///
+/// For security, this command only acts when the calling window is still on the
+/// trusted local Tauri startup origin (`tauri.localhost` / `tauri://localhost`)
+/// and navigates directly from Rust without exposing the session `bootstrap_url`
+/// to JavaScript.
+#[tauri::command]
+fn poll_startup_navigation(app: AppHandle, window: WebviewWindow) -> StartupPollResult {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return StartupPollResult::Ignored;
+    }
+    let current_url = window.url().ok();
+    let active_bootstrap = active_server_endpoint(&app).map(|(_port, url)| url);
+    let now = Instant::now();
+    let decision = if let Some(slot) = app.try_state::<StartupPhaseSlot>() {
+        let mut state = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let decision = decide_startup_poll(
+            current_url.as_ref(),
+            state.phase.clone(),
+            active_bootstrap,
+            state.last_navigation,
+            now,
+        );
+        if matches!(decision, StartupPollDecision::Navigate(_)) {
+            state.last_navigation = Some(now);
+        }
+        decision
+    } else {
+        decide_startup_poll(
+            current_url.as_ref(),
+            StartupPhase::default(),
+            active_bootstrap,
+            None,
+            now,
+        )
+    };
+    match decision {
+        StartupPollDecision::Ignore => StartupPollResult::Ignored,
+        StartupPollDecision::Starting => StartupPollResult::Starting,
+        StartupPollDecision::AlreadyNavigating => StartupPollResult::Navigating,
+        StartupPollDecision::Failed(message) => StartupPollResult::Failed { message },
+        StartupPollDecision::Navigate(bootstrap_url) => match window.navigate(bootstrap_url) {
+            Ok(()) => StartupPollResult::Navigating,
+            Err(err) => {
+                let message = format!("无法打开 Web UI：{err}");
+                tracing::error!("could not open the Web UI from startup poll: {err}");
+                set_startup_phase(&app, StartupPhase::Failed(message.clone()));
+                StartupPollResult::Failed { message }
+            }
+        },
+    }
+}
+
 /// Retries embedded server startup when invoked from the local startup page
 /// (`#retry-btn` after a startup error).
 #[tauri::command]
-fn retry_startup(app: AppHandle) -> Result<(), String> {
+fn retry_startup(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在退出，无法重试启动".to_string());
     }
-    if STARTING.load(Ordering::SeqCst) {
-        return Ok(());
+    let current_url = window.url().ok();
+    if !is_retry_startup_allowed(current_url.as_ref()) {
+        return Err("仅允许从内置启动页重试启动".to_string());
     }
-    let window = app
-        .get_webview_window(WINDOW_LABEL)
-        .ok_or_else(|| "找不到主窗口，请重新打开 biliup".to_string())?;
+    let Some(starting_guard) = StartingGuard::try_acquire() else {
+        return Ok(());
+    };
+    let target_window = app.get_webview_window(WINDOW_LABEL).unwrap_or(window);
     if let Some((_port, bootstrap_url)) = active_server_endpoint(&app) {
-        window
-            .navigate(bootstrap_url)
-            .map_err(|err| format!("无法打开 Web UI：{err}"))?;
+        set_startup_phase(&app, StartupPhase::Ready);
+        record_startup_navigation(&app);
+        drop(starting_guard);
+        target_window.navigate(bootstrap_url).map_err(|err| {
+            let message = format!("无法打开 Web UI：{err}");
+            set_startup_phase(&app, StartupPhase::Failed(message.clone()));
+            message
+        })?;
         return Ok(());
     }
 
-    let params = resolve_retry_params(&app)?;
+    set_startup_phase(&app, StartupPhase::Starting);
+    let params = match resolve_retry_params(&app) {
+        Ok(params) => params,
+        Err(message) => {
+            set_startup_phase(&app, StartupPhase::Failed(message.clone()));
+            return Err(message);
+        }
+    };
     let app_clone = app.clone();
     std::thread::spawn(move || {
         stop_server_instance(&app_clone);
-        spawn_server_startup(
-            app_clone,
-            window,
-            params.install_dir,
-            params.data_dir,
-            params.downloads_dir,
+        spawn_server_startup_inner(
+            &app_clone,
+            &target_window,
+            &params.install_dir,
+            &params.data_dir,
+            &params.downloads_dir,
+            starting_guard,
         );
     });
     Ok(())
@@ -292,39 +544,47 @@ fn retry_startup(app: AppHandle) -> Result<(), String> {
 /// TCP listener while the app was suspended (e.g. on iOS).
 #[cfg(mobile)]
 pub(crate) fn restart_server_on_resume(app: &AppHandle) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || STARTING.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        stop_server_instance(&app);
-        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
-            tracing::warn!("main window unavailable while restarting server on mobile resume");
-            return;
-        };
-        if let Ok(startup_url) = Url::parse(STARTUP_PAGE) {
-            let _ = window.navigate(startup_url);
-        }
-        match resolve_retry_params(&app) {
-            Ok(params) => {
-                spawn_server_startup(
-                    app,
-                    window,
-                    params.install_dir,
-                    params.data_dir,
-                    params.downloads_dir,
-                );
+    let app_for_thread = app.clone();
+    let _ = try_spawn_guarded(
+        &STARTING,
+        || set_startup_phase(app, StartupPhase::Starting),
+        move |starting_guard| {
+            stop_server_instance(&app_for_thread);
+            let Some(window) = app_for_thread.get_webview_window(WINDOW_LABEL) else {
+                tracing::warn!("main window unavailable while restarting server on mobile resume");
+                return;
+            };
+            if let Ok(startup_url) = Url::parse(STARTUP_PAGE) {
+                let _ = window.navigate(startup_url);
             }
-            Err(message) => {
-                tracing::error!("could not resolve data dir on mobile resume restart: {message}");
-                show_error(&window, &message);
+            match resolve_retry_params(&app_for_thread) {
+                Ok(params) => {
+                    spawn_server_startup_inner(
+                        &app_for_thread,
+                        &window,
+                        &params.install_dir,
+                        &params.data_dir,
+                        &params.downloads_dir,
+                        starting_guard,
+                    );
+                }
+                Err(message) => {
+                    tracing::error!(
+                        "could not resolve data dir on mobile resume restart: {message}"
+                    );
+                    report_startup_error(&app_for_thread, &window, &message);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    ensure_rustls_crypto_provider();
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
     STARTING.store(false, Ordering::SeqCst);
     let context = tauri::generate_context!();
@@ -342,9 +602,11 @@ pub fn run() {
         .manage(ServerSlot::default())
         .manage(LoggingSlot::default())
         .manage(StartupState::default())
+        .manage(StartupPhaseSlot::default())
         .manage(mobile::RuntimeState::new(mobile::initial_runtime_info()))
         .invoke_handler(tauri::generate_handler![
             mobile::get_runtime_info,
+            poll_startup_navigation,
             retry_startup
         ])
         .setup(move |app| {
@@ -408,6 +670,7 @@ pub fn run() {
                     );
                 }
                 StartupWorkdir::Failed(message) => {
+                    set_startup_phase(app.handle(), StartupPhase::Failed(message.clone()));
                     let window = build_main_window(app)?;
                     show_error(&window, &message);
                 }
@@ -436,6 +699,7 @@ pub fn run() {
                                     }
                                 }
                                 Err(message) => {
+                                    set_startup_phase(&main_app, StartupPhase::Failed(message.clone()));
                                     if let Ok(window) = build_main_window(&main_app) {
                                         show_error(&window, &message);
                                     }
@@ -443,6 +707,7 @@ pub fn run() {
                             },
                             Ok(None) => main_app.exit(0),
                             Err(message) => {
+                                set_startup_phase(&main_app, StartupPhase::Failed(message.clone()));
                                 if let Ok(window) = build_main_window(&main_app) {
                                     show_error(&window, &message);
                                 }
@@ -480,6 +745,14 @@ pub fn run() {
             RunEvent::Resumed => {
                 mobile::handle_mobile_resume(app);
             }
+            #[cfg(mobile)]
+            RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Resumed,
+                ..
+            } if label == WINDOW_LABEL => {
+                mobile::handle_mobile_resume(app);
+            }
             RunEvent::Exit => {
                 stop_server(app);
             }
@@ -506,7 +779,8 @@ fn start(
     starting_guard: StartingGuard,
 ) {
     if let Err(err) = fs::create_dir_all(data_dir) {
-        show_error(
+        report_startup_error(
+            app,
             window,
             &format!("无法使用数据目录 {}：{err}", data_dir.display()),
         );
@@ -554,7 +828,8 @@ fn start(
             Ok(false) => {}
             Err(err) => {
                 tracing::error!("migrating legacy data failed: {err}");
-                show_error(
+                report_startup_error(
+                    app,
                     window,
                     &format!(
                         "无法把旧版数据从 {} 复制到 {}：{err}\n请确认旧版 biliup 已退出后重新打开。",
@@ -571,14 +846,14 @@ fn start(
         Ok(listener) => listener,
         Err(err) => {
             tracing::error!("could not open a local port: {err}");
-            show_error(window, &format!("无法监听本地端口：{err}"));
+            report_startup_error(app, window, &format!("无法监听本地端口：{err}"));
             return;
         }
     };
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(err) => {
-            show_error(window, &format!("无法监听本地端口：{err}"));
+            report_startup_error(app, window, &format!("无法监听本地端口：{err}"));
             return;
         }
     };
@@ -597,7 +872,7 @@ fn start(
         Ok(url) => url,
         Err(err) => {
             tracing::error!("invalid desktop bootstrap url on port {port}: {err}");
-            show_error(window, &format!("无法构建桌面会话引导地址：{err}"));
+            report_startup_error(app, window, &format!("无法构建桌面会话引导地址：{err}"));
             return;
         }
     };
@@ -624,6 +899,7 @@ fn start(
     let failed = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(AtomicBool::new(false));
     let task = {
+        let app = app.clone();
         let failed = failed.clone();
         let ready = ready.clone();
         let window = window.clone();
@@ -632,7 +908,7 @@ fn start(
                 failed.store(true, Ordering::SeqCst);
                 ready.store(false, Ordering::SeqCst);
                 tracing::error!("biliup server stopped: {err:?}");
-                show_error(&window, &format!("{err:?}"));
+                report_startup_error(&app, &window, &format!("{err:?}"));
             }
         })
     };
@@ -661,7 +937,8 @@ fn start(
             }
             if started.elapsed() > STARTUP_TIMEOUT {
                 tracing::error!(port, "Web UI did not become ready in time");
-                show_error(
+                report_startup_error(
+                    &app,
                     &window,
                     &format!(
                         "服务在 {} 秒内没有就绪（端口 {port}）",
@@ -673,11 +950,14 @@ fn start(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         ready.store(true, Ordering::SeqCst);
+        set_startup_phase(&app, StartupPhase::Ready);
         let public_url = format!("http://127.0.0.1:{port}/");
         tracing::info!(url = %public_url, "Web UI ready");
         let target_window = app.get_webview_window(WINDOW_LABEL).unwrap_or(window);
+        record_startup_navigation(&app);
         if let Err(err) = target_window.navigate(bootstrap_url) {
             tracing::error!("could not open the Web UI: {err}");
+            report_startup_error(&app, &target_window, &format!("无法打开 Web UI：{err}"));
         }
     });
 }
@@ -888,12 +1168,18 @@ fn desktop_bootstrap_url(port: u16, token: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn should_rebootstrap_window_url(current: Option<&Url>, port: u16) -> bool {
+pub(crate) fn should_rebootstrap_window_url(current: Option<&Url>, port: u16) -> bool {
     let Some(url) = current else {
         return true;
     };
     if url.scheme() == "about" {
         return true;
+    }
+    if is_trusted_startup_origin(url) {
+        // Stay on the startup error screen if startup failed; otherwise bootstrap into Web UI.
+        return !url
+            .fragment()
+            .is_some_and(|frag| frag.starts_with("error="));
     }
     if url.port() != Some(port) {
         // Stay on the startup error screen if startup failed; otherwise bootstrap into Web UI.
@@ -902,7 +1188,11 @@ fn should_rebootstrap_window_url(current: Option<&Url>, port: u16) -> bool {
             .is_some_and(|frag| frag.starts_with("error="));
     }
     // If the WebView lost its session cookie and bounced to `/login`, re-bootstrap cleanly.
-    matches!(url.path().trim_end_matches('/'), "/login" | "/login.html")
+    let normalized_path = url.path().trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        normalized_path.as_str(),
+        "/login" | "/login.html" | "/login/index.html"
+    )
 }
 
 #[cfg(desktop)]
@@ -1042,6 +1332,229 @@ mod tests {
             Some(&parse("http://127.0.0.1:19159/login.html?next=%2F")),
             19159
         ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19159/login/index.html")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("https://tauri.localhost/")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://tauri.localhost/index.html")),
+            19159
+        ));
+        assert!(should_rebootstrap_window_url(
+            Some(&parse("http://127.0.0.1:19160/")),
+            19159
+        ));
+    }
+
+    #[test]
+    fn startup_poll_decision_gates_by_trusted_origin_port_phase_and_throttle() {
+        let parse = |raw: &str| Url::parse(raw).unwrap();
+        let bootstrap = parse("http://127.0.0.1:19159/__desktop_session?token=abc");
+        let now = Instant::now();
+
+        // Untrusted / external origins, custom ports on tauri.localhost, and active loopback WebUI pages are ignored.
+        for origin in [
+            None,
+            Some(parse("https://example.com/")),
+            Some(parse("http://evil.tauri.localhost/")),
+            Some(parse("http://tauri.localhost:8080/")),
+            Some(parse("https://tauri.localhost:8443/")),
+            Some(parse("tauri://localhost:19159/")),
+            Some(parse("http://127.0.0.1:19159/")),
+            Some(parse("about:blank")),
+        ] {
+            assert!(!is_retry_startup_allowed(origin.as_ref()));
+            assert_eq!(
+                decide_startup_poll(
+                    origin.as_ref(),
+                    StartupPhase::Ready,
+                    Some(bootstrap.clone()),
+                    None,
+                    now,
+                ),
+                StartupPollDecision::Ignore,
+                "origin should be ignored: {origin:?}"
+            );
+        }
+
+        // Trusted startup origins navigate directly when ready, throttle within 1500ms, and surface failures cleanly.
+        for origin in [
+            parse("http://tauri.localhost/"),
+            parse("http://tauri.localhost/#error=boom"),
+            parse("https://tauri.localhost/index.html"),
+            parse("tauri://localhost/"),
+        ] {
+            assert!(is_trusted_startup_origin(&origin));
+            assert!(is_retry_startup_allowed(Some(&origin)));
+            assert_eq!(
+                decide_startup_poll(Some(&origin), StartupPhase::Starting, None, None, now),
+                StartupPollDecision::Starting
+            );
+            assert_eq!(
+                decide_startup_poll(
+                    Some(&origin),
+                    StartupPhase::Ready,
+                    Some(bootstrap.clone()),
+                    None,
+                    now,
+                ),
+                StartupPollDecision::Navigate(bootstrap.clone())
+            );
+            // Within 1500ms of last navigation, poll reports AlreadyNavigating instead of re-navigating.
+            assert_eq!(
+                decide_startup_poll(
+                    Some(&origin),
+                    StartupPhase::Ready,
+                    Some(bootstrap.clone()),
+                    Some(now),
+                    now + Duration::from_millis(600),
+                ),
+                StartupPollDecision::AlreadyNavigating
+            );
+            assert_eq!(
+                decide_startup_poll(
+                    Some(&origin),
+                    StartupPhase::Ready,
+                    Some(bootstrap.clone()),
+                    Some(now),
+                    now + Duration::from_millis(1499),
+                ),
+                StartupPollDecision::AlreadyNavigating
+            );
+            // Once throttle window elapses (>= 1500ms), poll retries navigation.
+            assert_eq!(
+                decide_startup_poll(
+                    Some(&origin),
+                    StartupPhase::Ready,
+                    Some(bootstrap.clone()),
+                    Some(now),
+                    now + STARTUP_NAVIGATE_THROTTLE,
+                ),
+                StartupPollDecision::Navigate(bootstrap.clone())
+            );
+            assert_eq!(
+                decide_startup_poll(
+                    Some(&origin),
+                    StartupPhase::Failed("端口占用".into()),
+                    Some(bootstrap.clone()),
+                    Some(now),
+                    now + Duration::from_millis(100),
+                ),
+                StartupPollDecision::Failed("端口占用".into())
+            );
+        }
+    }
+
+    #[test]
+    fn starting_guard_serializes_concurrent_restarts_and_prevents_overlapping_stop_start() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Barrier, mpsc};
+
+        static TEST_STARTING: AtomicBool = AtomicBool::new(false);
+        TEST_STARTING.store(false, Ordering::SeqCst);
+
+        let active_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let completed_restarts = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let thread_count = 8;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut callers = Vec::with_capacity(thread_count);
+
+        for _ in 0..thread_count {
+            let barrier = barrier.clone();
+            let active_in_flight = active_in_flight.clone();
+            let max_concurrent = max_concurrent.clone();
+            let completed_restarts = completed_restarts.clone();
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            callers.push(std::thread::spawn(move || {
+                barrier.wait();
+                try_spawn_guarded(
+                    &TEST_STARTING,
+                    || {},
+                    move |guard| {
+                        let _guard = guard;
+                        let now_active = active_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_concurrent.fetch_max(now_active, Ordering::SeqCst);
+                        // Simulate stop_server_instance followed by server startup while holding the guard.
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                        completed_restarts.fetch_add(1, Ordering::SeqCst);
+                        active_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    },
+                )
+            }));
+        }
+
+        // Wait until the single winning worker thread enters stop+start.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("one guarded restart worker must run");
+        // While the winner holds StartingGuard, another restart attempt must be rejected immediately.
+        assert!(StartingGuard::try_acquire_flag(&TEST_STARTING).is_none());
+
+        release_tx.send(()).unwrap();
+
+        let mut spawned = 0usize;
+        for caller in callers {
+            if let Some(worker) = caller.join().unwrap() {
+                spawned += 1;
+                worker.join().unwrap();
+            }
+        }
+
+        assert_eq!(spawned, 1, "only one concurrent restart may acquire StartingGuard");
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(completed_restarts.load(Ordering::SeqCst), 1);
+        assert!(!TEST_STARTING.load(Ordering::SeqCst));
+
+        // After the worker finishes and drops StartingGuard, a subsequent restart succeeds.
+        let completed_for_second = completed_restarts.clone();
+        let second = try_spawn_guarded(&TEST_STARTING, || {}, move |_guard| {
+            completed_for_second.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(second.is_some());
+        second.unwrap().join().unwrap();
+        assert_eq!(completed_restarts.load(Ordering::SeqCst), 2);
+        assert!(!TEST_STARTING.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn startup_poll_result_serializes_expected_tagged_json() {
+        assert_eq!(
+            serde_json::to_value(StartupPollResult::Starting).unwrap(),
+            serde_json::json!({ "status": "starting" })
+        );
+        assert_eq!(
+            serde_json::to_value(StartupPollResult::Navigating).unwrap(),
+            serde_json::json!({ "status": "navigating" })
+        );
+        assert_eq!(
+            serde_json::to_value(StartupPollResult::Ignored).unwrap(),
+            serde_json::json!({ "status": "ignored" })
+        );
+        assert_eq!(
+            serde_json::to_value(StartupPollResult::Failed {
+                message: "init failed".into()
+            })
+            .unwrap(),
+            serde_json::json!({ "status": "failed", "message": "init failed" })
+        );
+    }
+
+    #[test]
+    fn rustls_default_crypto_provider_installs_idempotently() {
+        ensure_rustls_crypto_provider();
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use super::types::*;
 use crate::downloader::live::wbi::WbiSigner;
 use async_trait::async_trait;
-use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,7 +11,9 @@ use url::Url;
 
 const BILIBILI_API_BASE: &str = "https://api.bilibili.com";
 const BILIBILI_REFERER: &str = "https://www.bilibili.com/";
-const BILIBILI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const BILIBILI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+const BILIBILI_ACCEPT: &str = "application/json, text/plain, */*";
+const BILIBILI_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9";
 
 pub struct BilibiliVod {
     wbi_signer: WbiSigner,
@@ -32,9 +36,10 @@ impl BilibiliVod {
 
     #[cfg(test)]
     fn with_api_base(api_base: impl Into<String>) -> Self {
+        let base = api_base.into().trim_end_matches('/').to_string();
         Self {
-            wbi_signer: WbiSigner::new(),
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            wbi_signer: WbiSigner::with_nav_url(format!("{base}/x/web-interface/nav")),
+            api_base: base,
         }
     }
 
@@ -42,6 +47,11 @@ impl BilibiliVod {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BILIBILI_USER_AGENT));
         headers.insert(REFERER, HeaderValue::from_static(BILIBILI_REFERER));
+        headers.insert(ACCEPT, HeaderValue::from_static(BILIBILI_ACCEPT));
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static(BILIBILI_ACCEPT_LANGUAGE),
+        );
         if let Some(c) = cookie.map(str::trim).filter(|s| !s.is_empty())
             && let Ok(val) = HeaderValue::from_str(c)
         {
@@ -105,40 +115,60 @@ impl BilibiliVod {
         aid: Option<u64>,
         requested_page: Option<usize>,
     ) -> VodResult<VodInfo> {
-        let mut view_url = Url::parse(&format!("{}/x/web-interface/view", self.api_base))?;
-        {
-            let mut qp = view_url.query_pairs_mut();
-            if let Some(ref bv) = bvid {
-                qp.append_pair("bvid", bv);
-            } else if let Some(id) = aid {
-                qp.append_pair("aid", &id.to_string());
-            } else {
-                return Err(VodError::UnsupportedUrl(request.url.clone()));
-            }
+        let mut view_params = BTreeMap::new();
+        if let Some(ref bv) = bvid {
+            view_params.insert("bvid".to_string(), bv.clone());
+        } else if let Some(id) = aid {
+            view_params.insert("aid".to_string(), id.to_string());
+        } else {
+            return Err(VodError::UnsupportedUrl(request.url.clone()));
         }
 
         let view_resp = request
             .client
-            .get(view_url)
+            .get(format!("{}/x/web-interface/view", self.api_base))
+            .query(&view_params)
             .headers(headers.clone())
             .send()
             .await
             .map_err(|err| VodError::custom(format!("获取 B 站视频信息失败: {err}")))?;
-        let view_json: Value = read_json_bounded(view_resp, MAX_VOD_RESPONSE_BYTES)
-            .await
-            .map_err(|err| VodError::custom(format!("解析 B 站视频信息失败: {err}")))?;
+        let mut outcome = read_bili_api_response(view_resp, "B 站视频接口").await?;
+        let mut effective_headers = headers.clone();
 
-        let code = view_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 0 {
-            let msg = view_json
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            return Err(match code {
-                -101 | -111 | -403 => VodError::LoginRequired(format!("{msg} (code={code})")),
-                _ => VodError::custom(format!("B 站视频接口返回错误: {msg} (code={code})")),
-            });
+        if should_fallback_to_wbi_view(&outcome) {
+            let wbi_headers = with_temp_buvid3_cookie_if_missing(headers);
+            let mut wbi_params = view_params.clone();
+            if self
+                .wbi_signer
+                .sign(&request.client, &mut wbi_params, &wbi_headers)
+                .await
+                .is_ok()
+                && let Ok(wbi_resp) = request
+                    .client
+                    .get(format!("{}/x/web-interface/wbi/view", self.api_base))
+                    .query(&wbi_params)
+                    .headers(wbi_headers.clone())
+                    .send()
+                    .await
+                && let Ok(wbi_outcome) = read_bili_api_response(wbi_resp, "B 站视频接口").await
+            {
+                outcome = wbi_outcome;
+                effective_headers = wbi_headers;
+            }
         }
+
+        let view_json = match outcome {
+            BiliApiOutcome::Ok(json) => json,
+            BiliApiOutcome::ApiError { code, message, .. } => {
+                return Err(match code {
+                    -101 | -111 | -403 => VodError::LoginRequired(format!("{message} (code={code})")),
+                    _ => VodError::custom(format!("B 站视频接口返回错误: {message} (code={code})")),
+                });
+            }
+            BiliApiOutcome::HttpStatusError { status } => {
+                return Err(format_bili_http_error("B 站视频接口", status));
+            }
+        };
 
         let data = view_json
             .get("data")
@@ -201,7 +231,7 @@ impl BilibiliVod {
         let play_data = self
             .fetch_normal_playurl(
                 &request.client,
-                headers,
+                &effective_headers,
                 if canonical_bvid.is_empty() {
                     None
                 } else {
@@ -300,21 +330,22 @@ impl BilibiliVod {
             .send()
             .await
             .map_err(|err| VodError::custom(format!("获取 B 站播放地址失败: {err}")))?;
-        let resp_json: Value = read_json_bounded(fallback_resp, MAX_VOD_RESPONSE_BYTES)
-            .await
-            .map_err(|err| VodError::custom(format!("解析 B 站播放地址失败: {err}")))?;
-
-        let code = resp_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 0 {
-            let msg = resp_json
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            return Err(match code {
-                -101 | -111 | -403 => VodError::LoginRequired(format!("{msg} (code={code})")),
-                _ => VodError::custom(format!("B 站播放地址接口返回错误: {msg} (code={code})")),
-            });
-        }
+        let resp_json = match read_bili_api_response(fallback_resp, "B 站播放地址接口").await? {
+            BiliApiOutcome::Ok(json) => json,
+            BiliApiOutcome::ApiError { code, message, .. } => {
+                return Err(match code {
+                    -101 | -111 | -403 => {
+                        VodError::LoginRequired(format!("{message} (code={code})"))
+                    }
+                    _ => VodError::custom(format!(
+                        "B 站播放地址接口返回错误: {message} (code={code})"
+                    )),
+                });
+            }
+            BiliApiOutcome::HttpStatusError { status } => {
+                return Err(format_bili_http_error("B 站播放地址接口", status));
+            }
+        };
 
         parse_playurl_envelope(&resp_json, false)
             .ok_or_else(|| VodError::custom("B 站播放地址响应缺少有效 data 字段"))
@@ -348,21 +379,20 @@ impl BilibiliVod {
             .send()
             .await
             .map_err(|err| VodError::custom(format!("获取 B 站番剧信息失败: {err}")))?;
-        let season_json: Value = read_json_bounded(season_resp, MAX_VOD_RESPONSE_BYTES)
-            .await
-            .map_err(|err| VodError::custom(format!("解析 B 站番剧信息失败: {err}")))?;
-
-        let code = season_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 0 {
-            let msg = season_json
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            return Err(match code {
-                -101 | -111 | -403 => VodError::LoginRequired(format!("{msg} (code={code})")),
-                _ => VodError::custom(format!("B 站番剧接口返回错误: {msg} (code={code})")),
-            });
-        }
+        let season_json = match read_bili_api_response(season_resp, "B 站番剧接口").await? {
+            BiliApiOutcome::Ok(json) => json,
+            BiliApiOutcome::ApiError { code, message, .. } => {
+                return Err(match code {
+                    -101 | -111 | -403 => {
+                        VodError::LoginRequired(format!("{message} (code={code})"))
+                    }
+                    _ => VodError::custom(format!("B 站番剧接口返回错误: {message} (code={code})")),
+                });
+            }
+            BiliApiOutcome::HttpStatusError { status } => {
+                return Err(format_bili_http_error("B 站番剧接口", status));
+            }
+        };
 
         let result = season_json
             .get("result")
@@ -496,23 +526,22 @@ impl BilibiliVod {
             .send()
             .await
             .map_err(|err| VodError::custom(format!("获取 B 站番剧播放地址失败: {err}")))?;
-        let resp_json: Value = read_json_bounded(v1_resp, MAX_VOD_RESPONSE_BYTES)
-            .await
-            .map_err(|err| VodError::custom(format!("解析 B 站番剧播放地址失败: {err}")))?;
-
-        let code = resp_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 0 {
-            let msg = resp_json
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            return Err(match code {
-                -101 | -111 | -403 | -10403 => {
-                    VodError::LoginRequired(format!("{msg} (code={code})"))
-                }
-                _ => VodError::custom(format!("B 站番剧播放地址接口返回错误: {msg} (code={code})")),
-            });
-        }
+        let resp_json = match read_bili_api_response(v1_resp, "B 站番剧播放地址接口").await? {
+            BiliApiOutcome::Ok(json) => json,
+            BiliApiOutcome::ApiError { code, message, .. } => {
+                return Err(match code {
+                    -101 | -111 | -403 | -10403 => {
+                        VodError::LoginRequired(format!("{message} (code={code})"))
+                    }
+                    _ => VodError::custom(format!(
+                        "B 站番剧播放地址接口返回错误: {message} (code={code})"
+                    )),
+                });
+            }
+            BiliApiOutcome::HttpStatusError { status } => {
+                return Err(format_bili_http_error("B 站番剧播放地址接口", status));
+            }
+        };
 
         parse_playurl_envelope(&resp_json, true)
             .ok_or_else(|| VodError::custom("B 站番剧播放地址响应缺少有效 result 字段"))
@@ -583,6 +612,127 @@ impl VodPlugin for BilibiliVod {
             BiliTarget::ShortLink => Err(VodError::UnsupportedUrl(request.url)),
         }
     }
+}
+
+enum BiliApiOutcome {
+    Ok(Value),
+    ApiError {
+        status: reqwest::StatusCode,
+        code: i64,
+        message: String,
+    },
+    HttpStatusError {
+        status: reqwest::StatusCode,
+    },
+}
+
+async fn read_bili_api_response(
+    resp: reqwest::Response,
+    endpoint_label: &str,
+) -> VodResult<BiliApiOutcome> {
+    let status = resp.status();
+    let bytes = read_bytes_bounded(resp, MAX_VOD_RESPONSE_BYTES)
+        .await
+        .map_err(|err| VodError::custom(format!("读取{endpoint_label}响应失败: {err}")))?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(json) => {
+            if let Some(code) = json.get("code").and_then(Value::as_i64) {
+                if code == 0 {
+                    Ok(BiliApiOutcome::Ok(json))
+                } else {
+                    let message = json
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误")
+                        .to_string();
+                    Ok(BiliApiOutcome::ApiError {
+                        status,
+                        code,
+                        message,
+                    })
+                }
+            } else if !status.is_success() {
+                Ok(BiliApiOutcome::HttpStatusError { status })
+            } else {
+                Ok(BiliApiOutcome::ApiError {
+                    status,
+                    code: -1,
+                    message: "未知错误".to_string(),
+                })
+            }
+        }
+        Err(parse_err) => {
+            if !status.is_success() {
+                Ok(BiliApiOutcome::HttpStatusError { status })
+            } else {
+                Err(VodError::custom(format!(
+                    "解析{endpoint_label}失败: 解析 JSON 响应失败: {parse_err}"
+                )))
+            }
+        }
+    }
+}
+
+fn should_fallback_to_wbi_view(outcome: &BiliApiOutcome) -> bool {
+    match outcome {
+        BiliApiOutcome::Ok(_) => false,
+        BiliApiOutcome::HttpStatusError { status } => !status.is_success(),
+        BiliApiOutcome::ApiError { status, code, .. } => {
+            !status.is_success() || matches!(*code, -352 | -412)
+        }
+    }
+}
+
+fn format_bili_http_error(endpoint_label: &str, status: reqwest::StatusCode) -> VodError {
+    let code = status.as_u16();
+    let hint = match code {
+        412 => "触发风控，请稍后重试或配置 Cookie",
+        403 => "访问被拒绝，请检查网络或配置 Cookie",
+        429 => "请求过于频繁，请稍后重试",
+        _ => status.canonical_reason().unwrap_or("请求失败"),
+    };
+    VodError::custom(format!("{endpoint_label}返回 HTTP {code} ({hint})"))
+}
+
+fn generate_temp_buvid3() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let suffix = rand::random::<u32>() % 100_000;
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:05}infoc",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15],
+        suffix
+    )
+}
+
+fn with_temp_buvid3_cookie_if_missing(headers: &HeaderMap) -> HeaderMap {
+    let mut out = headers.clone();
+    let has_cookie = out
+        .get(COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_cookie
+        && let Ok(val) = HeaderValue::from_str(&format!("buvid3={}", generate_temp_buvid3()))
+    {
+        out.insert(COOKIE, val);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -920,42 +1070,81 @@ struct FlacInfo {
 struct DashStream {
     #[serde(default)]
     id: u32,
-    #[serde(default, alias = "baseUrl")]
-    base_url: String,
-    #[serde(default, alias = "backupUrl")]
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default, rename = "baseUrl")]
+    base_url_camel: Option<String>,
+    #[serde(default)]
     backup_url: Option<Vec<String>>,
+    #[serde(default, rename = "backupUrl")]
+    backup_url_camel: Option<Vec<String>>,
     #[serde(default)]
     bandwidth: Option<u64>,
-    #[serde(default, alias = "mimeType")]
+    #[serde(default)]
     mime_type: Option<String>,
+    #[serde(default, rename = "mimeType")]
+    mime_type_camel: Option<String>,
     #[serde(default)]
     codecs: Option<String>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
-    #[serde(default, alias = "frameRate")]
+    #[serde(default)]
     frame_rate: Option<String>,
+    #[serde(default, rename = "frameRate")]
+    frame_rate_camel: Option<String>,
     #[serde(default)]
     codecid: Option<u32>,
 }
 
+fn pick_non_empty<'a>(snake: Option<&'a str>, camel: Option<&'a str>) -> Option<&'a str> {
+    snake
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| camel.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn merge_backup_urls(snake: Option<&[String]>, camel: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in snake
+        .unwrap_or(&[])
+        .iter()
+        .chain(camel.unwrap_or(&[]).iter())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && validate_vod_url(trimmed).is_ok()
+            && seen.insert(trimmed.to_string())
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 impl DashStream {
+    fn raw_base_url(&self) -> Option<&str> {
+        pick_non_empty(self.base_url.as_deref(), self.base_url_camel.as_deref())
+    }
+
+    fn raw_mime_type(&self) -> Option<&str> {
+        pick_non_empty(self.mime_type.as_deref(), self.mime_type_camel.as_deref())
+    }
+
+    fn raw_frame_rate(&self) -> Option<&str> {
+        pick_non_empty(self.frame_rate.as_deref(), self.frame_rate_camel.as_deref())
+    }
+
     fn clean_base_url(&self) -> Option<String> {
-        let trimmed = self.base_url.trim();
+        let trimmed = self.raw_base_url()?;
         validate_vod_url(trimmed).ok()?;
         Some(trimmed.to_string())
     }
 
     fn backup_urls(&self) -> Vec<String> {
-        self.backup_url
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|u| u.trim())
-            .filter(|u| !u.is_empty() && validate_vod_url(u).is_ok())
-            .map(str::to_string)
-            .collect()
+        merge_backup_urls(self.backup_url.as_deref(), self.backup_url_camel.as_deref())
     }
 
     fn resolved_codec(&self, is_audio: bool) -> Option<String> {
@@ -972,8 +1161,7 @@ impl DashStream {
                 return Some("FLAC".to_string());
             }
             if self
-                .mime_type
-                .as_deref()
+                .raw_mime_type()
                 .is_some_and(|m| m.to_ascii_lowercase().contains("mp4"))
             {
                 return Some("AAC".to_string());
@@ -994,8 +1182,7 @@ impl DashStream {
             .as_deref()
             .is_some_and(|c| c.trim().to_ascii_lowercase().starts_with("mp4a"));
         let mime_is_mp4 = self
-            .mime_type
-            .as_deref()
+            .raw_mime_type()
             .is_some_and(|m| m.to_ascii_lowercase().contains("mp4"));
         codec_is_aac || (self.codecs.is_none() && mime_is_mp4)
     }
@@ -1006,10 +1193,7 @@ impl DashStream {
     }
 
     fn parsed_fps(&self) -> Option<f32> {
-        let raw = self.frame_rate.as_deref()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
+        let raw = self.raw_frame_rate()?;
         if let Some((num, den)) = raw.split_once('/') {
             let n = num.trim().parse::<f32>().ok()?;
             let d = den.trim().parse::<f32>().ok()?;
@@ -1028,10 +1212,18 @@ struct DurlEntry {
     url: String,
     #[serde(default)]
     backup_url: Option<Vec<String>>,
+    #[serde(default, rename = "backupUrl")]
+    backup_url_camel: Option<Vec<String>>,
     #[serde(default)]
     size: Option<u64>,
     #[serde(default)]
     length: Option<u64>,
+}
+
+impl DurlEntry {
+    fn backup_urls(&self) -> Vec<String> {
+        merge_backup_urls(self.backup_url.as_deref(), self.backup_url_camel.as_deref())
+    }
 }
 
 fn parse_playurl_envelope(json: &Value, is_bangumi: bool) -> Option<PlayUrlData> {
@@ -1047,7 +1239,13 @@ fn parse_playurl_envelope(json: &Value, is_bangumi: bool) -> Option<PlayUrlData>
     } else {
         json.get("data")?
     };
-    serde_json::from_value(payload.clone()).ok()
+    match serde_json::from_value(payload.clone()) {
+        Ok(data) => Some(data),
+        Err(err) => {
+            tracing::warn!("Bilibili playurl payload deserialization failed: {err}");
+            None
+        }
+    }
 }
 
 fn build_formats_from_playurl(
@@ -1290,15 +1488,7 @@ fn build_formats_from_playurl(
                 ext,
                 kind: VodStreamKind::Progressive {
                     url: clean_url,
-                    backup_urls: d
-                        .backup_url
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|u| u.trim())
-                        .filter(|u| !u.is_empty() && validate_vod_url(u).is_ok())
-                        .map(str::to_string)
-                        .collect(),
+                    backup_urls: d.backup_urls(),
                 },
                 headers: headers.clone(),
                 requires_login: qn >= 80 || unauth_capped,
@@ -2017,6 +2207,514 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(evil_err, VodError::UnsupportedUrl(_)));
         assert!(!saw_cookie_handle.await.unwrap());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn extract_normal_video_falls_back_to_wbi_view_on_http_412_and_reports_http_status() {
+        use std::sync::{Arc, Mutex};
+
+        let nav_body = serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })
+        .to_string();
+
+        let view_body = serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1GJ411x7h7",
+                "aid": 80433022,
+                "cid": 137649199,
+                "title": "风控回退测试视频",
+                "duration": 212,
+                "owner": { "name": "测试UP" },
+                "pages": [
+                    { "cid": 137649199, "page": 1, "part": "主视频", "duration": 212 }
+                ]
+            }
+        })
+        .to_string();
+
+        let playurl_body = serde_json::json!({
+            "code": 0,
+            "data": {
+                "quality": 64,
+                "accept_quality": [64, 32],
+                "dash": {
+                    "duration": 212,
+                    "video": [
+                        {
+                            "id": 64,
+                            "baseUrl": "https://upos.bilivideo.com/wbi-720.m4s",
+                            "bandwidth": 1_800_000,
+                            "codecs": "avc1.64001f",
+                            "width": 1280,
+                            "height": 720,
+                            "frameRate": "30"
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos.bilivideo.com/wbi-audio.m4s",
+                            "bandwidth": 128_000,
+                            "codecs": "mp4a.40.2"
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let recorded_wbi_req = Arc::new(Mutex::new(None::<String>));
+        let recorded_clone = recorded_wbi_req.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let path_only = path.split('?').next().unwrap_or(path);
+                let (status, content_type, body) = match path_only {
+                    "/x/web-interface/view" => (
+                        "412 Precondition Failed",
+                        "text/html",
+                        "<html><body>412 Precondition Failed</body></html>".to_string(),
+                    ),
+                    "/x/web-interface/nav" => ("200 OK", "application/json", nav_body.clone()),
+                    "/x/web-interface/wbi/view" => {
+                        *recorded_clone.lock().unwrap() = Some(req.clone());
+                        ("200 OK", "application/json", view_body.clone())
+                    }
+                    "/x/player/wbi/playurl" => ("200 OK", "application/json", playurl_body.clone()),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"code":-404,"message":"not found"}"#.to_string(),
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let plugin = BilibiliVod::with_api_base(base);
+        let info = plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.id, "BV1GJ411x7h7");
+        assert_eq!(info.title, "风控回退测试视频");
+        assert_eq!(info.formats[0].height, Some(720));
+
+        let wbi_raw = recorded_wbi_req
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected fallback request to /x/web-interface/wbi/view");
+        let first_line = wbi_raw.lines().next().unwrap_or("");
+        assert!(first_line.contains("bvid=BV1GJ411x7h7"));
+        assert!(first_line.contains("wts="));
+        assert!(first_line.contains("w_rid="));
+        let lower_headers = wbi_raw.to_ascii_lowercase();
+        assert!(lower_headers.contains("chrome/134.0.0.0"));
+        assert!(lower_headers.contains("accept: application/json"));
+        assert!(lower_headers.contains("accept-language: zh-cn"));
+        assert!(lower_headers.contains("cookie: buvid3="));
+        assert!(!info.formats[0].headers.contains_key("Cookie"));
+        server_handle.abort();
+
+        // Also verify risk-control JSON code (-352) triggers the same WBI fallback.
+        let (risk_base, risk_handle) = spawn_mock_server(vec![
+            (
+                "/x/web-interface/view".to_string(),
+                "200 OK".to_string(),
+                r#"{"code":-352,"message":"风控校验失败"}"#.to_string(),
+            ),
+            (
+                "/x/web-interface/nav".to_string(),
+                "200 OK".to_string(),
+                serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "/x/web-interface/wbi/view".to_string(),
+                "200 OK".to_string(),
+                serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1GJ411x7h7",
+                        "aid": 80433022,
+                        "cid": 137649199,
+                        "title": "风控码回退成功",
+                        "duration": 212,
+                        "pages": [{ "cid": 137649199, "page": 1, "part": "主视频", "duration": 212 }]
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "/x/player/wbi/playurl".to_string(),
+                "200 OK".to_string(),
+                serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "quality": 64,
+                        "accept_quality": [64],
+                        "dash": {
+                            "duration": 212,
+                            "video": [{
+                                "id": 64,
+                                "baseUrl": "https://upos.bilivideo.com/risk-720.m4s",
+                                "bandwidth": 1_800_000,
+                                "codecs": "avc1.64001f",
+                                "width": 1280,
+                                "height": 720
+                            }],
+                            "audio": [{
+                                "id": 30280,
+                                "baseUrl": "https://upos.bilivideo.com/risk-audio.m4s",
+                                "bandwidth": 128_000,
+                                "codecs": "mp4a.40.2"
+                            }]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let risk_plugin = BilibiliVod::with_api_base(risk_base);
+        let risk_info = risk_plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(risk_info.title, "风控码回退成功");
+        risk_handle.abort();
+
+        // When both view and wbi/view fail with non-2xx HTML, return a clear HTTP 412 error message.
+        let (fail_base, fail_handle) = spawn_mock_server(vec![
+            (
+                "/x/web-interface/view".to_string(),
+                "412 Precondition Failed".to_string(),
+                "<html>412</html>".to_string(),
+            ),
+            (
+                "/x/web-interface/nav".to_string(),
+                "412 Precondition Failed".to_string(),
+                "<html>412</html>".to_string(),
+            ),
+        ])
+        .await;
+        let fail_plugin = BilibiliVod::with_api_base(fail_base);
+        let err = fail_plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("HTTP 412"),
+            "expected explicit HTTP 412 error, got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("expected value at line 1"),
+            "error must not leak opaque serde parse failure: {err_msg}"
+        );
+        fail_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn extract_dash_with_duplicate_snake_and_camel_case_keys() {
+        let view_body = serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1GJ411x7h7",
+                "aid": 80433022,
+                "cid": 137649199,
+                "title": "双命名DASH测试",
+                "duration": 212,
+                "owner": { "name": "UP主" },
+                "pages": [
+                    { "cid": 137649199, "page": 1, "part": "主视频", "duration": 212 }
+                ]
+            }
+        })
+        .to_string();
+
+        let playurl_body = serde_json::json!({
+            "code": 0,
+            "data": {
+                "quality": 64,
+                "accept_quality": [112, 80, 64, 32, 16],
+                "dash": {
+                    "duration": 212,
+                    "video": [
+                        {
+                            "id": 80,
+                            "base_url": "https://upos.bilivideo.com/1080-snake.m4s",
+                            "baseUrl": "https://upos.bilivideo.com/1080-camel.m4s",
+                            "backup_url": [
+                                "https://bak1.bilivideo.com/1080.m4s",
+                                "https://bak2.bilivideo.com/1080.m4s"
+                            ],
+                            "backupUrl": [
+                                "https://bak2.bilivideo.com/1080.m4s",
+                                "https://bak3.bilivideo.com/1080.m4s"
+                            ],
+                            "mime_type": "video/mp4",
+                            "mimeType": "video/webm",
+                            "bandwidth": 3_000_000,
+                            "codecs": "avc1.640032",
+                            "width": 1920,
+                            "height": 1080,
+                            "frame_rate": "60",
+                            "frameRate": "24",
+                            "codecid": 7
+                        },
+                        {
+                            "id": 64,
+                            "base_url": "",
+                            "baseUrl": "https://upos.bilivideo.com/720-camel.m4s",
+                            "backup_url": [],
+                            "backupUrl": ["https://bak.bilivideo.com/720-camel.m4s"],
+                            "mime_type": "   ",
+                            "mimeType": "video/mp4",
+                            "bandwidth": 1_500_000,
+                            "codecs": "avc1.64001f",
+                            "width": 1280,
+                            "height": 720,
+                            "frame_rate": "",
+                            "frameRate": "30000/1001",
+                            "codecid": 7
+                        },
+                        {
+                            "id": 32,
+                            "base_url": "https://upos.bilivideo.com/480-snake.m4s",
+                            "backup_url": ["https://bak.bilivideo.com/480-snake.m4s"],
+                            "mime_type": "video/mp4",
+                            "bandwidth": 800_000,
+                            "codecs": "avc1.64001e",
+                            "width": 852,
+                            "height": 480,
+                            "frame_rate": "25",
+                            "codecid": 7
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "base_url": "https://upos.bilivideo.com/audio-192-snake.m4s",
+                            "baseUrl": "https://upos.bilivideo.com/audio-192-camel.m4s",
+                            "backup_url": ["https://bak1.bilivideo.com/a192.m4s"],
+                            "backupUrl": [
+                                "https://bak1.bilivideo.com/a192.m4s",
+                                "https://bak2.bilivideo.com/a192.m4s"
+                            ],
+                            "mime_type": "audio/mp4",
+                            "mimeType": "audio/webm",
+                            "bandwidth": 192_000
+                        },
+                        {
+                            "id": 30232,
+                            "base_url": "",
+                            "baseUrl": "https://upos.bilivideo.com/audio-132-camel.m4s",
+                            "backup_url": ["https://bak.bilivideo.com/a132-snake.m4s"],
+                            "backupUrl": ["https://bak.bilivideo.com/a132-camel.m4s"],
+                            "mime_type": "",
+                            "mimeType": "audio/mp4",
+                            "bandwidth": 132_000
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let (base, handle) = spawn_mock_server(vec![
+            ("/x/web-interface/view".to_string(), "200 OK".to_string(), view_body),
+            (
+                "/x/player/playurl".to_string(),
+                "200 OK".to_string(),
+                playurl_body,
+            ),
+        ])
+        .await;
+
+        let plugin = BilibiliVod::with_api_base(base);
+        let info = plugin
+            .extract(VodRequest {
+                client: reqwest::Client::new(),
+                url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
+                page: None,
+                credentials: VodCredentials::default(),
+            })
+            .await
+            .unwrap();
+
+        let video_formats: Vec<&VodFormat> = info.formats.iter().filter(|f| !f.audio_only).collect();
+        let audio_formats: Vec<&VodFormat> = info.formats.iter().filter(|f| f.audio_only).collect();
+        assert_eq!(video_formats.len(), 3);
+        assert_eq!(audio_formats.len(), 2);
+
+        // 1080P prefers non-empty snake_case and merges/deduplicates backup URLs in order
+        assert_eq!(video_formats[0].height, Some(1080));
+        assert_eq!(video_formats[0].fps, Some(60.0));
+        assert_eq!(video_formats[0].acodec.as_deref(), Some("AAC"));
+        match &video_formats[0].kind {
+            VodStreamKind::Dash {
+                video_url,
+                video_backup_urls,
+                audio_url,
+                audio_backup_urls,
+            } => {
+                assert_eq!(video_url, "https://upos.bilivideo.com/1080-snake.m4s");
+                assert_eq!(
+                    video_backup_urls,
+                    &vec![
+                        "https://bak1.bilivideo.com/1080.m4s".to_string(),
+                        "https://bak2.bilivideo.com/1080.m4s".to_string(),
+                        "https://bak3.bilivideo.com/1080.m4s".to_string(),
+                    ]
+                );
+                assert_eq!(
+                    audio_url.as_deref(),
+                    Some("https://upos.bilivideo.com/audio-192-snake.m4s")
+                );
+                assert_eq!(
+                    audio_backup_urls,
+                    &vec![
+                        "https://bak1.bilivideo.com/a192.m4s".to_string(),
+                        "https://bak2.bilivideo.com/a192.m4s".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // 720P falls back to camelCase when snake_case values are empty/whitespace
+        assert_eq!(video_formats[1].height, Some(720));
+        assert!((video_formats[1].fps.unwrap() - 29.97).abs() < 0.05);
+        match &video_formats[1].kind {
+            VodStreamKind::Dash {
+                video_url,
+                video_backup_urls,
+                ..
+            } => {
+                assert_eq!(video_url, "https://upos.bilivideo.com/720-camel.m4s");
+                assert_eq!(
+                    video_backup_urls,
+                    &vec!["https://bak.bilivideo.com/720-camel.m4s".to_string()]
+                );
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // 480P works with snake_case only
+        assert_eq!(video_formats[2].height, Some(480));
+        assert_eq!(video_formats[2].fps, Some(25.0));
+
+        // Audio-only streams resolve AAC via mime_type/mimeType fallback when codecs is absent
+        assert_eq!(audio_formats[0].acodec.as_deref(), Some("AAC"));
+        assert_eq!(audio_formats[1].acodec.as_deref(), Some("AAC"));
+        match &audio_formats[1].kind {
+            VodStreamKind::Dash {
+                video_url,
+                video_backup_urls,
+                ..
+            } => {
+                assert_eq!(video_url, "https://upos.bilivideo.com/audio-132-camel.m4s");
+                assert_eq!(
+                    video_backup_urls,
+                    &vec![
+                        "https://bak.bilivideo.com/a132-snake.m4s".to_string(),
+                        "https://bak.bilivideo.com/a132-camel.m4s".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // DurlEntry safely accepts both backup_url and backupUrl with deduplication
+        let durl_dual = serde_json::json!({
+            "code": 0,
+            "data": {
+                "quality": 32,
+                "accept_quality": [32],
+                "durl": [
+                    {
+                        "url": "https://cdn.example/video.flv",
+                        "backup_url": ["https://bak1.example/video.flv"],
+                        "backupUrl": [
+                            "https://bak1.example/video.flv",
+                            "https://bak2.example/video.flv"
+                        ],
+                        "size": 1000,
+                        "length": 1000
+                    }
+                ]
+            }
+        });
+        let durl_data = parse_playurl_envelope(&durl_dual, false).unwrap();
+        let durl_formats = build_formats_from_playurl(&durl_data, Some(1.0), true).unwrap();
+        match &durl_formats[0].kind {
+            VodStreamKind::Progressive { backup_urls, .. } => {
+                assert_eq!(
+                    backup_urls,
+                    &vec![
+                        "https://bak1.example/video.flv".to_string(),
+                        "https://bak2.example/video.flv".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected Progressive, got {other:?}"),
+        }
 
         handle.abort();
     }

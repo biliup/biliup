@@ -1,15 +1,13 @@
 import { apiFetch, fetcher, handleResponse } from '../api-streamer'
+import { projectsUrl, type ProjectSummary } from './endpoints'
 import { documentProblems, type EditorDocument } from './project'
 import { editorText } from './i18n'
 
-export interface ProjectSummary {
-  id: number; session_id: number | null; name: string; revision: number; created_at: number; updated_at: number
-}
+export { projectsUrl, type ProjectSummary }
 export interface SavedProject extends ProjectSummary {
   document: EditorDocument
   history:{canUndo:boolean;canRedo:boolean;undoRevision:number|null;redoRevision:number|null;branchRevision:number}
 }
-export const projectsUrl = '/v1/editor/projects'
 export interface SuggestionAcceptance {id:number;items:string[]}
 export class ProjectSaveConflict extends Error {
   constructor(message = editorText('The project has a newer version. Your local edits are preserved.')) {

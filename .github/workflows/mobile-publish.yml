@@ -39,7 +39,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ANDROID_NDK_VERSION: 27.2.12479018
+  ANDROID_NDK_VERSION: 28.2.13676358
   ANDROID_BUILD_TOOLS_VERSION: 36.0.0
   ANDROID_PLATFORM_VERSION: android-36
 
@@ -159,6 +159,10 @@ jobs:
       - name: Build Android APK & AAB
         working-directory: tauri-app
         shell: bash
+        env:
+          # Enforce 16KB ELF LOAD segment alignment for Android 15+ devices and Google Play.
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           if [ "${{ steps.android-signing.outputs.signed }}" = "true" ]; then
             npx tauri android build --config src-tauri/tauri.android.conf.json --target aarch64 --target armv7 --target x86_64 --apk --aab -- --locked
@@ -172,6 +176,63 @@ jobs:
           mkdir -p dist-android
           find tauri-app/src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -exec cp {} dist-android/ \;
           ls -lh dist-android
+      - name: Verify 16KB ELF page alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          readelf="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf" ]; then
+            echo "::error::llvm-readelf not found at $readelf"
+            exit 1
+          fi
+          apks=(dist-android/*.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::No APK files found in dist-android/"
+            exit 1
+          fi
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          checked_so=0
+          failed=0
+          for apk in "${apks[@]}"; do
+            mapfile -t so_entries < <(unzip -Z1 "$apk" | grep -E '^lib/(arm64-v8a|x86_64)/.*\.so$' || true)
+            if [ "${#so_entries[@]}" -eq 0 ]; then
+              continue
+            fi
+            apk_dir="${tmp_dir}/$(basename "$apk" .apk)"
+            mkdir -p "$apk_dir"
+            unzip -q -o "$apk" "${so_entries[@]}" -d "$apk_dir"
+            for entry in "${so_entries[@]}"; do
+              so_path="${apk_dir}/${entry}"
+              mapfile -t aligns < <("$readelf" -lW "$so_path" | awk '$1 == "LOAD" { print $NF }')
+              if [ "${#aligns[@]}" -eq 0 ]; then
+                echo "::error::$(basename "$apk"): $entry has no ELF LOAD segments"
+                failed=1
+                continue
+              fi
+              so_failed=0
+              for align in "${aligns[@]}"; do
+                if ! [[ "$align" =~ ^0x[0-9a-fA-F]+$ ]] || (( align < 16384 || align % 16384 != 0 )); then
+                  echo "::error::$(basename "$apk"): $entry LOAD segment alignment is $align (expected 0x4000 / 16KB multiple)"
+                  so_failed=1
+                  failed=1
+                fi
+              done
+              if [ "$so_failed" -eq 0 ]; then
+                echo "OK: $(basename "$apk") -> $entry (LOAD alignments: ${aligns[*]})"
+              fi
+              checked_so=$((checked_so + 1))
+            done
+          done
+          if [ "$checked_so" -eq 0 ]; then
+            echo "::error::No arm64-v8a or x86_64 .so libraries found in dist-android/*.apk"
+            exit 1
+          fi
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Verified 16KB ELF LOAD alignment across ${checked_so} shared libraries."
       - uses: actions/upload-artifact@v7
         with:
           name: biliup-mobile-android

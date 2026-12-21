@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
@@ -30,23 +31,36 @@ class BiliupForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (err: RuntimeException) {
+            Log.e(TAG, "Failed to enter foreground state; stopping service cleanly", err)
+            releaseWakeLock()
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
-        acquireWakeLock()
+        // Avoid holding a long CPU wake lock while idle on cold launch; only acquire
+        // a bounded wake lock when explicitly requested by active background work.
+        if (intent?.getBooleanExtra(EXTRA_HOLD_WAKE_LOCK, false) == true) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
         return START_NOT_STICKY
     }
 
@@ -56,8 +70,9 @@ class BiliupForegroundService : Service() {
      * service stops itself inside `onTimeout`.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached (type=$fgsType); stopping cleanly")
         releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf(startId)
     }
 
@@ -149,16 +164,20 @@ class BiliupForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "BiliupFgService"
         const val CHANNEL_ID = "biliup_local_service"
         const val CHANNEL_NAME = "biliup 本地服务"
         const val NOTIFICATION_ID = 19159
         const val ACTION_STOP = "com.biliup.app.action.STOP_SERVICE"
+        const val EXTRA_HOLD_WAKE_LOCK = "com.biliup.app.extra.HOLD_WAKE_LOCK"
         private const val REQUEST_LAUNCH = 0
         private const val REQUEST_STOP = 1
-        private const val WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L // 2 hours, refreshed on start
+        private const val WAKE_LOCK_TIMEOUT_MS = 15L * 60L * 1000L // 15 minutes when explicitly requested
 
-        fun start(context: Context) {
-            val intent = Intent(context, BiliupForegroundService::class.java)
+        fun start(context: Context, holdWakeLock: Boolean = false) {
+            val intent = Intent(context, BiliupForegroundService::class.java).apply {
+                putExtra(EXTRA_HOLD_WAKE_LOCK, holdWakeLock)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

@@ -1374,7 +1374,7 @@ fn utf8_tail_snippet(text: &str, max_chars: usize) -> &str {
 }
 
 pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
-    if cfg!(target_os = "ios") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         return None;
     }
     if !crate::tools::ffmpeg_status().await.available {

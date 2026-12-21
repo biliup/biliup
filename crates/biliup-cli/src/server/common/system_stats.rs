@@ -21,7 +21,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
-use sysinfo::{CGroupLimits, IpNetwork, Networks, System};
+#[cfg(not(target_os = "android"))]
+use sysinfo::Networks;
+use sysinfo::{CGroupLimits, IpNetwork, System};
 #[cfg(target_os = "linux")]
 use sysinfo::{DiskRefreshKind, Disks};
 use tokio::task::JoinHandle;
@@ -40,6 +42,7 @@ const DISK_STALE_AFTER: Duration = Duration::from_secs(30);
 /// 没有 sysfs 可查的平台上按名字认出的虚拟网卡：Hyper-V 虚拟交换机（WSL / Docker Desktop）、
 /// VMware / VirtualBox 的主机网卡，以及 macOS 的 AWDL（隔空投送）、低延迟 WLAN、网桥与 anpi。
 /// 它们转发的流量同时算在物理网卡上。
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const VIRTUAL_NIC_PREFIXES: &[&str] = &[
     "vEthernet",
     "VMware",
@@ -264,7 +267,10 @@ fn now_ms() -> i64 {
 /// sysinfo 的状态；CPU 占用与网卡流量都是相邻两次刷新的差值。
 struct Sampler {
     system: System,
+    /// Android `untrusted_app` 被 SELinux 禁止读取 `/sys/class/net`，跳过网卡轮询避免每 2 秒刷屏 `avc: denied`。
+    #[cfg(not(target_os = "android"))]
     networks: Networks,
+    #[cfg(not(target_os = "android"))]
     refreshed_at: Instant,
     cores: CpuInfo,
 }
@@ -280,7 +286,9 @@ impl Sampler {
         };
         Self {
             system,
+            #[cfg(not(target_os = "android"))]
             networks: Networks::new_with_refreshed_list(),
+            #[cfg(not(target_os = "android"))]
             refreshed_at: Instant::now(),
             cores,
         }
@@ -289,29 +297,40 @@ impl Sampler {
     fn read(&mut self) -> Reading {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
-        self.networks.refresh(true);
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.refreshed_at);
-        self.refreshed_at = now;
 
-        let nics: Vec<NicInfo> = self
-            .networks
-            .iter()
-            .map(|(name, data)| NicInfo {
-                name,
-                loopback: is_loopback(name, data.ip_networks()),
-                has_mac: !data.mac_address().is_unspecified(),
-                is_virtual: is_virtual_nic(name),
-            })
-            .collect();
-        let interfaces = select_interfaces(&nics);
-        let (mut received, mut transmitted) = (0u64, 0u64);
-        for name in &interfaces {
-            if let Some(data) = self.networks.get(*name) {
-                received = received.saturating_add(data.received());
-                transmitted = transmitted.saturating_add(data.transmitted());
+        #[cfg(not(target_os = "android"))]
+        let (rx, tx, interfaces) = {
+            self.networks.refresh(true);
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.refreshed_at);
+            self.refreshed_at = now;
+
+            let nics: Vec<NicInfo> = self
+                .networks
+                .iter()
+                .map(|(name, data)| NicInfo {
+                    name,
+                    loopback: is_loopback(name, data.ip_networks()),
+                    has_mac: !data.mac_address().is_unspecified(),
+                    is_virtual: is_virtual_nic(name),
+                })
+                .collect();
+            let selected = select_interfaces(&nics);
+            let (mut received, mut transmitted) = (0u64, 0u64);
+            for name in &selected {
+                if let Some(data) = self.networks.get(*name) {
+                    received = received.saturating_add(data.received());
+                    transmitted = transmitted.saturating_add(data.transmitted());
+                }
             }
-        }
+            (
+                per_second(received, elapsed),
+                per_second(transmitted, elapsed),
+                selected.into_iter().map(str::to_owned).collect(),
+            )
+        };
+        #[cfg(target_os = "android")]
+        let (rx, tx, interfaces) = (0u64, 0u64, Vec::new());
 
         let cpu = self.system.global_cpu_usage();
         Reading {
@@ -320,8 +339,8 @@ impl Sampler {
             } else {
                 0.0
             },
-            rx: per_second(received, elapsed),
-            tx: per_second(transmitted, elapsed),
+            rx,
+            tx,
             disk_read_bytes_per_sec: None,
             disk_write_bytes_per_sec: None,
             memory: memory_usage(
@@ -329,7 +348,7 @@ impl Sampler {
                 self.system.available_memory(),
                 self.system.cgroup_limits(),
             ),
-            interfaces: interfaces.into_iter().map(str::to_owned).collect(),
+            interfaces,
             cores: self.cores,
         }
     }
@@ -617,6 +636,7 @@ fn memory_usage(total: u64, available: u64, cgroup: Option<CGroupLimits>) -> Opt
 }
 
 /// 选网卡用到的几个属性
+#[cfg_attr(target_os = "android", allow(dead_code))]
 struct NicInfo<'a> {
     name: &'a str,
     loopback: bool,
@@ -626,6 +646,7 @@ struct NicInfo<'a> {
 }
 
 /// 参与网速统计的网卡（按名字排序）：优先物理网卡；一块都没有时退回全部非回环网卡。
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn select_interfaces<'a>(nics: &[NicInfo<'a>]) -> Vec<&'a str> {
     let mut physical: Vec<&str> = nics
         .iter()
@@ -643,12 +664,14 @@ fn select_interfaces<'a>(nics: &[NicInfo<'a>]) -> Vec<&'a str> {
     physical
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn is_loopback(name: &str, networks: &[IpNetwork]) -> bool {
     name == "lo"
         || name == "lo0"
         || (!networks.is_empty() && networks.iter().all(|net| net.addr.is_loopback()))
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn is_virtual_nic(name: &str) -> bool {
     VIRTUAL_NIC_PREFIXES
         .iter()
@@ -658,19 +681,21 @@ fn is_virtual_nic(name: &str) -> bool {
 
 /// Linux 上的虚拟网卡（docker0、veth、网桥、bond、VLAN、tun、wg 等）在 sysfs 里挂在
 /// `/sys/devices/virtual/net` 下，物理网卡挂在各自的总线设备下。
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Android 沙盒下读取 `/sys/class/net` 会触发 SELinux `sysfs_net` 拒绝，因此仅在非 Android Linux 上读取。
+#[cfg(target_os = "linux")]
 fn sysfs_is_virtual(name: &str) -> bool {
     std::fs::read_link(Path::new("/sys/class/net").join(name))
         .is_ok_and(|target| link_target_is_virtual(&target))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn sysfs_is_virtual(_name: &str) -> bool {
     false
 }
 
 /// `/sys/class/net/<name>` 链接目标形如 `../../devices/virtual/net/docker0`
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn link_target_is_virtual(target: &Path) -> bool {
     let parts: Vec<_> = target.components().map(|part| part.as_os_str()).collect();
     parts

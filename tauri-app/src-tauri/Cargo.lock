@@ -695,7 +695,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "biliup"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "biliup-cli"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -812,11 +812,12 @@ dependencies = [
 
 [[package]]
 name = "biliup-desktop"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "biliup-cli",
  "dunce",
  "jni 0.22.4",
+ "rustls",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -1737,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "danmaku"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1766,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "danmaku-factory"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "quick-xml 0.37.5",
  "serde",
