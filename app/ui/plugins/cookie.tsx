@@ -1,6 +1,7 @@
 'use client'
 import React from 'react'
-import { Form, Select } from '@douyinfe/semi-ui'
+import { Form, useFormApi } from '@douyinfe/semi-ui'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 
 type Props = {
@@ -10,8 +11,7 @@ type Props = {
 }
 
 const Cookie: React.FC<Props> = props => {
-  const entity = props.entity
-  const list = props.list
+  const formApi = useFormApi()
   return (
     <>
       <PlatformPanel header="用户 Cookie" itemKey="user" bare={props.bare}>
@@ -20,10 +20,20 @@ const Cookie: React.FC<Props> = props => {
           mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
+              <div style={{ marginBottom: 6 }}>
+                <CookieFilePickerButton
+                  target="kuaishou-header"
+                  label="从文件选择 Cookie"
+                  notifySuccess
+                  onParsed={(parsed) => {
+                    formApi.setValue('kuaishou_cookie', parsed.value)
+                  }}
+                />
+              </div>
               填入快手 Cookie 可降低被风控的概率。
               <br />
               只需 client_key、kuaishou.live.bfb1s、kuaishou.live.web_st、kuaishou.live.web_ph、userId
-              五项的值，<strong>不要把全部 Cookie 粘进来</strong>。
+              五项的值，<strong>不要把全部 Cookie 粘进来</strong>（从文件导入时将自动提取这五项）。
             </div>
           }
           placeholder="client_key=none;kuaishou.live.bfb1s=none;kuaishou.live.web_st=none;kuaishou.live.web_ph=none;userId=none;"

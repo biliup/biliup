@@ -1,15 +1,17 @@
 use super::types::*;
+use crate::downloader::youtube_native::{
+    DEFAULT_YOUTUBE_BASE, INNERTUBE_CLIENTS, WEB_USER_AGENT, fetch_innertube_player,
+    fetch_web_player_response,
+};
+#[cfg(test)]
+use crate::downloader::youtube_native::extract_initial_player_response;
+pub(crate) use crate::downloader::youtube_native::extract_video_id;
 use async_trait::async_trait;
-use reqwest::header::{CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
-use serde_json::{Value, json};
+use reqwest::header::{REFERER, USER_AGENT};
+use serde_json::Value;
 use std::collections::HashMap;
 use tracing::{debug, warn};
-use url::Url;
 
-const DEFAULT_API_BASE: &str = "https://www.youtube.com";
-const DEFAULT_ORIGIN: &str = "https://www.youtube.com";
-const WEB_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 /// Rank tier ensuring ISO-BMFF MP4 / HLS streams (muxable in-process on iOS & Android without FFmpeg)
 /// always sort ahead of WebM VP9+Opus DASH streams for `"best"` selection.
 const ISOBMFF_MUXABLE_RANK_TIER: u32 = 1_000_000;
@@ -50,165 +52,8 @@ impl VodPlugin for YouTubeVod {
     }
 
     async fn extract(&self, request: VodRequest) -> VodResult<VodInfo> {
-        extract_with_base(&request, DEFAULT_API_BASE).await
+        extract_with_base(&request, DEFAULT_YOUTUBE_BASE).await
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct InnertubeClient {
-    name: &'static str,
-    version: &'static str,
-    client_id_header: &'static str,
-    user_agent: &'static str,
-}
-
-const INNERTUBE_CLIENTS: &[InnertubeClient] = &[
-    InnertubeClient {
-        name: "ANDROID_VR",
-        version: "1.60.19",
-        client_id_header: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    },
-    InnertubeClient {
-        name: "IOS",
-        version: "20.10.4",
-        client_id_header: "5",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-    },
-    InnertubeClient {
-        name: "ANDROID",
-        version: "20.10.38",
-        client_id_header: "3",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-    },
-    InnertubeClient {
-        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version: "2.0",
-        client_id_header: "85",
-        user_agent: WEB_USER_AGENT,
-    },
-];
-
-fn build_innertube_payload(client: InnertubeClient, video_id: &str) -> Value {
-    let client_obj = match client.name {
-        "ANDROID_VR" => json!({
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "deviceMake": "Oculus",
-            "deviceModel": "Quest 3",
-            "osName": "Android",
-            "osVersion": "12L",
-            "androidSdkVersion": 32,
-            "hl": "en",
-            "gl": "US",
-            "userAgent": client.user_agent,
-        }),
-        "IOS" => json!({
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "en",
-            "gl": "US",
-            "userAgent": client.user_agent,
-        }),
-        "ANDROID" => json!({
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "androidSdkVersion": 34,
-            "osName": "Android",
-            "osVersion": "14",
-            "hl": "en",
-            "gl": "US",
-            "userAgent": client.user_agent,
-        }),
-        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" => json!({
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "hl": "en",
-            "gl": "US",
-        }),
-        _ => json!({
-            "clientName": client.name,
-            "clientVersion": client.version,
-            "hl": "en",
-            "gl": "US",
-        }),
-    };
-
-    let mut context = json!({ "client": client_obj });
-    if client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" {
-        context["thirdParty"] = json!({ "embedUrl": "https://www.youtube.com/" });
-    }
-
-    json!({
-        "videoId": video_id,
-        "context": context,
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-    })
-}
-
-fn is_valid_video_id(s: &str) -> bool {
-    s.len() == 11
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-pub(crate) fn extract_video_id(raw: &str) -> Option<String> {
-    let parsed = Url::parse(raw.trim()).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    let segments: Vec<&str> = parsed
-        .path_segments()
-        .map(|s| s.filter(|p| !p.is_empty()).collect())
-        .unwrap_or_default();
-
-    if host == "youtu.be" || host == "www.youtu.be" {
-        let id = segments.first()?;
-        return is_valid_video_id(id).then(|| (*id).to_string());
-    }
-
-    let is_yt_host = matches!(
-        host.as_str(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
-    );
-    let is_nocookie = matches!(
-        host.as_str(),
-        "youtube-nocookie.com" | "www.youtube-nocookie.com"
-    );
-
-    if is_yt_host {
-        if segments.first().copied() == Some("watch") {
-            if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v")
-                && is_valid_video_id(&v)
-            {
-                return Some(v.into_owned());
-            }
-            return None;
-        }
-        if matches!(
-            segments.first().copied(),
-            Some("shorts") | Some("embed") | Some("live") | Some("v")
-        )
-            && let Some(id) = segments.get(1)
-            && is_valid_video_id(id)
-        {
-            return Some((*id).to_string());
-        }
-        return None;
-    }
-
-    if is_nocookie
-        && segments.first().copied() == Some("embed")
-        && let Some(id) = segments.get(1)
-        && is_valid_video_id(id)
-    {
-        return Some((*id).to_string());
-    }
-
-    None
 }
 
 async fn extract_with_base(request: &VodRequest, api_base: &str) -> VodResult<VodInfo> {
@@ -297,95 +142,6 @@ fn default_media_headers(user_agent: &str, referer: &str) -> HashMap<String, Str
     headers.insert("User-Agent".to_string(), user_agent.to_string());
     headers.insert("Referer".to_string(), referer.to_string());
     headers
-}
-
-async fn fetch_innertube_player(
-    http: &reqwest::Client,
-    api_base: &str,
-    video_id: &str,
-    client: InnertubeClient,
-    cookie: Option<&str>,
-) -> VodResult<Value> {
-    let url = format!("{api_base}/youtubei/v1/player?prettyPrint=false");
-    let body = build_innertube_payload(client, video_id);
-
-    let mut req = http
-        .post(url)
-        .header(CONTENT_TYPE, "application/json")
-        .header(USER_AGENT, client.user_agent)
-        .header("X-YouTube-Client-Name", client.client_id_header)
-        .header("X-YouTube-Client-Version", client.version)
-        .header(ORIGIN, DEFAULT_ORIGIN)
-        .header(REFERER, format!("https://www.youtube.com/watch?v={video_id}"))
-        .json(&body);
-
-    if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
-    }
-
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        return Err(VodError::custom(format!(
-            "YouTube Innertube ({}) HTTP {}",
-            client.name,
-            resp.status()
-        )));
-    }
-    read_json_bounded(resp, MAX_VOD_RESPONSE_BYTES).await
-}
-
-async fn fetch_web_player_response(
-    http: &reqwest::Client,
-    web_base: &str,
-    video_id: &str,
-    cookie: Option<&str>,
-) -> VodResult<Value> {
-    let url = format!("{web_base}/watch?v={video_id}&bpctr=9999999999&has_verified=1&hl=en");
-    let mut req = http
-        .get(url)
-        .header(USER_AGENT, WEB_USER_AGENT)
-        .header("Accept-Language", "en-US,en;q=0.9");
-    if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
-    }
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        return Err(VodError::custom(format!(
-            "YouTube 网页回退请求失败 HTTP {}",
-            resp.status()
-        )));
-    }
-    let html = read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
-    extract_initial_player_response(&html)
-        .ok_or_else(|| VodError::custom("YouTube 网页中未找到 ytInitialPlayerResponse"))
-}
-
-fn extract_initial_player_response(html: &str) -> Option<Value> {
-    const MARKERS: &[&str] = &[
-        "var ytInitialPlayerResponse =",
-        "window[\"ytInitialPlayerResponse\"] =",
-        "window['ytInitialPlayerResponse'] =",
-        "ytInitialPlayerResponse =",
-    ];
-    for marker in MARKERS {
-        let mut search_from = 0;
-        while let Some(pos) = html[search_from..].find(marker) {
-            let after_marker = search_from + pos + marker.len();
-            let rest = html[after_marker..].trim_start();
-            if rest.starts_with('{')
-                && let Some(json_str) = extract_balanced_json_object(rest)
-                && let Ok(val) = serde_json::from_str::<Value>(json_str)
-            {
-                return Some(val);
-            }
-            search_from = after_marker;
-        }
-    }
-    None
-}
-
-fn extract_balanced_json_object(input: &str) -> Option<&str> {
-    extract_balanced_json(input, '{', '}')
 }
 
 async fn parse_player_with_hls(
@@ -937,6 +693,7 @@ fn parse_f64_value(v: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

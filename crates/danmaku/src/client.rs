@@ -1195,6 +1195,33 @@ fn platform_tls_connector() -> Result<Connector> {
     Ok(Connector::Rustls(Arc::new(config)))
 }
 
+#[cfg(not(target_os = "android"))]
+fn select_ws_tls_connector<F>(
+    ws_url: &str,
+    platform_name: &str,
+    allow_webpki_fallback: bool,
+    build_platform_connector: F,
+) -> Result<Option<Connector>>
+where
+    F: FnOnce() -> Result<Connector>,
+{
+    if !ws_url.starts_with("wss://") {
+        return Ok(None);
+    }
+    match build_platform_connector() {
+        Ok(connector) => Ok(Some(connector)),
+        Err(err) if allow_webpki_fallback => {
+            warn!(
+                "{}: Platform TLS verifier unavailable ({}), falling back to bundled webpki-roots",
+                platform_name, err
+            );
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn connect_websocket(
     conn_info: &ConnectionInfo,
     platform_name: &str,
@@ -1221,11 +1248,12 @@ async fn connect_websocket(
         }
 
         #[cfg(not(target_os = "android"))]
-        let connector = if ws_url.starts_with("wss://") {
-            Some(platform_tls_connector()?)
-        } else {
-            None
-        };
+        let connector = select_ws_tls_connector(
+            ws_url,
+            platform_name,
+            cfg!(target_os = "ios"),
+            platform_tls_connector,
+        )?;
         #[cfg(target_os = "android")]
         let connector = {
             if ws_url.starts_with("wss://") {
@@ -2481,5 +2509,29 @@ mod tests {
         handle.stop().await.unwrap();
         server.abort();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn ios_ws_tls_connector_falls_back_to_webpki_roots_on_verifier_error() {
+        // Plaintext ws:// never builds a TLS connector.
+        let ws = select_ws_tls_connector("ws://127.0.0.1:8080/chat", "test", false, || {
+            panic!("should not build TLS connector for ws://")
+        })
+        .unwrap();
+        assert!(ws.is_none());
+
+        // When fallback is enabled (iOS), a platform verifier failure degrades to bundled webpki-roots (None).
+        let fallback = select_ws_tls_connector("wss://example.com/chat", "test", true, || {
+            Err(DanmakuError::Decode("platform verifier unavailable".into()))
+        })
+        .unwrap();
+        assert!(fallback.is_none());
+
+        // On desktop (fallback disabled), platform verifier failure still surfaces an error.
+        let res = select_ws_tls_connector("wss://example.com/chat", "test", false, || {
+            Err(DanmakuError::Decode("platform verifier unavailable".into()))
+        });
+        assert!(matches!(res, Err(DanmakuError::Decode(_))));
     }
 }

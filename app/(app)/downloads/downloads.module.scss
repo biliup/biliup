@@ -109,6 +109,79 @@
   min-width: 0;
 }
 
+.fieldHeaderRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cookieFileChip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--biliup-radius-md);
+  border: 1px solid var(--biliup-border-subtle);
+  background: var(--biliup-bg-subtle);
+  color: var(--biliup-text-primary);
+}
+
+.cookieFileInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.cookieFileName {
+  font-size: var(--biliup-type-ui);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cookieFileMeta {
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
+}
+
+.cookieFileClear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: var(--biliup-radius-sm);
+  background: transparent;
+  color: var(--biliup-text-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover:not(:disabled) {
+    background: var(--biliup-bg-hover);
+    color: var(--biliup-text-primary);
+  }
+}
+
+.builtinMuxerTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: var(--biliup-radius-pill);
+  background: var(--biliup-accent-soft);
+  color: var(--biliup-accent);
+  font-size: var(--biliup-type-caption);
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
 .fieldLabel {
   font-size: var(--biliup-type-caption);
   font-weight: 500;

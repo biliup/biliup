@@ -1,6 +1,11 @@
 'use client'
-import React, { useEffect } from 'react'
-import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
+import React, { useEffect, useState } from 'react'
+import { Form, Toast, useFormApi } from '@douyinfe/semi-ui'
+import { usePathname } from 'next/navigation'
+import { extractErrorMessage as errorText, sendRequest } from '@/app/lib/api-streamer'
+import { useMe } from '@/app/lib/use-me'
+import { useTools } from '@/app/lib/tools'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 import { pluginSwitchInitValue } from './index'
 
@@ -12,8 +17,14 @@ type Props = {
 }
 
 const YouTube: React.FC<Props> = props => {
-  const { entity, list, initValues, bare } = props
+  const { initValues, bare } = props
   const formApi = useFormApi()
+  const pathname = usePathname()
+  const { can } = useMe()
+  const { tools } = useTools()
+  const [uploadingCookie, setUploadingCookie] = useState(false)
+  const fleetEditor = pathname === '/nodes' || pathname?.startsWith('/nodes/')
+  const canImportCookieFile = !fleetEditor && can('config.edit')
 
   useEffect(() => {
     if (initValues) {
@@ -30,9 +41,37 @@ const YouTube: React.FC<Props> = props => {
           field="user.youtube_cookie"
           extraText={
             <div style={{ fontSize: '14px' }}>
-              填 Cookie <strong>文件的路径</strong>（不是 Cookie 内容），用于以登录状态下载会员限定、私享等未登录无法访问的内容。
-              <br />
-              文件需为 Netscape 格式的 cookies.txt，可用 Chrome 插件「Get cookies.txt」导出。
+              {canImportCookieFile ? (
+                <div style={{ marginBottom: 6 }}>
+                  <CookieFilePickerButton
+                    target="youtube-netscape"
+                    label="从文件选择并导入 cookies.txt"
+                    loading={uploadingCookie}
+                    onParsed={async (parsed, fileName) => {
+                      setUploadingCookie(true)
+                      try {
+                        const res = await sendRequest('/v1/configuration/cookie-file', {
+                          arg: { platform: 'youtube', content: parsed.value },
+                        })
+                        const savedPath = typeof res?.path === 'string' ? res.path : ''
+                        if (!savedPath) {
+                          throw new Error('服务端未返回已保存的 Cookie 文件路径')
+                        }
+                        formApi.setValue('user.youtube_cookie', savedPath)
+                        Toast.success({
+                          content: `已导入 ${fileName}（${parsed.summary}），记得点击右上角「保存」生效`,
+                          duration: 5,
+                        })
+                      } catch (err) {
+                        Toast.error({ content: `导入失败：${errorText(err)}`, duration: 5 })
+                      } finally {
+                        setUploadingCookie(false)
+                      }
+                    }}
+                  />
+                </div>
+              ) : null}
+              填 Cookie <strong>文件的路径</strong>（不是 Cookie 内容），或点上方按钮从文件管理直接导入（支持 Netscape cookies.txt 与浏览器导出的 JSON），用于以登录状态下载会员限定、私享等未登录无法访问的内容。
             </div>
           }
           label="YouTube Cookie（youtube_cookie）"
@@ -131,8 +170,9 @@ const YouTube: React.FC<Props> = props => {
               <br />
               avc 最高约 1080p；vp9 最高 4K、少数 8K；av01 不是所有视频都有，但多数 8K 视频只有 av01。
               <br />
-              需要安装 FFmpeg 合并音视频。无特殊需求不建议筛选，尤其录直播时多数 mp4 格式不可用；B 站支持
-              mp4 / mkv / webm，不筛选也能正常上传。
+              {tools?.builtin_muxer && !tools.ffmpeg.available
+                ? '已启用内置纯 Rust Innertube 解析与 MP4 封装器，常见 H.264 / HEVC / AV1 + AAC / Opus 无需外部 yt-dlp 或 FFmpeg 即可直接录制和下载。'
+                : '内置纯 Rust 引擎已支持常见直播与 ISO-BMFF 音视频合并，特殊容器转码仍需要 FFmpeg。无特殊需求不建议筛选，尤其录直播时多数 mp4 格式不可用；B 站支持 mp4 / mkv / webm，不筛选也能正常上传。'}
             </div>
           }
           label="偏好视频编码（youtube_prefer_vcodec）"

@@ -10,6 +10,7 @@ import { FormApi } from '@douyinfe/semi-ui/lib/es/form'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { LiveStreamerEntity } from '../lib/api-streamer'
 import { SupportedPlatforms } from '@/app/ui/plugins'
+import { downloaderAvailability, useTools } from '@/app/lib/tools'
 import { useBiliUsers } from '../lib/use-streamers'
 import { FileSizeField } from './FileSizeInput'
 import { FormSheet } from './shell'
@@ -337,6 +338,7 @@ export const matchPlatformPattern = (url?: string): PlatformPattern | undefined 
   (Object.keys(SupportedPlatforms) as PlatformPattern[]).find(pattern => url?.match(new RegExp(pattern)))
 
 const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initialPanel = 'plugin', onOk, visible: controlledVisible, onCancel }) => {
+  const { tools } = useTools()
   const [activePanels, setActivePanels] = useState<string[]>([initialPanel])
 
   // 平台插件组件从模块级常量表里按键取出,渲染间始终是同一个引用,不会因为重渲染而重置内部状态
@@ -505,11 +507,25 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
         }}
         showClear={true}
       >
-        <Select.Option value="streamlink">streamlink（hls多线程下载）</Select.Option>
-        <Select.Option value="ffmpeg">ffmpeg</Select.Option>
-        <Select.Option value="stream-gears">stream-gears</Select.Option>
-        <Select.Option value="sync-downloader">sync-downloader（边录边传）</Select.Option>
-        <Select.Option value="mesio">mesio（默认）</Select.Option>
+        {[
+          { value: 'mesio', base: 'mesio（默认）' },
+          { value: 'stream-gears', base: 'stream-gears' },
+          { value: 'streamlink', base: 'streamlink（hls多线程下载）' },
+          { value: 'ffmpeg', base: 'ffmpeg' },
+          { value: 'sync-downloader', base: 'sync-downloader（边录边传）' },
+        ].map(({ value, base }) => {
+          const avail = downloaderAvailability(value, tools)
+          return (
+            <Select.Option
+              key={value}
+              value={value}
+              disabled={avail.disabled && initialOverride?.downloader !== value}
+            >
+              {base}
+              {avail.suffix}
+            </Select.Option>
+          )
+        })}
       </Form.Select>
 
       <MediaProxyField

@@ -1439,63 +1439,76 @@ impl PluginManager {
             && worst != "error"
             && let Some(ref ep) = entry_path
         {
-            let granted = plugin_state
-                .as_ref()
-                .map(|s| s.granted_permissions.as_slice())
-                .unwrap_or(&[]);
-            let host_env: Vec<(String, String)> = std::env::vars().collect();
-            let env_map = build_plugin_env(&manifest, &dir, granted, ctx, &host_env);
-            let mut cmd = build_entrypoint_command(ep, &["--health-check".to_string()]);
-            cmd.env_clear().envs(&env_map).current_dir(&dir);
-            match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    checks.push(DoctorCheckItem {
-                        name: "health_probe".into(),
-                        status: "ok".into(),
-                        detail: if stdout.is_empty() {
-                            "--health-check exited 0".into()
-                        } else {
-                            stdout
-                        },
-                        fix_hint: None,
-                    });
+            if !crate::tools::can_spawn_subprocesses() {
+                if worst == "ok" {
+                    worst = "warn";
                 }
-                Ok(Ok(out)) => {
-                    if worst == "ok" {
-                        worst = "warn";
+                checks.push(DoctorCheckItem {
+                    name: "health_probe".into(),
+                    status: "warn".into(),
+                    detail: "skipped --health-check: iOS sandbox forbids spawning external processes"
+                        .into(),
+                    fix_hint: None,
+                });
+            } else {
+                let granted = plugin_state
+                    .as_ref()
+                    .map(|s| s.granted_permissions.as_slice())
+                    .unwrap_or(&[]);
+                let host_env: Vec<(String, String)> = std::env::vars().collect();
+                let env_map = build_plugin_env(&manifest, &dir, granted, ctx, &host_env);
+                let mut cmd = build_entrypoint_command(ep, &["--health-check".to_string()]);
+                cmd.env_clear().envs(&env_map).current_dir(&dir);
+                match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() => {
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        checks.push(DoctorCheckItem {
+                            name: "health_probe".into(),
+                            status: "ok".into(),
+                            detail: if stdout.is_empty() {
+                                "--health-check exited 0".into()
+                            } else {
+                                stdout
+                            },
+                            fix_hint: None,
+                        });
                     }
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    checks.push(DoctorCheckItem {
-                        name: "health_probe".into(),
-                        status: "warn".into(),
-                        detail: format!(
-                            "--health-check exited with code {:?}: {}",
-                            out.status.code(),
-                            stderr
-                        ),
-                        fix_hint: Some("Ensure the plugin entrypoint handles --health-check.".into()),
-                    });
-                }
-                Ok(Err(e)) => {
-                    worst = "error";
-                    checks.push(DoctorCheckItem {
-                        name: "health_probe".into(),
-                        status: "error".into(),
-                        detail: format!("failed to execute entrypoint: {e}"),
-                        fix_hint: None,
-                    });
-                }
-                Err(_) => {
-                    if worst == "ok" {
-                        worst = "warn";
+                    Ok(Ok(out)) => {
+                        if worst == "ok" {
+                            worst = "warn";
+                        }
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        checks.push(DoctorCheckItem {
+                            name: "health_probe".into(),
+                            status: "warn".into(),
+                            detail: format!(
+                                "--health-check exited with code {:?}: {}",
+                                out.status.code(),
+                                stderr
+                            ),
+                            fix_hint: Some("Ensure the plugin entrypoint handles --health-check.".into()),
+                        });
                     }
-                    checks.push(DoctorCheckItem {
-                        name: "health_probe".into(),
-                        status: "warn".into(),
-                        detail: "--health-check timed out after 5s".into(),
-                        fix_hint: None,
-                    });
+                    Ok(Err(e)) => {
+                        worst = "error";
+                        checks.push(DoctorCheckItem {
+                            name: "health_probe".into(),
+                            status: "error".into(),
+                            detail: format!("failed to execute entrypoint: {e}"),
+                            fix_hint: None,
+                        });
+                    }
+                    Err(_) => {
+                        if worst == "ok" {
+                            worst = "warn";
+                        }
+                        checks.push(DoctorCheckItem {
+                            name: "health_probe".into(),
+                            status: "warn".into(),
+                            detail: "--health-check timed out after 5s".into(),
+                            fix_hint: None,
+                        });
+                    }
                 }
             }
         }
@@ -1575,6 +1588,12 @@ impl PluginManager {
                 "granted_permissions": granted,
                 "credentials_injected": env_map.contains_key("BILIUP_USER_COOKIE"),
             }));
+        }
+
+        if !crate::tools::can_spawn_subprocesses() {
+            return Err(AgentExtError::permission_denied(format!(
+                "refusing to execute external plugin '{name}': iOS sandbox forbids spawning child processes"
+            )));
         }
 
         let mut cmd = build_entrypoint_command(&entry_path, args);

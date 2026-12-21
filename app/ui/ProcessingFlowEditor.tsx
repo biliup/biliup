@@ -7,6 +7,7 @@ import type { CommonFieldProps } from '@douyinfe/semi-ui/lib/es/form/interface'
 import { defaultRecipe } from '../lib/renders'
 import type { PostprocessorFormStep } from '../lib/postprocessor'
 import { PROCESSING_STAGES, moveProcessingStep, stageSteps, type ProcessingFlow, type ProcessingStage } from '../lib/processing-flow'
+import { useTools } from '../lib/tools'
 import RecipeFields from './ProcessingRecipeFields'
 import { useFlowViewport } from './useFlowViewport'
 import styles from './ProcessingFlowEditor.module.css'
@@ -172,16 +173,35 @@ export function ProcessingFlowGraph({ value, selected, onSelect, uploadLabel, ex
 
 type Props = { value?: ProcessingFlow; onChange?: (value: ProcessingFlow) => void; disabled?: boolean; stage: ProcessingStage; id?: string }
 export function ProcessingFlowEditor({ value = {}, onChange, disabled, stage: key, id }: Props) {
+  const { tools } = useTools()
   const labelId = useId()
   const [dragging, setDragging] = useState<number | null>(null)
   const stage = PROCESSING_STAGES.find(s => s.key === key)!
   const steps = stageSteps(value, key)
+  const commandStatus = (cmd: string): { disabled: boolean; suffix: string } => {
+    if (!tools) return { disabled: false, suffix: '' }
+    if (cmd === 'run' && !tools.capabilities.shell_hooks) {
+      return {
+        disabled: true,
+        suffix: tools.can_spawn_subprocesses ? '（移动端受限）' : '（当前平台不支持）',
+      }
+    }
+    if (cmd === 'remux' && !tools.capabilities.mp4_remux) {
+      return { disabled: tools.is_mobile, suffix: '（需要 FFmpeg）' }
+    }
+    if (cmd === 'render' && !tools.capabilities.video_render) {
+      return { disabled: tools.is_mobile, suffix: '（需要 FFmpeg）' }
+    }
+    return { disabled: false, suffix: '' }
+  }
+  const defaultNewCmd =
+    stage.commands.find((cmd) => !commandStatus(cmd).disabled) ?? stage.commands[0] ?? 'run'
   const replace = (next: PostprocessorFormStep[]) => onChange?.({ ...value, [key]: next })
   const change = (index: number, next: PostprocessorFormStep) => replace(steps.map((s, i) => i === index ? next : s))
   const move = (from: number, to: number) => onChange?.(moveProcessingStep(value, key, from, to))
   return <section id={id} className={styles.steps} aria-label={`${stage.title}配置`}>
     <div className={styles.stepsToolbar}>
-      <Button disabled={disabled} onClick={() => replace([...steps, newStep('run')])}>＋ 添加行</Button></div>
+      <Button disabled={disabled} onClick={() => replace([...steps, newStep(defaultNewCmd)])}>＋ 添加行</Button></div>
     {!steps.length && <div className={styles.empty}>{key === 'postprocessor' ? '保留文件' : '暂无操作'}</div>}
     <ol className={styles.stepList}>{steps.map((step, index) => <li key={`${key}:${index}`} className={styles.step}
       onDragOver={e => { if (!disabled && dragging !== null) e.preventDefault() }}
@@ -193,7 +213,14 @@ export function ProcessingFlowEditor({ value = {}, onChange, disabled, stage: ke
         <Select aria-labelledby={`${labelId}-${index}`} aria-describedby={`${labelId}-${index}-help`} value={step.cmd} disabled={disabled} className={styles.commandSelect}
           onChange={cmd => change(index, newStep(String(cmd)))} optionList={[
             ...(!(stage.commands as readonly string[]).includes(step.cmd || '') ? [{ value: step.cmd, label: `${step.cmd}（不支持）` }] : []),
-            ...stage.commands.map(cmd => ({ value: cmd, label: COMMANDS[cmd].label })),
+            ...stage.commands.map(cmd => {
+              const st = commandStatus(cmd)
+              return {
+                value: cmd,
+                label: `${COMMANDS[cmd].label}${st.suffix}`,
+                disabled: st.disabled && step.cmd !== cmd,
+              }
+            }),
           ]} />
         {step.cmd === 'rm' ? null
           : step.cmd === 'render' ? <span className={styles.parameterHint}>在下方配置画面与弹幕</span>
@@ -214,7 +241,7 @@ export function ProcessingFlowEditor({ value = {}, onChange, disabled, stage: ke
           onChange={e => change(index, { ...step, json: e.target.checked })} />
         使用 JSON 标准输入（主播、地址、标题、起止时间和视频列表）
       </label>}
-      {step.cmd === 'render' && <fieldset disabled={disabled} className={styles.fields}><RecipeFields step={step} onChange={next => change(index, next)} /></fieldset>}
+      {step.cmd === 'render' && <fieldset disabled={disabled} className={styles.fields}><RecipeFields step={step} tools={tools} onChange={next => change(index, next)} /></fieldset>}
     </li>)}</ol>
   </section>
 }

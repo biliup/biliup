@@ -1,8 +1,10 @@
 'use client'
 import React, { useEffect } from 'react'
-import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
+import { Form, useFormApi } from '@douyinfe/semi-ui'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 import { pluginSwitchInitValue } from './index'
+import { useTools } from '@/app/lib/tools'
 
 type Props = {
   entity: any
@@ -12,8 +14,9 @@ type Props = {
 }
 
 const Twitch: React.FC<Props> = props => {
-  const { entity, list, initValues, bare } = props
+  const { initValues, bare } = props
   const formApi = useFormApi()
+  const { tools } = useTools()
 
   useEffect(() => {
     if (initValues) {
@@ -43,6 +46,12 @@ const Twitch: React.FC<Props> = props => {
               更好的办法是开通 Twitch Turbo 会员并在下方填入 Twitch Cookie，可直接免广告。
               <br />
               <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>；默认的 mesio 和 stream-gears 直接拉流，此开关不起作用。
+              {tools?.is_mobile ? (
+                <>
+                  <br />
+                  移动端使用内置纯 Rust GQL + Usher 引擎经 <strong>mesio</strong> 拉流，无需安装 streamlink 或 yt-dlp。
+                </>
+              ) : null}
             </div>
           }
           label="去除广告（twitch_disable_ads）"
@@ -56,9 +65,19 @@ const Twitch: React.FC<Props> = props => {
           mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
+              <div style={{ marginBottom: 6 }}>
+                <CookieFilePickerButton
+                  target="twitch-token"
+                  label="从文件提取 auth-token"
+                  notifySuccess
+                  onParsed={(parsed) => {
+                    formApi.setValue('user.twitch_cookie', parsed.value)
+                  }}
+                />
+              </div>
               <strong>仅限 Twitch Turbo 会员</strong>：填入后可大幅减少录像中的广告。
               <br />
-              此处填的是 auth-token 的值，不是整段 Cookie。获取方式：浏览器打开 twitch.tv，按 F12
+              此处填的是 auth-token 的值，不是整段 Cookie（从 Cookie 文件导入时会自动提取 <code>auth-token</code>）。获取方式：浏览器打开 twitch.tv，按 F12
               打开控制台，执行：
               <br />
               <code style={{ color: 'var(--semi-color-primary)' }}>
@@ -67,7 +86,7 @@ const Twitch: React.FC<Props> = props => {
               <br />
               该值会过期（作者实测可用四个月以上）；失效后日志会输出警告并忽略它继续录制，请及时更换。
               <br />
-              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>。
+              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>{tools?.is_mobile ? '（移动端默认走内置 mesio 引擎，此项不生效）' : ''}。
             </div>
           }
           label="Twitch Cookie（twitch_cookie）"

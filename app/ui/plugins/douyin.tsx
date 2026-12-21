@@ -1,6 +1,7 @@
 'use client'
 import React, { useEffect } from 'react'
 import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 
 type Props = {
@@ -64,9 +65,19 @@ const Douyin: React.FC<Props> = props => {
           mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
+              <div style={{ marginBottom: 6 }}>
+                <CookieFilePickerButton
+                  target="douyin-header"
+                  label="从文件选择 Cookie"
+                  notifySuccess
+                  onParsed={(parsed) => {
+                    formApi.setValue('user.douyin_cookie', parsed.value)
+                  }}
+                />
+              </div>
               录制 www.douyin.com/user/… 形式的主页链接，或遇到风控时，需要在此填入 Cookie。
               <br />
-              只需 __ac_nonce、__ac_signature、sessionid 三项的值，<strong>不要把全部 Cookie 粘进来</strong>。
+              只需 __ac_nonce、__ac_signature、sessionid 三项的值，<strong>不要把全部 Cookie 粘进来</strong>（从文件导入时将自动提取这三项）。
             </div>
           }
           placeholder="__ac_nonce=none;__ac_signature=none;sessionid=none;"

@@ -172,3 +172,24 @@ async fn shared_render_repairs_conflicting_aac_clocks_without_an_audio_intermedi
     assert_eq!(std::fs::read(&input).unwrap(), damaged);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn repair_file_if_needed_skips_gracefully_when_ffmpeg_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dup_aac.flv");
+    let raw = flv(&[
+        tag(8, 23, &[0xaf, 1, 0xe0]),
+        tag(8, 23, &[0xaf, 1, 0xe0]),
+        tag(8, 47, &[0xaf, 1, 0xe0]),
+    ]);
+    std::fs::write(&path, &raw).unwrap();
+
+    let repaired = repair_file_if_needed_with(&path, false, Some("mobile: no ffmpeg"))
+        .await
+        .unwrap();
+    assert!(
+        !repaired,
+        "missing FFmpeg must skip repair rather than aborting upload"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+}

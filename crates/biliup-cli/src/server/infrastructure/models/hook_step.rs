@@ -294,6 +294,13 @@ impl HookStep {
         dst: &Path,
         task: Option<&crate::server::common::upload_observation::ProcessingObservation>,
     ) -> AppResult<()> {
+        let ffmpeg = tools::ffmpeg_status().await;
+        if !ffmpeg.available {
+            bail!(AppError::Custom(format!(
+                "remux 转封装需要 FFmpeg，但当前不可用：{}",
+                ffmpeg.error.unwrap_or_else(|| "找不到 FFmpeg".into())
+            )));
+        }
         info!("remux ts→mp4: {} → {}", src.display(), dst.display());
         use crate::server::common::processing::engine;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -432,6 +439,12 @@ impl HookStep {
         timeout: Duration,
         log_file: &Path,
     ) -> AppResult<Option<String>> {
+        if !tools::can_spawn_subprocesses() {
+            bail!(AppError::Custom(
+                "当前平台（iOS 沙盒）不支持执行自定义 Shell 命令钩子，请改用内置的 rm / mv / webhook 动作"
+                    .into()
+            ));
+        }
         // 1. 跨平台 Shell 处理 (对应 shell=True)
         // Windows 使用 "cmd /C"，Unix/Mac 使用 "sh -c"
         #[cfg(windows)]

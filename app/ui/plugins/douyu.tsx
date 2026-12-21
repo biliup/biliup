@@ -11,6 +11,7 @@ import {
   type DouyuCookieMode,
 } from '../../lib/douyu-auth'
 import DouyuAuthPanel from './DouyuAuthPanel'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel, { digitsToNumber } from './PlatformPanel'
 
 type Props = {
@@ -136,8 +137,18 @@ const Douyu: React.FC<Props> = props => {
             }
             style={{ width: '100%' }}
           />
-          {canTestCookie && (!roomOverride || cookieMode === 'custom') && <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <button
+          {(!roomOverride || cookieMode === 'custom') && <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <CookieFilePickerButton
+              target="douyu-cookie"
+              label="从文件选择 Cookie"
+              disabled={roomOverride && cookieMode !== 'custom'}
+              notifySuccess
+              onParsed={(parsed) => {
+                formApi.setValue('douyu_cookie', parsed.value)
+                setTestResult(null)
+              }}
+            />
+            {canTestCookie && <button
               type="button"
               onClick={handleTestCookie}
               disabled={testingCookie}
@@ -157,7 +168,7 @@ const Douyu: React.FC<Props> = props => {
             >
               {!testingCookie && <Search size={14} strokeWidth={1.75} aria-hidden="true" />}
               {testingCookie ? '测试中...' : '测试Cookie'}
-            </button>
+            </button>}
             {testResult && (
               <span
                 style={{

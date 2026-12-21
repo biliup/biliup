@@ -1015,3 +1015,13 @@ async fn native_hook_cannot_publish_quarantined_footage_when_masks_were_disabled
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read(&input).unwrap(), b"preserve original");
 }
+
+#[tokio::test]
+async fn probe_dimensions_falls_back_to_1080p_without_ffmpeg_on_exotic_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let exotic = dir.path().join("unknown.bin");
+    std::fs::write(&exotic, b"not-flv-mp4-or-ts-payload").unwrap();
+    let cancel = CancellationToken::new();
+    let dims = probe_dimensions_with(&exotic, &cancel, false).await.unwrap();
+    assert_eq!(dims, (1920, 1080));
+}

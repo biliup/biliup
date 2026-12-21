@@ -102,16 +102,32 @@ impl NiconicoLive {
     }
 
     async fn streamlink_available(&self) -> LiveResult<bool> {
-        let mut command = self.build_streamlink_command()?;
-        let output = command.output().await.map_err(|err| {
-            LiveError::custom(format!(
-                "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
-            ))
-        })?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            return Err(niconico_mobile_unsupported_error());
+        }
 
-        Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let mut command = self.build_streamlink_command()?;
+            let output = command.output().await.map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    LiveError::custom(
+                        "Niconico 直播录制需要 streamlink，当前环境未检测到 streamlink，请安装后加入 PATH",
+                    )
+                } else {
+                    LiveError::custom(format!(
+                        "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
+                    ))
+                }
+            })?;
+
+            Ok(output.status.success()
+                && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+        }
     }
 
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn build_streamlink_command(&self) -> LiveResult<Command> {
         let url = validate_external_http_url(&self.url)?;
         let mut command = tools::command("streamlink");
@@ -121,6 +137,7 @@ impl NiconicoLive {
         Ok(command)
     }
 
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn apply_streamlink_args(&self, command: &mut Command) -> LiveResult<()> {
         if let Some(email) = self.email.as_deref().filter(|value| !value.is_empty()) {
             command.arg(format!("--niconico-email={email}"));
@@ -151,10 +168,16 @@ impl NiconicoLive {
     }
 
     async fn title(&self) -> String {
-        let Ok(response) = self.client.get(&self.url).send().await else {
+        let Ok(response) = self
+            .client
+            .get(&self.url)
+            .send()
+            .await
+            .map_err(|err| err.without_url())
+        else {
             return self.name.clone();
         };
-        let Ok(text) = response.text().await else {
+        let Ok(text) = response.text().await.map_err(|err| err.without_url()) else {
             return self.name.clone();
         };
         if let Some(title) = Regex::new(r#""name":"(.*?)","description":"(.*?)""#)
@@ -166,6 +189,11 @@ impl NiconicoLive {
         }
         extract_json_string(&text, "name").unwrap_or_else(|| self.name.clone())
     }
+}
+
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+fn niconico_mobile_unsupported_error() -> LiveError {
+    LiveError::custom("Niconico 直播录制当前需要桌面端 streamlink，移动端暂不支持")
 }
 
 fn extract_json_string(text: &str, key: &str) -> Option<String> {
@@ -247,5 +275,13 @@ mod tests {
         assert!(!plugin.matches("nicovideo.jp/watch/lv123456"));
         assert!(!plugin.matches("https://example.com/?u=https://live.nicovideo.jp/watch/lv123456"));
         assert!(!plugin.matches("https://live.nicovideo.jp.evil.example/watch/lv123456"));
+    }
+
+    #[test]
+    fn mobile_unsupported_error_has_clear_localized_message() {
+        let err = niconico_mobile_unsupported_error();
+        let msg = err.to_string();
+        assert!(msg.contains("Niconico"));
+        assert!(msg.contains("移动端"));
     }
 }

@@ -112,7 +112,11 @@ impl FrameError {
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "获取直播画面超时，请稍后重试"),
             Self::NoFfmpeg => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "获取直播画面需要 FFmpeg，请检查 FFmpeg 路径配置",
+                if crate::tools::is_mobile() {
+                    "移动端无法调用 FFmpeg 截取实时画面，请手动调整区域或在桌面端配置"
+                } else {
+                    "获取直播画面需要 FFmpeg，请检查 FFmpeg 路径配置"
+                },
             ),
             Self::TooLarge => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -146,6 +150,10 @@ pub async fn get_mosaic_frame(
             .get_room_by_id(id)
             .await
             .ok_or(FrameError::Missing)?;
+        if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available
+        {
+            return Err(FrameError::NoFfmpeg);
+        }
         let _permit = FramePermit::acquire(id)?;
         if let Some(hub) = recording_hub(&worker) {
             return frame_from_hub(&hub).await;
@@ -307,6 +315,9 @@ where
     F: FnOnce(ChildStdin) -> Fut,
     Fut: Future<Output = Result<(), FrameError>>,
 {
+    if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available {
+        return Err(FrameError::NoFfmpeg);
+    }
     let mut command = crate::tools::ffmpeg_command();
     command.args([
         "-hide_banner",

@@ -204,6 +204,15 @@ fn check_cli_version() -> DoctorCheckItem {
             "arch": arch,
             "protocol_version": OUTPUT_PROTOCOL_VERSION,
             "features": features,
+            "can_spawn_subprocesses": crate::tools::can_spawn_subprocesses(),
+            "is_mobile": crate::tools::is_mobile(),
+            "builtin": {
+                "danmaku": true,
+                "danmaku_factory": true,
+                "native_vod": true,
+                "builtin_muxer": true,
+            },
+            "external_tools": crate::tools::external_tools_status(),
         })),
         fix_hint: None,
     }
@@ -239,15 +248,27 @@ async fn check_ffmpeg() -> DoctorCheckItem {
                 "available": false,
                 "source": status.source,
             })),
-            fix_hint: Some(
+            fix_hint: Some(if crate::tools::is_mobile() {
+                "Mobile builds use built-in pure-Rust recording, danmaku, VOD muxing, and quick clips without external FFmpeg.".into()
+            } else {
                 "Install FFmpeg and add it to PATH, or set `ffmpeg_path` in your biliup configuration."
-                    .into(),
-            ),
+                    .into()
+            }),
         }
     }
 }
 
 async fn check_ffprobe() -> DoctorCheckItem {
+    if !crate::tools::can_spawn_subprocesses() {
+        return DoctorCheckItem {
+            id: "ffprobe".into(),
+            name: "FFprobe".into(),
+            status: CheckStatus::Warn,
+            summary: "ffprobe unavailable in iOS sandbox (using built-in pure-Rust media parser)".into(),
+            details: Some(json!({"available": false, "can_spawn_subprocesses": false})),
+            fix_hint: None,
+        };
+    }
     let ffprobe_prog = locate_ffprobe();
     let output = crate::tools::command(&ffprobe_prog)
         .arg("-version")

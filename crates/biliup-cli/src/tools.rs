@@ -12,11 +12,12 @@
 //! then `render-tools` beside the executable.
 
 use serde::Serialize;
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, Once, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 pub use biliup::tools::{command, std_command};
 
@@ -24,6 +25,23 @@ const FFMPEG: &str = "ffmpeg";
 const RENDER_TOOLS_DIR: &str = "render-tools";
 const RENDER_FONT: &str = "NotoSansSC-Regular.otf";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const EXTERNAL_TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_EXTERNAL_TOOL_CACHE_ENTRIES: usize = 64;
+
+/// Whether the current platform allows spawning child processes (`posix_spawn` / `execve`).
+///
+/// iOS App Sandbox forbids spawning external executables.
+pub const fn can_spawn_subprocesses() -> bool {
+    !cfg!(target_os = "ios")
+}
+
+/// Whether this binary targets a mobile OS (Android or iOS).
+pub const fn is_mobile() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+}
+
+const IOS_FFMPEG_UNAVAILABLE_MSG: &str = "iOS 应用沙盒不支持外部 FFmpeg 子进程，录制、弹幕、VOD 下载与快速剪均已由内置纯 Rust 引擎原生支持";
+const ANDROID_FFMPEG_UNAVAILABLE_MSG: &str = "当前移动端未内置 FFmpeg，基础录制、弹幕、VOD 下载与快速剪均由纯 Rust 内置引擎完成";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -216,6 +234,197 @@ pub fn render_font_files() -> Vec<PathBuf> {
         return Vec::new();
     };
     render_font_files_in(&dir)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderFontsStatus {
+    pub available: bool,
+    pub cjk: bool,
+    pub emoji: bool,
+    pub count: usize,
+}
+
+/// Summarizes the bundled/configured danmaku render fonts without touching any subprocess.
+pub fn render_fonts_status() -> RenderFontsStatus {
+    let files = render_font_files();
+    let cjk = render_font().is_some();
+    let emoji = render_emoji_font().is_some();
+    RenderFontsStatus {
+        available: cjk,
+        cjk,
+        emoji,
+        count: files.len(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalToolStatus {
+    pub available: bool,
+    pub fallback: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalToolsStatus {
+    pub yt_dlp: ExternalToolStatus,
+    pub ytarchive: ExternalToolStatus,
+    pub streamlink: ExternalToolStatus,
+    pub whisper_cli: ExternalToolStatus,
+    pub chromium: ExternalToolStatus,
+}
+
+type ExternalToolCache = Mutex<HashMap<(String, Option<OsString>), (Instant, bool)>>;
+static EXTERNAL_TOOL_CACHE: OnceLock<ExternalToolCache> = OnceLock::new();
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{program}.exe"), program.to_string()]
+    } else {
+        vec![program.to_string()]
+    };
+    std::env::split_paths(path_var?)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Lightweight cached lookup for an external CLI binary (never spawns a subprocess,
+/// and unconditionally returns `false` on iOS).
+pub fn tool_available(program: &str) -> bool {
+    if !can_spawn_subprocesses() {
+        return false;
+    }
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path_var = std::env::var_os("PATH");
+    let key = (trimmed.to_string(), path_var.clone());
+    let cache = EXTERNAL_TOOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((at, available)) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .copied()
+        && at.elapsed() < EXTERNAL_TOOL_CACHE_TTL
+    {
+        return available;
+    }
+    let candidate = Path::new(trimmed);
+    let available = if candidate.components().count() > 1 || candidate.is_absolute() {
+        is_executable_file(candidate)
+            || (cfg!(windows)
+                && candidate.extension().is_none()
+                && is_executable_file(&candidate.with_extension("exe")))
+    } else {
+        find_executable_in_path(trimmed, path_var.as_deref()).is_some()
+    };
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= MAX_EXTERNAL_TOOL_CACHE_ENTRIES {
+        guard.retain(|_, (at, _)| at.elapsed() < EXTERNAL_TOOL_CACHE_TTL);
+        if guard.len() >= MAX_EXTERNAL_TOOL_CACHE_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(key, (Instant::now(), available));
+    available
+}
+
+/// Fast, non-spawning FFmpeg presence check for synchronous routing decisions.
+///
+/// Uses the verified `VERSION_CACHE` when warm, otherwise inspects the resolved
+/// binary path / `PATH` without spawning a child process. Always `false` on iOS.
+pub fn ffmpeg_available_quick() -> bool {
+    if !can_spawn_subprocesses() {
+        return false;
+    }
+    let (program, source) = locate_ffmpeg();
+    if VERSION_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(cached, _)| *cached == program)
+    {
+        return true;
+    }
+    match source {
+        FfmpegSource::Config | FfmpegSource::Bundled => {
+            is_executable_file(&program)
+                || (cfg!(windows)
+                    && program.extension().is_none()
+                    && is_executable_file(&program.with_extension("exe")))
+        }
+        FfmpegSource::Path => {
+            find_executable_in_path(FFMPEG, std::env::var_os("PATH").as_deref()).is_some()
+        }
+    }
+}
+
+/// Lightweight cached status of optional external tools (never spawns on iOS).
+pub fn external_tools_status() -> ExternalToolsStatus {
+    if !can_spawn_subprocesses() {
+        return ExternalToolsStatus {
+            yt_dlp: ExternalToolStatus {
+                available: false,
+                fallback: Some("native_vod"),
+            },
+            ytarchive: ExternalToolStatus {
+                available: false,
+                fallback: Some("mesio"),
+            },
+            streamlink: ExternalToolStatus {
+                available: false,
+                fallback: Some("mesio"),
+            },
+            whisper_cli: ExternalToolStatus {
+                available: false,
+                fallback: None,
+            },
+            chromium: ExternalToolStatus {
+                available: false,
+                fallback: None,
+            },
+        };
+    }
+    ExternalToolsStatus {
+        yt_dlp: ExternalToolStatus {
+            available: tool_available("yt-dlp"),
+            fallback: Some("native_vod"),
+        },
+        ytarchive: ExternalToolStatus {
+            available: tool_available("ytarchive"),
+            fallback: Some("mesio"),
+        },
+        streamlink: ExternalToolStatus {
+            available: tool_available("streamlink"),
+            fallback: Some("mesio"),
+        },
+        whisper_cli: ExternalToolStatus {
+            available: crate::server::workbench::editor::analysis::speech_models::binary()
+                .is_some(),
+            fallback: None,
+        },
+        chromium: ExternalToolStatus {
+            available: crate::server::workbench::editor::export::available().is_ok(),
+            fallback: None,
+        },
+    }
 }
 
 /// The ffmpeg program to run and where it came from.
@@ -431,6 +640,19 @@ pub struct FfmpegStatus {
 /// are cached per program, failures are retried on the next call.
 pub async fn ffmpeg_status() -> FfmpegStatus {
     let (program, source) = locate_ffmpeg();
+    if !can_spawn_subprocesses() {
+        return FfmpegStatus {
+            available: false,
+            source,
+            path: match source {
+                FfmpegSource::Path => None,
+                _ => Some(program),
+            },
+            version: None,
+            license: None,
+            error: Some(IOS_FFMPEG_UNAVAILABLE_MSG.to_string()),
+        };
+    }
     let path = match source {
         FfmpegSource::Path => find_in_path(FFMPEG, std::env::var_os("PATH").as_deref()),
         _ => Some(program.clone()),
@@ -475,6 +697,9 @@ pub async fn ffmpeg_status() -> FfmpegStatus {
 }
 
 async fn probe_version(program: &Path, source: FfmpegSource) -> Result<FfmpegVersion, String> {
+    if !can_spawn_subprocesses() {
+        return Err(IOS_FFMPEG_UNAVAILABLE_MSG.to_string());
+    }
     let output = command(program)
         .arg("-version")
         .stdin(Stdio::null())
@@ -484,7 +709,15 @@ async fn probe_version(program: &Path, source: FfmpegSource) -> Result<FfmpegVer
         .output();
     let output = match tokio::time::timeout(VERSION_TIMEOUT, output).await {
         Ok(Ok(output)) => output,
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+        Ok(Err(err))
+            if err.kind() == std::io::ErrorKind::NotFound
+                || (cfg!(target_os = "android")
+                    && !matches!(source, FfmpegSource::Config)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            if cfg!(target_os = "android") && !matches!(source, FfmpegSource::Config) {
+                return Err(ANDROID_FFMPEG_UNAVAILABLE_MSG.to_string());
+            }
             let hint = match source {
                 FfmpegSource::Config => "请检查配置里的 ffmpeg_path",
                 _ => "请安装 FFmpeg 并加入 PATH，或在配置里填写 ffmpeg_path",
@@ -707,5 +940,37 @@ libavutil      60. 26.100 / 60. 26.100\n";
             .await
             .unwrap_err();
         assert!(err.contains("退出码"), "{err}");
+    }
+
+    #[test]
+    fn external_tools_status_and_render_fonts_status_report_expected_shape() {
+        assert_eq!(can_spawn_subprocesses(), !cfg!(target_os = "ios"));
+        assert_eq!(is_mobile(), cfg!(any(target_os = "android", target_os = "ios")));
+        let ext = external_tools_status();
+        assert_eq!(ext.yt_dlp.fallback, Some("native_vod"));
+        assert_eq!(ext.ytarchive.fallback, Some("mesio"));
+        assert_eq!(ext.streamlink.fallback, Some("mesio"));
+        assert_eq!(ext.whisper_cli.fallback, None);
+        assert_eq!(ext.chromium.fallback, None);
+        assert!(!tool_available(""));
+        assert!(!tool_available("biliup-definitely-missing-tool-999999"));
+        let fonts = render_fonts_status();
+        assert_eq!(fonts.available, fonts.cjk);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_available_detects_executable_files_and_rejects_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let non_exec = dir.path().join("plain-file");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!tool_available(non_exec.to_str().unwrap()));
+
+        let exec = dir.path().join("exec-tool");
+        std::fs::write(&exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tool_available(exec.to_str().unwrap()), can_spawn_subprocesses());
     }
 }

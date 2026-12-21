@@ -1,8 +1,9 @@
 'use client'
 import React from 'react'
-import { Collapse, Switch, Typography, withField } from '@douyinfe/semi-ui'
+import { Banner, Collapse, Switch, Typography, withField } from '@douyinfe/semi-ui'
 import type { LiveStreamerEntity, MosaicConfig } from '@/app/lib/api-streamer'
 import { EMPTY_MOSAIC_CONFIG, isMosaicConfig, validateMosaicConfig } from '@/app/lib/mosaic-config'
+import { useTools } from '@/app/lib/tools'
 import { MosaicEditor } from './MosaicEditor'
 
 interface MosaicPanelProps {
@@ -21,12 +22,27 @@ interface MosaicInputProps {
 
 /** The form owns the configuration; changing a switch or a region commits an object directly. */
 function MosaicInput({ value, streamerId, active, onChange }: MosaicInputProps) {
+  const { tools } = useTools()
+  const maskingUnavailable = Boolean(tools && !tools.capabilities.mosaic_masking)
   if (value != null && !isMosaicConfig(value)) {
     return <Typography.Text type="danger">画面遮挡配置格式不正确，请在上方配置 JSON 中修正。</Typography.Text>
   }
   const config = value ?? EMPTY_MOSAIC_CONFIG
   return (
     <>
+      {maskingUnavailable ? (
+        <Banner
+          type="warning"
+          fullMode={false}
+          closeIcon={null}
+          style={{ marginBottom: 12 }}
+          description={
+            tools?.is_mobile
+              ? '当前移动端缺少 FFmpeg，开启画面遮挡后为防止隐私泄露，未打码录像（.unmasked）会被严格隔离且禁止上传或导出。'
+              : '当前未检测到可用 FFmpeg，开启画面遮挡后未打码录像（.unmasked）将被隔离且无法自动处理或上传。'
+          }
+        />
+      ) : null}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
         <Switch
           checked={config.enabled}

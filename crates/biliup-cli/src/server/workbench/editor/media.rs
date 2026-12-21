@@ -2,7 +2,7 @@
 //! encoder permit and lifecycle lock with recording cleanup and the existing render queue.
 use super::{Error, MediaSource, RecordingSource};
 use crate::server::{
-    common::processing::{engine, transcode},
+    common::processing::{engine, probe_native, transcode},
     infrastructure::connection_pool::ConnectionPool,
     workbench::{SingleFlight, store},
 };
@@ -181,6 +181,22 @@ pub async fn probe(
         };
         return super::imports::probe(pool, source, project_fps).await;
     };
+    if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available {
+        let native = probe_native::probe_file_async(path).await?;
+        let (width, height) = native.valid_dimensions().unwrap_or((1920, 1080));
+        let fps = native.fps().unwrap_or(30.0);
+        let duration_ms = native
+            .duration_ms()
+            .unwrap_or(source.duration_ms)
+            .min(source.duration_ms);
+        return Ok(json!({
+            "width": width,
+            "height": height,
+            "hasAudio": native.has_audio(),
+            "fps": fps,
+            "frames": (duration_ms as f64 / 1000. * project_fps).floor().max(1.) as i64
+        }));
+    }
     let cancel = CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();
     let _permit = transcode::acquire(&cancel).await?;
@@ -242,6 +258,12 @@ pub async fn picture(
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
         super::touch_cache_file(&output);
         return Ok((output, layout));
+    }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        return Err(ffmpeg
+            .error
+            .unwrap_or_else(|| "生成编辑器缩略图需要 FFmpeg，当前环境不可用".into()));
     }
     let cancel = CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();

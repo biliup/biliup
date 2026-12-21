@@ -161,7 +161,6 @@ export default function FleetTemplateEditor({
   return (
     <FormPage
       title={template ? `编辑投稿模板「${template.template_name}」` : '新建投稿模板'}
-      description="Fleet 投稿模板：保存后下发到用它的节点"
       back={FLEET_TEMPLATES_BACK}
       okText={template ? '保存模板' : '创建模板'}
       okIcon={template ? undefined : <IconPlusCircle />}
