@@ -790,7 +790,7 @@ impl BiliBili {
         let parsed_url = reqwest::Url::parse(target_url)
             .and_then(|u| u.join("/"))
             .map_err(|e| Kind::Custom(format!("invalid request URL {target_url}: {e}")))?;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::http_client_builder()
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
             .proxy(reqwest::Proxy::all(proxy)?)
             .timeout(Duration::from_secs(60));
@@ -1319,7 +1319,7 @@ mod vid_and_cookie_tests {
     #[test]
     fn web_submit_cookie_jar_carries_every_login_cookie() {
         let bili = BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess%2C1*11"},
@@ -1352,7 +1352,7 @@ mod vid_and_cookie_tests {
 
     fn test_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: crate::http_client_builder().no_proxy().build().unwrap(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess_tok"},

@@ -79,7 +79,7 @@ async fn tools_report_follows_setting_then_host_ffmpeg() {
         fleet: Default::default(),
     }));
 
-    let client = reqwest::Client::new();
+    let client = biliup::http_client();
     let mut ready = false;
     for _ in 0..100 {
         if client.get(format!("{base}/")).send().await.is_ok() {

@@ -26,7 +26,7 @@ quick-xml = { workspace = true, features = ["serialize"] }
 byteorder = "1.5"
 
 # Compression
-brotli = "7"
+brotli-decompressor = "5"
 flate2 = "1.0"
 
 # Error handling
@@ -45,13 +45,13 @@ regex = { workspace = true }
 url = { workspace = true }
 
 # WBI signing (Bilibili)
-md5 = "0.7"
+md-5 = "0.10.6"
 rand = { workspace = true }
 urlencoding = "2.1"
 
 # WebSocket
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = "0.7"
 
 [features]
@@ -66,14 +66,15 @@ youtube = []
 all-platforms = ["twitch", "twitcasting", "bilibili", "douyu", "huya", "douyin", "youtube"]
 
 [dev-dependencies]
+brotli = "8"
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 futures = { workspace = true }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-reqwest = { workspace = true, features = ["default"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "charset", "http2", "system-proxy"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }

@@ -148,7 +148,7 @@ impl Service {
         let mut token =
             HeaderValue::from_str(&key).map_err(|_| invalid("Brave Search 密钥格式无效"))?;
         token.set_sensitive(true);
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))

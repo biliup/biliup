@@ -1724,7 +1724,7 @@ mosaic_config: Some(value),
 
     /// 断网时上传得到的错误：连接被拒与 DNS 解析失败同属连接错误
     async fn network_error() -> Report<AppError> {
-        let error = reqwest::Client::new()
+        let error = biliup::http_client()
             .get("http://127.0.0.1:1/")
             .send()
             .await
@@ -2025,7 +2025,7 @@ mosaic_config: Some(value),
         ];
         assert_eq!(UploadLine::value_variants().len(), expected.len());
 
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
         let observations = UploadObservations::new(pool);
         let ctx = observed_test_context(observations.clone());
@@ -2783,7 +2783,7 @@ mod credit_tests {
 
     fn fake_bilibili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: biliup::http_client(),
             login_info: serde_json::from_value(serde_json::json!({
                 "cookie_info": {"cookies": []},
                 "sso": [],

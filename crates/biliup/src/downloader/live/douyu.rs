@@ -1126,7 +1126,7 @@ mod tests {
         real_room_id_cache: &'a RwLock<HashMap<String, String>>,
     ) -> DouyuLive<'a> {
         DouyuLive {
-            client: Client::new(),
+            client: crate::http_client(),
             url: url.to_string(),
             name: "test".to_string(),
             douyu_cdn: DOUYU_HS_CDN.to_string(),

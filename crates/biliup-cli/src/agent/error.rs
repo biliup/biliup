@@ -982,7 +982,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
 
         let e401 = client
             .get(format!("http://{addr}/401?access_key=secret_q_1"))
@@ -1087,7 +1087,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
 
         for (path, expected) in [
             ("/400", ErrorCode::InvalidArgument),

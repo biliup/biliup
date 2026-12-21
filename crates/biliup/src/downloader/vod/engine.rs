@@ -2081,7 +2081,7 @@ mod tests {
             url: url.clone(),
             backup_urls: vec![],
         });
-        let client = Client::new();
+        let client = crate::http_client();
 
         // 1. Fresh download
         let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2140,7 +2140,7 @@ mod tests {
             url: format!("http://{addr}/primary.mp4"),
             backup_urls: vec![format!("http://{addr}/backup.mp4")],
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
         assert_eq!(res.bytes_written, body.len() as u64);
@@ -2183,7 +2183,7 @@ mod tests {
             url: format!("http://{addr}/slow.mp4"),
             backup_urls: vec![],
         });
-        let err = download_format(&Client::new(), &fmt, opts).await.unwrap_err();
+        let err = download_format(&crate::http_client(), &fmt, opts).await.unwrap_err();
         assert!(matches!(err, VodError::Cancelled));
         assert!(!out_path.exists());
     }
@@ -2221,7 +2221,7 @@ mod tests {
             audio_url: Some(a_url.clone()),
             audio_backup_urls: vec![],
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
         assert!(res.muxed_in_process);
@@ -2281,7 +2281,7 @@ mod tests {
         });
         let mut opts = VodDownloadOptions::new(out_path.clone());
         opts.hls_concurrency = 4;
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(
             tokio::fs::read(&out_path).await.unwrap(),
             b"[INIT][SEG0][SEG1][SEG2]"
@@ -2313,7 +2313,7 @@ mod tests {
             url: "file:///etc/passwd".into(),
             backup_urls: vec![],
         });
-        let err = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path))
+        let err = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path))
             .await
             .unwrap_err();
         assert!(matches!(err, VodError::UnsupportedUrl(_)));
@@ -2407,7 +2407,7 @@ mod tests {
             fmt.headers.insert("Range".into(), "bytes=0-1".into());
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             assert_eq!(dup_range_seen.load(Ordering::SeqCst), 0);
@@ -2445,7 +2445,7 @@ mod tests {
             });
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             server.await.unwrap();
@@ -2480,7 +2480,7 @@ mod tests {
             });
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             server.await.unwrap();
@@ -2523,7 +2523,7 @@ mod tests {
             url: format!("http://{addr}/primary.mp4"),
             backup_urls: vec!["file:///etc/passwd".into()],
         });
-        let client = Client::new();
+        let client = crate::http_client();
         let res = download_format(&client, &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
@@ -2704,7 +2704,7 @@ mod tests {
         let mut opts = VodDownloadOptions::new(out_path.clone());
         opts.hls_concurrency = 2;
         opts.max_retries = 3;
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(seg0_hits.load(Ordering::SeqCst), 2);
         assert_eq!(tokio::fs::read(&out_path).await.unwrap(), monolithic);
         assert_eq!(res.bytes_written, monolithic.len() as u64);
@@ -2747,7 +2747,7 @@ mod tests {
             manifest_url: format!("http://{addr}/ts.m3u8"),
             audio_manifest_url: None,
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(requested_mp4.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(requested_mp4.clone()))
             .await
             .unwrap();
         assert_eq!(res.output_path, expected_ts);
@@ -2856,7 +2856,7 @@ mod tests {
             }
         }));
 
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(res.output_path, out_path);
         assert!(res.muxed_in_process);
 

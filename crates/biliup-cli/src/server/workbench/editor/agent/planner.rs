@@ -102,12 +102,18 @@ pub async fn modules(
     browser.close().await;
     value
 }
+pub(crate) fn edit_ops_schema() -> &'static str {
+    static RAW: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        editor::decompress_brotli_str(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/editor-assets/edit-ops.schema.json.br"
+        )))
+    });
+    RAW.as_str()
+}
+
 pub fn tools() -> Vec<editor::text_model::conversation::Tool> {
-    let ops: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../schemas/editor/edit-ops.schema.json"
-    )))
-    .expect("bundled edit ops schema");
+    let ops: Value = serde_json::from_str(edit_ops_schema()).expect("bundled edit ops schema");
     vec![
         editor::text_model::conversation::Tool{name:"project_read".into(),description:"Read the current project, its revision, media, tracks and item IDs. Read again if an edit conflicts; do not invent media paths or IDs.".into(),input_schema:json!({"type":"object","properties":{},"additionalProperties":false})},
         editor::text_model::conversation::Tool{name:"modules_list".into(),description:"List the editor's built-in components, effects, transitions and audio modules. Use these IDs for editing.".into(),input_schema:json!({"type":"object","properties":{},"additionalProperties":false})},

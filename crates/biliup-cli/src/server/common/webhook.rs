@@ -55,7 +55,7 @@ pub async fn notify(ctx: &Context, caught_error: Option<&str>) -> AppResult<()> 
         return Ok(());
     }
     let body = payload(ctx, caught_error)?;
-    let client = reqwest::Client::builder()
+    let client = biliup::http_client_builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

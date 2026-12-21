@@ -182,7 +182,7 @@ pub fn build_safe_http_client_for_url(
     resolved_addrs: &[SocketAddr],
     timeout: Duration,
 ) -> AgentResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = biliup::http_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("biliup/{}", env!("CARGO_PKG_VERSION")));

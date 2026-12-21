@@ -1060,7 +1060,7 @@ mod tests {
             assert_eq!(twitch.batch_channel_name(malicious), None);
 
             let req = LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: malicious.to_string(),
                 name: "test".to_string(),
                 options: LiveOptions::default(),
@@ -1076,7 +1076,7 @@ mod tests {
         use crate::downloader::live::{LiveCredentials, LiveOptions};
 
         let live = TwitchVideosLive::new(LiveRequest {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://www.twitch.tv/shroud/videos".to_string(),
             name: "shroud".to_string(),
             options: LiveOptions::default(),

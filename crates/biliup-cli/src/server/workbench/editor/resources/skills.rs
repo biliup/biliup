@@ -3,11 +3,11 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 static BUILTIN: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+    let raw = super::super::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/skills.json"
-    )))
-    .expect("bundled editing skills")
+        "/../../build/editor-assets/skills.json.br"
+    )));
+    serde_json::from_str(&raw).expect("bundled editing skills")
 });
 
 pub fn all() -> &'static [Value] {

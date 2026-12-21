@@ -350,7 +350,7 @@ mod tests {
             "room-cover",
             dir.path().to_path_buf(),
             &headers,
-            reqwest::Client::new(),
+            biliup::http_client(),
         )
         .await
         .unwrap();
@@ -393,7 +393,7 @@ mod tests {
             "bomb",
             dir.path().to_path_buf(),
             &headers,
-            reqwest::Client::new(),
+            biliup::http_client(),
         )
         .await
         .unwrap_err();
@@ -426,7 +426,7 @@ mod tests {
             "extless",
             dir.path().to_path_buf(),
             &headers,
-            reqwest::Client::new(),
+            biliup::http_client(),
         )
         .await
         .unwrap();

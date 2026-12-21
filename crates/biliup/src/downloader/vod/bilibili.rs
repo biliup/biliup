@@ -1893,7 +1893,7 @@ mod tests {
 
         let plugin = BilibiliVod::with_api_base(base);
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -1989,7 +1989,7 @@ mod tests {
 
         let plugin = BilibiliVod::with_api_base(base);
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.bilibili.com/bangumi/play/ep9001".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -2011,7 +2011,7 @@ mod tests {
                 let _ = s.write_all(resp.as_bytes()).await;
             }
         });
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
@@ -2121,7 +2121,7 @@ mod tests {
         let plugin = BilibiliVod::with_api_base(base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/bangumi/play/ep9999".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),
@@ -2135,7 +2135,7 @@ mod tests {
         // Missing ep<id> must error instead of silently falling back to Episode 1
         let missing_err = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/bangumi/play/ep8888".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),
@@ -2170,7 +2170,7 @@ mod tests {
             saw_cookie
         });
 
-        let no_redir_client = reqwest::Client::builder()
+        let no_redir_client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
@@ -2304,7 +2304,7 @@ mod tests {
         let plugin = BilibiliVod::with_api_base(base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),
@@ -2403,7 +2403,7 @@ mod tests {
         let risk_plugin = BilibiliVod::with_api_base(risk_base);
         let risk_info = risk_plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),
@@ -2430,7 +2430,7 @@ mod tests {
         let fail_plugin = BilibiliVod::with_api_base(fail_base);
         let err = fail_plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),
@@ -2569,7 +2569,7 @@ mod tests {
         let plugin = BilibiliVod::with_api_base(base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.bilibili.com/video/BV1GJ411x7h7".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),

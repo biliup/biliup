@@ -10,12 +10,21 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
+pub(crate) fn decompress_brotli_str(compressed: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = Vec::new();
+    brotli_decompressor::Decompressor::new(compressed, 4096)
+        .read_to_end(&mut out)
+        .expect("valid bundled brotli editor asset");
+    String::from_utf8(out).expect("valid UTF-8 bundled editor asset")
+}
+
 static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-    let schema: Value = serde_json::from_str(include_str!(concat!(
+    let raw = decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../schemas/editor/project.schema.json"
-    )))
-    .expect("bundled project schema");
+        "/../../build/editor-assets/project.schema.json.br"
+    )));
+    let schema: Value = serde_json::from_str(&raw).expect("bundled project schema");
     jsonschema::validator_for(&schema).expect("valid bundled project schema")
 });
 

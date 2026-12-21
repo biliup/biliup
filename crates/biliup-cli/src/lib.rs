@@ -101,6 +101,7 @@ pub async fn serve_on_with_desktop_token(
     shutdown: Option<BoxFuture<'static, ()>>,
     desktop_session_token: Option<String>,
 ) -> AppResult<()> {
+    biliup::ensure_rustls_crypto_provider();
     let desktop_session = desktop_session_token
         .as_deref()
         .map(|token| {

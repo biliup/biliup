@@ -16,10 +16,11 @@ use std::{path::Path, sync::LazyLock};
 use tokio_util::sync::CancellationToken;
 
 static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-    ToolSpec::from_tools_json(include_str!(concat!(
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-review-tools.json"
-    )))
+        "/../../build/editor-assets/agent-review-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 pub fn tool() -> Tool {
     SPEC.first_tool()

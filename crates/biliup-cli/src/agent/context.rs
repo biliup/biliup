@@ -984,7 +984,7 @@ impl RemoteClient {
             ));
         }
 
-        let mut builder = reqwest::Client::builder()
+        let mut builder = biliup::http_client_builder()
             .user_agent(format!("biliup-cli/{}", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout.unwrap_or_else(|| Duration::from_secs(30)));

@@ -28,6 +28,7 @@ pub(crate) fn build_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> reqwest::Client {
+    crate::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)

@@ -7,10 +7,11 @@ use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-    ToolSpec::from_tools_json(include_str!(concat!(
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-research-tools.json"
-    )))
+        "/../../build/editor-assets/agent-research-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_PAGE: usize = 2 * 1024 * 1024;
@@ -221,10 +222,7 @@ impl Service {
         let text = match topic {
             Some("edits") => format!(
                 "These are the exact operation schemas accepted by timeline_edit. Times are frames at project FPS. Call project_read and submit its revision. Fields not in these schemas (including upstream convenience operations) are not accepted.\n{}",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../schemas/editor/edit-ops.schema.json"
-                ))
+                super::planner::edit_ops_schema()
             ),
             Some(value) if value == "tools" || value.starts_with("tools/") => {
                 let mut tools = all_tools();

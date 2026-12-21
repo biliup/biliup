@@ -52,6 +52,7 @@ pub struct Huya {
 impl Huya {
     /// Create a new Huya protocol handler.
     pub fn new() -> Self {
+        crate::ensure_rustls_crypto_provider();
         Self {
             client: reqwest::Client::new(),
         }

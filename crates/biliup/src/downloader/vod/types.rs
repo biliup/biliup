@@ -1663,7 +1663,7 @@ file:///etc/passwd
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let resp1 = client.get(format!("http://{addr}/big")).send().await.unwrap();
         assert!(read_text_bounded(resp1, 512).await.is_err());
 

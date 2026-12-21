@@ -466,7 +466,7 @@ impl YouTubeDownloader {
         let handle = tokio::spawn(async move {
             fs::create_dir_all(&working_dir).await.ok();
 
-            let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+            let mut builder = biliup::http_client_builder().timeout(Duration::from_secs(15));
             if let Some(proxy_url) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty())
                 && let Ok(reqwest_proxy) = reqwest::Proxy::all(proxy_url)
             {

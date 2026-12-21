@@ -105,10 +105,9 @@ enum StartupPollDecision {
     Failed(String),
 }
 
-/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider`
-/// even when both `aws-lc-rs` and `ring` features are unified in the dependency graph.
+/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider` (`ring`).
 pub(crate) fn ensure_rustls_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn set_startup_phase(app: &AppHandle, phase: StartupPhase) {

@@ -4,7 +4,6 @@
 //! 共用，确保所有公网抓取入口遵循同一套公网 IP 判定、DNS 固定解析与逐跳重定向校验规则。
 
 use axum::http::{HeaderValue, header};
-use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -290,7 +289,7 @@ where
             None => opts.timeout,
         };
 
-        let mut builder = Client::builder()
+        let mut builder = biliup::http_client_builder()
             .no_proxy()
             .user_agent(opts.user_agent)
             .redirect(reqwest::redirect::Policy::none())

@@ -226,9 +226,9 @@ impl WbiSigner {
             .join("&");
 
         // Calculate MD5 signature
+        use md5::{Digest, Md5};
         let to_sign = format!("{}{}", query_string, key);
-        let digest = md5::compute(to_sign.as_bytes());
-        let w_rid = format!("{:x}", digest);
+        let w_rid = format!("{:x}", Md5::digest(to_sign.as_bytes()));
 
         params.insert("w_rid".to_string(), w_rid);
 

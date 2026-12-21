@@ -651,7 +651,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
@@ -721,7 +721,7 @@ mod tests {
         });
 
         // 1. Default auto-redirect client landing on reachable non-XHS host
-        let auto_client = reqwest::Client::new();
+        let auto_client = crate::http_client();
         let err = resolve_short_url(
             &auto_client,
             &format!("http://{addr}/a/evil-auto"),
@@ -733,7 +733,7 @@ mod tests {
         assert!(!saw_cookie.load(Ordering::SeqCst));
 
         // 2. Manual Policy::none() client pointing to external domain
-        let manual_client = reqwest::Client::builder()
+        let manual_client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

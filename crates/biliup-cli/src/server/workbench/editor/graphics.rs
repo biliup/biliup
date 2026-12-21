@@ -127,13 +127,17 @@ async fn load_references(
     Ok(out)
 }
 macro_rules! library {
-    ($name:literal) => {
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../resources/editor/graphic-libs/",
-            $name
-        ))
-    };
+    ($name:literal) => {{
+        static LIB: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            super::decompress_brotli_str(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../build/editor-assets/graphic-lib-",
+                $name,
+                ".br"
+            )))
+        });
+        LIB.as_str()
+    }};
 }
 pub(crate) fn library(name: &str) -> Option<&'static str> {
     match name {

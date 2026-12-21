@@ -964,7 +964,11 @@ fn decompress_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 /// Decompress brotli data.
 fn decompress_brotli(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    decompress_limited(brotli::Decompressor::new(data, 4096), "brotli", limit)
+    decompress_limited(
+        brotli_decompressor::Decompressor::new(data, 4096),
+        "brotli",
+        limit,
+    )
 }
 
 /// Generate a fake buvid3.

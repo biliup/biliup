@@ -299,9 +299,12 @@ pub async fn pending_only(
     next: Next,
 ) -> Response {
     if revoked.is_empty() {
-        return crate::server::api::spa::static_handler(request.uri().clone())
-            .await
-            .into_response();
+        return crate::server::api::spa::static_handler(
+            request.headers().clone(),
+            request.uri().clone(),
+        )
+        .await
+        .into_response();
     }
     next.run(request).await
 }

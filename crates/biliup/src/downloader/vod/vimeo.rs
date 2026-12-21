@@ -538,7 +538,7 @@ mod tests {
         .await;
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://vimeo.com/76979871".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -605,7 +605,7 @@ https://skyfire.example/720p.m3u8
         });
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://vimeo.com/42/secret".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -650,7 +650,7 @@ https://skyfire.example/720p.m3u8
         });
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://vimeo.com/channels/staffpicks/76979871".to_string(),
             page: None,
             credentials: VodCredentials {

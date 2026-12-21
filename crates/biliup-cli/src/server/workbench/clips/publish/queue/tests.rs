@@ -572,7 +572,7 @@ async fn submit_timeouts_preserve_the_marker_and_require_confirmation() {
         let (_socket, _) = listener.accept().await.unwrap();
         std::future::pending::<()>().await;
     });
-    let error = reqwest::Client::builder()
+    let error = biliup::http_client_builder()
         .no_proxy()
         .timeout(Duration::from_millis(30))
         .build()

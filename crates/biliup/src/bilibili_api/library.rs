@@ -1293,7 +1293,7 @@ mod tests {
 
     fn test_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess"},
@@ -1529,7 +1529,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let err = call_bili(
             client
                 .post(format!("{base}/x/dynamic/feed/create/dyn"))

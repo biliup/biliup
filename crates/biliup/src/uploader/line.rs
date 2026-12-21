@@ -51,7 +51,7 @@ pub trait UploadObserver: Send + Sync {
 }
 
 pub struct Parcel {
-    line: upos::Bucket,
+    line: Bucket,
     video_file: VideoFile,
 }
 
@@ -75,8 +75,10 @@ impl Parcel {
     ///
     /// `None` keeps the value returned by `preupload`.
     pub fn with_chunk_size(mut self, chunk_size: Option<usize>) -> Self {
-        if let Some(chunk_size) = chunk_size {
-            self.line.chunk_size = chunk_size;
+        if let Some(chunk_size) = chunk_size
+            && let Bucket::Upos(bucket) = &mut self.line
+        {
+            bucket.chunk_size = chunk_size;
         }
         self
     }
@@ -93,24 +95,27 @@ impl Parcel {
         S: Stream<Item = Result<(B, usize)>>,
         B: Into<Body> + Clone,
     {
-        let chunk_size = self.line.chunk_size;
-        let upos = Upos::from(client, self.line).await?;
-        let mut parts = Vec::new();
-        let stream = upos
-            .upload_stream_with_observer(
-                progress(self.video_file.get_stream(chunk_size)?),
-                self.video_file.total_size,
-                limit,
-                observer,
-            )
-            .await?;
-        tokio::pin!(stream);
-        while let Some((part, _size)) = stream.try_next().await? {
-            parts.push(part);
-        }
-        let video = upos
-            .get_ret_video_info(&parts, &self.video_file.filepath)
-            .await?;
+        let video = match self.line {
+            Bucket::Upos(bucket) => {
+                let chunk_size = bucket.chunk_size;
+                let upos = Upos::from(client, bucket).await?;
+                let mut parts = Vec::new();
+                let stream = upos
+                    .upload_stream_with_observer(
+                        progress(self.video_file.get_stream(chunk_size)?),
+                        self.video_file.total_size,
+                        limit,
+                        observer,
+                    )
+                    .await?;
+                tokio::pin!(stream);
+                while let Some((part, _size)) = stream.try_next().await? {
+                    parts.push(part);
+                }
+                upos.get_ret_video_info(&parts, &self.video_file.filepath)
+                    .await?
+            }
+        };
         Ok(with_default_video_title(video, &self.video_file.filepath))
     }
 }
@@ -263,6 +268,11 @@ async fn send_preupload_request(request: RequestBuilder) -> Result<reqwest::Resp
     Ok(response)
 }
 
+#[derive(Clone)]
+enum Bucket {
+    Upos(upos::Bucket),
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Line {
     os: Uploader,
@@ -273,7 +283,7 @@ pub struct Line {
 }
 
 pub struct StreamParcel {
-    line: upos::Bucket,
+    line: Bucket,
     file_name: String,
     total_size: u64,
 }
@@ -308,7 +318,9 @@ impl UploadedStream {
 
 impl StreamParcel {
     pub fn chunk_size(&self) -> usize {
-        self.line.chunk_size
+        match &self.line {
+            Bucket::Upos(bucket) => bucket.chunk_size,
+        }
     }
 
     pub fn total_size(&self) -> u64 {
@@ -360,26 +372,30 @@ impl StreamParcel {
         S: Stream<Item = Result<(B, usize)>>,
         B: Into<Body> + Clone,
     {
-        let upos = Upos::from(client, self.line).await?;
-        let mut parts = Vec::new();
-        let mut uploaded_size = 0u64;
-        {
-            let uploaded = upos
-                .upload_stream_with_observer(stream, self.total_size, limit, observer)
-                .await?;
-            tokio::pin!(uploaded);
-            while let Some((part, size)) = uploaded.try_next().await? {
-                parts.push(part);
-                uploaded_size += size as u64;
+        match self.line {
+            Bucket::Upos(bucket) => {
+                let upos = Upos::from(client, bucket).await?;
+                let mut parts = Vec::new();
+                let mut uploaded_size = 0u64;
+                {
+                    let uploaded = upos
+                        .upload_stream_with_observer(stream, self.total_size, limit, observer)
+                        .await?;
+                    tokio::pin!(uploaded);
+                    while let Some((part, size)) = uploaded.try_next().await? {
+                        parts.push(part);
+                        uploaded_size += size as u64;
+                    }
+                }
+                Ok(UploadedStream {
+                    upos,
+                    file_name: self.file_name,
+                    declared_size: self.total_size,
+                    parts,
+                    uploaded_size,
+                })
             }
         }
-        Ok(UploadedStream {
-            upos,
-            file_name: self.file_name,
-            declared_size: self.total_size,
-            parts,
-            uploaded_size,
-        })
     }
 }
 
@@ -480,7 +496,7 @@ impl Line {
             .request_bucket(bili, &video_file.file_name, video_file.total_size)
             .await?;
         Ok(Parcel {
-            line: bucket,
+            line: Bucket::Upos(bucket),
             video_file,
         })
     }
@@ -495,7 +511,7 @@ impl Line {
         let file_name = file_name.into();
         let bucket = self.request_bucket(bili, &file_name, total_size).await?;
         Ok(StreamParcel {
-            line: bucket,
+            line: Bucket::Upos(bucket),
             file_name,
             total_size,
         })
@@ -692,7 +708,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client_builder().no_proxy().build().unwrap();
         let url = format!("http://{address}/preupload");
         let response = retry_with_config(
             || send_preupload_request(client.get(&url)),
@@ -739,7 +755,7 @@ mod tests {
     /// 单条线路 send 失败不应中断测速，全部失败时返回统一错误而不是首条线路的网络错误。
     #[tokio::test]
     async fn select_line_skips_failed_lines_and_reports_all_failed() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let result = Probe::select_line(
             &client,
             &serde_json::json!({"get": {}}),
@@ -756,7 +772,7 @@ mod tests {
     /// 无候选线路时同样返回错误，而不是把未测速的默认线路当作结果。
     #[tokio::test]
     async fn select_line_rejects_empty_lines() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let result = Probe::select_line(
             &client,
             &serde_json::json!({"get": {}}),
@@ -826,7 +842,7 @@ mod tests {
     /// 卡死的线路必须在单条超时内被跳过，最终仍选出可用线路，而不是无限挂起。
     #[tokio::test]
     async fn select_line_skips_hanging_line_within_timeout_and_picks_healthy_one() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let (hanging, hang_server) = hanging_line("hang").await;
         let (healthy, ok_server) = healthy_line("ok").await;
         let per_line_timeout = Duration::from_millis(500);
@@ -855,7 +871,7 @@ mod tests {
     /// 全部线路都卡死时要在有限时间内报错，交给调用方回退默认线路。
     #[tokio::test]
     async fn select_line_fails_in_bounded_time_when_every_line_hangs() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let (first, server_a) = hanging_line("a").await;
         let (second, server_b) = hanging_line("b").await;
         let per_line_timeout = Duration::from_millis(300);
@@ -1041,7 +1057,7 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client_builder().no_proxy().build().unwrap();
         let selected = Probe::probe_from_url(
             &client,
             &format!("http://{addr}/probe"),
@@ -1086,7 +1102,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires network access to member.bilibili.com"]
     async fn probe_selects_line_over_network() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let line = Probe::probe(&client).await.expect("测速应选出可用线路");
         assert_ne!(line.cost, u128::MAX);
         println!("selected line: {} cost={}ms", line.query, line.cost);

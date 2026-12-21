@@ -196,9 +196,12 @@ pub fn node_router(services: ServiceRegister) -> Router<()> {
 
 async fn paired_only(request: Request, next: Next) -> Response {
     if ha::standby().is_none() && ha::primary().is_none() {
-        return crate::server::api::spa::static_handler(request.uri().clone())
-            .await
-            .into_response();
+        return crate::server::api::spa::static_handler(
+            request.headers().clone(),
+            request.uri().clone(),
+        )
+        .await
+        .into_response();
     }
     next.run(request).await
 }
@@ -525,7 +528,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let expected = crate::server::api::spa::static_handler(uri.parse().unwrap()).await;
+            let expected = crate::server::api::spa::static_handler(
+                axum::http::HeaderMap::new(),
+                uri.parse().unwrap(),
+            )
+            .await;
             let expected = axum::response::IntoResponse::into_response(expected);
             assert_eq!(response.status(), expected.status(), "{uri}");
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)

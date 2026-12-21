@@ -148,7 +148,7 @@ impl DouyuRefreshClient {
     }
 
     pub fn with_proxy(proxy: Option<&str>) -> Result<Self, DouyuRefreshError> {
-        let mut builder = Client::builder()
+        let mut builder = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10));
@@ -170,7 +170,7 @@ impl DouyuRefreshClient {
     fn for_test_server(origin: &str) -> Self {
         let origin = Url::parse(origin).expect("test origin");
         Self {
-            client: Client::builder()
+            client: crate::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("test client"),

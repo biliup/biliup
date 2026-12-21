@@ -1,18 +1,14 @@
 //! One import implementation for editor library controls and assistant library_add.
-use super::{ConnectionPool, Error, invalid};
-use rust_embed::Embed;
+use super::{ConnectionPool, Error, decompress_brotli_str, invalid};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
-#[derive(Embed)]
-#[folder = "../../public/editor-sfx/"]
-struct Sounds;
 static CATALOG: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+    let raw = decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/sfx/library.json"
-    )))
-    .expect("bundled sound catalog")
+        "/../../build/editor-assets/sfx-library.json.br"
+    )));
+    serde_json::from_str(&raw).expect("bundled sound catalog")
 });
 // Same sfxCredit fields as core/audio/library.ts, from the same bundled CC0 manifest.
 fn bundled(id: &str) -> Result<Value, Error> {
@@ -84,9 +80,8 @@ pub async fn add(
         let file = spec["file"]
             .as_str()
             .ok_or_else(|| invalid("内置音效路径无效"))?;
-        let bytes = Sounds::get(file)
-            .ok_or_else(|| invalid("安装包缺少此内置音效"))?
-            .data;
+        let bytes = crate::server::api::spa::get_asset_bytes(&format!("editor-sfx/{file}"))
+            .ok_or_else(|| invalid("安装包缺少此内置音效"))?;
         if bytes.len() > max {
             return Err(invalid("音效超过本轮导入大小限制"));
         }

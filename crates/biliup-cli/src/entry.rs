@@ -378,6 +378,7 @@ fn init_tracing_inner(filter: &str, log_file: bool, to_stderr: bool) -> Logging 
 
 /// Initialises logging and runs the command described by `cli` with structured [`AgentError`]s.
 pub async fn run_agent(cli: Cli) -> AgentResult<()> {
+    biliup::ensure_rustls_crypto_provider();
     let logging = init_tracing(&cli);
     dispatch_agent(cli, logging.handle()).await
 }

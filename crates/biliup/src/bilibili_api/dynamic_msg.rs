@@ -784,7 +784,7 @@ mod tests {
 
     fn test_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "bili_jct", "value": "dyn-csrf"},

@@ -821,7 +821,7 @@ mod tests {
             (saw_cookie_on_shortlink, saw_cookie_on_target)
         });
 
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

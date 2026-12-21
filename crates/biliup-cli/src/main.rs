@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 #[tokio::main]
 async fn main() {
+    biliup::ensure_rustls_crypto_provider();
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     let machine_requested = entry::raw_args_request_machine_output(&raw_args);
 

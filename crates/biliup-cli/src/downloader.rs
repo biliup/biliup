@@ -838,7 +838,7 @@ fn validate_bilibili_subtitle_cdn_url(raw_sub_url: &str) -> AppResult<url::Url> 
 }
 
 fn build_unauth_subtitle_cdn_client(proxy: Option<&str>) -> AppResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = biliup::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10));
@@ -2519,7 +2519,7 @@ mod tests {
             pages: vec![],
             formats: vec![],
         };
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
         download_vod_cover(&client, &info, &out_base).await.unwrap();
         assert_eq!(std::fs::read(dir.path().join("my_cover.jpg")).unwrap(), jpeg_bytes);
     }
@@ -2591,7 +2591,7 @@ mod tests {
             pages: vec![],
             formats: vec![],
         };
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
         let err = download_vod_cover(&client, &info, &out_base)
             .await
             .unwrap_err();

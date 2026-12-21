@@ -574,7 +574,7 @@ impl Jobs {
             return self.graphic(project, job, req, key, cancel).await;
         }
         let p = provider(&req.generator)?;
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(12 * 60))

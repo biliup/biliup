@@ -977,7 +977,7 @@ mod tests {
             .unwrap_or_else(|_| "https://live.douyin.com/451984634216".to_string());
         let status = Douyin::new()
             .check_stream(LiveRequest {
-                client: reqwest::Client::new(),
+                client: biliup::http_client(),
                 url: test_url.clone(),
                 name: "sync-real-test".to_string(),
                 options: LiveOptions::default(),

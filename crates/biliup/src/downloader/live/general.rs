@@ -306,7 +306,7 @@ mod tests {
 
     fn live_request(url: &str) -> LiveRequest {
         LiveRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: url.to_string(),
             name: "test".to_string(),
             options: LiveOptions::default(),

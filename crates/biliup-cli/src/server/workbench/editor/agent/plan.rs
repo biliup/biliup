@@ -6,11 +6,12 @@ use sqlx::Row;
 use std::sync::LazyLock;
 
 static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = editor::decompress_brotli_str(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../build/editor-assets/agent-plan-tools.json.br"
+    )));
     ToolSpec::from_schemas_json(
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../resources/editor/agent-plan-tools.json"
-        )),
+        &raw,
         &[
             ("ask_user", "Ask one concise question and wait for the user's options/free-text answer. Use only when missing information materially changes the edit; don't repeat known questions. A skipped or expired question is not approval."),
             ("brief_write", "Save the production brief for a new multi-scene video. Small specific edits do not need a brief or storyboard. Updating a brief resets storyboard approval, so propose the storyboard before building the video."),

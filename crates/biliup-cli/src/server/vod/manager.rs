@@ -325,7 +325,7 @@ impl VodDownloadManager {
             }
         });
 
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .no_proxy()
             .user_agent(VOD_CLIENT_UA)
             .connect_timeout(VOD_CONNECT_TIMEOUT)

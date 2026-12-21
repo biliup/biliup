@@ -999,7 +999,7 @@ mod tests {
 
     fn dummy_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: biliup::http_client(),
             login_info: serde_json::from_value(serde_json::json!({
                 "cookie_info": {},
                 "sso": [],

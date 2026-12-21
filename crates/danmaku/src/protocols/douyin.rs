@@ -83,6 +83,7 @@ impl Douyin {
     }
 
     fn build_preflight_client() -> reqwest::Client {
+        crate::ensure_rustls_crypto_provider();
         let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
@@ -521,10 +522,11 @@ impl Douyin {
 }
 
 fn hex_md5(input: &[u8]) -> [u8; 32] {
+    use md5::{Digest, Md5};
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = md5::compute(input);
+    let digest = Md5::digest(input);
     let mut output = [0u8; 32];
-    for (i, byte) in digest.0.iter().enumerate() {
+    for (i, byte) in digest.iter().enumerate() {
         output[i * 2] = HEX[(byte >> 4) as usize];
         output[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
@@ -538,12 +540,13 @@ fn hex_byte(h: u8, l: u8) -> u8 {
 }
 
 fn md5_last2(hex_str: &[u8; 32]) -> [u8; 2] {
+    use md5::{Digest, Md5};
     let mut bytes = [0u8; 16];
     for i in 0..16 {
         bytes[i] = hex_byte(hex_str[i * 2], hex_str[i * 2 + 1]);
     }
-    let hash = md5::compute(bytes);
-    [hash.0[14], hash.0[15]]
+    let hash = Md5::digest(bytes);
+    [hash[14], hash[15]]
 }
 
 fn rc4_encrypt(key: u8, data: &mut [u8]) {

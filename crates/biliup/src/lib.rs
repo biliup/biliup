@@ -14,6 +14,24 @@ pub mod uploader;
 pub use uploader::bilibili;
 pub use uploader::credential;
 
+/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider` (`ring`)
+/// installed before any `reqwest` client (compiled with `rustls-no-provider`) is built.
+pub fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Constructs a `reqwest::ClientBuilder` after installing the `ring` rustls provider.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+}
+
+/// Constructs a default `reqwest::Client` after installing the `ring` rustls provider.
+pub fn http_client() -> reqwest::Client {
+    ensure_rustls_crypto_provider();
+    reqwest::Client::new()
+}
+
 pub(crate) fn md5_hex(input: &[u8]) -> String {
     use md5::{Digest, Md5};
     let mut hasher = Md5::new();
@@ -305,6 +323,7 @@ impl ReqwestClientBuilderExt for reqwest::Client {
     fn try_proxy_builder<U: reqwest::IntoUrl>(
         proxy: Option<U>,
     ) -> crate::error::Result<reqwest::ClientBuilder> {
+        ensure_rustls_crypto_provider();
         match proxy {
             Some(proxy) => {
                 let raw = proxy.as_str();
@@ -340,6 +359,7 @@ impl ReqwestClientBuilderExt for reqwest::Client {
     }
 
     fn proxy_builder<U: reqwest::IntoUrl>(proxy: Option<U>) -> reqwest::ClientBuilder {
+        ensure_rustls_crypto_provider();
         match Self::try_proxy_builder(proxy) {
             Ok(builder) => builder,
             Err(err) => {

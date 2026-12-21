@@ -44,6 +44,12 @@ pub mod message;
 pub mod output;
 pub mod protocols;
 
+/// Ensures `rustls` has a process-wide default `CryptoProvider` (`ring`) installed
+/// before constructing `reqwest` or `tokio-tungstenite` TLS clients.
+pub fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 // Re-exports
 pub use client::{DanmakuRecorder, RecorderConfig, RecorderHandle};
 pub use error::{DanmakuError, Result};

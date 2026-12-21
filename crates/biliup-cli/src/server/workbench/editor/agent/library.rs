@@ -10,10 +10,11 @@ use std::{sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-    ToolSpec::from_tools_json(include_str!(concat!(
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-library-tools.json"
-    )))
+        "/../../build/editor-assets/agent-library-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 pub fn tools() -> Vec<Tool> {
     SPEC.tools()

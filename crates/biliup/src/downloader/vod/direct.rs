@@ -802,7 +802,7 @@ mod tests {
         let url = format!("http://{addr}/media/my%20clip.mp4");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -840,7 +840,7 @@ mod tests {
         let url = format!("http://{addr}/stream/master.m3u8");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -876,7 +876,7 @@ mod tests {
         let url = format!("http://{addr}/watch/123");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -912,7 +912,7 @@ mod tests {
         let url = format!("http://{addr}/article");
         let err = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -949,7 +949,7 @@ mod tests {
         let url = format!("http://{addr}/viewer/landing.mp4");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials {

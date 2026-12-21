@@ -65,7 +65,7 @@ impl Conversation {
                 return Err("助手工具定义无效".into());
             }
         }
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(240))

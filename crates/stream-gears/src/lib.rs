@@ -69,6 +69,7 @@ fn validate_proxy(proxy: Option<&str>) -> Result<Option<&str>, String> {
     }
     let parsed =
         reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL {proxy:?}: {e}"))?;
+    biliup::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .proxy(parsed)
         .build()
@@ -757,6 +758,7 @@ fn upload(
 /// A Python module implemented in Rust.
 #[pymodule]
 fn stream_gears(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    biliup::ensure_rustls_crypto_provider();
     // let file_appender = tracing_appender::rolling::daily("", "upload.log");
     // let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
     // tracing_subscriber::fmt()

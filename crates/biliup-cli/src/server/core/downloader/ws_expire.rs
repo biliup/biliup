@@ -26,7 +26,7 @@ pub(crate) async fn resolve_ws_expire_override(
         return url;
     };
     let original = original.to_string();
-    let mut builder = reqwest::Client::builder();
+    let mut builder = biliup::http_client_builder();
     if let Some(endpoint) = proxy {
         let Ok(proxy) = reqwest::Proxy::all(endpoint.as_str()) else {
             return original;

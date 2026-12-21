@@ -676,7 +676,7 @@ https://video-edge.example/audio_only/index-dvr.m3u8
         .await;
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.twitch.tv/videos/1234567890".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -719,7 +719,7 @@ https://video-edge.example/audio_only/index-dvr.m3u8
         });
         let gql_server = spawn_mock_server(vec![("application/json".to_string(), clip_resp.to_string())]).await;
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://clips.twitch.tv/embed?clip=GreatPlay123".to_string(),
             page: None,
             credentials: VodCredentials::default(),

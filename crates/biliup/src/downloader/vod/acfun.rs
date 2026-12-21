@@ -1102,7 +1102,7 @@ mod tests {
 
         let plugin = AcfunVod::with_site_base(base);
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.acfun.cn/v/ac999".to_string(),
             page: Some(2),
             credentials: VodCredentials::default(),
@@ -1186,7 +1186,7 @@ mod tests {
         let plugin = AcfunVod::with_site_base(base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.acfun.cn/bangumi/aa6001".to_string(),
                 page: Some(2),
                 credentials: VodCredentials::default(),

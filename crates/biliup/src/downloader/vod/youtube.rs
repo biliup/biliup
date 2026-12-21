@@ -1153,7 +1153,7 @@ mod tests {
         let hls_manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS=\"avc1.64002a,mp4a.40.2\"\nhttps://cdn.example/1080p60.m3u8\n";
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
             page: None,
             credentials: VodCredentials::default(),
@@ -1339,7 +1339,7 @@ mod tests {
         });
 
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.youtube.com/live/dQw4w9WgXcQ".to_string(),
             page: None,
             credentials: VodCredentials::default(),

@@ -72,7 +72,7 @@ mod url_and_api_list_tests {
 
         let default_live = BilibiliLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://live.bilibili.com/1".to_string(),
                 name: "test".to_string(),
                 options: LiveOptions::default(),
@@ -86,7 +86,7 @@ mod url_and_api_list_tests {
         opts.bilibili.live_api = Some("https://mirror.example.com/".to_string());
         let custom_live = BilibiliLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://live.bilibili.com/1".to_string(),
                 name: "test".to_string(),
                 options: opts,
@@ -1081,7 +1081,7 @@ mod tests {
     #[tokio::test]
     async fn parse_play_info_skips_empty_first_format() {
         let live = BilibiliLive {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/1".to_string(),
             name: "fixture".to_string(),
             qn: 400,
@@ -1201,7 +1201,7 @@ mod tests {
         };
 
         let mut req = LiveRequest {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/100".to_string(),
             name: "bili-test".to_string(),
             options: Default::default(),
@@ -1235,7 +1235,7 @@ mod tests {
         });
 
         let mut req2 = LiveRequest {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/100".to_string(),
             name: "bili-test-2".to_string(),
             options: Default::default(),
@@ -1364,7 +1364,7 @@ mod tests {
         let origin_srv =
             tokio::spawn(async move { axum::serve(origin_listener, origin_app).await });
 
-        let no_redirect_client = Client::builder()
+        let no_redirect_client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

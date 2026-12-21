@@ -31,7 +31,7 @@ static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::ne
 static ROOMS: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Mutex::default);
 
 fn media_client() -> Result<reqwest::Client, FrameError> {
-    reqwest::Client::builder()
+    biliup::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 3

@@ -942,7 +942,7 @@ mod tests {
         opts.huya.mobile_api = false;
         let live = HuyaLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://www.huya.com/aliasroom".to_string(),
                 name: "huya-test".to_string(),
                 options: opts,

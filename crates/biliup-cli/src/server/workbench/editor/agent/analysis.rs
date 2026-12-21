@@ -8,11 +8,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-    let mut spec: Value = serde_json::from_str(include_str!(concat!(
+    let raw = editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-analysis-tools.json"
-    )))
-    .expect("bundled analysis tools");
+        "/../../build/editor-assets/agent-analysis-tools.json.br"
+    )));
+    let mut spec: Value = serde_json::from_str(&raw).expect("bundled analysis tools");
     if let Some(tools) = spec["tools"].as_array_mut() {
         for tool in tools {
             if tool["name"] == "media_rank"

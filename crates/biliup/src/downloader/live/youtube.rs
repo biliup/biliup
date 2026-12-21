@@ -774,7 +774,7 @@ mod tests {
         YoutubeLive {
             url: "https://www.youtube.com/@test".to_string(),
             name: "test".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             cookie_file: None,
             live_url,
             enable_download_live,
@@ -1234,7 +1234,7 @@ mod tests {
                 "Youtube::matches must reject {malicious:?}"
             );
             let req = LiveRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: malicious.to_string(),
                 name: "test".to_string(),
                 options: LiveOptions::default(),

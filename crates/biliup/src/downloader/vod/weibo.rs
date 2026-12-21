@@ -979,7 +979,7 @@ mod tests {
         });
 
         let base = format!("http://{addr}");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
 
         let tv_json = fetch_tv_playinfo(&client, &base, "1034:1", None)
             .await
