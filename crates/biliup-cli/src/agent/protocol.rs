@@ -2,7 +2,6 @@
 //! stdin JSON ingestion, and automatic secret/path redaction (Issue #1963, Part 1.2).
 
 use crate::agent::error::{AgentError, AgentResult};
-use clap::{Args, ValueEnum};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -56,125 +55,6 @@ impl ErrorEnvelope {
             success: false,
             error: error.redacted(),
         }
-    }
-}
-
-/// Standard paginated list structure for list endpoints and CLI commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PaginatedList<T> {
-    pub items: Vec<T>,
-    pub total: u64,
-    pub page: u32,
-    pub page_size: u32,
-    pub has_more: bool,
-}
-
-impl<T> PaginatedList<T> {
-    /// Builds a `PaginatedList` and computes `has_more` consistently.
-    pub fn new(items: Vec<T>, total: u64, page: u32, page_size: u32) -> Self {
-        let page = page.max(1);
-        let page_size = page_size.max(1);
-        let end = u64::from(page).saturating_mul(u64::from(page_size));
-        let has_more = end < total;
-        Self {
-            items,
-            total,
-            page,
-            page_size,
-            has_more,
-        }
-    }
-
-    /// Slices a full in-memory collection according to `ListQueryArgs`.
-    pub fn from_all(all: Vec<T>, query: &ListQueryArgs) -> AgentResult<Self> {
-        let page = query.effective_page()?;
-        let page_size = query.effective_page_size()?;
-        let total = all.len() as u64;
-        let start = (page as usize - 1).saturating_mul(page_size as usize);
-        let items = if start >= all.len() {
-            Vec::new()
-        } else {
-            all.into_iter().skip(start).take(page_size as usize).collect()
-        };
-        Ok(Self::new(items, total, page, page_size))
-    }
-}
-
-/// Sort direction for list queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SortOrder {
-    Asc,
-    Desc,
-}
-
-/// Reusable pagination, sorting, and filtering flags for list commands.
-/// Uses long-only flags to avoid short-flag collisions with existing subcommands.
-#[derive(Debug, Clone, Default, Args, Serialize, Deserialize)]
-pub struct ListQueryArgs {
-    /// Page number (1-indexed)
-    #[arg(long)]
-    pub page: Option<u32>,
-
-    /// Number of items per page
-    #[arg(long)]
-    pub page_size: Option<u32>,
-
-    /// Sort field name
-    #[arg(long)]
-    pub sort: Option<String>,
-
-    /// Sort order (`asc` or `desc`)
-    #[arg(long, value_enum)]
-    pub order: Option<SortOrder>,
-
-    /// Filter expressions in `key=value` format (repeatable)
-    #[arg(long)]
-    pub filter: Vec<String>,
-}
-
-impl ListQueryArgs {
-    pub const DEFAULT_PAGE: u32 = 1;
-    pub const DEFAULT_PAGE_SIZE: u32 = 20;
-    pub const MAX_PAGE_SIZE: u32 = 200;
-
-    pub fn effective_page(&self) -> AgentResult<u32> {
-        let p = self.page.unwrap_or(Self::DEFAULT_PAGE);
-        if p == 0 {
-            return Err(AgentError::invalid_argument("--page must be >= 1"));
-        }
-        Ok(p)
-    }
-
-    pub fn effective_page_size(&self) -> AgentResult<u32> {
-        let ps = self.page_size.unwrap_or(Self::DEFAULT_PAGE_SIZE);
-        if ps == 0 || ps > Self::MAX_PAGE_SIZE {
-            return Err(AgentError::invalid_argument(format!(
-                "--page-size must be between 1 and {}",
-                Self::MAX_PAGE_SIZE
-            )));
-        }
-        Ok(ps)
-    }
-
-    /// Parses `--filter key=value` entries.
-    pub fn parsed_filters(&self) -> AgentResult<Vec<(String, String)>> {
-        let mut out = Vec::with_capacity(self.filter.len());
-        for raw in &self.filter {
-            let Some((k, v)) = raw.split_once('=') else {
-                return Err(AgentError::invalid_argument(format!(
-                    "Invalid --filter '{raw}': expected `key=value`"
-                )));
-            };
-            let k = k.trim();
-            if k.is_empty() {
-                return Err(AgentError::invalid_argument(format!(
-                    "Invalid --filter '{raw}': key must not be empty"
-                )));
-            }
-            out.push((k.to_string(), v.trim().to_string()));
-        }
-        Ok(out)
     }
 }
 
@@ -296,6 +176,7 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
     "biliup.sid",
     "csrf",
     "csrf_token",
+    "token",
 ];
 
 const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
@@ -315,6 +196,9 @@ const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "session_cookie",
     "auth_token",
     "csrf_token",
+    "ltp0",
+    "user_session",
+    "purge_credentials",
 ];
 
 /// Returns `true` if a JSON field name denotes sensitive credential material.
@@ -647,29 +531,6 @@ pub fn read_stdin_json() -> AgentResult<Map<String, Value>> {
     read_stdin_json_from(std::io::stdin().lock())
 }
 
-/// Merges `overrides` into `base` (shallow + recursive object merge), replacing
-/// matching keys so `--stdin-json` can cleanly merge or override CLI arguments.
-pub fn merge_json_params(base: &mut Value, overrides: &Map<String, Value>) {
-    let Value::Object(base_map) = base else {
-        *base = Value::Object(overrides.clone());
-        return;
-    };
-    for (k, v) in overrides {
-        match (base_map.get_mut(k), v) {
-            (Some(Value::Object(dst)), Value::Object(src)) => {
-                let mut dst_val = Value::Object(std::mem::take(dst));
-                merge_json_params(&mut dst_val, src);
-                if let Value::Object(merged) = dst_val {
-                    *dst = merged;
-                }
-            }
-            _ => {
-                base_map.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,16 +578,16 @@ mod tests {
             json!({"bvid": "BV1abc", "owner": {"name": "UP"}})
         );
 
-        let paged = serde_json::to_value(PaginatedList::new(
-            vec![
-                json!({"id": 1, "title": "A", "secret_note": "x"}),
-                json!({"id": 2, "title": "B", "secret_note": "y"}),
+        let paged = json!({
+            "items": [
+                {"id": 1, "title": "A", "secret_note": "x"},
+                {"id": 2, "title": "B", "secret_note": "y"},
             ],
-            5,
-            1,
-            2,
-        ))
-        .unwrap();
+            "total": 5,
+            "page": 1,
+            "page_size": 2,
+            "has_more": true,
+        });
         let projected_paged = project_fields(paged, &parse_fields("id,title"));
         assert_eq!(projected_paged["total"], json!(5));
         assert_eq!(projected_paged["has_more"], json!(true));
@@ -870,40 +731,8 @@ mod tests {
         assert_eq!(err_arr.code, ErrorCode::InvalidArgument);
 
         let parsed = read_stdin_json_from(r#"{"title":"New","nested":{"a":2}}"#.as_bytes()).unwrap();
-        let mut base = json!({"title":"Old","tid":171,"nested":{"a":1,"b":3}});
-        merge_json_params(&mut base, &parsed);
-        assert_eq!(base, json!({"title":"New","tid":171,"nested":{"a":2,"b":3}}));
-    }
-
-    #[test]
-    fn list_query_args_pagination_and_filters() {
-        let query = ListQueryArgs {
-            page: Some(2),
-            page_size: Some(2),
-            sort: Some("id".into()),
-            order: Some(SortOrder::Desc),
-            filter: vec!["status=ok".into(), "tag=rust".into()],
-        };
-        assert_eq!(
-            query.parsed_filters().unwrap(),
-            vec![
-                ("status".to_string(), "ok".to_string()),
-                ("tag".to_string(), "rust".to_string()),
-            ]
-        );
-        let paged = PaginatedList::from_all(vec![10, 20, 30, 40, 50], &query).unwrap();
-        assert_eq!(paged.items, vec![30, 40]);
-        assert_eq!(paged.total, 5);
-        assert!(paged.has_more);
-
-        let bad_page = ListQueryArgs {
-            page: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(
-            bad_page.effective_page().unwrap_err().code,
-            ErrorCode::InvalidArgument
-        );
+        assert_eq!(parsed.get("title"), Some(&json!("New")));
+        assert_eq!(parsed.get("nested"), Some(&json!({"a": 2})));
     }
 
     #[test]

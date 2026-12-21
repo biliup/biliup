@@ -1,5 +1,5 @@
 import useSWR from 'swr'
-import { API_BASE, apiFetch, fetcher, handleResponse, type StudioEntity } from './api-streamer'
+import { API_BASE, apiFetch, extractErrorMessage, fetcher, handleResponse, type StudioEntity } from './api-streamer'
 
 /* ============ VOD 后端 REST API 契约类型（与 crates/biliup/src/downloader/vod/types.rs 一一对应） ============ */
 
@@ -309,44 +309,31 @@ export function useUploadTemplates(enabled: boolean) {
 
 /* ============ API 请求方法 ============ */
 
-export async function probeVod(
-  body: VodProbeRequest,
-  options?: { signal?: AbortSignal },
-): Promise<VodInfo> {
-  const res = await apiFetch('/v1/vod/probe', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: options?.signal,
+async function vodJson<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await apiFetch(path, {
+    method,
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   })
   await handleResponse(res)
   return res.json()
 }
 
-export async function createVodTask(body: VodCreateTaskRequest): Promise<VodTaskView> {
-  const res = await apiFetch('/v1/vod/tasks', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  await handleResponse(res)
-  return res.json()
+export function probeVod(body: VodProbeRequest, options?: { signal?: AbortSignal }): Promise<VodInfo> {
+  return vodJson('/v1/vod/probe', 'POST', body, options?.signal)
 }
 
-export async function cancelVodTask(id: VodTaskId): Promise<VodTaskView> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/cancel`, {
-    method: 'POST',
-  })
-  await handleResponse(res)
-  return res.json()
+export function createVodTask(body: VodCreateTaskRequest): Promise<VodTaskView> {
+  return vodJson('/v1/vod/tasks', 'POST', body)
 }
 
-export async function retryVodTask(id: VodTaskId): Promise<VodTaskView> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/retry`, {
-    method: 'POST',
-  })
-  await handleResponse(res)
-  return res.json()
+export function cancelVodTask(id: VodTaskId): Promise<VodTaskView> {
+  return vodJson(`/v1/vod/tasks/${encodeURIComponent(String(id))}/cancel`, 'POST')
+}
+
+export function retryVodTask(id: VodTaskId): Promise<VodTaskView> {
+  return vodJson(`/v1/vod/tasks/${encodeURIComponent(String(id))}/retry`, 'POST')
 }
 
 export async function deleteVodTask(id: VodTaskId, deleteFile: boolean): Promise<void> {
@@ -357,17 +344,8 @@ export async function deleteVodTask(id: VodTaskId, deleteFile: boolean): Promise
   await handleResponse(res)
 }
 
-export async function uploadVodTask(
-  id: VodTaskId,
-  body: VodUploadRequest,
-): Promise<VodUploadResponse> {
-  const res = await apiFetch(`/v1/vod/tasks/${encodeURIComponent(String(id))}/upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  await handleResponse(res)
-  return res.json()
+export function uploadVodTask(id: VodTaskId, body: VodUploadRequest): Promise<VodUploadResponse> {
+  return vodJson(`/v1/vod/tasks/${encodeURIComponent(String(id))}/upload`, 'POST', body)
 }
 
 export function getVodFileUrl(id: VodTaskId, download = false): string {
@@ -378,20 +356,7 @@ export function getVodFileUrl(id: VodTaskId, download = false): string {
 /* ============ 格式化辅助工具 ============ */
 
 export function parseVodErrorMessage(err: unknown, fallback = '操作失败，请稍后重试'): string {
-  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
-  const trimmed = raw.trim()
-  if (!trimmed) return fallback
-  try {
-    const parsed: unknown = JSON.parse(trimmed)
-    if (parsed && typeof parsed === 'object') {
-      const record = parsed as { message?: unknown; error?: unknown }
-      if (typeof record.message === 'string' && record.message.trim()) return record.message.trim()
-      if (typeof record.error === 'string' && record.error.trim()) return record.error.trim()
-    }
-  } catch {
-    // 非 JSON 文本直接返回
-  }
-  return trimmed
+  return extractErrorMessage(err, fallback)
 }
 
 export function formatVodDuration(secs?: number | null): string {

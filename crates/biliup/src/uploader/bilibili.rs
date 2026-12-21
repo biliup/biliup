@@ -4,7 +4,8 @@ pub use archive_edit::ArchiveEdit;
 
 use crate::ReqwestClientBuilderExt;
 use crate::error::{Kind, Result};
-use crate::uploader::credential::LoginInfo;
+use crate::uploader::credential::{AppKeyStore, LoginInfo, sign_json_payload};
+use serde::de::DeserializeOwned;
 use serde::ser::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::fmt::{Display, Formatter};
 use std::num::ParseIntError;
 use std::str::FromStr;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Serialize, Deserialize, Debug, Builder)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -102,8 +103,6 @@ pub struct Studio {
     #[serde(default)]
     pub mission_id: Option<u32>,
 
-    // #[clap(long, default_value = "0")]
-    // pub act_reserve_create: u8,
     /// 是否开启杜比音效, 0-关闭 1-开启
     #[cfg_attr(feature = "cli", clap(long, default_value = "0"))]
     #[serde(default)]
@@ -506,11 +505,46 @@ pub struct BiliBili {
     pub login_info: LoginInfo,
 }
 
+const BILITV_APP_USER_AGENT: &str = "Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/MI 6 mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2";
+
 impl BiliBili {
-    #[deprecated(note = "no longer working, fallback to `submit_by_app`")]
-    pub async fn submit(&self, studio: &Studio, proxy: Option<&str>) -> Result<ResponseData> {
-        warn!("客户端接口已失效, 将使用APP接口");
-        self.submit_by_app(studio, proxy).await
+    fn signed_bilitv_payload(&self) -> Result<Value> {
+        let mut payload = json!({
+            "access_key": self.login_info.token_info.access_token,
+            "appkey": AppKeyStore::BiliTV.app_key(),
+            "build": 7800300,
+            "c_locale": "zh-Hans_CN",
+            "channel": "bili",
+            "disable_rcmd": 0,
+            "mobi_app": "android",
+            "platform": "android",
+            "s_locale": "zh-Hans_CN",
+            "statistics": "\"appId\":1,\"platform\":3,\"version\":\"7.80.0\",\"abtest\":\"\"",
+            "ts": crate::now_unix_secs(),
+        });
+        sign_json_payload(&mut payload, AppKeyStore::BiliTV)?;
+        Ok(payload)
+    }
+
+    async fn post_signed_app_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        user_agent: &str,
+        payload: &Value,
+        body: &Studio,
+        proxy: Option<&str>,
+    ) -> Result<T> {
+        Ok(reqwest::Client::try_proxy_builder(proxy)?
+            .user_agent(user_agent)
+            .timeout(Duration::new(60, 0))
+            .build()?
+            .post(url)
+            .query(payload)
+            .json(body)
+            .send()
+            .await?
+            .json()
+            .await?)
     }
 
     /// 使用必剪接口投稿
@@ -519,41 +553,30 @@ impl BiliBili {
         studio: &Studio,
         proxy: Option<&str>,
     ) -> Result<ResponseData> {
-        let payload = {
-            let mut payload = json!({
-                "access_key": self.login_info.token_info.access_token,
-                "appkey": crate::credential::AppKeyStore::BCutAndroid.app_key(),
-                "aurora_version": "2.39.0",
-                "build": 2800030,
-                "c_locale": "zh-Hans_CN",
-                "channel": "master",
-                "mobi_app": "android_bbs",
-                "montage_version": "1.42.1.0",
-                "platform": "android",
-                "s_locale": "zh-Hans_CN",
-                "sdk_type": "mon",
-                "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            });
+        let mut payload = json!({
+            "access_key": self.login_info.token_info.access_token,
+            "appkey": AppKeyStore::BCutAndroid.app_key(),
+            "aurora_version": "2.39.0",
+            "build": 2800030,
+            "c_locale": "zh-Hans_CN",
+            "channel": "master",
+            "mobi_app": "android_bbs",
+            "montage_version": "1.42.1.0",
+            "platform": "android",
+            "s_locale": "zh-Hans_CN",
+            "sdk_type": "mon",
+            "ts": crate::now_unix_secs(),
+        });
+        sign_json_payload(&mut payload, AppKeyStore::BCutAndroid)?;
 
-            let urlencoded = serde_urlencoded::to_string(&payload)?;
-            let sign = crate::credential::Credential::sign(
-                &urlencoded,
-                crate::credential::AppKeyStore::BCutAndroid.appsec(),
-            );
-            payload["sign"] = Value::from(sign);
-            payload
-        };
-
-        let ret: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
-            .user_agent("Mozilla/5.0 os/android model/Mi 10 Pro mobi_app/android_bbs build/2800030 channel/master osVer/13 kernel_version/V14.0.4.0.TJACNXM BiliDroid/5.6.0 (bbcallen@gmail.com)")
-            .timeout(Duration::new(60, 0))
-            .build()?
-            .post("https://member.bilibili.com/x/vu/mvp/add")
-            .query(&payload)
-            .json(studio)
-            .send()
-            .await?
-            .json()
+        let ret: ResponseData = self
+            .post_signed_app_json(
+                "https://member.bilibili.com/x/vu/mvp/add",
+                "Mozilla/5.0 os/android model/Mi 10 Pro mobi_app/android_bbs build/2800030 channel/master osVer/13 kernel_version/V14.0.4.0.TJACNXM BiliDroid/5.6.0 (bbcallen@gmail.com)",
+                &payload,
+                studio,
+                proxy,
+            )
             .await?;
         info!("{:?}", ret);
         if ret.code == 0 {
@@ -569,40 +592,15 @@ impl BiliBili {
         studio: &Studio,
         proxy: Option<&str>,
     ) -> Result<ResponseData> {
-        let payload = {
-            let mut payload = json!({
-                "access_key": self.login_info.token_info.access_token,
-                "appkey": crate::credential::AppKeyStore::BiliTV.app_key(),
-                "build": 7800300,
-                "c_locale": "zh-Hans_CN",
-                "channel": "bili",
-                "disable_rcmd": 0,
-                "mobi_app": "android",
-                "platform": "android",
-                "s_locale": "zh-Hans_CN",
-                "statistics": "\"appId\":1,\"platform\":3,\"version\":\"7.80.0\",\"abtest\":\"\"",
-                "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            });
-
-            let urlencoded = serde_urlencoded::to_string(&payload)?;
-            let sign = crate::credential::Credential::sign(
-                &urlencoded,
-                crate::credential::AppKeyStore::BiliTV.appsec(),
-            );
-            payload["sign"] = Value::from(sign);
-            payload
-        };
-
-        let ret: ResponseData = reqwest::Client::try_proxy_builder(proxy)?
-            .user_agent("Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/MI 6 mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2")
-            .timeout(Duration::new(60, 0))
-            .build()?
-            .post("https://member.bilibili.com/x/vu/app/add")
-            .query(&payload)
-            .json(studio)
-            .send()
-            .await?
-            .json()
+        let payload = self.signed_bilitv_payload()?;
+        let ret: ResponseData = self
+            .post_signed_app_json(
+                "https://member.bilibili.com/x/vu/app/add",
+                BILITV_APP_USER_AGENT,
+                &payload,
+                studio,
+                proxy,
+            )
             .await?;
         info!("{:?}", ret);
         if ret.code == 0 {
@@ -652,12 +650,6 @@ impl BiliBili {
         }
     }
 
-    #[deprecated(note = "no longer working, fallback to `edit_by_app`")]
-    pub async fn edit(&self, studio: &Studio, proxy: Option<&str>) -> Result<serde_json::Value> {
-        warn!("客户端接口已失效, 将使用app接口");
-        self.edit_by_app(studio, proxy).await
-    }
-
     pub async fn edit_by_web(&self, studio: &Studio) -> Result<serde_json::Value> {
         self.send_web_edit(studio).await
     }
@@ -692,40 +684,15 @@ impl BiliBili {
         studio: &Studio,
         proxy: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let payload = {
-            let mut payload = json!({
-                "access_key": self.login_info.token_info.access_token,
-                "appkey": crate::credential::AppKeyStore::BiliTV.app_key(),
-                "build": 7800300,
-                "c_locale": "zh-Hans_CN",
-                "channel": "bili",
-                "disable_rcmd": 0,
-                "mobi_app": "android",
-                "platform": "android",
-                "s_locale": "zh-Hans_CN",
-                "statistics": "\"appId\":1,\"platform\":3,\"version\":\"7.80.0\",\"abtest\":\"\"",
-                "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-            });
-
-            let urlencoded = serde_urlencoded::to_string(&payload)?;
-            let sign = crate::credential::Credential::sign(
-                &urlencoded,
-                crate::credential::AppKeyStore::BiliTV.appsec(),
-            );
-            payload["sign"] = Value::from(sign);
-            payload
-        };
-
-        let ret: Value = reqwest::Client::try_proxy_builder(proxy)?
-            .user_agent("Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/MI 6 mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2")
-            .timeout(Duration::new(60, 0))
-            .build()?
-            .post("https://member.bilibili.com/x/vu/app/edit/full")
-            .query(&payload)
-            .json(studio)
-            .send()
-            .await?
-            .json()
+        let payload = self.signed_bilitv_payload()?;
+        let ret: Value = self
+            .post_signed_app_json(
+                "https://member.bilibili.com/x/vu/app/edit/full",
+                BILITV_APP_USER_AGENT,
+                &payload,
+                studio,
+                proxy,
+            )
             .await?;
         info!("{:?}", ret);
         if ret["code"] == 0 {
@@ -823,7 +790,7 @@ impl BiliBili {
         let parsed_url = reqwest::Url::parse(target_url)
             .and_then(|u| u.join("/"))
             .map_err(|e| Kind::Custom(format!("invalid request URL {target_url}: {e}")))?;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::http_client_builder()
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
             .proxy(reqwest::Proxy::all(proxy)?)
             .timeout(Duration::from_secs(60));
@@ -1099,12 +1066,6 @@ impl BiliBili {
         })
     }
 
-    /// 获取所有稿件
-    #[deprecated(note = "use `recent_archives` instead")]
-    pub async fn all_archives(&self, status: &str) -> Result<Vec<Archive>> {
-        self.recent_archives(status, 1, None).await
-    }
-
     /// 获取页数范围内的稿件
     pub async fn recent_archives(
         &self,
@@ -1120,7 +1081,7 @@ impl BiliBili {
 
     /// 获取已定时、尚未发布的稿件，按发布时间升序排列
     pub async fn scheduled_archives(&self) -> Result<Vec<Archive>> {
-        let now = unix_timestamp();
+        let now = crate::now_unix_secs();
         let mut archives = self.recent_archives("is_pubing", 1, None).await?;
         archives.retain(|archive| archive.dtime > now);
         archives.sort_by_key(|archive| archive.dtime);
@@ -1187,13 +1148,6 @@ fn extract_video_data(res: ResponseData) -> Result<Value> {
         } => Ok(v),
         res => Err(Kind::Custom(format!("{res:?}"))),
     }
-}
-
-fn unix_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
 }
 
 /// 将时间戳格式化为本地时间
@@ -1365,7 +1319,7 @@ mod vid_and_cookie_tests {
     #[test]
     fn web_submit_cookie_jar_carries_every_login_cookie() {
         let bili = BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess%2C1*11"},
@@ -1398,7 +1352,7 @@ mod vid_and_cookie_tests {
 
     fn test_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: crate::http_client_builder().no_proxy().build().unwrap(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess_tok"},

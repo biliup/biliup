@@ -1070,14 +1070,13 @@ pub async fn sweep_editor_storage(pool: &ConnectionPool, now: i64) -> sqlx::Resu
     let roots = discover_render_roots(pool, &[]).await?;
     let mut cache_removed = 0usize;
     for root in &roots {
-        let mut noop = |_: &Path| Ok(u64::MAX);
         cache_removed += evict_editor_cache_locked(
             pool,
             root,
             now,
             EDITOR_CACHE_MAX_BYTES,
             ORPHAN_CACHE_GRACE_MS,
-            Option::<(u64, &mut _)>::None.or(if false { Some((0, &mut noop)) } else { None }),
+            None::<(u64, &mut fn(&Path) -> io::Result<u64>)>,
         )
         .await?;
     }
@@ -1086,6 +1085,7 @@ pub async fn sweep_editor_storage(pool: &ConnectionPool, now: i64) -> sqlx::Resu
     Ok((cache_removed, assets_removed))
 }
 
+#[cfg(test)]
 pub async fn sweep_editor_storage_in(
     pool: &ConnectionPool,
     render_root: &Path,
@@ -1094,14 +1094,13 @@ pub async fn sweep_editor_storage_in(
     grace_ms: i64,
 ) -> sqlx::Result<(usize, usize)> {
     let _lifecycle = MEDIA_LIFECYCLE.write().await;
-    let mut noop = |_: &Path| Ok(u64::MAX);
     let cache_removed = evict_editor_cache_locked(
         pool,
         render_root,
         now,
         max_cache_bytes,
         grace_ms,
-        if false { Some((0, &mut noop)) } else { None },
+        None::<(u64, &mut fn(&Path) -> io::Result<u64>)>,
     )
     .await?;
     let roots = vec![render_root.to_path_buf()];

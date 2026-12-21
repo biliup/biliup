@@ -16,28 +16,10 @@ import mapPinJson from "@/resources/editor/modules/builtin/component.map-pin.jso
 import beforeAfterJson from "@/resources/editor/modules/builtin/component.before-after.json" with { type: "json" };
 
 import { BRAND_ICONS } from "@/app/lib/editor/core/visual/brandIcons";
-import { DEFAULT_THEME, DM_SANS, esc, num, resolveColor, type RenderTarget } from "@/app/lib/editor/core/visual/render";
-import type { Draw } from "@/app/lib/editor/core/visual/components";
+import { DM_SANS, esc, num, type RenderTarget } from "@/app/lib/editor/core/visual/render";
+import { accent as accentOf, backOut, box, clamp, color, easeOut, len, numOr, px, str, type Draw } from "@/app/lib/editor/core/visual/components/shared";
 
-export { followJson, socialButtonJson, checklistJson, quoteJson, ratingJson, priceTagJson, mapPinJson, beforeAfterJson };
-
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-const px = (n: number) => `${num(n)}px`;
-const numOr = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const color = (target: RenderTarget, v: unknown, fallback: string) => resolveColor(target, v, fallback);
-const accentOf = (target: RenderTarget) => color(target, "accent", DEFAULT_THEME.colors.accent);
-/** Ease out (cubic). */
-export const easeOut = (p: number) => 1 - (1 - clamp(p, 0, 1)) ** 3;
-/** Ease out with a little overshoot. */
-export const backOut = (p: number) => {
-  const q = clamp(p, 0, 1);
-  const c1 = 1.70158;
-  return 1 + (c1 + 1) * (q - 1) ** 3 + c1 * (q - 1) ** 2;
-};
-const box = (inner: string, extra = "") => `<div style="position:absolute;inset:0;${extra}">${inner}</div>`;
-/** Characters, not UTF-16 units (an emoji is one). */
-const len = (s: string) => [...s].length;
+export { followJson, socialButtonJson, checklistJson, quoteJson, ratingJson, priceTagJson, mapPinJson, beforeAfterJson, easeOut, backOut };
 /**
  * The largest font size (≤ base) at which `text` fits `width` on one line, from DM Sans's average
  * advance (`avg` em per character: ~0.55 for mixed case at 600–700, ~0.66 for capitals at 900).

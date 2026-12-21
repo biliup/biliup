@@ -1,9 +1,13 @@
 //! Uncut's D66/D74 algorithm: EBU R128, -40 dB / 300 ms silence, 100 Hz RMS envelope.
 //! Adapted from apps/server/src/analysis/loudness/loudness.ts (MIT; licenses/uncut).
+use super::process::{
+    Pcm16Carry, drain_stderr_lines, ffmpeg_input, is_missing_stream_error, kill_child,
+    race_cancel_timeout, spawn_piped,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use std::{path::Path, time::Duration};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -12,7 +16,7 @@ struct Envelope {
     sum: f64,
     count: usize,
     samples: usize,
-    carry: Option<u8>,
+    carry: Pcm16Carry,
 }
 impl Envelope {
     fn sample(&mut self, sample: i16) {
@@ -33,19 +37,9 @@ impl Envelope {
         self.count = 0;
     }
     fn push(&mut self, bytes: &[u8]) {
-        let mut at = 0;
-        if let (Some(lo), Some(hi)) = (self.carry, bytes.first()) {
-            self.carry = None;
-            self.sample(i16::from_le_bytes([lo, *hi]));
-            at = 1;
-        }
-        while at + 1 < bytes.len() {
-            self.sample(i16::from_le_bytes([bytes[at], bytes[at + 1]]));
-            at += 2;
-        }
-        if at < bytes.len() {
-            self.carry = Some(bytes[at]);
-        }
+        let mut carry = std::mem::take(&mut self.carry);
+        carry.feed(bytes, |s| self.sample(s));
+        self.carry = carry;
     }
     fn finish(mut self) -> Value {
         self.flush();
@@ -139,17 +133,15 @@ pub async fn analyze(
     if cancel.is_cancelled() {
         return Err("分析已取消".into());
     }
-    let mut command = crate::tools::ffmpeg_command();
+    let mut command = ffmpeg_input(path);
     let duration = format!("{seconds:.3}");
-    command.args(["-hide_banner","-nostdin","-nostats","-progress","pipe:2","-i"]).arg(path)
-        .args(["-filter_complex","[0:a:0]asplit=2[m][e];[m]silencedetect=noise=-40dB:d=0.3,ebur128=peak=true:framelog=quiet[mo];[e]aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[eo]",
-            "-map","[mo]","-t",&duration,"-f","null","-","-map","[eo]","-t",&duration,"-f","s16le","-acodec","pcm_s16le","pipe:1"])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("无法启动音频分析：{e}"))?;
-    let mut stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    command.args([
+        "-filter_complex",
+        "[0:a:0]asplit=2[m][e];[m]silencedetect=noise=-40dB:d=0.3,ebur128=peak=true:framelog=quiet[mo];[e]aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[eo]",
+        "-map", "[mo]", "-t", &duration, "-f", "null", "-",
+        "-map", "[eo]", "-t", &duration, "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+    ]);
+    let (mut child, mut stdout, stderr) = spawn_piped(&mut command, "无法启动音频分析")?;
     let scan = async {
         let mut envelope = Envelope::default();
         let mut bytes = [0; 32768];
@@ -166,45 +158,39 @@ pub async fn analyze(
         Ok::<_, String>(envelope)
     };
     let drain = async {
-        let mut lines = BufReader::new(stderr).lines();
         let mut log = Log::default();
-        let mut tail = std::collections::VecDeque::new();
-        while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        let tail = drain_stderr_lines(stderr, 30, |line| {
             if let Some(time) = line.strip_prefix("out_time_us=").and_then(number) {
                 progress((time / 1_000_000. / seconds).clamp(0., 0.99));
             } else {
-                log.line(&line);
+                log.line(line);
             }
-            tail.push_back(line);
-            if tail.len() > 30 {
-                tail.pop_front();
-            }
-        }
-        Ok::<_, String>((log, tail.into_iter().collect::<Vec<_>>().join("\n")))
+        })
+        .await?;
+        Ok::<_, String>((log, tail))
     };
     let work = async {
         let (envelope, (log, tail)) = tokio::try_join!(scan, drain)?;
         let status = child.wait().await.map_err(|e| e.to_string())?;
         Ok::<_, String>((envelope, log, tail, status))
     };
-    let result = tokio::select! {
-        biased;
-        _=cancel.cancelled()=>Err("分析已取消".into()),
-        result=tokio::time::timeout(Duration::from_secs(30*60),work)=>result.map_err(|_|"音频分析超时".to_string()).and_then(|result|result),
-    };
+    let result = race_cancel_timeout(
+        cancel,
+        Duration::from_secs(30 * 60),
+        "分析已取消",
+        "音频分析超时",
+        work,
+    )
+    .await;
     let (envelope, log, tail, status) = match result {
         Ok(result) => result,
         Err(error) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child(&mut child).await;
             return Err(error);
         }
     };
     if !status.success() {
-        if tail.contains("matches no streams")
-            || tail.contains("does not contain any stream")
-            || tail.contains("Cannot find a matching stream")
-        {
+        if is_missing_stream_error(&tail) {
             return Ok(json!({"hasAudio":false}));
         }
         tracing::warn!(%tail,"音频分析失败");

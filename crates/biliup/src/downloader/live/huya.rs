@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
-use md5::{Digest, Md5};
 use rand::Rng;
 use regex::Regex;
 use reqwest::Client;
@@ -757,7 +756,7 @@ fn build_anticode(stream_name: &str, anti_code: &str, presenter_uid: u64) -> Liv
         .map_err(|err| LiveError::custom(format!("获取系统时间失败: {err}")))?;
     let now_secs = now.as_secs();
     let seq_id = uid + now.as_millis() as u64;
-    let secret_hash = md5_hex(format!("{seq_id}|{ctype}|{platform_id}"));
+    let secret_hash = crate::md5_hex(format!("{seq_id}|{ctype}|{platform_id}").as_bytes());
     let convert_uid = rotl64(uid);
     let fm = urlencoding::decode(fm)
         .map_err(|err| LiveError::custom(format!("解码虎牙 fm 参数失败: {err}")))?
@@ -784,7 +783,7 @@ fn build_anticode(stream_name: &str, anti_code: &str, presenter_uid: u64) -> Liv
     // wap 平台(t=103)用原始 uid 参与 wsSecret 计算，其余平台用 convert_uid
     let calc_uid = if is_wap { uid } else { convert_uid };
     let secret_str = format!("{secret_prefix}_{calc_uid}_{stream_name}_{secret_hash}_{ws_time}");
-    let ws_secret = md5_hex(secret_str);
+    let ws_secret = crate::md5_hex(secret_str.as_bytes());
     let fs = query
         .get("fs")
         .cloned()
@@ -813,12 +812,6 @@ fn json_str<'a>(value: &'a Value, key: &str) -> LiveResult<&'a str> {
         .ok_or_else(|| LiveError::custom(format!("虎牙字段 {key} 为空")))
 }
 
-fn md5_hex(input: String) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(input.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
 fn rotl64(value: u64) -> u64 {
     (((value & 0xFFFF_FFFF) << 8) | ((value & 0xFFFF_FFFF) >> 24)) & 0xFFFF_FFFF
         | (value & !0xFFFF_FFFF)
@@ -837,15 +830,7 @@ fn generate_random_uid() -> u64 {
     }
 }
 
-fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#x22;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
+use crate::decode_html_entities;
 
 /// 返回 master m3u8 中第一个 #EXT-X-STREAM-INF 变体的 URI；媒体列表返回 None
 fn first_m3u8_variant(playlist: &str) -> Option<String> {
@@ -957,7 +942,7 @@ mod tests {
         opts.huya.mobile_api = false;
         let live = HuyaLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://www.huya.com/aliasroom".to_string(),
                 name: "huya-test".to_string(),
                 options: opts,

@@ -1,25 +1,18 @@
 //! Assistant tools share the editor's analysis queue, fingerprints and cancellation state.
-use super::super::{self as editor, Error, text_model::conversation::Tool};
-use super::{service::Service, views};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
+use super::{ToolSpec, service::Service, views};
 use futures::{FutureExt, StreamExt, stream};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    let mut spec: Value = serde_json::from_str(include_str!(concat!(
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-analysis-tools.json"
-    )))
-    .expect("bundled analysis tools");
+        "/../../build/editor-assets/agent-analysis-tools.json.br"
+    )));
+    let mut spec: Value = serde_json::from_str(&raw).expect("bundled analysis tools");
     if let Some(tools) = spec["tools"].as_array_mut() {
         for tool in tools {
             if tool["name"] == "media_rank"
@@ -37,32 +30,10 @@ static SPEC: LazyLock<Value> = LazyLock::new(|| {
             }
         }
     }
-    spec
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| {
-            (
-                tool["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&tool["inputSchema"]).expect("valid analysis schema"),
-            )
-        })
-        .collect()
+    ToolSpec::from_tools_value(spec)
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 
 fn analyzers(args: &Value) -> Result<Vec<String>, Error> {
@@ -198,11 +169,7 @@ impl Service {
                 "服务端工作台不支持按宿主机文件夹路径筛选素材，请指定工程素材 ID（media）",
             ));
         }
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知分析工具"))?
-            .validate(args)
-            .map_err(|e| invalid(format!("分析参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知分析工具", "分析参数无效：")?;
         let saved = editor::get(&self.pool, project).await?;
         let doc = &saved.document.project;
         let media = doc["media"]

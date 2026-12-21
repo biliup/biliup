@@ -41,6 +41,7 @@ import {
   type NodeConfig,
 } from '@/app/lib/fleet-config'
 import { PlatformPanels } from '@/app/ui/plugins'
+import PlatformTabs from '@/app/ui/PlatformTabs'
 import Global from '@/app/ui/plugins/global'
 import Developer from '@/app/ui/plugins/developer'
 import dashboard from '@/app/styles/dashboard.module.scss'
@@ -204,35 +205,14 @@ function ConfigForm({
             </div>
           </TabPane>
           <TabPane tab="平台设置" itemKey={TAB_PLATFORM}>
-            <div className={dashboard.platformLayout} data-tab={TAB_PLATFORM}>
-              <nav className={dashboard.platformNav} aria-label="平台列表">
-                {PLATFORMS.map((p) => (
-                  <button
-                    key={p.key}
-                    type="button"
-                    className={`${dashboard.platformNavItem} ${platform === p.key ? dashboard.platformNavItemActive : ''}`}
-                    aria-pressed={platform === p.key}
-                    onClick={() => setPlatform(p.key)}
-                  >
-                    {p.name}
-                  </button>
-                ))}
-              </nav>
-              <div className={dashboard.platformBody}>
-                {/* 与空间配置页一样全部挂载、只切 hidden，否则没挂载的字段不在表单值里 */}
-                {PLATFORMS.map((p) => (
-                  <section
-                    key={p.key}
-                    className={dashboard.platformPanel}
-                    hidden={platform !== p.key}
-                    aria-label={p.name}
-                    data-platform={p.key}
-                  >
-                    <p.Component entity={initValues} list={[]} bare />
-                  </section>
-                ))}
-              </div>
-            </div>
+            {/* 与空间配置页一样全部挂载、只切 hidden，否则没挂载的字段不在表单值里 */}
+            <PlatformTabs
+              panels={PLATFORMS}
+              activeKey={platform}
+              onChange={setPlatform}
+              entity={initValues}
+              list={[]}
+            />
           </TabPane>
           <TabPane tab="开发者选项" itemKey={TAB_DEVELOPER}>
             <div className={dashboard.pane} data-tab={TAB_DEVELOPER}>
@@ -290,6 +270,25 @@ function LoadFailed({ error, onRetry }: { error: unknown; onRetry: () => void })
   )
 }
 
+type ConflictDraft = { baseline: ConfigValues; draft: ConfigValues; clearAll?: boolean }
+
+function useFleetConflict<T>(mutate: () => Promise<T | undefined>, missingMessage: string) {
+  const pendingRestoreRef = useRef<ConflictDraft | null>(null)
+  const [conflictDraft, setConflictDraft] = useState<ConflictDraft | null>(null)
+  const refreshAndMerge = async () => {
+    if (!conflictDraft) return
+    pendingRestoreRef.current = conflictDraft
+    try {
+      const latest = await mutate()
+      if (!latest) throw new Error(missingMessage)
+    } catch (e) {
+      pendingRestoreRef.current = null
+      Toast.error({ content: errorMessage(e), duration: 6 })
+    }
+  }
+  return { conflictDraft, setConflictDraft, pendingRestoreRef, refreshAndMerge }
+}
+
 /** 保存中不再响应第二次提交（连点、回车） */
 function useSaving() {
   const busy = useRef(false)
@@ -326,8 +325,7 @@ export function FleetGlobalConfigPage({ canManage }: { canManage: boolean }) {
   const { data, error, isLoading, isValidating, mutate } = useSWR<FleetConfig>(FLEET_CONFIG_KEY, fetcher, SWR_OPTIONS)
   const apiRef = useRef<FormApi>(undefined)
   const snapshotRef = useRef<ConfigValues>({})
-  const pendingRestoreRef = useRef<{ baseline: ConfigValues; draft: ConfigValues; clearAll?: boolean } | null>(null)
-  const [conflictDraft, setConflictDraft] = useState<{ baseline: ConfigValues; draft: ConfigValues; clearAll?: boolean } | null>(null)
+  const { conflictDraft, setConflictDraft, pendingRestoreRef, refreshAndMerge } = useFleetConflict(mutate, '没有读到最新配置，请重试')
   const { saving, run } = useSaving()
 
   const save = (values: ConfigValues) =>
@@ -353,18 +351,6 @@ export function FleetGlobalConfigPage({ canManage }: { canManage: boolean }) {
       revalidate(FLEET_CONFIG_HISTORY_KEY).catch(() => undefined)
       revalidate(FLEET_NODES_KEY).catch(() => undefined)
     })
-
-  const refreshAndMerge = async () => {
-    if (!conflictDraft) return
-    pendingRestoreRef.current = conflictDraft
-    try {
-      const latest = await mutate()
-      if (!latest) throw new Error('没有读到最新配置，请重试')
-    } catch (e) {
-      pendingRestoreRef.current = null
-      Toast.error({ content: errorMessage(e), duration: 6 })
-    }
-  }
 
 
   if (isLoading) return <FleetConfigStatePage title={GLOBAL_TITLE}><Loading /></FleetConfigStatePage>
@@ -470,8 +456,7 @@ export function NodeOverrideSheet({
   const { data, error, isLoading, isValidating, mutate } = useSWR<NodeConfig>(node ? nodeConfigKey(node.id) : null, fetcher, SWR_OPTIONS)
   const apiRef = useRef<FormApi>(undefined)
   const snapshotRef = useRef<ConfigValues>({})
-  const pendingRestoreRef = useRef<{ baseline: ConfigValues; draft: ConfigValues; clearAll?: boolean } | null>(null)
-  const [conflictDraft, setConflictDraft] = useState<{ baseline: ConfigValues; draft: ConfigValues; clearAll?: boolean } | null>(null)
+  const { conflictDraft, setConflictDraft, pendingRestoreRef, refreshAndMerge } = useFleetConflict(mutate, '没有读到最新节点覆盖，请重试')
   const { saving, run } = useSaving()
   const where = node?.online ? `正在下发到 ${node.name}` : `${node?.name ?? '节点'} 上线后下发`
 
@@ -517,18 +502,6 @@ export function NodeOverrideSheet({
       await mutate()
       revalidate(FLEET_NODES_KEY).catch(() => undefined)
     })
-  }
-
-  const refreshAndMerge = async () => {
-    if (!conflictDraft) return
-    pendingRestoreRef.current = conflictDraft
-    try {
-      const latest = await mutate()
-      if (!latest) throw new Error('没有读到最新节点覆盖，请重试')
-    } catch (e) {
-      pendingRestoreRef.current = null
-      Toast.error({ content: errorMessage(e), duration: 6 })
-    }
   }
 
   const ready = !!node && !!data

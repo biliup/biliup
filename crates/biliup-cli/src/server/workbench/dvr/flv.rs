@@ -3,7 +3,7 @@
 //! 分段文件里的 `onMetaData` 写的是这个文件的时长和关键帧位置，对跨段、从中间起播的流都不成立，
 //! 而 mpegts.js 不依赖它（直播流本来就常常没有）。
 
-use super::{Clock, TimeMap, Tracker};
+use super::{Clock, TimeMap, VideoClock};
 use bytes::{BufMut, BytesMut};
 use std::io;
 
@@ -104,13 +104,18 @@ impl<'a> Header<'a> {
         out
     }
 
-    /// 响应开头：FLV 文件头 + 序列头（时间戳记为起播关键帧的时刻）。
-    pub(super) fn stream_header(&self, start_ts: u32) -> BytesMut {
-        let mut out = BytesMut::new();
+    /// 写入 FLV 文件头 + PreviousTagSize0。
+    pub(in crate::server::workbench) fn put_file_header(&self, out: &mut BytesMut) {
         out.put_slice(b"FLV\x01");
         out.put_u8(self.flags);
         out.put_u32(FILE_HEADER_SIZE as u32);
         out.put_u32(0);
+    }
+
+    /// 响应开头：FLV 文件头 + 序列头（时间戳记为起播关键帧的时刻）。
+    pub(super) fn stream_header(&self, start_ts: u32) -> BytesMut {
+        let mut out = BytesMut::new();
+        self.put_file_header(&mut out);
         for tag in &self.sequence_headers {
             put_tag(&mut out, tag, start_ts);
         }
@@ -131,7 +136,7 @@ pub(super) fn process(
     limit: usize,
     map: &TimeMap,
     clock: &mut Clock,
-    video: &mut Tracker,
+    video: &mut VideoClock,
 ) -> io::Result<usize> {
     let mut consumed = 0;
     while out.len() < limit {
@@ -187,7 +192,7 @@ pub(super) mod tests {
         };
         let mut out = BytesMut::new();
         let mut clock = Clock::default();
-        let mut video = Tracker::default();
+        let mut video = VideoClock::default();
         let used = process(&data, &mut out, usize::MAX, &map, &mut clock, &mut video).unwrap();
         assert_eq!(used, whole);
         let first = next_tag(&out).unwrap().unwrap();

@@ -12,9 +12,9 @@ use super::ha::handback::Handback;
 use super::model::{DesiredRoom, RoomSpec, TemplateSpec};
 use super::node_config::{self, ManagedConfig};
 use super::now_ms;
+use super::persist;
 use super::protocol::{Ack, DesiredState, FailedRoom, HeldRoom};
 use super::revoked::Revoked;
-use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::models::live_streamer::{InsertLiveStreamer, LiveStreamer};
 use crate::server::infrastructure::models::upload_streamer::{
     InsertUploadStreamer, UploadStreamer,
@@ -23,7 +23,6 @@ use crate::server::infrastructure::service_register::ServiceRegister;
 use crate::server::services::streamers::{
     AddStreamerError, add_streamer, delete_streamer, set_monitor_pause, update_streamer,
 };
-use error_stack::ResultExt;
 use ormlite::Model;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,53 +136,15 @@ pub fn read_state(path: &Path) -> Option<FleetState> {
 }
 
 fn load(path: &Path) -> Option<FleetState> {
-    let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<FleetState>(&text) {
-        Ok(state) if state.version == STATE_FILE_VERSION => Some(state),
-        Ok(state) => {
-            warn!(
-                version = state.version,
-                "{} has an unsupported version, ignoring it",
-                path.display()
-            );
-            None
-        }
-        Err(e) => {
-            warn!(error = %e, "{} is not valid, ignoring it", path.display());
-            None
-        }
-    }
-}
-
-fn save(path: &Path, state: &FleetState) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(state).change_context(AppError::Unknown)?;
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", tmp.display()))?;
-        file.write_all(&body).change_context(AppError::Unknown)?;
-        file.sync_all().change_context(AppError::Unknown)?;
-    }
-    std::fs::rename(&tmp, path)
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("could not write {}", path.display()))
+    persist::load_versioned_json(path, STATE_FILE_VERSION, |state: &FleetState| state.version)
 }
 
 /// 删掉 `fleet-state.json`：托管行从此是本地行
 pub fn forget(path: &Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => info!(
-            "{} removed, rooms that were managed by the fleet controller are local rooms now",
-            path.display()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(error = %e, "could not remove {}", path.display()),
-    }
+    persist::remove_file_if_exists(
+        path,
+        Some("rooms that were managed by the fleet controller are local rooms now"),
+    );
 }
 
 fn local_streamer(spec: &RoomSpec, template: Option<i64>, id: Option<i64>) -> Option<Value> {
@@ -422,7 +383,7 @@ impl Reconciler {
     }
 
     fn persist(&self) {
-        if let Err(e) = save(&self.path, &self.state) {
+        if let Err(e) = persist::save_json(&self.path, &self.state) {
             warn!(error = ?e, "could not write {}", self.path.display());
         }
     }
@@ -883,23 +844,14 @@ impl Reconciler {
         pair: bool,
     ) -> Result<(), String> {
         let applied = json!({ "spec": spec, "user_cookie": cookie });
-        let existing = self.state.templates.get(&id).cloned();
-        if let Some(existing) = &existing {
+        let mut local_id = None;
+        if let Some(existing) = self.state.templates.get(&id).cloned() {
             if existing.applied == applied {
                 return Ok(());
             }
             if pair && template_row_matches(&self.services, existing.local_id, spec, cookie).await {
-                self.state.templates.insert(
-                    id,
-                    ManagedTemplate {
-                        local_id: existing.local_id,
-                        applied,
-                    },
-                );
-                self.persist();
-                return Ok(());
-            }
-            if row_exists(&self.services, "uploadstreamers", existing.local_id).await {
+                local_id = Some(existing.local_id);
+            } else if row_exists(&self.services, "uploadstreamers", existing.local_id).await {
                 let row: InsertUploadStreamer =
                     local_template(spec, cookie, Some(existing.local_id))
                         .and_then(|value| serde_json::from_value(value).ok())
@@ -907,31 +859,25 @@ impl Reconciler {
                 row.update_all_fields(&self.services.pool)
                     .await
                     .map_err(|e| format!("保存投稿模板失败：{e}"))?;
-                self.state.templates.insert(
-                    id,
-                    ManagedTemplate {
-                        local_id: existing.local_id,
-                        applied,
-                    },
-                );
-                self.persist();
-                return Ok(());
+                local_id = Some(existing.local_id);
             }
         }
-        let row: InsertUploadStreamer = local_template(spec, cookie, None)
-            .and_then(|value| serde_json::from_value(value).ok())
-            .ok_or("投稿模板的格式不对")?;
-        let inserted = ormlite::Insert::insert(row, &self.services.pool)
-            .await
-            .map_err(|e| format!("保存投稿模板失败：{e}"))?;
-        info!(template = id, local = inserted.id, "fleet template added");
-        self.state.templates.insert(
-            id,
-            ManagedTemplate {
-                local_id: inserted.id,
-                applied,
-            },
-        );
+        let local_id = match local_id {
+            Some(id) => id,
+            None => {
+                let row: InsertUploadStreamer = local_template(spec, cookie, None)
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .ok_or("投稿模板的格式不对")?;
+                let inserted = ormlite::Insert::insert(row, &self.services.pool)
+                    .await
+                    .map_err(|e| format!("保存投稿模板失败：{e}"))?;
+                info!(template = id, local = inserted.id, "fleet template added");
+                inserted.id
+            }
+        };
+        self.state
+            .templates
+            .insert(id, ManagedTemplate { local_id, applied });
         self.persist();
         Ok(())
     }
@@ -1133,32 +1079,13 @@ mod tests {
     use crate::server::config::Config;
     use crate::server::core::download_manager::DownloadManager;
     use crate::server::fleet::model::DesiredTemplate;
+    use crate::server::fleet::test_support::StuckPlatform;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
     use crate::server::infrastructure::context::WorkerStatus;
     use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
-    use async_trait::async_trait;
-    use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
     use std::sync::{Arc, RwLock};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::reload;
-
-    /// 只认 `https://stuck.example/` 的平台；检测一直不返回，不会向任何真实平台发请求
-    struct StuckPlatform;
-
-    #[async_trait]
-    impl LivePlugin for StuckPlatform {
-        fn name(&self) -> &'static str {
-            "stuck"
-        }
-
-        fn matches(&self, url: &str) -> bool {
-            url.starts_with("https://stuck.example/")
-        }
-
-        async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-            std::future::pending().await
-        }
-    }
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1655,7 +1582,7 @@ mod tests {
         .unwrap();
         let mut state = FleetState::new("controller");
         state.adding.insert(1, "https://stuck.example/1".into());
-        save(&f.path(), &state).unwrap();
+        persist::save_json(&f.path(), &state).unwrap();
         let mut reconciler = f.reconciler(false).await;
         let ack = reconciler
             .apply(desired(

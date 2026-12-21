@@ -2,7 +2,7 @@
 use nom::bits::bits;
 use nom::bits::streaming::take;
 use nom::bytes::streaming::tag;
-use nom::combinator::{flat_map, map, map_res};
+use nom::combinator::{map, map_res};
 use nom::error::{Error, ErrorKind};
 use nom::multi::{length_data, many0};
 use nom::number::streaming::{be_f64, be_i16, be_i24, be_u8, be_u16, be_u24, be_u32};
@@ -54,12 +54,6 @@ pub enum TagData<'a> {
     Script,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Tag<'a> {
-    pub header: TagHeader,
-    pub data: TagData<'a>,
-}
-
 fn tag_type(input: &[u8]) -> IResult<&[u8], TagType> {
     map_res(be_u8, |tag_type| {
         Ok(match tag_type {
@@ -87,29 +81,6 @@ pub fn tag_header(input: &[u8]) -> IResult<&[u8], TagHeader> {
             stream_id,
         },
     )
-    .parse(input)
-}
-
-pub fn complete_tag(input: &[u8]) -> IResult<&[u8], Tag<'_>> {
-    flat_map(pair(tag_type, be_u24), |(tag_type, data_size)| {
-        map(
-            (
-                be_u24,
-                be_u8,
-                be_u24,
-                tag_data(tag_type, data_size as usize),
-            ),
-            move |(timestamp, timestamp_extended, stream_id, data)| Tag {
-                header: TagHeader {
-                    tag_type,
-                    data_size,
-                    timestamp: (u32::from(timestamp_extended) << 24) + timestamp,
-                    stream_id,
-                },
-                data,
-            },
-        )
-    })
     .parse(input)
 }
 
@@ -188,41 +159,6 @@ pub fn aac_audio_packet_header(input: &[u8]) -> IResult<&[u8], AACAudioPacketHea
     .parse(input)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct AACAudioPacket<'a> {
-    pub packet_type: AACPacketType,
-    pub aac_data: &'a [u8],
-}
-
-pub fn aac_audio_packet(input: &[u8], size: usize) -> IResult<&[u8], AACAudioPacket<'_>> {
-    if input.len() < size {
-        return Err(Err::Incomplete(Needed::new(size)));
-    }
-
-    if size < 1 {
-        return Err(Err::Incomplete(Needed::new(1)));
-    }
-
-    be_u8(input).and_then(|(_, packet_type)| {
-        Ok((
-            &input[size..],
-            AACAudioPacket {
-                packet_type: match packet_type {
-                    0 => AACPacketType::SequenceHeader,
-                    1 => AACPacketType::Raw,
-                    _ => {
-                        return Err(Err::Error::<nom::error::Error<&[u8]>>(Error::new(
-                            input,
-                            ErrorKind::Alt,
-                        )));
-                    }
-                },
-                aac_data: &input[1..size],
-            },
-        ))
-    })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioData<'a> {
     pub sound_format: SoundFormat,
@@ -241,65 +177,17 @@ pub fn audio_data(input: &[u8], size: usize) -> IResult<&[u8], AudioData<'_>> {
         return Err(Err::Incomplete(Needed::new(1)));
     }
 
-    let take_bits = (take(4usize), take(2usize), take(1usize), take(1usize));
-    bits::<_, _, Error<_>, _, _>(take_bits)(input).and_then(
-        |(_, (sformat, srate, ssize, stype))| {
-            let sformat = match sformat {
-                0 => SoundFormat::PCM_NE,
-                1 => SoundFormat::ADPCM,
-                2 => SoundFormat::MP3,
-                3 => SoundFormat::PCM_LE,
-                4 => SoundFormat::NELLYMOSER_16KHZ_MONO,
-                5 => SoundFormat::NELLYMOSER_8KHZ_MONO,
-                6 => SoundFormat::NELLYMOSER,
-                7 => SoundFormat::PCM_ALAW,
-                8 => SoundFormat::PCM_ULAW,
-                10 => SoundFormat::AAC,
-                11 => SoundFormat::SPEEX,
-                14 => SoundFormat::MP3_8KHZ,
-                15 => SoundFormat::DEVICE_SPECIFIC,
-                _ => {
-                    return Err(Err::Error::<nom::error::Error<&[u8]>>(Error::new(
-                        input,
-                        ErrorKind::Alt,
-                    )));
-                }
-            };
-            let srate = match srate {
-                0 => SoundRate::_5_5KHZ,
-                1 => SoundRate::_11KHZ,
-                2 => SoundRate::_22KHZ,
-                3 => SoundRate::_44KHZ,
-                _ => {
-                    return Err(Err::<nom::error::Error<&[u8]>>::Error(Error::new(
-                        input,
-                        ErrorKind::Alt,
-                    )));
-                }
-            };
-            let ssize = match ssize {
-                0 => SoundSize::Snd8bit,
-                1 => SoundSize::Snd16bit,
-                _ => return Err(Err::Error(Error::new(input, ErrorKind::Alt))),
-            };
-            let stype = match stype {
-                0 => SoundType::SndMono,
-                1 => SoundType::SndStereo,
-                _ => return Err(Err::Error(Error::new(input, ErrorKind::Alt))),
-            };
-
-            Ok((
-                &input[size..],
-                AudioData {
-                    sound_format: sformat,
-                    sound_rate: srate,
-                    sound_size: ssize,
-                    sound_type: stype,
-                    sound_data: &input[1..size],
-                },
-            ))
+    let (_, header) = audio_data_header(input)?;
+    Ok((
+        &input[size..],
+        AudioData {
+            sound_format: header.sound_format,
+            sound_rate: header.sound_rate,
+            sound_size: header.sound_size,
+            sound_type: header.sound_type,
+            sound_data: &input[1..size],
         },
-    )
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -449,35 +337,6 @@ pub fn avc_video_packet_header(input: &[u8]) -> IResult<&[u8], AVCVideoPacketHea
         },
     )
     .parse(input)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct AVCVideoPacket<'a> {
-    pub packet_type: AVCPacketType,
-    pub composition_time: i32,
-    pub avc_data: &'a [u8],
-}
-
-pub fn avc_video_packet(input: &[u8], size: usize) -> IResult<&[u8], AVCVideoPacket<'_>> {
-    if input.len() < size {
-        return Err(Err::Incomplete(Needed::new(size)));
-    }
-
-    if size < 4 {
-        return Err(Err::Incomplete(Needed::new(4)));
-    }
-    pair(packet_type, be_i24)
-        .parse(input)
-        .map(|(_, (packet_type, composition_time))| {
-            (
-                &input[size..],
-                AVCVideoPacket {
-                    packet_type,
-                    composition_time,
-                    avc_data: &input[4..size],
-                },
-            )
-        })
 }
 
 /// 视频 tag 头的形状：老式 FLV 是 `frame_type(4) | codec id(4)`，Enhanced-FLV（E-RTMP）
@@ -822,20 +681,12 @@ fn script_data_value_at(input: &[u8], depth: usize) -> IResult<&[u8], ScriptData
     })
 }
 
-pub fn script_data_objects(input: &[u8]) -> IResult<&[u8], Vec<ScriptDataObject<'_>>> {
-    script_data_objects_at(input, 0)
-}
-
 fn script_data_objects_at(input: &[u8], depth: usize) -> IResult<&[u8], Vec<ScriptDataObject<'_>>> {
     terminated(
         many0(|i| script_data_object_at(i, depth)),
         script_data_object_end,
     )
     .parse(input)
-}
-
-pub fn script_data_object(input: &[u8]) -> IResult<&[u8], ScriptDataObject<'_>> {
-    script_data_object_at(input, 0)
 }
 
 fn script_data_object_at(input: &[u8], depth: usize) -> IResult<&[u8], ScriptDataObject<'_>> {
@@ -870,10 +721,6 @@ pub fn script_data_date(input: &[u8]) -> IResult<&[u8], ScriptDataDate> {
         },
     )
     .parse(input)
-}
-
-pub fn script_data_ecma_array(input: &[u8]) -> IResult<&[u8], Vec<ScriptDataObject<'_>>> {
-    script_data_ecma_array_at(input, 0)
 }
 
 fn script_data_ecma_array_at(

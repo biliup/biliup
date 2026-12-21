@@ -62,8 +62,6 @@
 .workspace :global(.welcome) { height: 100%; display: grid; place-items: center; padding: 48px 24px 24px; overflow: auto; }
 .workspace :global(.modal) { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; }
 .workspace :global(.modal.wiz) { width: 640px; max-width: 100%; overflow: hidden; border-radius: 16px; }
-.workspace :global(.wiz-header) { display: flex; flex-direction: column; gap: 14px; padding: 20px 24px 16px; }
-.workspace :global(.wiz-brand) { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 .workspace :global(.wiz-panel) { padding: 22px 24px 20px; background: rgb(255 255 255 / 2%); border-top: 1px solid rgb(255 255 255 / 5%); }
 .workspace :global(.wiz-panel h1) { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.02em; }
 .workspace :global(.wiz-lead) { margin: 10px 0 18px; color: var(--muted); font-size: 14px; line-height: 1.6; }
@@ -72,7 +70,6 @@
 .workspace :global(.wiz-row > svg.lucide) { width: 20px; height: 20px; color: var(--muted); }
 .workspace :global(.wiz-row .grow) { flex: 1; min-width: 0; }
 .workspace :global(.wiz-row.recent:not(:disabled):hover) { border-color: var(--border-strong); background: var(--panel-2); }
-.workspace :global(.wiz-row .chev) { color: var(--dim); }
 .workspace :global(.wiz-name) { font-weight: 500; font-size: 14px; }
 .workspace :global(.wiz-sub) { font-size: 12px; color: var(--muted); margin-top: 1px; }
 .workspace :global(.wiz-cards) { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
@@ -81,9 +78,6 @@
 .workspace :global(.wiz-card:not(:disabled):hover) { border-color: var(--border-strong); }
 .workspace :global(.wiz-card span) { font-size: 12px; font-weight: 400; color: var(--muted); }
 .workspace :global(.wiz-card.active) { border-color: var(--fg); }
-.workspace :global(.wiz-shape-box) { height: 52px; width: 100%; display: flex; align-items: center; margin-bottom: 10px; }
-.workspace :global(.wiz-shape) { height: 100%; max-width: 100%; border: 1.5px solid var(--dim); border-radius: 4px; }
-.workspace :global(.wiz-card.active .wiz-shape) { border-color: var(--fg); }
 .workspace :global(.wiz-field) { display: flex; align-items: center; gap: 12px; min-height: 46px; padding: 6px 8px 6px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
 .workspace :global(.wiz-field > span:first-child) { width: 48px; flex: none; color: var(--muted); font-size: 12px; }
 .workspace :global(.wiz-field b) { font-weight: 500; flex: 1; }
@@ -93,12 +87,6 @@
 .workspace :global(.wiz-meta) { margin: 12px 0 0; font-size: 12px; color: var(--dim); }
 .workspace :global(.wiz-foot) { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 22px; }
 .workspace :global(.form-fields) { margin-top: 12px; }
-.workspace :global(.welcome-actions) { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.workspace :global(.welcome-actions .wiz-card) { padding: 14px; font-size: 14px; }
-.workspace :global(.welcome-actions .wiz-card svg.lucide) { width: 20px; height: 20px; color: var(--muted); margin-bottom: 10px; }
-.workspace :global(.welcome-label) { font-size: 11px; font-weight: 500; color: var(--muted); margin: 24px 0 8px; }
-.workspace :global(.welcome-empty) { margin: 0; font-size: 13px; }
-.workspace :global(.welcome-foot) { padding: 12px 24px; border-top: 1px solid rgb(255 255 255 / 5%); }
 /* Editor grid (wireframe) */
 .workspace :global(.app) {
   display: grid; height: 100vh; position: relative; overflow: clip;
@@ -287,20 +275,11 @@
 .workspace :global(.modal-layer) { position: fixed; inset: 0; background: rgb(0 0 0 / 60%); display: flex; flex-direction: column; z-index: 50; padding: 24px; overflow: auto; }
 .workspace :global(.modal-layer > .modal) { margin: auto; flex: none; }
 /* Onboarding wizard (wireframe .wiz-* with real checks) */
-.workspace :global(.wiz-header.row) { flex-direction: row; align-items: center; justify-content: space-between; }
 .workspace :global(.link-btn) { color: var(--muted); display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: var(--radius-sm); font-size: 12px; transition: background-color var(--biliup-duration-fast, 120ms) var(--biliup-ease-standard, ease), color var(--biliup-duration-fast, 120ms) var(--biliup-ease-standard, ease); }
 .workspace :global(.link-btn:not(:disabled):hover) { background: var(--raised); color: var(--fg); }
 .workspace :global(.link-btn svg.lucide) { width: 14px; height: 14px; }
-.workspace :global(.wiz-steps) { list-style: none; margin: 0; padding: 4px; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; background: rgb(255 255 255 / 4%); border-radius: 12px; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 5%); }
-.workspace :global(.wiz-steps button) { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; color: var(--muted); font-weight: 500; }
-.workspace :global(.wiz-steps button.current) { background: var(--raised); color: var(--fg); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 5%); }
-.workspace :global(.wiz-num) { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%); flex: none; }
-.workspace :global(.wiz-num svg.lucide) { width: 13px; height: 13px; }
-.workspace :global(.wiz-num.now) { background: var(--select-soft); color: var(--select); box-shadow: inset 0 0 0 1px rgb(41 151 255 / 30%); }
-.workspace :global(.wiz-num.done) { background: var(--biliup-accent-solid-bg, #0071e3); color: #ffffff; box-shadow: none; }
 .workspace :global(.wiz-foot p) { margin: 0; flex: 1; font-size: 12px; color: var(--muted); line-height: 1.5; }
 .workspace :global(.wiz-foot) { justify-content: space-between; gap: 20px; }
-.workspace :global(.wiz-btns) { display: flex; gap: 8px; flex: none; }
 .workspace :global(.wiz-check) { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); overflow: hidden; }
 .workspace :global(.wiz-check .wiz-row) { border: 0; border-radius: 0; }
 .workspace :global(.wiz-row.pending) { color: var(--muted); }
@@ -322,29 +301,10 @@
 .workspace :global(.wiz-note.warn) { background: rgb(255 214 10 / 8%); border: 1px solid rgb(255 214 10 / 25%); color: #f6d77b; }
 .workspace :global(.wiz-note.error) { background: rgb(255 69 58 / 8%); border: 1px solid rgb(255 69 58 / 30%); color: var(--error); }
 .workspace :global(.wiz-sub) { overflow: hidden; text-overflow: ellipsis; }
-.workspace :global(.wiz-plugins) { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
-.workspace :global(.wiz-section) { margin-top: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
 /* Settings › Plugins (D102): Add plugin…, the git URL row, the approval dialog. */
-.workspace :global(.wiz-section-row) { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
-.workspace :global(.wiz-plugins:has(.plugin-git)) { max-height: none; }
-.workspace :global(.plugin-git) { display: flex; gap: 6px; }
-.workspace :global(.plugin-git .field.input) { flex: 2; min-width: 0; }
-.workspace :global(.plugin-git .field.input.plugin-ref) { flex: 1; }
 .workspace :global(.wiz-fix .error) { color: var(--error); }
-.workspace :global(.wiz-fix .wiz-btns) { justify-content: flex-end; }
-.workspace :global(.wiz-fix.wiz-actions) { flex-direction: row; gap: 4px; padding-left: 40px; }
-.workspace :global(.plugin-approval-layer) { z-index: 60; align-items: center; justify-content: center; }
-.workspace :global(.plugin-approval) { width: min(520px, 100%); padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; }
-.workspace :global(.plugin-approval h2) { margin: 0; font-size: 17px; font-weight: 600; }
-.workspace :global(.plugin-facts) { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-.workspace :global(.plugin-fact) { display: grid; grid-template-columns: 130px 1fr; gap: 10px; }
-.workspace :global(.plugin-fact .k) { color: var(--dim); }
-.workspace :global(.plugin-fact .v) { font-family: var(--mono); color: var(--fg); overflow-wrap: anywhere; }
-.workspace :global(.plugin-asks p) { margin: 0 0 4px; font-size: 13px; color: var(--fg); }
-.workspace :global(.plugin-approval .wiz-btns) { justify-content: flex-end; }
 .workspace :global(.modal-layer.standalone) { background: var(--bg); }
 .workspace :global(.modal-layer.standalone::before) { content: ""; position: fixed; inset: 0 0 auto; height: 40px; -webkit-app-region: drag; }
-.workspace :global(.wiz-num.visited) { box-shadow: inset 0 0 0 1px rgb(255 255 255 / 25%); color: var(--fg); }
 /* Library tiles (wireframe .grid2/.tile/.thumb) */
 .workspace :global(.library) { position: relative; }
 .workspace :global(.library.dragging) { outline: 1px dashed var(--select); outline-offset: -6px; }
@@ -479,14 +439,6 @@
 .workspace :global(.agent-empty) { margin-block: auto; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 8px; text-align: center; }
 .workspace :global(.agent-empty-title) { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; text-wrap: balance; }
 .workspace :global(.agent-empty-name) { text-decoration: underline dotted var(--dim); text-decoration-thickness: 2px; text-underline-offset: 5px; overflow-wrap: anywhere; }
-.workspace :global(.agent-setup) { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--panel-2); font-size: 12px; }
-.workspace :global(.agent-setup.blocking) { border-color: rgb(255 214 10 / 35%); }
-.workspace :global(.agent-setup-head) { display: flex; gap: 8px; align-items: flex-start; }
-.workspace :global(.agent-setup-head > svg.lucide) { color: var(--warn); margin-top: 1px; }
-.workspace :global(.agent-setup-head .grow) { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.workspace :global(.agent-setup-detail) { color: var(--muted); line-height: 1.45; }
-.workspace :global(.agent-setup-fix) { display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
-.workspace :global(.agent-setup-again) { align-self: flex-start; }
 .workspace :global(.agent-error) { margin: 0 12px 8px; display: flex; align-items: flex-start; gap: 6px; }
 .workspace :global(.agent-error span) { flex: 1; }
 .workspace :global(.agent-error .icon-btn) { width: 20px; height: 20px; color: inherit; }
@@ -537,7 +489,6 @@
 .workspace :global(.recent-search input) { flex: 1; min-width: 0; }
 .workspace :global(.recent-none) { font-size: 11px; color: var(--dim); padding: 4px 2px; }
 .workspace :global(.turn-cleanup) { display: flex; align-items: center; gap: 8px; padding: 2px 4px; font-size: 11px; color: var(--dim); }
-.workspace :global(.turn-cleanup-done) { color: var(--muted); }
 .workspace :global(.turn-undo-reason) { padding: 0 4px 4px; font-size: 11px; color: var(--muted); line-height: 1.4; }
 .workspace :global(.composer) { flex: none; margin: 0 12px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--panel-2); display: flex; flex-direction: column; }
 .workspace :global(.composer:focus-within) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
@@ -637,7 +588,6 @@
 .workspace :global(.model-pick) { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 6px 8px; text-align: left; }
 .workspace :global(.model-pick .grow) { overflow: hidden; text-overflow: ellipsis; display: block; white-space: nowrap; }
 .workspace :global(.model-pick:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
-.workspace :global(.choice-detail) { font-size: 11px; color: var(--dim); }
 .workspace :global(.choice-star) { width: 20px; height: 20px; }
 .workspace :global(.choice-star.on svg.lucide) { color: var(--warn); fill: currentColor; }
 .workspace :global(.choice-search) { display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px; border-bottom: 1px solid var(--border); margin-bottom: 3px; }
@@ -748,7 +698,6 @@
 .workspace :global(.export-fields) { margin-top: 12px; }
 .workspace :global(.export-label) { margin: 16px 0 8px; }
 .workspace :global(.export-note) { margin: 0 auto 0 0; font-size: 12px; color: var(--muted); }
-.workspace :global(.export-replace) { margin-left: 10px; height: 24px; }
 .workspace :global(.export-status) { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; font-variant-numeric: tabular-nums; margin-bottom: 8px; }
 .workspace :global(.export-bar) { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
 .workspace :global(.export-bar > div) { height: 100%; background: var(--fg); border-radius: 3px; transition: width 0.2s linear; }
@@ -756,8 +705,6 @@
 @keyframes export-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 .workspace :global(.export-btn) { margin-right: 4px; }
 /* F32 (D175): Skip setup, top right of the wizard. */
-.workspace :global(.wiz > .wiz-header:has(.wiz-skip)) { position: relative; }
-.workspace :global(.wiz-skip) { position: absolute; top: 14px; right: 18px; height: 28px; }
 /* F4 (D171): the Advanced row under the quality cards. */
 .workspace :global(.export-options) { display: contents; margin: 0; padding: 0; border: 0; min-width: 0; }
 .workspace :global(.export-advanced-toggle) { display: inline-flex; align-items: center; gap: 4px; margin-top: 10px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
@@ -1078,25 +1025,10 @@
 .workspace :global(.lib-alias) { padding: 6px 8px; border-radius: var(--radius-sm); background: var(--select-soft); color: var(--muted); line-height: 1.4; }
 .workspace :global(.lib-notice a) { color: var(--muted); }
 /* The Capture tab (D98). */
-.workspace :global(.capture-devices) { display: flex; flex-direction: column; gap: 2px; }
-.workspace :global(.capture-row) { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: var(--radius-sm); min-height: 36px; }
-.workspace :global(.capture-row:hover) { background: var(--raised); }
-.workspace :global(.capture-row > svg.lucide) { width: 15px; height: 15px; color: var(--muted); flex: none; }
-.workspace :global(.capture-row .capture-name) { flex: 1; min-width: 0; display: flex; flex-direction: column; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.workspace :global(.capture-row .capture-sub) { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
-.workspace :global(.capture-row.later .capture-name) { color: var(--muted); }
-.workspace :global(.capture-row .capture-note) { font-size: 11px; color: var(--dim); white-space: nowrap; }
-.workspace :global(.capture-row .small-btn svg.lucide) { width: 12px; height: 12px; }
-.workspace :global(.capture-row.recording) { background: rgb(255 69 58 / 8%); }
 .workspace :global(.capture-timer) { display: inline-flex; align-items: center; gap: 4px; font: 12px var(--mono); font-variant-numeric: tabular-nums; color: var(--error); }
 .workspace :global(.capture-timer svg.lucide) { width: 12px; height: 12px; animation: capture-pulse 1.2s ease-in-out infinite; }
 @keyframes capture-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .workspace :global(.capture-timer svg.lucide) { animation: none; } }
-.workspace :global(.capture-missing) { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
-.workspace :global(.capture-missing .wiz-cmd) { align-self: stretch; }
-.workspace :global(.capture-saved) { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--ok); }
-.workspace :global(.capture-saved svg.lucide) { width: 13px; height: 13px; flex: none; }
-.workspace :global(.capture-saved span) { flex: 1; min-width: 0; color: var(--fg); }
 /* The Generate tab (D99). */
 .workspace :global(.gen-form) { display: flex; flex-direction: column; gap: 8px; }
 .workspace :global(.gen-prompt) { resize: vertical; min-height: 72px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); color: var(--fg); font: 13px/1.45 var(--font); padding: 6px 8px; outline: 0; }
@@ -1145,13 +1077,6 @@
 .workspace :global(.approval-sub) { font-size: 11px; color: var(--muted); }
 .workspace :global(.approval-btns) { display: flex; justify-content: flex-end; gap: 8px; }
 /* Plugin contributions (D103): a small label with the plugin's name under a tile, next to a check's title. */
-.workspace :global(.source-label) { padding: 0 7px 6px; font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-.workspace :global(.plugin-comp-thumb) { background: linear-gradient(135deg, #2b2e36, #17181c); }
-.workspace :global(.plugin-comp-thumb svg) { width: 22px; height: 22px; }
-.workspace :global(.plugin-browse) { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
-.workspace :global(.wiz-plugins > *) { flex-shrink: 0; }
-.workspace :global(.plugin-browse-row) { display: flex; gap: 8px; align-items: flex-start; }
-.workspace :global(.plugin-browse-tags) { font-size: 10px; color: var(--muted); }
 /* Export dialog: captions and subtitles (D105). */
 .workspace :global(.export-subs) { display: grid; gap: 2px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
 .workspace :global(.export-sub-row) { display: flex; align-items: center; gap: 10px; min-height: 30px; font-size: 13px; }
@@ -1159,37 +1084,9 @@
 .workspace :global(.export-sub-row select) { margin-left: auto; height: 26px; font-size: 12px; }
 .workspace :global(.export-sub-row .seg + .muted) { margin-left: auto; }
 /* Phase 9: environments (D106) and the remote file browser (D107). */
-.workspace :global(.env-chip) { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; -webkit-app-region: no-drag; }
-.workspace :global(.env-chip:hover) { border-color: var(--border-strong); color: var(--fg); }
-.workspace :global(.env-chip svg.lucide) { width: 13px; height: 13px; flex: none; }
-.workspace :global(.env-chip .dot) { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
-.workspace :global(.env-chip[data-state="connected"] .dot) { background: var(--ok); }
-.workspace :global(.env-chip[data-state="error"] .dot) { background: var(--error); }
-.workspace :global(.env-chip[data-kind="remote"]) { color: var(--fg); }
-.workspace :global(.wiz-header.row .grow) { flex: 1; }
-.workspace :global(.wiz-header.row) { gap: 10px; }
-.workspace :global(.wiz-brand.small) { font-size: 17px; }
-.workspace :global(.env-actions) { justify-content: flex-end; margin-top: 12px; }
-.workspace :global(.env-add) { margin-top: 14px; }
-.workspace :global(.env-add .wiz-field > span:first-child) { width: 56px; }
-.workspace :global(.env-rename) { display: flex; gap: 6px; align-items: center; }
-.workspace :global(.env-rename input) { flex: 1; min-width: 0; }
-.workspace :global(.env-ports) { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .workspace :global(.wiz-note.ok) { background: rgb(48 209 88 / 8%); border: 1px solid rgb(48 209 88 / 25%); color: var(--ok); }
 .workspace :global(.wiz-sub.ok) { color: var(--ok); }
 .workspace :global(.wiz-sub.error) { color: var(--error); }
-.workspace :global(.remote-browser) { width: 680px; }
-.workspace :global(.remote-path) { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
-.workspace :global(.remote-path .grow) { flex: 1; min-width: 0; }
-.workspace :global(.remote-list) { display: flex; flex-direction: column; height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 4px; }
-.workspace :global(.remote-list[data-loading="true"]) { opacity: 0.6; }
-.workspace :global(.remote-entry) { display: flex; align-items: center; gap: 9px; padding: 6px 9px; border-radius: 7px; text-align: left; font-size: 13px; flex: none; }
-.workspace :global(.remote-entry:hover) { background: var(--raised); }
-.workspace :global(.remote-entry.active) { background: var(--select-soft); color: var(--fg); }
-.workspace :global(.remote-entry svg.lucide) { width: 15px; height: 15px; color: var(--muted); flex: none; }
-.workspace :global(.remote-entry[data-project="true"] svg.lucide) { color: var(--select); }
-.workspace :global(.remote-entry .grow) { flex: 1; min-width: 0; }
-.workspace :global(.remote-empty) { padding: 12px; }
 .workspace :global(.wiz-sub.warn) { color: var(--warn); }
 /* This Mac (D114): microphone, camera and screen takes. */
 .workspace :global(.capture-browser) { display: flex; flex-direction: column; gap: 8px; }
@@ -1211,8 +1108,6 @@
 .workspace :global(.layout-glyph.br::after) { right: 1px; bottom: 1px; }
 .workspace :global(.layout-glyph.side::after) { right: 0; top: 0; width: 7px; height: 100%; border-radius: 0 1px 1px 0; }
 .workspace :global(.capture-access) { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
-.workspace :global(.capture-actions) { display: flex; gap: 6px; flex-wrap: wrap; }
-.workspace :global(.capture-record) { align-self: flex-start; }
 .workspace :global(.capture-countdown) { font: 600 22px var(--mono); font-variant-numeric: tabular-nums; min-width: 24px; color: var(--error); }
 .workspace :global(.agent-take) { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
 .workspace :global(.capture-message.saved) { color: var(--ok); }
@@ -1241,12 +1136,8 @@
 .workspace :global(.model-settings .wiz-row) { display: flex; gap: 8px; }
 .workspace :global(.model-settings .model-name) { flex: 1 1 160px; min-width: 0; }
 .workspace :global(.check-row) { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.workspace :global(.color-row) { display: flex; align-items: center; gap: 10px; }
-.workspace :global(.color-row input[type="color"]) { width: 36px; height: 26px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: none; }
 .workspace :global(.aspect-seg) { display: inline-flex; }
 .workspace :global(.aspect-seg button) { min-width: 52px; }
-.workspace :global(.num-input) { width: 100%; background: none; border: 0; color: var(--fg); text-align: right; outline: 0; font-variant-numeric: tabular-nums; }
-.workspace :global(.num-input:focus-visible) { outline: none; }
 .workspace :global(.modal.sheet) { width: 560px; max-width: 100%; max-height: calc(100vh - 48px); overflow: auto; }
 .workspace :global(.shortcut-list) { padding: 4px 0 8px; }
 .workspace :global(.shortcut-group) { padding: 10px 14px 4px; }
@@ -1636,21 +1527,6 @@
 /* #15: the New project form. */
 .workspace :global(.wiz-cards.presets) { gap: 6px; }
 .workspace :global(.wiz-cards.presets .wiz-card) { padding: 9px 10px; }
-.workspace :global(.wiz-cards.presets .wiz-shape-box) { height: 34px; margin-bottom: 6px; }
-.workspace :global(.wiz-card.custom-card) { flex-direction: row; align-items: center; gap: 10px; width: 100%; margin-top: 6px; padding: 9px 12px; }
-.workspace :global(.wiz-card.custom-card > svg.lucide) { color: var(--muted); }
-.workspace :global(.custom-card-text) { display: flex; flex-direction: column; color: var(--fg); font-size: 13px !important; font-weight: 500 !important; }
-.workspace :global(.custom-fields) { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.workspace :global(.wiz-mini) { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
-.workspace :global(.wiz-mini input), .workspace :global(.wiz-mini select) { height: 30px; width: 84px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); font: 13px var(--font); outline: 0; }
-.workspace :global(.wiz-mini select) { width: 104px; appearance: none; cursor: pointer; }
-.workspace :global(.wiz-mini input:focus), .workspace :global(.wiz-mini select:focus) { border-color: var(--accent); }
-.workspace :global(.wiz-mini input:focus-visible), .workspace :global(.wiz-mini select:focus-visible) { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 2px; }
-.workspace :global(.wiz-mini.colour input) { width: 44px; padding: 2px; cursor: pointer; }
-.workspace :global(.aspect-lock) { margin-bottom: 1px; }
-.workspace :global(.aspect-lock.on) { color: var(--fg); }
-.workspace :global(.wiz-toggle) { display: flex; align-items: center; gap: 8px; margin: 10px 0 12px; font-size: 13px; cursor: pointer; }
-.workspace :global(.wiz-toggle span) { color: var(--muted); font-size: 12px; }
 /* #17: the recording bar, the level meter, device pickers and options. */
 .workspace :global(.record-bar) { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-2); }
 .workspace :global(.record-bar.idle) { flex-direction: row; align-items: center; gap: 12px; }
@@ -1706,18 +1582,6 @@
 .workspace :global(.opt-check.on) { color: var(--fg); }
 .workspace :global(.opt-check.disabled) { opacity: 0.45; cursor: default; }
 /* #17: the floating mini recorder window. */
-.workspace:global(.mini-window), .workspace:global(.mini-window #root), .workspace:global(:has(body.mini-window)) { background: transparent; }
-.workspace :global(.mini-recorder) { position: relative; display: flex; align-items: center; gap: 8px; height: 100%; padding: 0 10px 0 12px; border-radius: 14px; background: rgb(22 22 22 / 94%); border: 1px solid rgb(255 255 255 / 12%); -webkit-app-region: drag; }
-.workspace :global(.mini-drag) { position: absolute; inset: 0; }
-.workspace :global(.mini-dot) { position: relative; color: var(--error); display: inline-flex; }
-.workspace :global(.mini-recorder.recording .mini-dot svg.lucide) { animation: capture-pulse 1.2s ease-in-out infinite; }
-.workspace :global(.mini-recorder.paused .mini-dot) { color: var(--warn); }
-.workspace :global(.mini-time) { position: relative; font: 600 16px var(--mono); font-variant-numeric: tabular-nums; min-width: 48px; }
-.workspace :global(.mini-name) { position: relative; flex: 1; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.workspace :global(.mini-btn) { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; color: var(--fg); -webkit-app-region: no-drag; }
-.workspace :global(.mini-btn:hover) { background: rgb(255 255 255 / 10%); }
-.workspace :global(.mini-btn.stop) { background: var(--fg); color: #000; }
-.workspace :global(.mini-btn.stop svg.lucide) { width: 12px; height: 12px; fill: currentColor; }
 /* #21: number fields scrub. */
 .workspace :global(.num-field .k) { cursor: ew-resize; user-select: none; }
 .workspace :global(.num-field .v:not(:focus)) { cursor: ew-resize; }
@@ -1736,15 +1600,7 @@
 .workspace :global(.provider-mark .provider-logo) { width: 100%; height: 100%; display: block; }
 .workspace :global(.provider-wordmark) { font-weight: 600; letter-spacing: -0.01em; color: var(--fg); }
 .workspace :global(.composer-choices .choice .provider-wordmark) { font-size: 12px; }
-.workspace :global(.choice-head) { padding: 4px 8px 2px; font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
-.workspace :global(.choice-foot) { padding: 6px 8px 2px; font-size: 11px; color: var(--dim); border-top: 1px solid var(--border); margin-top: 3px; }
-.workspace :global(.choice-menu.model-menu) { flex-direction: row; padding: 0; overflow: hidden; }
-.workspace :global(.model-rail) { display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; border-right: 1px solid var(--border); flex: none; }
-.workspace :global(.model-rail-btn) { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 6px; }
-.workspace :global(.model-rail-btn.active) { background: var(--raised); }
-.workspace :global(.model-list) { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 4px; overflow-y: auto; }
 .workspace :global(.model-name) { display: inline-flex; align-items: center; gap: 6px; }
-.workspace :global(.new-badge) { padding: 0 4px; border-radius: 3px; font: 600 9px/14px var(--font); letter-spacing: 0.04em; color: var(--select); background: var(--select-soft); }
 .workspace :global(.model-key) { font: 11px var(--mono); color: var(--dim); }
 .workspace :global(.picker-row) { flex: none; }
 .workspace :global(.record-ctl), .workspace :global(.record-bar .capture-timer), .workspace :global(.record-bar .capture-countdown) { flex: none; }
@@ -1841,12 +1697,6 @@
 /* Adapted: app/ui/editor/controls/update.css */
 /* #102 (D276): the update toast, bottom right over every screen, above the overlay scrollbars like
    the banners (D239: 2147483500 > the scrollbar layer's 2147483000). */
-.workspace :global(.update-toasts) { position: fixed; right: 16px; bottom: 44px; width: min(420px, calc(100vw - 32px)); z-index: 2147483500; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
-.workspace :global(.update-toast .banner-text) { display: flex; flex-direction: column; gap: 2px; position: relative; }
-.workspace :global(.update-toast strong) { font-weight: 600; color: var(--fg); }
-.workspace :global(.update-toast .update-sub) { color: var(--muted); }
-.workspace :global(.update-toast .update-progress) { position: absolute; left: 0; bottom: -8px; height: 2px; background: currentColor; opacity: 0.35; transition: width 0.2s linear; }
-.workspace :global(.update-toast[data-kind="downloading"]) { overflow: hidden; }
 /* A small switch drawn on the checkbox itself. */
 /* A control disabled by a Labs flag: the wrapper takes the hover (a disabled button gets none). */
 /* Adapted: app/ui/editor/onboarding/wizard.css */
@@ -1867,11 +1717,6 @@
   border-radius: 0;
   background: var(--panel);
 }
-.workspace :global(.modal-layer.standalone .wiz-header) { --wiz-gutter: max(40px, calc((100% - 600px) / 2)); flex: none; gap: 0; padding: 0 0 14px; -webkit-app-region: drag; user-select: none; }
-.workspace :global(.modal-layer.standalone .wiz-header button) { -webkit-app-region: no-drag; }
-.workspace :global(.modal-layer.standalone .wiz-brand) { height: 46px; display: flex; align-items: center; padding-left: 84px; font-size: 15px; }
-.workspace :global(.modal-layer.standalone .wiz-skip) { top: 9px; right: 14px; }
-.workspace :global(.modal-layer.standalone .wiz-steps) { margin: 4px var(--wiz-gutter) 0; }
 .workspace :global(.modal-layer.standalone .wiz-panel) { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: none; padding: 20px max(40px, calc((100% - 600px) / 2)) 32px; }
 @media (max-width: 640px) {
   .workspace :global(.modal-layer.standalone .wiz-header) { --wiz-gutter: 24px; }
@@ -1881,42 +1726,22 @@
 /* D277: the agents' and keyed providers' marks on the setup wizard and Settings rows, the size of the lucide icons beside them. */
 .workspace :global(.wiz-row > svg.wiz-mark) { flex: none; width: 20px; height: 20px; color: var(--fg); }
 /* D281: a plugin's own icon, its shape in the row's text colour (PluginIcon). */
-.workspace :global(.plugin-mark) { flex: none; display: inline-block; width: 20px; height: 20px; background-color: currentColor; color: var(--fg); -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; -webkit-mask-size: contain; mask-size: contain; }
-.workspace :global(.pm-icon .plugin-mark) { width: 16px; height: 16px; color: var(--fg); }
 /* Adapted: app/ui/editor/onboarding/welcome.css */
 /* D243 (#79): Welcome fills the compact window; no card inside a frame. #root raises these over
    the older .welcome rules in styles.css. */
 .workspace :global(.welcome) { height: 100%; display: flex; flex-direction: column; place-items: stretch; padding: 0; overflow: hidden; background: var(--panel); }
 /* The bar under the traffic lights: the window's drag region; its buttons aren't. */
-.workspace :global(.welcome-bar) { flex: none; display: flex; align-items: center; gap: 8px; height: 46px; padding: 0 14px 0 84px; -webkit-app-region: drag; user-select: none; }
-.workspace :global(.welcome-bar button) { -webkit-app-region: no-drag; }
-.workspace :global(.welcome-body) { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 /* One column, as wide as the window up to a reading width, centred when the window is wider. */
-.workspace :global(.welcome-main) { max-width: 680px; margin: 0 auto; padding: 18px 40px 32px; background: none; border: 0; }
-.workspace :global(.welcome-main[data-new-project="true"]) { padding-top: 8px; }
-.workspace :global(.welcome-hero) { display: flex; align-items: center; gap: 16px; }
-.workspace :global(.welcome-logo) { width: 64px; height: 64px; flex: none; margin: -4px; }
-.workspace :global(.welcome-titles) { min-width: 0; }
-.workspace :global(.welcome-brand) { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--muted); margin-bottom: 2px; }
-.workspace :global(.welcome-main h1) { font-size: 26px; }
-.workspace :global(.welcome-main .wiz-lead) { margin: 14px 0 20px; }
-.workspace :global(.welcome-actions .wiz-card) { padding: 16px; background: var(--bg); }
-.workspace :global(.welcome-actions .wiz-card:not(:disabled):hover) { background: var(--panel-2); }
-.workspace :global(.welcome-foot) { flex: none; padding: 10px 40px; border-top: 1px solid var(--border); background: var(--panel); }
 @media (max-width: 640px) {
   .workspace :global(.welcome-main) { padding-left: 24px; padding-right: 24px; }
   .workspace :global(.welcome-foot) { padding-left: 24px; padding-right: 24px; }
 }
 /* D295: Cancel and Create stay in view, pinned to the bottom of the scrolling body above the status
    foot, however tall the form gets (Custom open, a short window). */
-.workspace :global(.welcome-main[data-new-project="true"]) { padding-bottom: 0; }
-.workspace :global(.new-project-foot) { position: sticky; bottom: 0; z-index: 1; margin: 16px -40px 0; padding: 12px 40px 14px; background: var(--panel); border-top: 1px solid var(--border); }
-.workspace :global(.fps-row) { display: flex; margin-top: 8px; }
 @media (max-width: 640px) {
   .workspace :global(.new-project-foot) { margin-left: -24px; margin-right: -24px; padding-left: 24px; padding-right: 24px; }
 }
 /* Scrolling a field into view (Tab, a click) keeps it above the pinned foot. */
-.workspace :global(.welcome-body:has(.new-project-foot)) { scroll-padding-bottom: 76px; }
 /* Adapted: app/ui/editor/panels/audio/audio.css */
 /* The Audio and Sound effects tabs (D249, D250): one search field, plain selects, plain lists. No pills. */
 .workspace :global(.sound-browser .lib-selects) { display: flex; gap: 6px; align-items: center; }
@@ -1937,8 +1762,6 @@
 .workspace :global(.lib-folder .icon-btn svg.lucide) { width: 13px; height: 13px; }
 .workspace :global(.lib-folder[data-missing="true"]) { opacity: 0.6; }
 .workspace :global(.lib-folder-list > .muted) { padding: 6px 10px 8px; line-height: 1.45; border-top: 1px solid var(--border); }
-.workspace :global(.lib-explain) { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
-.workspace :global(.lib-explain p) { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
 .workspace :global(.lib-key) { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; color: var(--muted); line-height: 1.45; }
 .workspace :global(.lib-key a) { color: var(--fg); }
 .workspace :global(.lib-key-row) { display: flex; gap: 6px; width: 100%; }
@@ -1949,16 +1772,10 @@
 .workspace :global(.lib-generate-head .icon-btn svg.lucide) { width: 13px; height: 13px; }
 .workspace :global(.lib-generate textarea.input) { width: 100%; resize: vertical; min-height: 44px; padding: 6px 8px; font: inherit; font-size: 12px; line-height: 1.4; }
 .workspace :global(.lib-generate svg.spin) { width: 12px; height: 12px; vertical-align: -2px; }
-.workspace :global(.lib-generate-done) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--muted); }
-.workspace :global(.lib-generate-done > svg.lucide) { width: 13px; height: 13px; color: var(--ok, var(--select)); }
-.workspace :global(.lib-generate-done .link-btn) { display: inline-flex; align-items: center; gap: 4px; }
-.workspace :global(.lib-generate-done .link-btn svg.lucide) { width: 12px; height: 12px; }
 .workspace :global([data-testid="music-app-summary"] .lib-folder) { padding-top: 5px; padding-bottom: 5px; }
 .workspace :global([data-testid="music-app-summary"] .lib-folder-name) { white-space: normal; line-height: 1.35; }
 /* Adapted: app/ui/editor/panels/skills/skills.css */
 /* The Skills tab and the composer's / picker (D232, issue #60). */
-.workspace :global(.skills-intro) { color: var(--muted); line-height: 1.45; }
-.workspace :global(.skills-intro kbd) { font-family: var(--mono); font-size: 11px; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--panel-2); }
 .workspace :global(.skill-call) { flex: none; font-family: var(--mono); font-size: 11px; color: var(--dim); }
 .workspace :global(.brand-hero) { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel-2); }
 .workspace :global(.brand-hero-title) { font-weight: 600; font-size: 13px; }
@@ -1989,11 +1806,6 @@
 .workspace :global(.capture-composite) { flex: none; }
 .workspace :global(.composite-error) { position: absolute; inset: auto 8px 8px 8px; }
 /* The chosen screen or window; a click opens the picker. */
-.workspace :global(.capture-chosen) { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); text-align: left; min-width: 0; }
-.workspace :global(.capture-chosen:not(:disabled):hover) { border-color: var(--border-strong); }
-.workspace :global(.capture-chosen svg.lucide) { width: 14px; height: 14px; color: var(--muted); flex: none; }
-.workspace :global(.capture-chosen-name) { flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.workspace :global(.capture-chosen-change) { font-size: 11px; color: var(--select); flex: none; }
 /* D267 (issue #96): Record sits alone at the top of the tab: a plain full-width button (not a pill,
    no box around it); mid-take the timer and controls take its place, also without a box. */
 .workspace :global(.capture-browser .record-button) { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 36px; padding: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--raised); color: var(--fg); font-weight: 500; flex: none; }
@@ -2021,8 +1833,6 @@
 .workspace :global(.gen-model-name) { font-size: 13px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .workspace :global(.gen-model-sub) { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .workspace :global(.gen-model.later .gen-model-sub) { color: var(--warn); }
-.workspace :global(.gen-model-price) { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.workspace :global(.gen-model.active .gen-model-price) { color: var(--fg); }
 /* A lab's mark in a small tile. */
 .workspace :global(.gen-mark) { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--fg); }
 .workspace :global(.gen-mark-logo) { width: 14px; height: 14px; display: block; }
@@ -2127,7 +1937,6 @@
 .workspace :global(.shortcut-head) { display: flex; align-items: center; gap: 10px; padding: 12px 14px 0; }
 .workspace :global(.shortcut-preset) { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .workspace :global(.shortcut-preset select) { min-width: 160px; }
-.workspace :global(.shortcut-lead) { margin: 8px 14px 0; font-size: 11px; line-height: 1.5; color: var(--dim); }
 .workspace :global(.shortcut-clashes) { margin: 10px 14px 0; padding: 8px 10px; border: 1px solid rgb(255 214 10 / 35%); border-radius: var(--radius-sm); background: rgb(255 214 10 / 8%); color: var(--warn); font-size: 12px; line-height: 1.7; }
 .workspace :global(.shortcut-none) { font-size: 11px; color: var(--dim); }
 .workspace :global(.shortcut-edit) { border-bottom: 1px solid var(--border); }
@@ -2339,7 +2148,6 @@
 .workspace :global(.recording-selection-search) {display:flex;gap:6px;}
 .workspace :global(.recording-selection-search .field) {width:100%;min-width:0;}
 .workspace :global(.suggestion-tools) {display:flex;flex-direction:column;gap:10px;flex:none;}
-.workspace :global(.suggestion-source) {font-size:13px;overflow-wrap:anywhere;}
 .workspace :global(.suggestion-filters) {display:flex;gap:8px;}
 .workspace :global(.suggestion-filters select) {width:50%;min-width:0;}
 .workspace :global(.suggestion-list) {padding:0 12px 12px;display:flex;flex-direction:column;gap:10px;}

@@ -112,7 +112,7 @@ mod tests {
     const REFUSED: &str = "http://127.0.0.1:1/";
 
     async fn send_error(url: &str) -> reqwest::Error {
-        reqwest::Client::new().get(url).send().await.unwrap_err()
+        crate::http_client().get(url).send().await.unwrap_err()
     }
 
     /// 读完请求头就回 `status` 的本地 HTTP 服务
@@ -150,7 +150,7 @@ mod tests {
                 sockets.push(socket);
             }
         });
-        let timeout = reqwest::Client::new()
+        let timeout = crate::http_client()
             .get(&url)
             .timeout(Duration::from_millis(200))
             .send()
@@ -186,7 +186,7 @@ mod tests {
         let policy = ExponentialBackoff::builder()
             .retry_bounds(Duration::from_millis(1), Duration::from_millis(2))
             .build_with_max_retries(1);
-        let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
+        let client = reqwest_middleware::ClientBuilder::new(crate::http_client())
             .with(RetryTransientMiddleware::new_with_policy(policy))
             .build();
         let error = client.get(REFUSED).send().await.unwrap_err();
@@ -198,7 +198,7 @@ mod tests {
     }
 
     fn request_error_with_secret_url() -> reqwest::Error {
-        reqwest::Client::new()
+        crate::http_client()
             .get("://invalid")
             .build()
             .unwrap_err()

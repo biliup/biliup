@@ -1,6 +1,6 @@
 //! Independent web search for every assistant provider; no Claude Code or host process.
 //! Provider contract: https://api-dashboard.search.brave.com/app/documentation/web-search/query
-use super::super::{self as editor, Error};
+use super::super::{self as editor, Error, invalid};
 use super::{
     research,
     service::{RunContext, Service},
@@ -18,10 +18,6 @@ use tokio_util::sync::CancellationToken;
 const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const MIME: &str = "application/vnd.biliup.search+json";
 static SEARCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 
 fn snippet(value: &Value, max: usize) -> String {
     // Result decoration is not markup to render, nor permission to run any embedded content.
@@ -152,7 +148,7 @@ impl Service {
         let mut token =
             HeaderValue::from_str(&key).map_err(|_| invalid("Brave Search 密钥格式无效"))?;
         token.set_sensitive(true);
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))

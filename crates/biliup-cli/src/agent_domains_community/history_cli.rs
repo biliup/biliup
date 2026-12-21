@@ -1,6 +1,6 @@
 //! `biliup history …`：观看历史查询、导出与本地全文检索索引。
 
-use super::{community_config_dir, load_bili_readonly, to_app_err, write_output};
+use super::{load_bili_readonly, to_app_err, write_output};
 use crate::server::errors::{AppError, AppResult};
 use biliup::bilibili_api::library::{
     HistoryApi, HistoryItem, HistoryKind, WriteGate, format_history_export, search_history_jsonl,
@@ -93,16 +93,6 @@ impl HistoryExportFormat {
 
 pub fn history_index_path(config_dir: &Path) -> PathBuf {
     config_dir.join("library").join("history.jsonl")
-}
-
-pub async fn run(
-    args: HistoryArgs,
-    user_cookie: PathBuf,
-    proxy: Option<&str>,
-    gate: WriteGate,
-) -> AppResult<(Value, String)> {
-    let config_dir = community_config_dir();
-    run_with_config_dir(args, user_cookie, proxy, gate, &config_dir).await
 }
 
 pub async fn run_with_config_dir(

@@ -13,6 +13,9 @@ pub mod task_cli;
 pub mod template_cli;
 pub mod video_write_cli;
 
+use crate::agent::context::{GlobalAgentFlags, atomic_write_file, resolve_config_dir};
+use crate::agent::protocol::redact_str;
+use crate::agent::safety::{WriteActionSpec, WriteGateOutcome, check_write_gate as agent_check_write_gate};
 use crate::server::errors::{AppError, AppResult};
 use error_stack::{Report, bail};
 use serde_json::{Value, json};
@@ -49,7 +52,7 @@ impl Default for CreatorContext {
 impl CreatorContext {
     pub fn local(user_cookie: PathBuf, proxy: Option<String>) -> Self {
         let work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let config_dir = resolve_default_config_dir();
+        let config_dir = resolve_config_dir();
         Self {
             user_cookie,
             proxy,
@@ -63,6 +66,7 @@ impl CreatorContext {
         }
     }
 
+    #[cfg(test)]
     pub fn with_dirs(work_dir: PathBuf, config_dir: PathBuf, user_cookie: PathBuf) -> Self {
         Self {
             user_cookie,
@@ -93,7 +97,7 @@ impl CreatorContext {
         service_bridge::ServiceBridge::from_context(self)
     }
 
-    /// 统一写操作安全门控：
+    /// 统一写操作安全门控（委托 `agent::safety::check_write_gate`）：
     /// 1. `--read-only` 直接拒绝写操作；
     /// 2. `--dry-run` 返回标准预览结果 `Ok(Some(...))`，不产生任何副作用；
     /// 3. 高风险写操作未带 `--yes`（`confirmed == false`）时拒绝并返回明确提示。
@@ -104,85 +108,37 @@ impl CreatorContext {
         high_risk: bool,
         preview: Value,
     ) -> AppResult<Option<CommandOutput>> {
-        if self.read_only {
-            bail!(AppError::Custom(format!(
-                "[READ_ONLY_MODE] 当前处于只读模式，禁止执行写操作 `{action}`（目标：{target}）"
-            )));
-        }
-        if self.dry_run {
-            let data = json!({
-                "dry_run": true,
-                "action": action,
-                "target": target,
-                "high_risk": high_risk,
-                "preview": preview,
-            });
-            let human = format!(
-                "[DRY-RUN] 将执行 `{action}`（目标：{target}）\n{}",
-                serde_json::to_string_pretty(&data["preview"]).unwrap_or_default()
-            );
-            return Ok(Some((data, human)));
-        }
-        if high_risk && !self.confirmed {
-            bail!(AppError::Custom(format!(
-                "[CONFIRMATION_REQUIRED] 高风险操作 `{action}`（目标：{target}）需要显式确认：请先使用 --dry-run 预览，确认后追加 --yes 执行"
-            )));
-        }
-        Ok(None)
-    }
-}
-
-/// 解析默认配置目录：优先 `BILIUP_CONFIG_DIR`，其次 `dirs::config_dir()/biliup`，最后 `.biliup`。
-pub fn resolve_default_config_dir() -> PathBuf {
-    if let Ok(raw) = std::env::var("BILIUP_CONFIG_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+        let flags = GlobalAgentFlags {
+            read_only: self.read_only,
+            dry_run: self.dry_run,
+            yes: self.confirmed,
+            no_interactive: true,
+            ..GlobalAgentFlags::default()
+        };
+        let spec = WriteActionSpec::new(action, target).high_risk(high_risk);
+        match agent_check_write_gate(&flags, &spec).map_err(|e| e.into_app_report())? {
+            WriteGateOutcome::DryRun(_) => {
+                let data = json!({
+                    "dry_run": true,
+                    "action": action,
+                    "target": target,
+                    "high_risk": high_risk,
+                    "preview": preview,
+                });
+                let human = format!(
+                    "[DRY-RUN] 将执行 `{action}`（目标：{target}）\n{}",
+                    serde_json::to_string_pretty(&data["preview"]).unwrap_or_default()
+                );
+                Ok(Some((data, human)))
+            }
+            WriteGateOutcome::Proceed => Ok(None),
         }
     }
-    dirs::config_dir()
-        .map(|d| d.join("biliup"))
-        .unwrap_or_else(|| PathBuf::from(".biliup"))
 }
 
 /// 原子写入文本文件（临时文件 + rename），Unix 下可选收紧为 `0600`。
 pub fn write_atomic_file(path: &Path, content: &[u8], private_mode: bool) -> AppResult<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Report::new(AppError::Custom(format!("创建目录失败 {}: {e}", parent.display()))))?;
-    }
-    let mut tmp = tempfile::NamedTempFile::new_in(if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    })
-    .map_err(|e| Report::new(AppError::Custom(format!("创建临时文件失败: {e}"))))?;
-
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = private_mode;
-
-    use std::io::Write;
-    tmp.write_all(content)
-        .map_err(|e| Report::new(AppError::Custom(format!("写入临时文件失败: {e}"))))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| Report::new(AppError::Custom(format!("刷盘失败: {e}"))))?;
-    tmp.persist(path).map_err(|e| {
-        Report::new(AppError::Custom(format!(
-            "保存文件 {} 失败: {}",
-            path.display(),
-            e.error
-        )))
-    })?;
-    Ok(())
+    atomic_write_file(path, content, private_mode).map_err(|e| e.into_app_report())
 }
 
 /// 递归脱敏 JSON 中所有敏感字段（Cookie、密码、Token、API Key、Secret、Authorization 等）。
@@ -205,32 +161,14 @@ pub fn redact_sensitive_json(value: &mut Value) {
             }
         }
         Value::String(text) => {
-            if looks_like_inline_secret(text) {
-                *text = redact_inline_secret(text);
-            }
+            *text = redact_str(text);
         }
         _ => {}
     }
 }
 
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower.contains("cookie")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("access_token")
-        || lower.contains("refresh_token")
-        || lower.contains("authorization")
-        || lower.contains("sessdata")
-        || lower.contains("bili_jct")
-        || lower.contains("ltp0")
-        || lower.contains("user_session")
-        || lower.contains("purge_credentials")
-        || lower == "token"
-        || lower.ends_with("_token")
+    crate::agent::protocol::is_sensitive_key(key)
 }
 
 fn mask_secret_value(v: &Value) -> String {
@@ -252,26 +190,6 @@ pub fn mask_secret_str(raw: &str) -> String {
     let head: String = chars[..3].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}…{tail}")
-}
-
-fn looks_like_inline_secret(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.contains("sessdata=") || lower.contains("bili_jct=") || lower.contains("access_token=")
-}
-
-fn redact_inline_secret(s: &str) -> String {
-    let mut parts = Vec::new();
-    for segment in s.split(';') {
-        let trimmed = segment.trim();
-        if let Some((k, _)) = trimmed.split_once('=')
-            && is_sensitive_key(k.trim())
-        {
-            parts.push(format!("{}=[REDACTED]", k.trim()));
-        } else {
-            parts.push(trimmed.to_string());
-        }
-    }
-    parts.join("; ")
 }
 
 /// 灵活解析时长字符串：支持 `7d`、`24h`、`30m`、`1h30m`、`90s`、`HH:MM:SS` 或纯秒数。

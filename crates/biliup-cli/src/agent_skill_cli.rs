@@ -5,13 +5,13 @@
 //! Plugin-bundled skills are discovered automatically from `<config_dir>/plugins/*/SKILL.md`
 //! (and safe relative paths declared in `plugin.json`'s `skills` array).
 
+use crate::agent::context::{atomic_write_file, validate_safe_slug};
+use crate::agent_ext::sha256_hex;
 use crate::server::errors::{AppError, AppResult};
-use clap::{Args, CommandFactory, Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use error_stack::{ResultExt, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 /// Marker file written beside an installed `SKILL.md` so `update` and `remove`
@@ -227,33 +227,6 @@ struct PluginManifestSkills {
     #[serde(default)]
     skills: Vec<String>,
     version: Option<String>,
-}
-
-/// Resolves the biliup configuration directory (`$BILIUP_CONFIG_DIR` or `dirs::config_dir()/biliup`).
-pub fn default_config_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("BILIUP_CONFIG_DIR")
-        && !raw.is_empty()
-    {
-        return Some(PathBuf::from(raw));
-    }
-    dirs::config_dir().map(|dir| dir.join("biliup"))
-}
-
-/// Standalone CLI entry point using the default config dir and `crate::cli::Cli::command()`.
-pub async fn run(args: SkillArgs, json: bool, dry_run: bool) -> AppResult<()> {
-    let cmd = crate::cli::Cli::command();
-    let (data, text) =
-        execute_with_options(args, default_config_dir().as_deref(), Some(&cmd), dry_run)?;
-    let mut stdout = std::io::stdout();
-    if json {
-        let line = serde_json::to_string_pretty(&data)
-            .change_context(AppError::Unknown)
-            .attach("failed to serialize skill command output")?;
-        writeln!(stdout, "{line}").map_err(io_err)?;
-    } else {
-        write!(stdout, "{text}").map_err(io_err)?;
-    }
-    Ok(())
 }
 
 /// Structured entry point returning `(json_data, human_text)` for integration into
@@ -837,6 +810,7 @@ pub fn verify_skills_syntax(skills: &[SkillEntry]) -> SkillVerifyReport {
 /// Lines containing angle-bracket placeholders (`<...>`), ellipses (`...`), shell variables
 /// (`$VAR`), or compound shell operators (`|`, `>`, `&&`, `||`, `;`, `$(`, trailing `&`)
 /// are skipped so callers receive standalone CLI argv vectors ready for Clap verification.
+#[cfg(test)]
 pub fn extract_biliup_command_examples(markdown: &str) -> Vec<Vec<String>> {
     extract_biliup_command_examples_checked(markdown)
         .into_iter()
@@ -1151,60 +1125,7 @@ fn parse_frontmatter(markdown: &str) -> AppResult<Frontmatter> {
 
 /// Strict skill name check to prevent path traversal, Windows reserved device names, and ambiguous filenames.
 pub fn validate_skill_name(name: &str) -> AppResult<()> {
-    if name.is_empty() || name.len() > 64 {
-        bail!(AppError::Custom(format!(
-            "invalid skill name '{name}': must be 1-64 characters"
-        )));
-    }
-    let bytes = name.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() {
-        bail!(AppError::Custom(format!(
-            "invalid skill name '{name}': must start with an ASCII letter or digit"
-        )));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        bail!(AppError::Custom(format!(
-            "invalid skill name '{name}': only ASCII letters, digits, '-' and '_' are allowed"
-        )));
-    }
-    if is_windows_reserved_device_name(name) {
-        bail!(AppError::Custom(format!(
-            "invalid skill name '{name}': Windows reserved device names are not allowed"
-        )));
-    }
-    Ok(())
-}
-
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    validate_safe_slug(name, "skill name").map_err(|e| e.into_app_report())
 }
 
 fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Option<String> {
@@ -1365,53 +1286,7 @@ fn write_installed_skill(dest_dir: &Path, skill: &SkillEntry) -> AppResult<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::Custom(format!("path has no parent: {}", path.display())))?;
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("skill"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-    let mut file = std::fs::File::create(&tmp_path)
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("failed to create temp file {}", tmp_path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_path);
-            err
-        })
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("failed to write temp file {}", tmp_path.display()))?;
-    drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // Windows rename does not always replace existing files directly via std::fs::rename on older paths;
-        // remove-and-rename fallback keeps overwrite deterministic after verifying temp write succeeded.
-        if path.exists() && std::fs::remove_file(path).is_ok() {
-            std::fs::rename(&tmp_path, path)
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    e
-                })
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("failed to finalize {}", path.display()))?;
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err)
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("failed to move temp file to {}", path.display()));
-        }
-    }
-    Ok(())
+    atomic_write_file(path, bytes, false).map_err(|e| e.into_app_report())
 }
 
 fn read_marker(path: &Path) -> Option<SkillInstallMarker> {
@@ -1432,15 +1307,6 @@ fn is_real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
         .unwrap_or(false)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 fn format_action_summary(
@@ -1478,14 +1344,10 @@ fn format_action_summary(
     out
 }
 
-fn io_err(err: std::io::Error) -> AppError {
-    AppError::Custom(format!("I/O error: {err}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{Arg, Command};
+    use clap::{Arg, Command, CommandFactory};
 
     fn make_skill(name: &str, version: &str, content: &str) -> SkillEntry {
         SkillEntry {

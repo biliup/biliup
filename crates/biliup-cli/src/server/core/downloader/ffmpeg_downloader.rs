@@ -155,28 +155,12 @@ impl FfmpegDownloader {
         args.extend(["-progress".to_string(), "pipe:2".to_string()]);
         args.push("-nostats".to_string());
 
-        // HTTP headers
-        // -headers: 设置HTTP请求头，格式为"Key: Value\r\n"
-        // 用于传递User-Agent、Cookie等信息
-        if !download_config.headers.is_empty() {
-            let headers_str = download_config
-                .headers
-                .iter()
-                .map(|(k, v)| format!("{}: {}\r\n", k, v))
-                .collect::<String>();
-            args.extend(["-headers".to_string(), headers_str]);
-        }
-
-        // -rw_timeout: 读写超时时间（微秒）
-        // 防止网络卡顿导致无限等待
-        args.extend(["-rw_timeout".to_string(), "20000000".to_string()]);
-
-        // 对于m3u8流的特殊处理
-        if download_config.url.contains(".m3u8") {
-            // -max_reload: HLS播放列表最大重载次数
-            // 对于直播流需要设置较大值以持续获取新片段
-            args.extend(["-max_reload".to_string(), "1000".to_string()]);
-        }
+        // HTTP headers / 读写超时 / HLS 重载次数
+        crate::server::core::downloader::push_ffmpeg_http_input_args(
+            args,
+            &download_config.headers,
+            download_config.url.contains(".m3u8"),
+        );
 
         // 输入URL
         args.extend(["-i".to_string(), download_config.url.clone()]);

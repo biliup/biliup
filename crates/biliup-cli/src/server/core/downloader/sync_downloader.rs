@@ -4,6 +4,7 @@ use crate::server::errors::{AppError, AppResult};
 use crate::tools;
 use bytes::Bytes;
 use error_stack::ResultExt;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -472,14 +473,11 @@ pub fn build_ffmpeg_args(
         "-y".to_string(),
     ];
     if !pipe_input {
-        if !download_config.headers.is_empty() {
-            let headers_str = format_ffmpeg_headers(&download_config.headers);
-            args.extend(["-headers".to_string(), headers_str]);
-        }
-        args.extend(["-rw_timeout".to_string(), "20000000".to_string()]);
-        if is_hls_url(&download_config.url) {
-            args.extend(["-max_reload".to_string(), "1000".to_string()]);
-        }
+        crate::server::core::downloader::push_ffmpeg_http_input_args(
+            &mut args,
+            &download_config.headers,
+            is_hls_url(&download_config.url),
+        );
         args.extend(["-fflags".to_string(), "+genpts".to_string()]);
         args.extend(["-i".to_string(), download_config.url.clone()]);
     } else {
@@ -508,27 +506,12 @@ pub fn build_ffmpeg_args(
 }
 
 pub fn build_streamlink_args(download_config: &DownloadConfig) -> Vec<String> {
-    let mut args = vec![
-        "--stream-segment-threads".to_string(),
-        "3".to_string(),
-        "--hls-playlist-reload-attempts".to_string(),
-        "1".to_string(),
-    ];
-    for (key, value) in &download_config.headers {
-        args.push("--http-header".to_string());
-        args.push(format!("{key}={value}"));
-    }
+    let mut args = Vec::new();
+    crate::server::core::downloader::push_streamlink_base_args(&mut args, &download_config.headers);
     args.push(download_config.url.clone());
     args.push("best".to_string());
     args.push("-O".to_string());
     args
-}
-
-fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> String {
-    headers
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}\r\n"))
-        .collect()
 }
 
 fn effective_duration_secs_arg(download_config: &DownloadConfig) -> Option<String> {
@@ -994,7 +977,7 @@ mod tests {
             .unwrap_or_else(|_| "https://live.douyin.com/451984634216".to_string());
         let status = Douyin::new()
             .check_stream(LiveRequest {
-                client: reqwest::Client::new(),
+                client: biliup::http_client(),
                 url: test_url.clone(),
                 name: "sync-real-test".to_string(),
                 options: LiveOptions::default(),

@@ -1,6 +1,6 @@
 //! Portable project fonts, also used when the browser shares an installed font's bytes.
 //! No host font-directory assumptions. Registered immutable files use the existing brand asset store.
-use super::{ConnectionPool, Error, invalid};
+use super::{ConnectionPool, Error, ensure_project, invalid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -130,13 +130,7 @@ fn style_weight(bytes: &[u8], name: &str) -> (String, String) {
     (weight, if italic { "italic" } else { "normal" }.into())
 }
 pub async fn list(pool: &ConnectionPool, project: i64) -> Result<Vec<Font>, Error> {
-    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM editor_projects WHERE id=?)")
-        .bind(project)
-        .fetch_one(pool)
-        .await?
-    {
-        return Err(Error::NotFound);
-    }
+    ensure_project(pool, project).await?;
     sqlx::query("SELECT * FROM editor_project_fonts WHERE project_id=? ORDER BY family,weight,style,created_at").bind(project).fetch_all(pool).await?.into_iter().map(|r|Ok(Font{hash:r.try_get("hash")?,extension:r.try_get("extension")?,family:r.try_get("family")?,weight:r.try_get("weight")?,style:r.try_get("style")?,name:r.try_get("name")?,bytes:r.try_get("bytes")?})).collect()
 }
 pub async fn upload(
@@ -212,13 +206,7 @@ async fn upload_inner(pool:&ConnectionPool,root:&Path,project:i64,input:Upload,b
         let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_downloads d JOIN editor_agent_turns t ON t.id=d.agent_turn_id WHERE d.id=? AND d.project_id=? AND d.agent_turn_id=? AND d.phase='ready' AND t.status='running' AND json_extract(d.result_json,'$.font')=1 AND json_extract(d.result_json,'$.name')=?)").bind(job).bind(project).bind(turn).bind(&input.name).fetch_one(&mut *tx).await?;
         if !active{return Err(invalid("助手已停止或下载结果已处理"))}
     }
-    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM editor_projects WHERE id=?)")
-        .bind(project)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        return Err(Error::NotFound);
-    }
+    ensure_project(&mut *tx, project).await?;
     let (count,size):(i64,i64)=sqlx::query_as("SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM editor_project_fonts WHERE project_id=? AND NOT (hash=? AND family=? AND weight=? AND style=?)").bind(project).bind(&hash).bind(&family).bind(&weight).bind(&style).fetch_one(&mut *tx).await?;
     if count >= 64 || size + bytes.len() as i64 > 16 * 1024 * 1024 {
         return Err(invalid(

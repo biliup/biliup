@@ -484,7 +484,8 @@ pub async fn finish_segment(
     Ok(())
 }
 
-pub async fn set_segment_state(
+#[cfg(test)]
+pub(crate) async fn set_segment_state(
     pool: &ConnectionPool,
     id: i64,
     state: SegmentState,

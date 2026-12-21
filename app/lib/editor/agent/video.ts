@@ -9,9 +9,6 @@ import { bestStretch, DEFAULT_BEST_SECONDS, meanScores, shotsOf, windowScores, t
 export const MAX_SECONDS_LISTED = 600;
 /** At most this many cuts listed in one answer. */
 export const MAX_CUTS_LISTED = 200;
-/** media_rank ranks at most this many media per call. */
-export const MAX_RANKED = 50;
-
 /** Seconds of the file to project frames of the media, rounded inwards (a hair of slack for float noise), clamped to its length. */
 export type ToFrames = (seconds: number, round: (x: number) => number) => number;
 export const framesFor =

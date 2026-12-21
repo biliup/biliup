@@ -2,11 +2,11 @@
 import { Suspense, useState } from 'react'
 import {useSearchParams} from 'next/navigation'
 import Link from 'next/link'
-import useSWR from 'swr'
 import { Button, Spin } from '@douyinfe/semi-ui'
 import { IconCloudStroked } from '@douyinfe/semi-icons'
 import PageHeader from '../components/PageHeader'
 import { useMe } from '@/app/lib/use-me'
+import { usePolledKey } from '@/app/lib/clips'
 import {
   fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, uploadSourceLabels, type UploadQueueSummary,
 } from '@/app/lib/upload-queue'
@@ -30,18 +30,14 @@ function UploadQueueContent() {
   const [source, setSource] = useState('')
   const [state, setState] = useState('')
   const [offset, setOffset] = useState(0)
-  const [queuePollMs, setQueuePollMs] = useState(0)
-  const [focusPollMs, setFocusPollMs] = useState(0)
-  const queue = useSWR(canView && !focusedTask ? ['upload-queue', source, state, offset] as const : null,
+  const queue = usePolledKey(canView && !focusedTask ? ['upload-queue', source, state, offset] as const : null,
     ([, source, state, offset]) => fetchUploadQueue({ source, state, limit: PAGE_SIZE, offset }),
-    { refreshInterval: queuePollMs, refreshWhenHidden: false, dedupingInterval: 800 })
-  const focus = useSWR(canView && focusedTask ? ['upload-task', focusedTask] as const : null,
+    uploadQueuePollInterval,
+    { refreshWhenHidden: false, dedupingInterval: 800 })
+  const focus = usePolledKey(canView && focusedTask ? ['upload-task', focusedTask] as const : null,
     ([, id]) => fetchUploadQueueTask(id),
-    { refreshInterval: focusPollMs, refreshWhenHidden: false, dedupingInterval: 800 })
-  const wantedQueuePollMs = uploadQueuePollInterval(queue.data, queue.error)
-  if (wantedQueuePollMs !== queuePollMs) setQueuePollMs(wantedQueuePollMs)
-  const wantedFocusPollMs = uploadTaskPollInterval(focus.data, focus.error)
-  if (wantedFocusPollMs !== focusPollMs) setFocusPollMs(wantedFocusPollMs)
+    uploadTaskPollInterval,
+    { refreshWhenHidden: false, dedupingInterval: 800 })
   const { error: connectionError, isLoading: loading, mutate } = focusedTask ? focus : queue
   const data = focusedTask ? focus.data : queue.data
   const changeSource = (value: string) => { setSource(value); setOffset(0) }

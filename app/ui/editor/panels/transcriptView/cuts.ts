@@ -6,7 +6,7 @@ import { playback } from "@/app/ui/editor/preview/playback";
 import { captureEditorFocus } from '@/app/ui/editor/preview/focus';
 import type { ProjectModel } from "@/app/lib/editor/state/project";
 import {analysisVersions} from '@/app/lib/editor/analysis/versions'
-import { actions, getState, projectOf, useApp } from "@/app/lib/editor/state/store";
+import { actions, projectOf, useApp } from "@/app/lib/editor/state/store";
 import { currentEditorStore, EditorStoreContext } from '@/app/lib/editor/state/store/core';
 import { editorText } from '@/app/lib/editor/i18n';
 import { joinWords } from '@/app/lib/editor/core/text/word-spacing';

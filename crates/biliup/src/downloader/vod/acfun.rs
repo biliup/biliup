@@ -378,60 +378,8 @@ fn extract_acfun_page_info(html: &str) -> VodResult<AcfunPageInfo> {
     Err(VodError::custom("未能从 AcFun 页面提取 videoInfo / ksPlayJson 数据"))
 }
 
-/// Finds `marker` followed by `=` and extracts the balanced JSON object `{...}`,
-/// respecting string literals and backslash escapes.
 fn extract_assigned_json<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
-    let mut search_from = 0usize;
-    while let Some(rel) = html[search_from..].find(marker) {
-        let after_marker = search_from + rel + marker.len();
-        let rest = &html[after_marker..];
-        let trimmed = rest.trim_start();
-        if trimmed.starts_with('=') {
-            let ws_skipped = rest.len() - trimmed.len() + 1;
-            let val_start = after_marker + ws_skipped;
-            let val_rest = &html[val_start..];
-            let leading_ws = val_rest.len() - val_rest.trim_start().len();
-            let obj_start = val_start + leading_ws;
-            if html.as_bytes().get(obj_start) == Some(&b'{')
-                && let Some(obj_end) = find_json_object_end(html, obj_start)
-            {
-                return Some(&html[obj_start..=obj_end]);
-            }
-        }
-        search_from = after_marker;
-    }
-    None
-}
-
-fn find_json_object_end(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, &b) in bytes[start..].iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(start + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    extract_js_assigned_json(html, marker)
 }
 
 fn build_vod_info_from_page_info(
@@ -895,9 +843,6 @@ struct KsRepresentation {
     quality_type: Option<String>,
     #[serde(default)]
     codecs: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    m3u8_slice: Option<String>,
 }
 
     impl KsRepresentation {
@@ -1157,7 +1102,7 @@ mod tests {
 
         let plugin = AcfunVod::with_site_base(base);
         let req = VodRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://www.acfun.cn/v/ac999".to_string(),
             page: Some(2),
             credentials: VodCredentials::default(),
@@ -1241,7 +1186,7 @@ mod tests {
         let plugin = AcfunVod::with_site_base(base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://www.acfun.cn/bangumi/aa6001".to_string(),
                 page: Some(2),
                 credentials: VodCredentials::default(),

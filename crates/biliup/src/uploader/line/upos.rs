@@ -106,13 +106,6 @@ impl Upos {
             .and_then(|s| s.as_str())
             .ok_or_else(|| Kind::Custom(upload_id.to_string()))?
             .into();
-        // = upload_id["upload_id"].as_str().unwrap().into();
-        // let ret =  &upload.ret;
-        // let chunk_size = ret["chunk_size"].as_u64().unwrap() as usize;
-        // let auth = ret["auth"].as_str().unwrap();
-        // let endpoint = ret["endpoint"].as_str().unwrap();
-        // let biz_id = &ret["biz_id"];
-        // let upos_uri = ret["upos_uri"].as_str().unwrap();
         Ok(Upos {
             client,
             bucket,
@@ -132,20 +125,13 @@ impl Upos {
         F: Stream<Item = Result<(B, usize)>> + 'a,
         B: Into<Body> + Clone + 'a,
     {
-        // let mut parts = Vec::new();
-
-        // let total_size = file.metadata()?.len();
-        // let parts = Vec::new();
-        // let parts_cell = &RefCell::new(parts);
         let chunk_size = self.bucket.chunk_size;
         // 获取分块数量
         let chunks_num = total_size.div_ceil(chunk_size as u64) as usize;
-        // let file = tokio::io::BufReader::with_capacity(chunk_size, file);
         let client = &self.client.client;
         let url = &self.url;
         let upload_id = &*self.upload_id;
         let stream = stream
-            // let mut chunks = read_chunk(file, chunk_size)
             .enumerate()
             .scan((0u64, false), move |(next_offset, failed), (i, chunk)| {
                 if *failed {
@@ -260,7 +246,6 @@ impl Upos {
     ) -> Result<Video> {
         let parts = sorted_parts(parts)?;
 
-        // println!("{:?}", parts_cell.borrow());
         let url = reqwest::Url::parse_with_params(
             &self.url,
             [

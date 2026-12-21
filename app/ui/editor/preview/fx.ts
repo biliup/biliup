@@ -11,6 +11,7 @@
 // convolution), glow (a thresholded copy, Gaussian-blurred, screened on). Blur is CSS on the canvas
 // (D133's maths); vignette, grain and letterbox are core's HTML over it.
 import { colourLut, shakeWindow, shakeZoom, type ClipFx, type ColourLut } from "@/app/lib/editor/core/visual/fx";
+import { compileProgram, createTexture2d, webgl2Available } from "@/app/ui/editor/preview/webgl";
 
 const VERTEX = `#version 300 es
 in vec2 aPos;
@@ -63,7 +64,6 @@ uniform int uBlock;
 uniform sampler3D uLut;
 uniform int uLutN;
 uniform float uLevels;
-uniform bool uFlipY;
 out vec4 outColor;
 vec3 lut(vec3 c) {
   float n = float(uLutN - 1);
@@ -86,7 +86,7 @@ vec3 lut(vec3 c) {
 }
 void main() {
   // Rows are numbered from the top, as the export's are.
-  vec2 q = vec2(gl_FragCoord.x, uFlipY ? uSize.y - gl_FragCoord.y : gl_FragCoord.y);
+  vec2 q = gl_FragCoord.xy;
   vec4 c = uBlock > 1 ? texelFetch(uBlocks, ivec2(floor(q / float(uBlock))), 0) : picture(q);
   vec3 rgb = c.rgb;
   if (uLutN > 1) rgb = lut(rgb);
@@ -132,7 +132,6 @@ void main() {
 const GLOW = `#version 300 es
 precision highp float;
 uniform sampler2D uImg;
-uniform vec2 uImgSize;
 uniform vec2 uOut;
 uniform vec2 uDir;
 uniform float uSigma;
@@ -218,10 +217,7 @@ export class FxRenderer {
   /** D221: drawing in the GPU compositor's context (into its framebuffers), not a canvas of its own. */
   private readonly shared: boolean;
 
-  private readonly onContextLost = (e: Event) => {
-    e.preventDefault();
-    this.lost = true;
-    this.drawn = false;
+  private resetState() {
     this.programs.clear();
     this.targets.clear();
     this.src = undefined;
@@ -229,6 +225,13 @@ export class FxRenderer {
     this.buf = null;
     this.lutKey = "";
     this.last = "";
+  }
+
+  private readonly onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.lost = true;
+    this.drawn = false;
+    this.resetState();
     if (!this.disposed) this.onLost?.();
   };
 
@@ -273,15 +276,12 @@ export class FxRenderer {
   private init() {
     const gl = this.gl;
     this.float = !!gl.getExtension("EXT_color_buffer_float");
-    this.programs.clear();
-    this.targets.clear();
-    this.lutKey = "";
-    this.last = "";
+    this.resetState();
     const buf = gl.createBuffer();
     this.buf = buf;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    this.src = this.texture2d(gl.LINEAR);
+    this.src = createTexture2d(gl, gl.LINEAR, gl.TEXTURE7);
     this.lutTex = gl.createTexture()!;
   }
 
@@ -306,11 +306,7 @@ export class FxRenderer {
 
   /** Whether WebGL2 can be had here (the panel and preview fall back to the plain picture without it). */
   static available(): boolean {
-    try {
-      return !!document.createElement("canvas").getContext("webgl2");
-    } catch {
-      return false;
-    }
+    return webgl2Available();
   }
 
   /** Disposed on purpose (its context lost by us, not taken away). */
@@ -335,63 +331,15 @@ export class FxRenderer {
       if (this.buf) gl.deleteBuffer(this.buf);
       for (const p of this.programs.values()) gl.deleteProgram(p.program);
     }
-    this.targets.clear();
-    this.programs.clear();
-    this.src = undefined;
-    this.lutTex = undefined;
-    this.buf = null;
+    this.resetState();
     // A shared context is the compositor's to lose.
     if (!this.shared && live) gl.getExtension("WEBGL_lose_context")?.loseContext();
-  }
-
-  private texture2d(filter: number) {
-    const gl = this.gl;
-    const tex = gl.createTexture()!;
-    gl.activeTexture(gl.TEXTURE7);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    return tex;
   }
 
   private program(name: string, fragment: string): Program {
     const known = this.programs.get(name);
     if (known) return known;
-    const gl = this.gl;
-    const shader = (type: number, source: string) => {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, source);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-        const info = gl.getShaderInfoLog(s);
-        gl.deleteShader?.(s);
-        throw new Error(`${name}: ${info}`);
-      }
-      return s;
-    };
-    const vs = shader(gl.VERTEX_SHADER, VERTEX);
-    let fs: WebGLShader;
-    try {
-      fs = shader(gl.FRAGMENT_SHADER, fragment);
-    } catch (err) {
-      gl.deleteShader?.(vs);
-      throw err;
-    }
-    const program = gl.createProgram()!;
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.bindAttribLocation(program, 0, "aPos");
-    gl.linkProgram(program);
-    gl.deleteShader?.(vs);
-    gl.deleteShader?.(fs);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      const info = gl.getProgramInfoLog(program);
-      gl.deleteProgram?.(program);
-      throw new Error(`${name}: ${info}`);
-    }
-    const p = { program, uniforms: new Map<string, WebGLUniformLocation | null>() };
+    const p = { program: compileProgram(this.gl, VERTEX, fragment, name, true), uniforms: new Map<string, WebGLUniformLocation | null>() };
     this.programs.set(name, p);
     return p;
   }
@@ -416,7 +364,7 @@ export class FxRenderer {
     const gl = this.gl;
     let t = this.targets.get(name);
     if (!t) {
-      t = { tex: this.texture2d(filter), fbo: gl.createFramebuffer()!, w: 0, h: 0 };
+      t = { tex: createTexture2d(gl, filter, gl.TEXTURE7), fbo: gl.createFramebuffer()!, w: 0, h: 0 };
       this.targets.set(name, t);
     }
     if (t.w !== w || t.h !== h) {
@@ -521,7 +469,7 @@ export class FxRenderer {
       let img = this.target("colour", w, h, gl.NEAREST);
       if (blocks) this.bind(1, blocks.tex);
       this.bind(0, this.src);
-      this.use(this.program("colour", COLOUR), { ...pictureUniforms, uBlocks: { int: 1 }, uBlock: { int: block }, uLut: { int: 2 }, uLutN: { int: lut ? lut.size : 0 }, uLevels: fx.posterize ?? 0, uFlipY: false });
+      this.use(this.program("colour", COLOUR), { ...pictureUniforms, uBlocks: { int: 1 }, uBlock: { int: block }, uLut: { int: 2 }, uLutN: { int: lut ? lut.size : 0 }, uLevels: fx.posterize ?? 0 });
       // Targets hold rows from the top (texImage2D puts the image's first row at t = 0); FINAL flips them onto the canvas.
       this.draw(img, w, h);
       const split = fx.rgbSplit ? Math.round(fx.rgbSplit*k) : 0;
@@ -545,10 +493,10 @@ export class FxRenderer {
         this.bind(0, img.tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        this.use(this.program("glow", GLOW), { uImg: { int: 0 }, uImgSize: [w, h], uOut: [gw, gh], uDir: [1, 0], uSigma: sigma / s, uThreshold: true, uLow: fx.glow.threshold, uAmount: fx.glow.amount });
+        this.use(this.program("glow", GLOW), { uImg: { int: 0 }, uOut: [gw, gh], uDir: [1, 0], uSigma: sigma / s, uThreshold: true, uLow: fx.glow.threshold, uAmount: fx.glow.amount });
         this.draw(a, gw, gh);
         this.bind(0, a.tex);
-        this.use(this.program("glow", GLOW), { uImg: { int: 0 }, uImgSize: [gw, gh], uOut: [gw, gh], uDir: [0, 1], uSigma: sigma / s, uThreshold: false, uLow: 0, uAmount: 1 });
+        this.use(this.program("glow", GLOW), { uImg: { int: 0 }, uOut: [gw, gh], uDir: [0, 1], uSigma: sigma / s, uThreshold: false, uLow: 0, uAmount: 1 });
         this.draw(b, gw, gh);
         this.bind(0, img.tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);

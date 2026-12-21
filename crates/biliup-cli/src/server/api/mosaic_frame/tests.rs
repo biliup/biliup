@@ -254,7 +254,7 @@ fn media_input_rejects_paths_credentials_and_non_http_protocols() {
 
 #[tokio::test]
 async fn hls_playlist_is_not_passed_to_ffmpeg_for_unsafe_subrequests() {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = biliup::http_client_builder().no_proxy().build().unwrap();
     let result = frame_from_stream(
         &client,
         &fixture_stream("https://fixture.invalid/live.m3u8?token=private"),
@@ -277,7 +277,7 @@ async fn live_http_frame_has_bounded_input_and_no_remote_url_in_decoder() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let stream = fixture_stream(&format!("http://{address}/live.flv?token=private"));
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = biliup::http_client_builder().no_proxy().build().unwrap();
     let jpeg = frame_from_stream(&client, &stream).await.unwrap();
     assert_eq!(
         image::load_from_memory(&jpeg).unwrap().dimensions(),

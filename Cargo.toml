@@ -15,7 +15,7 @@ version = "1.5.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9.34"
-toml = "0.8"
+toml = "1.1"
 bytes = "1.10.1"
 # FIXME: 等 rsa 0.10.0 发布后再更新
 rand = "0.8"
@@ -49,10 +49,26 @@ debug = 2
 incremental = true
 
 [profile.release]
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
 incremental = false
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.danmaku-factory]
+opt-level = 3
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [profile.minimal]

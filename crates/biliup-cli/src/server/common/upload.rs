@@ -884,6 +884,13 @@ async fn upload_file_inner(
     Ok(video)
 }
 
+/// 默认走 Web：app 接口会拿第一个标签自动参加活动（转载稿因此 21071，#1762），也更容易被风控（21566）
+fn parse_submit_option(submit_api: Option<&str>) -> SubmitOption {
+    submit_api
+        .and_then(|submit| SubmitOption::from_str(submit).ok())
+        .unwrap_or(SubmitOption::Web)
+}
+
 pub async fn submit_to_bilibili(
     bilibili: &BiliBili,
     studio: &Studio,
@@ -892,23 +899,8 @@ pub async fn submit_to_bilibili(
     if let Some(task) = TaskObservation::current() {
         task.submitting().await;
     }
-    // let submit = match worker.config.read().unwrap().submit_api {
-    //     Some(submit) => SubmitOption::from_str(&submit).unwrap_or(SubmitOption::App),
-    //     _ => SubmitOption::App,
-    // };
 
-    // let submit_result = match submit {
-    //     SubmitOption::BCutAndroid => {
-    //         bilibili.submit_by_bcut_android(&studio, None).await
-    //     }
-    //     _ => bilibili.submit_by_app(&studio, None).await,
-    // };
-
-    // 默认走 Web：app 接口会拿第一个标签自动参加活动（转载稿因此 21071，#1762），也更容易被风控（21566）
-    let submit_option = match submit_api {
-        Some(submit) => SubmitOption::from_str(submit).unwrap_or(SubmitOption::Web),
-        _ => SubmitOption::Web,
-    };
+    let submit_option = parse_submit_option(submit_api);
 
     let result = match submit_option {
         SubmitOption::BCutAndroid => bilibili
@@ -947,10 +939,7 @@ pub async fn edit_to_bilibili(
     if let Some(task) = TaskObservation::current() {
         task.submitting().await;
     }
-    let submit_option = match submit_api {
-        Some(submit) => SubmitOption::from_str(submit).unwrap_or(SubmitOption::Web),
-        _ => SubmitOption::Web,
-    };
+    let submit_option = parse_submit_option(submit_api);
 
     let result = match submit_option {
         SubmitOption::Web => bilibili
@@ -1735,7 +1724,7 @@ mosaic_config: Some(value),
 
     /// 断网时上传得到的错误：连接被拒与 DNS 解析失败同属连接错误
     async fn network_error() -> Report<AppError> {
-        let error = reqwest::Client::new()
+        let error = biliup::http_client()
             .get("http://127.0.0.1:1/")
             .send()
             .await
@@ -2036,7 +2025,7 @@ mosaic_config: Some(value),
         ];
         assert_eq!(UploadLine::value_variants().len(), expected.len());
 
-        let client = reqwest::Client::new();
+        let client = biliup::http_client();
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
         let observations = UploadObservations::new(pool);
         let ctx = observed_test_context(observations.clone());
@@ -2794,7 +2783,7 @@ mod credit_tests {
 
     fn fake_bilibili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: biliup::http_client(),
             login_info: serde_json::from_value(serde_json::json!({
                 "cookie_info": {"cookies": []},
                 "sso": [],

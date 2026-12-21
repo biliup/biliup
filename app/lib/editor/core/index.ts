@@ -61,3 +61,4 @@ export { fitFadeOut, mediaUses, planFitToVideo, planRemoveMedia, usedMediaIds, v
 export type { Overrun, ReshootPlan } from "@/app/lib/editor/core/timeline/reshoot";
 export { canvasForClip, nearestCanvasFps } from "@/app/lib/editor/core/timeline/canvasMatch";
 export { CANVAS_FPS } from "@/app/lib/editor/core/timeline/types";
+export { base64ToBytes, bytesToBase64, clamp, clamp01, escapeRegex, formatClock, plural } from "@/app/lib/editor/core/util";

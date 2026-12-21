@@ -4,7 +4,6 @@ use super::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use md5::{Digest, Md5};
 use regex::Regex;
 use reqwest::Client;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
@@ -124,7 +123,7 @@ impl TwitcastingLive {
             );
         }
         if let Some(password) = &self.password {
-            cookies.push(format!("wpass={}", md5_hex(password)));
+            cookies.push(format!("wpass={}", crate::md5_hex(password.as_bytes())));
         }
         if !cookies.is_empty()
             && let Ok(cookie) = HeaderValue::from_str(&cookies.join("; "))
@@ -259,7 +258,7 @@ fn capture(input: &str, pattern: &str) -> Option<String> {
     Regex::new(pattern)
         .ok()?
         .captures(input)
-        .map(|captures| html_unescape(&captures[1]))
+        .map(|captures| crate::decode_html_entities(&captures[1]))
 }
 
 fn deserialize_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -272,22 +271,6 @@ where
         serde_json::Value::Number(value) => value.to_string(),
         _ => String::new(),
     })
-}
-
-fn md5_hex(input: &str) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(input.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-fn html_unescape(input: &str) -> String {
-    input
-        .replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#x22;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
 }
 
 #[cfg(test)]

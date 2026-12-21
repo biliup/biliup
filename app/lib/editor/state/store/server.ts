@@ -24,7 +24,6 @@ export type FileUploader = (file: File, options?: {kind?:TakeKind;dir?:string;ag
 let fileUploader:FileUploader|undefined
 export const currentUploadSession=()=>fileUploader
 export function attachCommands(next: CommandService, importer?: FileImporter, uploader?:FileUploader) { service = next; fileImporter=importer; fileUploader=uploader; return () => { if (service === next) { service = undefined; fileImporter=undefined;fileUploader=undefined } } }
-export const importFiles: FileImporter = (files, options) => fileImporter ? fileImporter(files, options) : Promise.resolve(undefined)
 export function importFileSelection(selection: Promise<BrowserFileSelection>, drop?: FileDrop) {
   const importer = fileImporter
   const owner = currentEditorStore()

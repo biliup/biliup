@@ -7,7 +7,7 @@ use crate::server::api::clips::{ClipView, check_range, check_title, view};
 use crate::server::auto_clip::suggestions::{
     self, AcceptOutcome, Acceptance, DismissOutcome, Suggestion, SuggestionState,
 };
-use crate::server::errors::ApiError;
+use crate::server::errors::{ApiRejection as Rejection, api_error as reject, api_internal};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::workbench::clips::MAX_CLIPS_PER_SESSION;
 use crate::server::workbench::clips::export::ClipExports;
@@ -20,15 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::info;
 
-type Rejection = (StatusCode, Json<ApiError>);
-
-fn reject(status: StatusCode, message: impl Into<String>) -> Rejection {
-    (status, Json(ApiError::new(message.into())))
-}
-
 fn internal(error: impl std::fmt::Display) -> Rejection {
-    tracing::error!(error = %error, "读写候选失败");
-    reject(StatusCode::INTERNAL_SERVER_ERROR, "读写候选失败")
+    api_internal("读写候选失败", error)
 }
 
 fn not_found() -> Rejection {

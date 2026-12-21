@@ -70,45 +70,16 @@ const finite = (v: unknown): v is number => typeof v === "number" && Number.isFi
 const WGSL_LINE_BREAK = /[\n\v\f\r\u0085\u2028\u2029]/;
 const WGSL_DIR_SPACE = /[\u200e\u200f]/;
 
-function hasUnclosedWgslComment(src: string): boolean {
-  let i = 0;
-  while (i < src.length) {
-    if (src.startsWith("//", i)) {
-      i += 2;
-      while (i < src.length && !WGSL_LINE_BREAK.test(src[i]!)) i++;
-      continue;
-    }
-    if (src.startsWith("/*", i)) {
-      let depth = 1;
-      i += 2;
-      while (i < src.length && depth > 0) {
-        if (src.startsWith("/*", i)) {
-          depth++;
-          i += 2;
-        } else if (src.startsWith("*/", i)) {
-          depth--;
-          i += 2;
-        } else i++;
-      }
-      if (depth > 0) return true;
-      continue;
-    }
-    i++;
-  }
-  return false;
-}
-
-/** The WGSL without comments (line and nested block comments), as it is checked and compiled. */
-export function stripWgslComments(src: string): string {
+function stripWgsl(src: string): { readonly wgsl: string; readonly unclosed: boolean } {
   let out = "";
+  let unclosed = false;
   let i = 0;
   while (i < src.length) {
     if (src.startsWith("//", i)) {
       i += 2;
       while (i < src.length && !WGSL_LINE_BREAK.test(src[i]!)) i++;
       if (i < src.length) {
-        if (src.startsWith("\r\n", i)) i += 2;
-        else i++;
+        i += src.startsWith("\r\n", i) ? 2 : 1;
         out += "\n";
       }
       continue;
@@ -125,6 +96,7 @@ export function stripWgslComments(src: string): string {
           i += 2;
         } else i++;
       }
+      if (depth > 0) unclosed = true;
       out += " ";
       continue;
     }
@@ -139,8 +111,11 @@ export function stripWgslComments(src: string): string {
     else out += ch;
     i++;
   }
-  return out;
+  return { wgsl: out, unclosed };
 }
+
+/** The WGSL without comments (line and nested block comments), as it is checked and compiled. */
+export const stripWgslComments = (src: string): string => stripWgsl(src).wgsl;
 
 /** Problems with a param list, one sentence each (empty when fine). */
 export function shaderParamProblems(params: ReadonlyArray<ShaderParam>): Array<string> {
@@ -177,8 +152,8 @@ const FOR_HEAD = /^for\s*\(\s*var\s+(\w+)\s*(?::\s*([iu]32)\s*)?=\s*(-?\d+)([iu]
  */
 export function shaderWgslProblems(rawWgsl: string, params: ReadonlyArray<ShaderParam>): Array<string> {
   const problems: Array<string> = [];
-  if (hasUnclosedWgslComment(rawWgsl)) problems.push("The shader has an unclosed /* comment.");
-  const wgsl = stripWgslComments(rawWgsl);
+  const { wgsl, unclosed } = stripWgsl(rawWgsl);
+  if (unclosed) problems.push("The shader has an unclosed /* comment.");
   if (wgsl.length > MAX_SHADER_WGSL) problems.push(`The shader is ${Math.round(wgsl.length / 1024)} KB; at most ${MAX_SHADER_WGSL / 1024} KB.`);
   const vec2 = String.raw`(?:vec2f|vec2\s*<\s*f32\s*>)`;
   const vec4 = String.raw`(?:vec4f|vec4\s*<\s*f32\s*>)`;
@@ -245,16 +220,22 @@ export function shaderWgslProblems(rawWgsl: string, params: ReadonlyArray<Shader
   return problems;
 }
 
+/** Index of the matching closing delimiter starting from `openAt`, or -1 when unbalanced. */
+function matchDelim(s: string, openAt: number, openCh: string, closeCh: string): number {
+  let depth = 0;
+  for (let i = openAt; i < s.length; i++) {
+    if (s[i] === openCh) depth++;
+    else if (s[i] === closeCh && --depth === 0) return i;
+  }
+  return -1;
+}
+
 /** Where the block that starts at the first `{` of `s` ends (its length when unbalanced). */
 function blockEnd(s: string): number {
   const open = s.indexOf("{");
   if (open < 0) return s.length;
-  let depth = 0;
-  for (let i = open; i < s.length; i++) {
-    if (s[i] === "{") depth++;
-    else if (s[i] === "}" && --depth === 0) return i + 1;
-  }
-  return s.length;
+  const close = matchDelim(s, open, "{", "}");
+  return close < 0 ? s.length : close + 1;
 }
 
 /** How deep for loops nest. */
@@ -308,30 +289,14 @@ function checkShaderCallBudget(wgsl: string, problems: Array<string>): { maxLoop
       problems.push("Every fn declaration needs arguments and a { ... } body.");
       return { maxLoopDepth: 0 };
     }
-    let paren = 0;
-    let closeParen = -1;
-    for (let j = start + fnName[0].length - 1; j < wgsl.length; j++) {
-      if (wgsl[j] === "(") paren++;
-      else if (wgsl[j] === ")" && --paren === 0) {
-        closeParen = j;
-        break;
-      }
-    }
+    const closeParen = matchDelim(wgsl, start + fnName[0].length - 1, "(", ")");
     const tail = closeParen < 0 ? null : /^\s*(?:->\s*([^{]+?)\s*)?\{/.exec(wgsl.slice(closeParen + 1));
     if (!tail) {
       problems.push("Every fn declaration needs arguments and a { ... } body.");
       return { maxLoopDepth: 0 };
     }
     const open = closeParen + 1 + tail[0].length - 1;
-    let depth = 0;
-    let close = -1;
-    for (let j = open; j < wgsl.length; j++) {
-      if (wgsl[j] === "{") depth++;
-      else if (wgsl[j] === "}" && --depth === 0) {
-        close = j;
-        break;
-      }
-    }
+    const close = matchDelim(wgsl, open, "{", "}");
     if (close < 0) {
       problems.push("The shader has unbalanced { ... } braces.");
       return { maxLoopDepth: 0 };
@@ -473,9 +438,7 @@ function checkShaderCallBudget(wgsl: string, problems: Array<string>): { maxLoop
 
 /** Every problem with a definition (params, then WGSL); empty when Biliup can draw it. */
 export function shaderDefProblems(def: Pick<ShaderDef, "params" | "wgsl">): Array<string> {
-  const extra = hasUnclosedWgslComment(def.wgsl) ? ["The shader has an unclosed /* comment."] : [];
-  const wgsl = stripWgslComments(def.wgsl);
-  return [...shaderParamProblems(def.params), ...extra, ...shaderWgslProblems(wgsl, def.params)];
+  return [...shaderParamProblems(def.params), ...shaderWgslProblems(def.wgsl, def.params)];
 }
 
 // ---- values ----
@@ -569,10 +532,8 @@ export function shaderFrameBytes(w: number, h: number, t: number, premultiplied:
 /** Where each param sits in Params (WGSL's uniform layout: f32 4/4, vec3f aligned 16, size 12), and the struct's size (a multiple of 16). */
 export function shaderParamLayout(params: ReadonlyArray<ShaderParam>): { readonly offsets: ReadonlyArray<number>; readonly size: number } {
   let end = 0;
-  let align = 4;
   const offsets = params.map((p) => {
     const a = p.type === "color" ? 16 : 4;
-    align = Math.max(align, a);
     const at = Math.ceil(end / a) * a;
     end = at + (p.type === "color" ? 12 : 4);
     return at;

@@ -497,7 +497,6 @@ export function stickerArt(id: unknown): { readonly mark: boolean; readonly size
 }
 
 export const STICKER_ART: Readonly<Record<string, { readonly name: string; readonly svg: string; readonly group: StickerGroup; readonly mark: boolean }>> = Object.fromEntries(ART.map((a) => [a.id, { name: a.name, svg: artSvg(a.id), group: a.group, mark: !!a.mark }]));
-export const STICKER_ART_IDS = ART.map((a) => a.id);
 
 const REACTIONS = EMOJI.findIndex(([e]) => e === "💯");
 /** Every sticker: the drawn ones first, then the emoji. */

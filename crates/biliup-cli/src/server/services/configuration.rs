@@ -69,16 +69,15 @@ pub async fn apply_config(
     };
 
     let saved = save_config(pool, &new_config).await?;
-    // 提交后从 DB 重新加载配置
-    let mut saved_config: Config =
+    // 提交后从 DB 重新加载配置，确保落盘与内存状态一致
+    let saved_config: Config =
         serde_json::from_str(&saved.value).change_context(AppError::Unknown)?;
-    saved_config.normalize_segment_limits();
-    saved_config.validate_segment_limits()?;
     crate::tools::set_configured_ffmpeg(saved_config.ffmpeg_path.as_deref());
     crate::tools::set_configured_render_fonts(saved_config.render_fonts_dir.as_deref());
     crate::tools::warn_legacy_danmaku_factory_path(saved_config.danmaku_factory_path.as_deref());
     // 下载池 / 上传池的容量不是每次从配置里读的，要在这里同步过去才能不重启就生效
     managers.resize_pools(saved_config.pool1_size, saved_config.pool2_size);
+    let applied = saved_config.clone();
     *config.write().unwrap() = saved_config;
     crate::server::auto_clip::runner::kick();
     crate::server::fleet::ha::config_changed();
@@ -88,7 +87,7 @@ pub async fn apply_config(
             .change_context(AppError::Unknown)?;
     }
 
-    Ok(config.read().unwrap().clone())
+    Ok(applied)
 }
 
 /// 把配置写进 `configuration` 表 `key = 'config'` 的那一行（没有就插入），返回写入后的整行

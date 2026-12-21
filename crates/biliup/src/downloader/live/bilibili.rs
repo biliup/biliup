@@ -11,7 +11,6 @@ use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, warn};
 use url::Url;
 
@@ -73,7 +72,7 @@ mod url_and_api_list_tests {
 
         let default_live = BilibiliLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://live.bilibili.com/1".to_string(),
                 name: "test".to_string(),
                 options: LiveOptions::default(),
@@ -87,7 +86,7 @@ mod url_and_api_list_tests {
         opts.bilibili.live_api = Some("https://mirror.example.com/".to_string());
         let custom_live = BilibiliLive::new(
             LiveRequest {
-                client: Client::new(),
+                client: crate::http_client(),
                 url: "https://live.bilibili.com/1".to_string(),
                 name: "test".to_string(),
                 options: opts,
@@ -264,23 +263,7 @@ impl BilibiliLive {
 
         let path = self.cookie_file.as_ref()?;
         let text = std::fs::read_to_string(path).ok()?;
-        let value: Value = serde_json::from_str(&text).ok()?;
-        let cookies = value
-            .get("cookie_info")
-            .and_then(|info| info.get("cookies"))
-            .and_then(|cookies| cookies.as_array())?;
-        let cookie = cookies
-            .iter()
-            .filter_map(|cookie| {
-                Some(format!(
-                    "{}={}",
-                    cookie.get("name")?.as_str()?,
-                    cookie.get("value")?.as_str()?
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        (!cookie.is_empty()).then_some(cookie)
+        crate::bilibili_api::wbi::parse_cookie_header_from_json(&text)
     }
 
     async fn get_room_info(
@@ -993,10 +976,7 @@ fn resolve_url(base: &str, value: &str) -> Option<String> {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
+    crate::now_unix_secs()
 }
 
 fn extract_cdn(extra: &str) -> String {
@@ -1101,7 +1081,7 @@ mod tests {
     #[tokio::test]
     async fn parse_play_info_skips_empty_first_format() {
         let live = BilibiliLive {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/1".to_string(),
             name: "fixture".to_string(),
             qn: 400,
@@ -1221,7 +1201,7 @@ mod tests {
         };
 
         let mut req = LiveRequest {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/100".to_string(),
             name: "bili-test".to_string(),
             options: Default::default(),
@@ -1255,7 +1235,7 @@ mod tests {
         });
 
         let mut req2 = LiveRequest {
-            client: Client::new(),
+            client: crate::http_client(),
             url: "https://live.bilibili.com/100".to_string(),
             name: "bili-test-2".to_string(),
             options: Default::default(),
@@ -1384,7 +1364,7 @@ mod tests {
         let origin_srv =
             tokio::spawn(async move { axum::serve(origin_listener, origin_app).await });
 
-        let no_redirect_client = Client::builder()
+        let no_redirect_client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

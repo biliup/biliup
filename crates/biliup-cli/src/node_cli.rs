@@ -4,25 +4,12 @@ use crate::agent::{AgentError, AgentResult, GlobalAgentFlags};
 #[cfg(feature = "fleet-net")]
 use crate::agent::{WriteActionSpec, WriteGateOutcome, check_write_gate};
 use crate::cli::NodeAction;
-use crate::server::errors::AppResult;
 #[cfg(feature = "fleet-net")]
 use crate::server::fleet::{FLEET_DB, NODE_FILE, node};
 use serde_json::Value;
 #[cfg(feature = "fleet-net")]
 use serde_json::json;
 use std::path::Path;
-
-pub async fn run(action: NodeAction) -> AppResult<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let flags = GlobalAgentFlags::default();
-    let (_, human) = run_structured(action, &cwd, &flags)
-        .await
-        .map_err(AgentError::into_app_report)?;
-    if !human.is_empty() {
-        println!("{human}");
-    }
-    Ok(())
-}
 
 #[cfg(feature = "fleet-net")]
 pub async fn run_structured(

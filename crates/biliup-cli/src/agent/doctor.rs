@@ -4,17 +4,18 @@
 //! (Issue #1963, Part 1.10).
 
 use crate::agent::auth_ctx::{inspect_login_info_file, resolve_cookie_path};
-use crate::agent::context::{ContextKind, ContextStore, GlobalAgentFlags, RemoteClient};
+use crate::agent::context::{
+    ContextKind, ContextStore, GlobalAgentFlags, RemoteClient, open_sqlite_readonly,
+};
 use crate::agent::error::AgentResult;
 use crate::agent::protocol::{OUTPUT_PROTOCOL_VERSION, redact_credential_path, redact_str};
 use crate::server::config::Config;
+use crate::tools::{locate_ffprobe, query_disk_space};
 use biliup::uploader::credential::bilibili_from_cookies;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -297,24 +298,6 @@ async fn check_ffprobe() -> DoctorCheckItem {
             fix_hint: Some("Verify `ffprobe` binary is responsive.".into()),
         },
     }
-}
-
-fn locate_ffprobe() -> PathBuf {
-    let (ffmpeg_path, _) = crate::tools::locate_ffmpeg();
-    if let Some(parent) = ffmpeg_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let sibling_name = if cfg!(windows) {
-            "ffprobe.exe"
-        } else {
-            "ffprobe"
-        };
-        let sibling = parent.join(sibling_name);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from("ffprobe")
 }
 
 fn check_danmaku_fonts() -> DoctorCheckItem {
@@ -601,16 +584,24 @@ async fn check_database(work_dir: &Path) -> DoctorCheckItem {
     }
 
     // Open strictly read-only so `biliup doctor` never mutates or creates sidecar files.
-    let opts = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .read_only(true);
-    let pool = match SqlitePoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(PROBE_TIMEOUT)
-        .connect_with(opts)
-        .await
-    {
-        Ok(p) => p,
+    let pool = match open_sqlite_readonly(&db_path, 1, PROBE_TIMEOUT).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return DoctorCheckItem {
+                id: "database".into(),
+                name: "SQLite Database".into(),
+                status: CheckStatus::Warn,
+                summary: "data/data.sqlite3 not initialized yet".into(),
+                details: Some(json!({
+                    "exists": false,
+                    "expected_latest_migration": expected_latest,
+                })),
+                fix_hint: Some(
+                    "Run `biliup server` or any local storage command in the workspace to initialize the database."
+                        .into(),
+                ),
+            };
+        }
         Err(e) => {
             return DoctorCheckItem {
                 id: "database".into(),
@@ -1123,73 +1114,6 @@ fn check_workspace_storage(
             fix_hint: None,
         }
     }
-}
-
-struct DiskSpaceInfo {
-    total: u64,
-    available: u64,
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-fn query_disk_space(path: &Path) -> io::Result<DiskSpaceInfo> {
-    use std::ffi::CString;
-    use std::mem::MaybeUninit;
-    use std::os::unix::ffi::OsStrExt;
-
-    let abs = std::path::absolute(path)?;
-    let c_path = CString::new(abs.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-    loop {
-        // SAFETY: `c_path` is NUL-terminated and `stat` points to valid memory.
-        if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } == 0 {
-            break;
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-    // SAFETY: `statvfs` succeeded and initialized `stat`.
-    let stat = unsafe { stat.assume_init() };
-    let block = if stat.f_frsize != 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    Ok(DiskSpaceInfo {
-        total: block.saturating_mul(stat.f_blocks as u64),
-        available: block.saturating_mul(stat.f_bavail as u64),
-    })
-}
-
-#[cfg(windows)]
-fn query_disk_space(path: &Path) -> io::Result<DiskSpaceInfo> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    let abs = std::path::absolute(path)?;
-    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
-    if !matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/')) {
-        wide.push(u16::from(b'\\'));
-    }
-    wide.push(0);
-    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
-    // SAFETY: `wide` is NUL-terminated and output pointers are valid local u64s.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(DiskSpaceInfo { total, available })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn query_disk_space(_path: &Path) -> io::Result<DiskSpaceInfo> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "disk space query unsupported on this target",
-    ))
 }
 
 #[cfg(test)]

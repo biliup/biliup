@@ -207,14 +207,16 @@ pub fn available() -> Result<(), String> {
 }
 
 /// The planner emits opaque media IDs. Resolve only images registered in this saved project.
+static BILIUP_MEDIA_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"biliup-media:([A-Za-z0-9._-]+)").unwrap());
+
 async fn embed_images(
     html: &str,
     project: &Value,
     paths: &BTreeMap<String, String>,
     cache: &mut BTreeMap<String, String>,
 ) -> Result<String, String> {
-    let pattern = regex::Regex::new(r"biliup-media:([A-Za-z0-9._-]+)").unwrap();
-    for found in pattern.captures_iter(html) {
+    for found in BILIUP_MEDIA_RE.captures_iter(html) {
         let id = &found[1];
         if cache.contains_key(id) {
             continue;
@@ -250,7 +252,7 @@ async fn embed_images(
             format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
         );
     }
-    Ok(pattern
+    Ok(BILIUP_MEDIA_RE
         .replace_all(html, |m: &regex::Captures<'_>| cache[&m[1]].clone())
         .into_owned())
 }

@@ -230,12 +230,19 @@ async fn run(
     }
     result
 }
-fn capture(text: &str, pattern: &str) -> Option<String> {
-    regex::Regex::new(pattern)
-        .ok()?
-        .captures(text)
-        .map(|c| c[1].to_string())
-}
+static SHOWINFO_DIMS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"showinfo[^\n]*\bs:(\d+)x(\d+)").unwrap());
+static TBR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"([0-9.]+) tbr").unwrap());
+static FPS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"([0-9.]+) fps").unwrap());
+static SHOWINFO_FPS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"showinfo[^\n]*frame_rate:\s*(\d+)/(\d+)").unwrap());
+static START_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"start:\s+([-+0-9.eE]+)").unwrap());
+static SHOWINFO_COLOR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"showinfo[^\n]*color_space:(\w+)").unwrap());
+
 pub(super) async fn colour_hint(
     path: &Path,
     cancel: &CancellationToken,
@@ -261,41 +268,39 @@ async fn probe(path: &Path, cancel: &CancellationToken) -> Result<Info, String> 
         "-",
     ]);
     let (_, text) = run(command, cancel, 1024, 30).await?;
-    let dimensions = regex::Regex::new(r"showinfo[^\n]*\bs:(\d+)x(\d+)").unwrap();
-    let dims = dimensions.captures(&text).ok_or("无法读取图形素材分辨率")?;
+    let dims = SHOWINFO_DIMS_RE
+        .captures(&text)
+        .ok_or("无法读取图形素材分辨率")?;
     let width: u32 = dims[1].parse().map_err(|_| "素材宽度无效")?;
     let height: u32 = dims[2].parse().map_err(|_| "素材高度无效")?;
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err("素材尺寸超出范围".into());
     }
     let input = text.split("Output #").next().unwrap_or(&text);
-    let rate = |p: &str| {
-        capture(input, p)
-            .and_then(|s| s.parse::<f64>().ok())
+    let rate = |re: &regex::Regex| {
+        re.captures(input)
+            .and_then(|c| c[1].parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0. && *v < 1000.)
     };
-    let nominal = rate(r"([0-9.]+) tbr");
-    let average = rate(r"([0-9.]+) fps");
-    let exact = regex::Regex::new(r"showinfo[^\n]*frame_rate:\s*(\d+)/(\d+)")
-        .unwrap()
+    let nominal = rate(&TBR_RE);
+    let average = rate(&FPS_RE);
+    let exact = SHOWINFO_FPS_RE
         .captures(&text)
         .and_then(|c| Some(c[1].parse::<f64>().ok()? / c[2].parse::<f64>().ok()?))
         .filter(|v| v.is_finite() && *v > 0. && *v < 1000.);
     let fps = exact.or(average).or(nominal).unwrap_or(30.);
-    let duration = regex::Regex::new(r"Duration: (\d+):(\d+):([0-9.]+)")
-        .unwrap()
+    let duration = super::imports::DURATION_RE.captures(input).and_then(|c| {
+        Some(
+            c[1].parse::<f64>().ok()? * 3600.
+                + c[2].parse::<f64>().ok()? * 60.
+                + c[3].parse::<f64>().ok()?,
+        )
+    });
+    let start = START_RE
         .captures(input)
-        .and_then(|c| {
-            Some(
-                c[1].parse::<f64>().ok()? * 3600.
-                    + c[2].parse::<f64>().ok()? * 60.
-                    + c[3].parse::<f64>().ok()?,
-            )
-        });
-    let start = capture(input, r"start:\s+([-+0-9.eE]+)")
-        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(|c| c[1].parse::<f64>().ok())
         .unwrap_or(0.);
-    let colour = capture(&text, r"showinfo[^\n]*color_space:(\w+)");
+    let colour = SHOWINFO_COLOR_RE.captures(&text).map(|c| c[1].to_string());
     let untagged = colour
         .as_deref()
         .is_none_or(|s| matches!(s, "unknown" | "unspecified" | "reserved"))

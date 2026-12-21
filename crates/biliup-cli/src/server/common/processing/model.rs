@@ -11,7 +11,6 @@ pub struct RenderRecipe {
     pub danmaku: DanmakuSettings,
     pub regions: Vec<MaskRegion>,
 }
-pub type RenderSettings = RenderRecipe;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -156,9 +155,6 @@ impl RenderRecipe {
             }
         }
         Ok(())
-    }
-    pub fn has_effects(&self) -> bool {
-        self.danmaku.enabled || !self.regions.is_empty()
     }
 
     pub fn required_image_asset_ids(&self) -> Result<Vec<i64>, String> {

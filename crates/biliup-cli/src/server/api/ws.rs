@@ -82,24 +82,12 @@ fn websocket_origin_allowed_with(
     let Some(origin_raw) = origins.next().and_then(|value| value.to_str().ok()) else {
         return false;
     };
-    if origins.next().is_some()
-        || origin_raw.is_empty()
-        || origin_raw != origin_raw.trim()
-        || origin_raw.ends_with('/')
-    {
+    if origins.next().is_some() {
         return false;
     }
-    let Ok(origin) = url::Url::parse(origin_raw) else {
+    let Some(origin) = crate::server::app::parse_strict_origin(origin_raw) else {
         return false;
     };
-    if origin.username() != ""
-        || origin.password().is_some()
-        || !matches!(origin.path(), "" | "/")
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-    {
-        return false;
-    }
     if !auth_enabled && crate::server::app::is_tauri_webview_origin(&origin) {
         return true;
     }
@@ -112,15 +100,8 @@ fn websocket_origin_allowed_with(
     }
     let origin_authority = &origin[url::Position::BeforeHost..url::Position::AfterPort];
     let host_matches = host.eq_ignore_ascii_case(origin_authority)
-        || crate::server::app::parse_valid_host_authority(host).is_some_and(|authority| {
-            origin
-                .host_str()
-                .is_some_and(|oh| oh.eq_ignore_ascii_case(authority.host()))
-                && match authority.port_u16() {
-                    Some(port) => origin.port_or_known_default() == Some(port),
-                    None => authority.port().is_none() && origin.port().is_none(),
-                }
-        });
+        || crate::server::app::parse_valid_host_authority(host)
+            .is_some_and(|authority| crate::server::app::origin_matches_authority(&origin, &authority));
     let trusted_dev_origin = allow_dev_cors
         && matches!(
             origin.as_str().trim_end_matches('/'),

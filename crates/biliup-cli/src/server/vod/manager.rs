@@ -3,9 +3,11 @@ use crate::downloader::{
     apply_cookie_to_vod_credentials, build_mux_temp_path, load_user_cookie, parse_cookie_content,
     resolve_ffmpeg_external_mux_hook, sanitize_download_title,
 };
-use crate::server::common::live_image::{
-    is_disallowed_hostname, is_public_ip, validate_public_http_url,
+use crate::server::common::public_http::{
+    PublicDnsResolver, resolve_public_addrs, validate_public_http_url,
 };
+#[cfg(test)]
+use crate::server::common::public_http::register_test_host_dns_records as register_test_vod_dns_records;
 use crate::server::config::Config;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::uploader::{build_stateless_client, normalize_proxy};
@@ -13,11 +15,9 @@ use biliup::downloader::vod::{
     CancelToken, VodCredentials, VodDownloadOptions, VodError, VodFormat, VodInfo, VodRequest,
     VodStage, VodStreamKind, download_format, probe_vod, select_format,
 };
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -162,76 +162,6 @@ impl Drop for ReservedDownloadPath {
     }
 }
 
-#[cfg(test)]
-static TEST_VOD_DNS_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Vec<IpAddr>>>> =
-    std::sync::LazyLock::new(Default::default);
-
-#[cfg(test)]
-pub(crate) fn register_test_vod_dns_records(host: &str, ips: Vec<IpAddr>) {
-    TEST_VOD_DNS_RECORDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(host.trim_end_matches('.').to_ascii_lowercase(), ips);
-}
-
-async fn resolve_public_vod_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
-            return Err("地址不能指向本机、内网或保留网络".to_string());
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    if is_disallowed_hostname(host) {
-        return Err("地址不能指向本机、内网或保留网络".to_string());
-    }
-
-    #[cfg(test)]
-    {
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(ips) = TEST_VOD_DNS_RECORDS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-        {
-            if ips.is_empty() || ips.iter().any(|&ip| !is_public_ip(ip)) {
-                return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
-            }
-            return Ok(ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect());
-        }
-    }
-
-    let resolved: Vec<SocketAddr> =
-        tokio::time::timeout(VOD_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| "DNS 解析超时".to_string())?
-            .map_err(|_| "无法解析上游主机地址".to_string())?
-            .collect();
-
-    if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
-        return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
-    }
-    Ok(resolved)
-}
-
-struct PublicVodDnsResolver;
-
-impl Resolve for PublicVodDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs = resolve_public_vod_host(&host, 0)
-                .await
-                .map_err(std::io::Error::other)?;
-            let iter: Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
 pub struct VodDownloadManager {
     pool: ConnectionPool,
     config: Arc<RwLock<Config>>,
@@ -327,7 +257,7 @@ impl VodDownloadManager {
             let port = parsed
                 .port_or_known_default()
                 .ok_or_else(|| VodManagerError::BadRequest("请求地址端口无效".into()))?;
-            resolve_public_vod_host(domain, port)
+            resolve_public_addrs(domain, port, VOD_DNS_TIMEOUT)
                 .await
                 .map_err(VodManagerError::BadRequest)?;
         }
@@ -361,7 +291,7 @@ impl VodDownloadManager {
             }
         }
         for (domain, port) in domains_to_resolve {
-            resolve_public_vod_host(&domain, port)
+            resolve_public_addrs(&domain, port, VOD_DNS_TIMEOUT)
                 .await
                 .map_err(VodManagerError::BadRequest)?;
         }
@@ -395,13 +325,13 @@ impl VodDownloadManager {
             }
         });
 
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .no_proxy()
             .user_agent(VOD_CLIENT_UA)
             .connect_timeout(VOD_CONNECT_TIMEOUT)
             .read_timeout(VOD_READ_TIMEOUT)
             .redirect(redirect_policy)
-            .dns_resolver(Arc::new(PublicVodDnsResolver))
+            .dns_resolver(Arc::new(PublicDnsResolver::new(VOD_DNS_TIMEOUT)))
             .build()
             .map_err(|err| VodManagerError::Internal(format!("初始化 HTTP 客户端失败: {err}")))?;
         Ok((client, None))

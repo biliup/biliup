@@ -132,28 +132,34 @@ export default function StreamersPage() {
   const { trigger: deleteStreamers } = useSWRMutation('/v1/streamers', requestDelete)
   const { trigger: updateStreamers } = useSWRMutation('/v1/streamers', put)
 
-  const deleteRoom = async () => {
-    if (!deleteTarget || inFlightRef.current || busy || actionBusy !== null) return
+  const runRoomAction = async (id: number, task: () => Promise<void>, title: string) => {
+    if (inFlightRef.current || busy || actionBusy !== null) return
     inFlightRef.current = true
-    setActionBusy(deleteTarget.id)
+    setActionBusy(id)
     try {
-      await deleteStreamers(deleteTarget.id)
-      setDeleteTarget(null)
-      await Promise.all([mutate(), revalidateStreamers()])
+      await task()
     } catch (error: any) {
-      Notification.error({ title: '删除失败', content: error?.message ?? String(error) })
+      Notification.error({ title, content: error?.message ?? String(error) })
     } finally {
       inFlightRef.current = false
       setActionBusy(null)
     }
   }
 
-  const togglePause = async (item: LiveStreamerEntity) => {
-    if (inFlightRef.current || busy || actionBusy !== null || managedIds.has(item.id)) return
+  const deleteRoom = () => {
+    if (!deleteTarget) return
+    const targetId = deleteTarget.id
+    return runRoomAction(targetId, async () => {
+      await deleteStreamers(targetId)
+      setDeleteTarget(null)
+      await Promise.all([mutate(), revalidateStreamers()])
+    }, '删除失败')
+  }
+
+  const togglePause = (item: LiveStreamerEntity) => {
+    if (managedIds.has(item.id)) return
     const wantPaused = item.status !== 'Pause'
-    inFlightRef.current = true
-    setActionBusy(item.id)
-    try {
+    return runRoomAction(item.id, async () => {
       const { firstError } = await executeDesiredPauseChanges([item.id], wantPaused, { managedIds })
       await Promise.all([mutate(), revalidateStreamers()]).catch(() => undefined)
       if (firstError !== undefined) {
@@ -162,12 +168,7 @@ export default function StreamersPage() {
           content: (firstError as Error)?.message ?? String(firstError),
         })
       }
-    } catch (error: any) {
-      Notification.error({ title: '操作失败', content: error?.message ?? String(error) })
-    } finally {
-      inFlightRef.current = false
-      setActionBusy(null)
-    }
+    }, '操作失败')
   }
 
   const handleEntityPostprocessor = (values: any) => {

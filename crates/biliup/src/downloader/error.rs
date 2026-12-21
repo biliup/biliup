@@ -51,7 +51,7 @@ mod tests {
         let secret_url = format!(
             "http://127.0.0.1:{port}/live/stream.flv?wsSecret=super_secret_ws_token&sFlvToken=flv_tok_999&auth_key=ak_123"
         );
-        let raw_err = reqwest::Client::new()
+        let raw_err = crate::http_client()
             .get(&secret_url)
             .send()
             .await

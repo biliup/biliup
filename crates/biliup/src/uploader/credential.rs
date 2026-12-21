@@ -2,7 +2,6 @@ use crate::client::StatefulClient;
 use futures::Future;
 use reqwest::header;
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -11,28 +10,19 @@ use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, ResponseData};
 use base64::{Engine as _, engine::general_purpose};
 use cookie::Cookie;
-use md5::{Digest, Md5};
 use reqwest::header::{COOKIE, ORIGIN, REFERER, USER_AGENT};
 
 use rsa::{Pkcs1v15Encrypt, RsaPublicKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tracing::{debug, info};
 use url::Url;
 
-// const APP_KEY: &str = "ae57252b0c09105d";
-// const APPSEC: &str = "c75875c596a69eb55bd119e74b07cfe3";
-// const APP_KEY: &str = "783bbb7264451d82";
-// const APPSEC: &str = "2653583c8873dea268ab9386918b1d65";
-// const APP_KEY: &str = "4409e2ce8ffd12b8";
-// const APPSEC: &str = "59b43e04ad6965f34319062b478f83dd";
-// const APP_KEY: &str = "37207f2beaebf8d7";
-// const APPSEC: &str = "e988e794d4d4b6dd43bc0e89d6e90c43";
-// const APP_KEY: &str = "bca7e84c2d947ac6";
-// const APPSEC: &str = "60698ba2f68e01ce44738920a0ffe768";
-// const APP_KEY: &str = "bb3101000e232e27";
-// const APPSEC: &str = "36efcfed79309338ced0380abd824ac1";
+const WEB_QRCODE_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp";
+
+#[derive(Clone, Copy)]
 pub(crate) enum AppKeyStore {
     BiliTV,
     Android,
@@ -40,6 +30,14 @@ pub(crate) enum AppKeyStore {
 }
 
 impl AppKeyStore {
+    pub fn from_platform(platform: Option<&str>) -> Result<Self> {
+        match platform {
+            Some("BiliTV") => Ok(Self::BiliTV),
+            Some("Android") | None => Ok(Self::Android),
+            Some(_) => Err("未知平台".into()),
+        }
+    }
+
     pub fn app_key(&self) -> &'static str {
         match self {
             AppKeyStore::BiliTV => "4409e2ce8ffd12b8",
@@ -57,6 +55,13 @@ impl AppKeyStore {
     }
 }
 
+pub(crate) fn sign_json_payload(payload: &mut Value, keypair: AppKeyStore) -> Result<()> {
+    let urlencoded = serde_urlencoded::to_string(&*payload)?;
+    let sign = Credential::sign(&urlencoded, keypair.appsec());
+    payload["sign"] = Value::from(sign);
+    Ok(())
+}
+
 pub fn bilibili_from_cookies(file: impl AsRef<Path>, proxy: Option<&str>) -> Result<BiliBili> {
     let file = std::fs::File::options().read(true).open(file)?;
     let login_info: LoginInfo = serde_json::from_reader(std::io::BufReader::new(&file))?;
@@ -65,31 +70,6 @@ pub fn bilibili_from_cookies(file: impl AsRef<Path>, proxy: Option<&str>) -> Res
 
 static CREDENTIAL_FILE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     OnceLock::new();
-
-fn replace_credential_file(temporary_path: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(temporary_path, destination)
-    }
-    #[cfg(windows)]
-    {
-        if !destination.exists() {
-            return std::fs::rename(temporary_path, destination);
-        }
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-        let backup = parent.join(format!(
-            ".biliup-replace-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::rename(destination, &backup)?;
-        if let Err(error) = std::fs::rename(temporary_path, destination) {
-            let _ = std::fs::rename(&backup, destination);
-            return Err(error);
-        }
-        std::fs::remove_file(backup)
-    }
-}
 
 /// Resolve a credential path to a stable, absolute lock key.
 ///
@@ -160,47 +140,10 @@ pub async fn lock_credential_file(path: impl AsRef<Path>) -> std::io::Result<Own
 }
 
 fn write_login_info_unlocked(path: &Path, login_info: &LoginInfo) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("credentials");
-    let mut temporary_path;
-    let mut temporary_file;
-    loop {
-        temporary_path = parent.join(format!(
-            ".{file_name}.biliup-write-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temporary_path) {
-            Ok(file) => {
-                temporary_file = file;
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-
-    let write_result = (|| -> Result<()> {
-        serde_json::to_writer_pretty(&mut temporary_file, login_info)?;
-        temporary_file.write_all(b"\n")?;
-        temporary_file.sync_all()?;
-        replace_credential_file(&temporary_path, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&temporary_path);
-    }
-    write_result
+    let mut bytes = serde_json::to_vec_pretty(login_info)?;
+    bytes.push(b'\n');
+    crate::write_private_file_atomic(path, &bytes)?;
+    Ok(())
 }
 
 /// Atomically write a credential file with owner-only permissions on Unix.
@@ -262,11 +205,8 @@ pub enum ResponseValue {
 #[derive(Deserialize, Serialize, Clone)]
 pub struct LoginInfo {
     pub cookie_info: serde_json::Value,
-    // message: String,
     pub sso: Vec<String>,
-    // status: u8,
     pub token_info: TokenInfo,
-    // url: String,
     pub platform: Option<String>,
 }
 
@@ -647,25 +587,14 @@ impl Credential {
     }
 
     pub async fn validate_tokens(&self, login_info: &LoginInfo) -> Result<bool> {
-        let keypair = match login_info.platform.as_deref() {
-            Some("BiliTV") => AppKeyStore::BiliTV,
-            Some("Android") | None => AppKeyStore::Android,
-            Some(_) => return Err("未知平台".into()),
-        };
-
-        let payload = {
-            let mut payload = json!({
-                "access_key": login_info.token_info.access_token,
-                "actionKey": "appkey",
-                "appkey": keypair.app_key(),
-                "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-            });
-
-            let urlencoded = serde_urlencoded::to_string(&payload)?;
-            let sign = Self::sign(&urlencoded, keypair.appsec());
-            payload["sign"] = Value::from(sign);
-            payload
-        };
+        let keypair = AppKeyStore::from_platform(login_info.platform.as_deref())?;
+        let mut payload = json!({
+            "access_key": login_info.token_info.access_token,
+            "actionKey": "appkey",
+            "appkey": keypair.app_key(),
+            "ts": crate::now_unix_secs(),
+        });
+        sign_json_payload(&mut payload, keypair)?;
 
         let response: ResponseData<ResponseValue> = self
             .0
@@ -676,9 +605,6 @@ impl Credential {
             .await?
             .json()
             .await?;
-        // if response.code != 0 {
-        //     return Err(CustomError::Custom(response.to_string()));
-        // }
 
         let response_code = response.code;
         let refresh = match response {
@@ -698,25 +624,15 @@ impl Credential {
     }
 
     pub async fn renew_tokens(&self, login_info: LoginInfo) -> Result<LoginInfo> {
-        let keypair = match login_info.platform.as_deref() {
-            Some("BiliTV") => AppKeyStore::BiliTV,
-            Some("Android") | None => AppKeyStore::Android,
-            Some(_) => return Err("未知平台".into()),
-        };
-        let payload = {
-            let mut payload = json!({
-                "access_key": login_info.token_info.access_token,
-                "actionKey": "appkey",
-                "appkey": keypair.app_key(),
-                "refresh_token": login_info.token_info.refresh_token,
-                "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-            });
-
-            let urlencoded = serde_urlencoded::to_string(&payload)?;
-            let sign = Self::sign(&urlencoded, keypair.appsec());
-            payload["sign"] = Value::from(sign);
-            payload
-        };
+        let keypair = AppKeyStore::from_platform(login_info.platform.as_deref())?;
+        let mut payload = json!({
+            "access_key": login_info.token_info.access_token,
+            "actionKey": "appkey",
+            "appkey": keypair.app_key(),
+            "refresh_token": login_info.token_info.refresh_token,
+            "ts": crate::now_unix_secs(),
+        });
+        sign_json_payload(&mut payload, keypair)?;
         let response: ResponseData<ResponseValue> = self
             .0
             .client
@@ -760,13 +676,11 @@ impl Credential {
             "platform": "android",
             "seccode": "",
             "subid": 1,
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            "ts": crate::now_unix_secs(),
             "username": username,
             "validate": "",
         });
-        let urlencoded = serde_urlencoded::to_string(&payload)?;
-        let sign = Self::sign(&urlencoded, AppKeyStore::Android.appsec());
-        payload["sign"] = Value::from(sign);
+        sign_json_payload(&mut payload, AppKeyStore::Android)?;
         let response: ResponseData<ResponseValue> = self
             .0
             .client
@@ -798,9 +712,7 @@ impl Credential {
         mut payload: serde_json::Value,
     ) -> Result<LoginInfo> {
         payload["code"] = Value::from(code);
-        let urlencoded = serde_urlencoded::to_string(&payload)?;
-        let sign = Self::sign(&urlencoded, AppKeyStore::Android.appsec());
-        payload["sign"] = Value::from(sign);
+        sign_json_payload(&mut payload, AppKeyStore::Android)?;
         let res: ResponseData<ResponseValue> = self
             .0
             .client
@@ -893,9 +805,8 @@ impl Credential {
             "device": "phone",
             "mobi_app": "android",
             "platform": "android",
-            // "platform": "pc",
             "tel": phone_number,
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            "ts": crate::now_unix_secs(),
         });
 
         if let (Some(c), Some(v), Some(r)) = (challenge, validate, recaptcha) {
@@ -908,8 +819,6 @@ impl Credential {
         let urlencoded = serde_urlencoded::to_string(&payload)?;
         let sign = Self::sign(&urlencoded, AppKeyStore::Android.appsec());
         let urlencoded = format!("{}&sign={}", urlencoded, sign);
-        // let mut form = payload.clone();
-        // form["sign"] = Value::from(sign);
         let res: ResponseData<ResponseValue> = self
             .0
             .client
@@ -920,7 +829,6 @@ impl Credential {
             .await?
             .json()
             .await?;
-        // println!("{}", res);
         let response_code = res.code;
         match res.data {
             Some(ResponseValue::Value(mut data))
@@ -964,19 +872,13 @@ impl Credential {
         tokio::time::timeout(total_timeout, async {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
                 let mut form = json!({
                     "appkey": AppKeyStore::BiliTV.app_key(),
                     "auth_code": auth_code,
                     "local_id": "0",
-                    "ts": ts,
+                    "ts": crate::now_unix_secs(),
                 });
-                let urlencoded = serde_urlencoded::to_string(&form)?;
-                let sign = Self::sign(&urlencoded, AppKeyStore::BiliTV.appsec());
-                form["sign"] = Value::from(sign);
+                sign_json_payload(&mut form, AppKeyStore::BiliTV)?;
 
                 let raw = self
                     .0
@@ -1028,35 +930,13 @@ impl Credential {
         })?
     }
 
-    /// 获取 Web 端 buvid3 和 buvid4
-    pub async fn get_web_buvid(&self) -> Result<(String, String)> {
-        let res: ResponseData<Value> = self
-            .0
-            .client
-            .get("https://api.bilibili.com/x/frontend/finger/spi")
-            .send()
-            .await?
-            .json()
-            .await?;
-        match res.data {
-            Some(value) => {
-                let buvid3 = value["b_3"].as_str().ok_or("cannot find b_3")?.to_owned();
-                let buvid4 = value["b_4"].as_str().ok_or("cannot find b_4")?.to_owned();
-                Ok((buvid3, buvid4))
-            }
-            None => Err(Kind::Custom(format!("cannot find buvid: {:#?}", res))),
-        }
-    }
-
     pub async fn get_qrcode(&self) -> Result<Value> {
         let mut form = json!({
             "appkey": AppKeyStore::BiliTV.app_key(),
             "local_id": "0",
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+            "ts": crate::now_unix_secs(),
         });
-        let urlencoded = serde_urlencoded::to_string(&form)?;
-        let sign = Self::sign(&urlencoded, AppKeyStore::BiliTV.appsec());
-        form["sign"] = Value::from(sign);
+        sign_json_payload(&mut form, AppKeyStore::BiliTV)?;
         Ok(self
             .0
             .client
@@ -1133,9 +1013,11 @@ impl Credential {
         dede_user_id: &str,
     ) -> Result<LoginInfo> {
         info!("login_by_web_qrcode");
-        let qrcode: Value = self.0.client
+        let qrcode: Value = self
+            .0
+            .client
             .get("https://passport.bilibili.com/qrcode/getLoginUrl")
-            .header(USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp")
+            .header(USER_AGENT, WEB_QRCODE_USER_AGENT)
             .send()
             .await?
             .error_for_status()?
@@ -1143,21 +1025,25 @@ impl Credential {
             .await?;
         let oauth_key = Self::extract_web_qrcode_oauth_key(&qrcode)?;
         let cookies = format!("SESSDATA={sess_data}; DedeUserID={dede_user_id}");
-        self.0.client
+        self.0
+            .client
             .post("https://passport.bilibili.com/qrcode/login/confirm")
-            .header(USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp")
+            .header(USER_AGENT, WEB_QRCODE_USER_AGENT)
             .header(COOKIE, cookies)
             .header(REFERER, "https://passport.bilibili.com/mobile/h5-confirm.html")
             .header(ORIGIN, "https://passport.bilibili.com")
             .form(&[("oauthKey", oauth_key)])
             .send()
-            .await?.error_for_status()?;
-        self.0.client
+            .await?
+            .error_for_status()?;
+        self.0
+            .client
             .post("https://passport.bilibili.com/qrcode/getLoginInfo")
-            .header(USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp")
+            .header(USER_AGENT, WEB_QRCODE_USER_AGENT)
             .form(&[("oauthKey", oauth_key)])
             .send()
-            .await?.error_for_status()?;
+            .await?
+            .error_for_status()?;
         let sess_data = self.get_cookie("SESSDATA")?;
         let bili_jct = self.get_cookie("bili_jct")?;
         self.login_by_web_cookies(&sess_data, &bili_jct).await
@@ -1187,11 +1073,12 @@ impl Credential {
         });
         let cookies = format!("SESSDATA={}; bili_jct={}", sess_data, bili_jct);
         info!("自动确认二维码");
-        let response = self.0.client
+        let response = self
+            .0
+            .client
             .post("https://passport.bilibili.com/x/passport-tv-login/h5/qrcode/confirm")
             .header("Cookie", cookies)
-            // .header("native_api_from", "h5")
-            .header(USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64; rv:38.0) Gecko/20100101 Firefox/38.0 Iceweasel/38.2.1 BiliApp")
+            .header(USER_AGENT, WEB_QRCODE_USER_AGENT)
             .form(&form)
             .send()
             .await?;
@@ -1212,12 +1099,7 @@ impl Credential {
     }
 
     pub fn sign(param: &str, app_sec: &str) -> String {
-        let mut hasher = Md5::new();
-        // process input message
-        hasher.update(format!("{}{}", param, app_sec));
-        // acquire hash digest in the form of GenericArray,
-        // which in this case is equivalent to [u8; 16]
-        format!("{:x}", hasher.finalize())
+        crate::md5_hex(format!("{param}{app_sec}").as_bytes())
     }
 
     fn set_cookie(&self, cookie_info: &serde_json::Value) -> Result<()> {

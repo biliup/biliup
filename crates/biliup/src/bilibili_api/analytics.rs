@@ -246,27 +246,18 @@ pub fn diff_snapshots(older: &AnalyticsSnapshot, newer: &AnalyticsSnapshot) -> S
         .overview
         .recent_videos
         .iter()
-        .map(|cur| match old_map.get(cur.bvid.as_str()) {
-            Some(prev) => VideoDelta {
+        .map(|cur| {
+            let prev = old_map.get(cur.bvid.as_str()).copied();
+            VideoDelta {
                 bvid: cur.bvid.clone(),
                 title: cur.title.clone(),
-                view_delta: cur.view as i64 - prev.view as i64,
-                like_delta: cur.like as i64 - prev.like as i64,
-                coin_delta: cur.coin as i64 - prev.coin as i64,
-                favorite_delta: cur.favorite as i64 - prev.favorite as i64,
-                reply_delta: cur.reply as i64 - prev.reply as i64,
-                is_new: false,
-            },
-            None => VideoDelta {
-                bvid: cur.bvid.clone(),
-                title: cur.title.clone(),
-                view_delta: cur.view as i64,
-                like_delta: cur.like as i64,
-                coin_delta: cur.coin as i64,
-                favorite_delta: cur.favorite as i64,
-                reply_delta: cur.reply as i64,
-                is_new: true,
-            },
+                view_delta: cur.view as i64 - prev.map_or(0, |p| p.view as i64),
+                like_delta: cur.like as i64 - prev.map_or(0, |p| p.like as i64),
+                coin_delta: cur.coin as i64 - prev.map_or(0, |p| p.coin as i64),
+                favorite_delta: cur.favorite as i64 - prev.map_or(0, |p| p.favorite as i64),
+                reply_delta: cur.reply as i64 - prev.map_or(0, |p| p.reply as i64),
+                is_new: prev.is_none(),
+            }
         })
         .collect();
     videos.sort_by(|a, b| b.view_delta.cmp(&a.view_delta));
@@ -646,7 +637,7 @@ mod tests {
 
     fn test_bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [{"name": "DedeUserID", "value": "42"}]},
                 "sso": [],

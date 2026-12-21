@@ -540,31 +540,6 @@ pub async fn begin_render_export(
         .transpose()
 }
 
-pub async fn finish_render_export(
-    pool: &ConnectionPool,
-    id: i64,
-    job_id: i64,
-    done: &Exported,
-    now: i64,
-) -> sqlx::Result<bool> {
-    let changed = sqlx::query(
-        "UPDATE clips SET state = 'ready', cut_in_ms = ?, cut_out_ms = ?,
-        output_path = ?, output_bytes = ?, duration_ms = ?, error = NULL, active_render_id = NULL,
-        updated_at = ? WHERE id = ? AND state = 'exporting' AND active_render_id = ?",
-    )
-    .bind(done.cut_in_ms)
-    .bind(done.cut_out_ms)
-    .bind(&done.output_path)
-    .bind(done.output_bytes)
-    .bind(done.duration_ms)
-    .bind(now)
-    .bind(id)
-    .bind(job_id)
-    .execute(pool)
-    .await?;
-    Ok(changed.rows_affected() > 0)
-}
-
 pub async fn fail_render_export(
     pool: &ConnectionPool,
     id: i64,

@@ -18,6 +18,7 @@ use super::sync::{
     template_key,
 };
 use super::sync_downloader;
+use crate::server::config::Config;
 use crate::server::fleet::accounts::{self, LocalAccount};
 use crate::server::fleet::assignments;
 use crate::server::fleet::controller::{Controller, check_room_spec};
@@ -25,6 +26,7 @@ use crate::server::fleet::model::{DesiredRoom, DesiredTemplate, RoomSpec, Templa
 use crate::server::fleet::now_ms;
 use crate::server::fleet::reconcile::{self, FleetState, PairPlan};
 use crate::server::fleet::store;
+use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::context::WorkerStatus;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use serde_json::Value;
@@ -598,6 +600,23 @@ pub(super) fn internal(report: error_stack::Report<crate::server::errors::AppErr
     format!("控制面出错：{report}")
 }
 
+/// 校验配对房间的规格与下载器，并查出主机「本机」节点行（`rooms::apply_room` 与 `adopt::fleet_room` 共用）。
+pub(super) async fn prepare_pair_room(
+    pool: &ConnectionPool,
+    node: i64,
+    config: &Config,
+    spec: &RoomSpec,
+) -> Result<store::NodeRow, String> {
+    check_room_spec(spec).map_err(|e| e.message())?;
+    if sync_downloader(config, spec.override_cfg.clone()) {
+        return Err(SYNC_DOWNLOADER.into());
+    }
+    store::node(pool, node)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| "主机「本机」节点不在了".into())
+}
+
 /// 控制面：落地节点发来的一个房间（`value` 为空是删除），返回之后它的控制面 id（删掉了为空）。
 /// `template` 是按 uid 换好的控制面模板 id
 pub async fn apply_room(
@@ -627,14 +646,7 @@ pub async fn apply_room(
         return Ok(None);
     };
     let spec = value.spec.normalized();
-    check_room_spec(&spec).map_err(|e| e.message())?;
-    if sync_downloader(&controller_config(arbiter), spec.override_cfg.clone()) {
-        return Err(SYNC_DOWNLOADER.into());
-    }
-    let node = store::node(pool, arbiter.node)
-        .await
-        .map_err(internal)?
-        .ok_or("主机「本机」节点不在了")?;
+    let node = prepare_pair_room(pool, arbiter.node, &controller_config(arbiter), &spec).await?;
     match existing {
         Some(room) if arbiter.set.room(room.id).is_some() => {
             if spec.has_hooks() && hooks(&spec) != hooks(&room.spec) {

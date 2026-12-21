@@ -1,8 +1,8 @@
+import { clamp } from './utils'
 /** Coordinates are normalized to the actual picture, never the player's letterbox. */
 export interface RenderRect { x: number; y: number; width: number; height: number }
 export type ResizeHandle = 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'nw'
 export interface PictureBounds { left: number; top: number; width: number; height: number }
-const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 
 export function pictureBounds(box: PictureBounds, videoWidth: number, videoHeight: number): PictureBounds | null {
   if (![box.left, box.top, box.width, box.height, videoWidth, videoHeight].every(Number.isFinite)

@@ -68,7 +68,7 @@ pub async fn get(
         if addresses.is_empty() || addresses.iter().any(|address| !public(address.ip())) {
             return Err("音源地址不能指向本机、内网或保留网络".into());
         }
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(&host, &addresses)

@@ -1,16 +1,14 @@
 use crate::downloader::error::{Error, Result};
-use crate::downloader::index_tap::FileTap;
 use crate::downloader::preview::{ChunkKind, PreviewFormat, PreviewHub, PreviewSink};
-use crate::downloader::util::{LifecycleFile, Segmentable};
+use crate::downloader::util::{LifecycleFile, SegmentState, Segmentable};
 use bytes::Bytes;
 use m3u8_rs::{
     KeyMethod, Map, MasterPlaylist, MediaPlaylist, MediaSegment, Playlist, VariantStream,
 };
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::client::StatelessClient;
@@ -254,7 +252,7 @@ pub async fn download(
                 }
                 debug!("Yield segment");
                 // 刚切过段的空文件不再切，免得发布空分段
-                if (gap || segment.discontinuity) && ts_file.pos > 0 {
+                if (gap || segment.discontinuity) && ts_file.state.pos > 0 {
                     ts_file.create_new()?;
                     needs_init = init.is_some();
                     splitting.reset();
@@ -276,7 +274,7 @@ pub async fn download(
                 if length == 0 {
                     // 空分片或被丢弃的残缺 fMP4 分片：不计入分段时长，也不推进 `previous_last_segment`，
                     // 若当前文件已有已写内容则标记断档，确保后续到达的分片另开新分段文件而非硬拼缺口。
-                    dropped_segment_gap = ts_file.pos > 0;
+                    dropped_segment_gap = ts_file.state.pos > 0;
                     continue;
                 }
                 needs_init = false;
@@ -326,7 +324,7 @@ pub async fn download(
                 container = next_container;
                 // 扩展名只影响下一次 create()：当前文件的名字已经定下了
                 ts_file.file.extension = container.extension();
-                if ts_file.pos == 0 {
+                if ts_file.state.pos == 0 {
                     warn!("当前分段还是空的，扩展名从下一个分段开始生效");
                 }
                 if let Some(sink) = preview.as_mut() {
@@ -334,7 +332,7 @@ pub async fn download(
                     sink.mark_unavailable("HLS 中途换了容器，预览已停止；录像不受影响");
                 }
             }
-            if ts_file.pos > 0 {
+            if ts_file.state.pos > 0 {
                 ts_file.create_new()?;
                 splitting.reset();
             }
@@ -452,9 +450,6 @@ async fn download_to_file(
         if chunk.is_empty() {
             continue;
         }
-        if let Some(init_bytes) = pending_init.take() {
-            out.write_chunk(init_bytes)?;
-        }
         length += chunk.len() as u64;
         out.write_chunk(&chunk)?;
         if let Some(sink) = preview.as_deref_mut() {
@@ -477,49 +472,23 @@ async fn download_to_file(
 }
 
 pub struct TsFile<'a> {
-    buf_writer: Option<BufWriter<File>>,
     pub file: LifecycleFile<'a>,
-    /// 当前分段已交给 [`LifecycleFile::finish`]（或因 0 字节已清理），`Drop` 不再重复改名、触发钩子。
-    finished: bool,
-    /// 当前分段已写的字节数。
-    pos: u64,
-    index: Option<FileTap>,
+    state: SegmentState,
 }
 
 impl<'a> TsFile<'a> {
     pub fn new(file: LifecycleFile<'a>) -> std::io::Result<Self> {
         Ok(Self {
-            buf_writer: None,
             file,
-            finished: false,
-            pos: 0,
-            index: None,
+            state: SegmentState::default(),
         })
-    }
-
-    fn ensure_open(&mut self) -> std::io::Result<&mut BufWriter<File>> {
-        if self.buf_writer.is_none() {
-            let path = self.file.create()?;
-            let buf_writer = Self::create(path)?;
-            let index = self
-                .file
-                .index
-                .as_ref()
-                .map(|tap| tap.open(&self.file.path));
-            self.pos = 0;
-            self.index = index;
-            self.buf_writer = Some(buf_writer);
-        }
-        Ok(self.buf_writer.as_mut().expect("buf_writer initialized"))
     }
 
     /// 结束当前分段并开始下一个。当前分段 flush 失败时返回错误，不再开新文件。
     pub fn create_new(&mut self) -> std::io::Result<()> {
-        self.finish()?;
-        self.buf_writer = None;
-        self.finished = false;
-        self.pos = 0;
-        self.index = None;
+        let keep = self.state.pos > 0;
+        self.state.finish(&mut self.file, keep)?;
+        self.state.reset();
         Ok(())
     }
 
@@ -528,55 +497,16 @@ impl<'a> TsFile<'a> {
         if chunk.is_empty() {
             return Ok(());
         }
-        let buf_writer = self.ensure_open()?;
+        let buf_writer = self
+            .state
+            .ensure_open(&mut self.file, "file", 0, |_| Ok(()))?;
         buf_writer.write_all(chunk)?;
         self.file.bytes_written.add(chunk.len() as u64);
-        if let Some(index) = &self.index {
-            index.bytes(self.pos, chunk);
+        if let Some(index) = &self.state.index {
+            index.bytes(self.state.pos, chunk);
         }
-        self.pos += chunk.len() as u64;
+        self.state.pos += chunk.len() as u64;
         Ok(())
-    }
-
-    /// flush 并检查错误 → 去掉 `.part` → 触发钩子，见 [`LifecycleFile::finish`]。
-    ///
-    /// 当 `pos == 0`（尚未写入任何有效分片字节，如切段后紧接 `#EXT-X-ENDLIST` 或空播放列表）时，
-    /// 直接关闭句柄并删除临时 `.part` 文件，不转正为 `.ts`/`.mp4`、也不触发上传钩子。
-    fn finish(&mut self) -> std::io::Result<()> {
-        self.finished = true;
-        if self.pos == 0 {
-            if let Some(index) = self.index.take() {
-                index.mark_lost();
-            }
-            drop(self.buf_writer.take());
-            if !self.file.path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&self.file.path);
-            }
-            return Ok(());
-        }
-        let Some(mut buf_writer) = self.buf_writer.take() else {
-            return Ok(());
-        };
-        // 先于改名钩子发出：录制器收到分段关闭时，索引任务队列里已有这个文件的全部事件
-        if let Some(index) = self.index.take() {
-            index.closed(self.pos);
-        }
-        self.file.finish(&mut buf_writer)
-    }
-
-    fn create<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<BufWriter<File>> {
-        let path = path.as_ref();
-        let out = match File::create(path) {
-            Ok(o) => o,
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    e.kind(),
-                    format!("Unable to create file {}", path.display()),
-                ));
-            }
-        };
-        info!("create file {}", path.display());
-        Ok(BufWriter::new(out))
     }
 }
 
@@ -585,11 +515,8 @@ impl<'a> TsFile<'a> {
 /// **未完成的录像一律保留，不删除**：TS 按切片追加，截断后前面的内容仍可播放，删掉就等于丢掉这一段录像。
 impl Drop for TsFile<'_> {
     fn drop(&mut self) {
-        if !self.finished
-            && let Err(e) = self.finish()
-        {
-            error!("{e}");
-        }
+        let keep = self.state.pos > 0;
+        self.state.finish_on_drop(&mut self.file, keep);
     }
 }
 

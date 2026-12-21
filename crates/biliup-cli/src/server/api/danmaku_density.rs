@@ -45,11 +45,7 @@ fn put_cached_density(key: DensityCacheKey, density: Density) {
 }
 
 pub(crate) fn internal_error(error: impl std::fmt::Display) -> (StatusCode, Json<ApiError>) {
-    tracing::error!(%error, "读取弹幕密度失败");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ApiError::new("读取弹幕密度失败".to_string())),
-    )
+    crate::server::errors::api_internal("读取弹幕密度失败", error)
 }
 
 #[derive(Debug, Serialize)]

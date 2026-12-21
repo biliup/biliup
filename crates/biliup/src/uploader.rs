@@ -138,13 +138,6 @@ impl VideoStream {
             Ok(Some(buffer.freeze()))
         }
     }
-
-    pub fn read(&mut self) -> io::Result<Option<Bytes>> {
-        let Some(file) = self.file.as_mut() else {
-            return Ok(None);
-        };
-        Self::read_chunk(file, self.capacity)
-    }
 }
 
 impl Stream for VideoStream {
@@ -316,7 +309,6 @@ impl VideoFile {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "the path terminates in .."))?;
         Ok(Self {
             file,
-            // capacity: 10485760,
             total_size,
             file_name: file_name.into(),
             filepath: filepath.into(),

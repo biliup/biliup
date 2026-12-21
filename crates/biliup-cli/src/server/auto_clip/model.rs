@@ -443,7 +443,7 @@ pub struct ModelClient {
 
 impl ModelClient {
     pub fn new(options: ClientOptions) -> Self {
-        let http = reqwest::Client::builder()
+        let http = biliup::http_client_builder()
             .connect_timeout(options.connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()

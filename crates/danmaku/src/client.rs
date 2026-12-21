@@ -1185,7 +1185,7 @@ async fn run_with_control<T>(
 
 #[cfg(not(target_os = "android"))]
 fn platform_tls_connector() -> Result<Connector> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = rustls::crypto::ring::default_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .map_err(|e| DanmakuError::Decode(e.to_string()))?
@@ -1231,8 +1231,8 @@ async fn connect_websocket(
             if ws_url.starts_with("wss://") {
                 // Belt-and-suspenders on Android: let tokio-tungstenite use its
                 // bundled `rustls-tls-webpki-roots` verifier and ensure the
-                // aws-lc-rs CryptoProvider is installed as default.
-                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                // ring CryptoProvider is installed as default.
+                let _ = rustls::crypto::ring::default_provider().install_default();
             }
             None
         };

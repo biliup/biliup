@@ -172,7 +172,7 @@ impl Browser {
         let mut child = ManagedChild::new(child);
         let mut profile = ManagedProfile::new(profile);
         let connect = async {
-            let client = reqwest::Client::builder()
+            let client = biliup::http_client_builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -264,12 +264,13 @@ impl Browser {
                     json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
                 )
                 .await?;
-            browser
-                .eval(include_str!(concat!(
+            static EXPORT_RUNTIME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../resources/editor/export-runtime.js"
+                    "/../../build/editor-assets/export-runtime.js.br"
                 )))
-                .await?;
+            });
+            browser.eval(&EXPORT_RUNTIME).await?;
             Ok::<(), String>(())
         }
         .await;

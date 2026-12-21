@@ -1,29 +1,28 @@
 //! Project-scoped, cancellable analysis jobs with reusable fingerprinted results.
 pub(crate) mod beats;
 pub(crate) mod loudness;
+pub(crate) mod process;
 pub(crate) mod restore;
 pub(crate) mod speech_models;
 #[cfg(test)]
 mod tests;
 mod transcript;
 pub(crate) mod video;
-use super::{Error, media};
+use super::{Error, ensure_project, invalid, media};
 use crate::server::{
-    infrastructure::connection_pool::ConnectionPool, workbench::retention::MEDIA_LIFECYCLE,
+    infrastructure::connection_pool::ConnectionPool,
+    workbench::{lock, retention::MEDIA_LIFECYCLE},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 pub struct CacheQuery<'a> {
     pub analyzer: &'a str,
     pub requested_language: &'a str,
@@ -31,9 +30,6 @@ pub struct CacheQuery<'a> {
     pub selected_model: Option<&'a str>,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 fn active(value: &Value) -> bool {
     matches!(value["phase"].as_str(), Some("queued" | "running"))
 }
@@ -117,23 +113,18 @@ async fn read_for(root: &Path, key: &str, analyzer: &str) -> Option<Value> {
     }
     let result: Value = serde_json::from_slice(&tokio::fs::read(&path).await.ok()?).ok()?;
     super::touch_cache_file(&path);
-    if analyzer == "transcript" {
-        return transcript::valid(&result).then_some(result);
-    }
-    if analyzer == "beats" {
-        return beats::valid(&result).then_some(result);
-    }
-    if analyzer == "video" {
-        return video::valid(&result).then_some(result);
-    }
-    if result["hasAudio"] == false
-        || result["hasAudio"] == true
-            && result["envelope"]["rate"] == 100
-            && result["envelope"]["data"].is_string()
-    {
-        Some(result)
-    } else {
-        None
+    match analyzer {
+        "transcript" => transcript::valid(&result).then_some(result),
+        "beats" => beats::valid(&result).then_some(result),
+        "video" => video::valid(&result).then_some(result),
+        _ if result["hasAudio"] == false
+            || (result["hasAudio"] == true
+                && result["envelope"]["rate"] == 100
+                && result["envelope"]["data"].is_string()) =>
+        {
+            Some(result)
+        }
+        _ => None,
     }
 }
 async fn write(root: &Path, key: &str, value: &Value) -> Result<(), String> {
@@ -192,11 +183,7 @@ async fn measure_for(
 }
 impl Jobs {
     async fn require_project(&self, project: i64) -> Result<(), Error> {
-        let exists = sqlx::query_scalar::<_, i64>("SELECT id FROM editor_projects WHERE id=?")
-            .bind(project)
-            .fetch_optional(&self.pool)
-            .await?;
-        exists.map(|_| ()).ok_or(Error::NotFound)
+        ensure_project(&self.pool, project).await
     }
     pub fn new(pool: ConnectionPool, root: PathBuf) -> Self {
         Self {

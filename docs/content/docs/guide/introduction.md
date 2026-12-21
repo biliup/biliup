@@ -142,36 +142,25 @@ streamers:
 ## EMBEDDING BILIUP
 如果只需要在 Python 脚本中嵌入上传、登录或直链录制能力，可通过 `pip install biliup` 安装 `stream_gears` 原生扩展包：
 ### 上传
-可直接使用 `stream_gears.upload`，或使用兼容封装 `biliup.plugins.bili_webup`：
+使用 `stream_gears.upload` 上传并投稿视频：
 ```python
-from biliup.plugins.bili_webup import BiliBili, Data
+import stream_gears
 
-video = Data()
-video.title = '视频标题'
-video.desc = '视频简介'
-video.source = '添加转载地址说明'
-# 设置视频分区,默认为122 野生技能协会
-video.tid = 171
-# video.tid_v2 = 2102  # 可选：新版分区 ID
-video.set_tag(['星际争霸2', '电子竞技'])
-video.dynamic = '动态内容'
-lines = 'AUTO'
-tasks = 3
-dtime = 14400 # 延后时间，单位秒（4小时~15天）
-with BiliBili(video) as bili:
-    bili.login("bili.cookie", {
-        'cookies':{
-            'SESSDATA': 'your SESSDATA',
-            'bili_jct': 'your bili_jct',
-            'DedeUserID__ckMd5': 'your ckMd5',
-            'DedeUserID': 'your DedeUserID'
-        },'access_token': 'your access_key'})
-    for file in file_list:
-        video_part = bili.upload_file(file, lines=lines, tasks=tasks)  # 上传视频，默认线路AUTO自动选择，线程数量3。
-        video.append(video_part)  # 添加已经上传的视频
-    video.delay_time(dtime) # 设置延后发布
-    video.cover = bili.cover_up('/cover_path').replace('http:', '')
-    ret = bili.submit()  # 提交视频
+stream_gears.upload(
+    video_path=file_list,
+    cookie_file="bili.cookie",
+    title="视频标题",
+    tid=171,  # 视频分区；可选传入 tid_v2=2102 指定新版分区 ID
+    tag="星际争霸2,电子竞技",
+    copyright=2,
+    source="添加转载地址说明",
+    desc="视频简介",
+    dynamic="动态内容",
+    cover="/cover_path",
+    dtime=14400,  # 延后时间，单位秒（4小时~15天）
+    line=None,  # None 为 AUTO 自动选线，或指定 stream_gears.UploadLine.*
+    limit=3,
+)
 ```
 ### 下载
 ```python

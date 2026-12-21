@@ -97,6 +97,7 @@ impl DownloadManager {
     }
 
     /// 上传池本身：一主一备的备机录完后才投的场次也占它的槽位
+    #[cfg(feature = "fleet-net")]
     pub(crate) fn upload_slots(&self) -> Arc<Slots> {
         self.upload_slots.clone()
     }

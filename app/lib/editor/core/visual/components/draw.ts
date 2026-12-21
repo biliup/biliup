@@ -1,7 +1,8 @@
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 import { EASES } from "@/app/lib/editor/core/visual/box";
 import { DEFAULT_THEME, DM_SANS, markup, DM_MONO, esc, num } from "@/app/lib/editor/core/visual/render";
-import { type Draw, safeSrc, mediaSrc, str, color, px, fg, accent, mute, numberLabel } from "@/app/lib/editor/core/visual/components/shared";
+import { type Draw, safeSrc, mediaSrc, str, color, px, fg, accent, mute, numberLabel, numOr, clamp } from "@/app/lib/editor/core/visual/components/shared";
+import { formatClock } from "@/app/lib/editor/core/util";
 
 // ---- end card ----
 
@@ -163,13 +164,8 @@ export function drawTerminal({ props, w, h, local, fps, target }: Draw) {
 
 // ---- agent log (D95) ----
 
-const numOr = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 /** "2:41": minutes and whole seconds. */
-const clockLabel = (s: number) => {
-  const r = Math.round(s);
-  return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, "0")}`;
-};
+const clockLabel = (s: number) => formatClock(Math.round(s));
 /** DM Sans has no tabular figures: each character in a cell of fixed width, so a changing number never moves its neighbours. */
 const cells = (text: string) => [...text].map((c) => `<span style="display:inline-block;text-align:center;width:${/[0-9]/.test(c) ? "0.57em" : "0.27em"}">${esc(c)}</span>`).join("");
 

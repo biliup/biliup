@@ -162,7 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_auth_is_rejected_without_a_network_request() {
-        let client = Client::new();
+        let client = crate::http_client();
         for input in [
             "",
             "acf_uid=42",

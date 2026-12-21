@@ -4,32 +4,18 @@ use super::{Error, MediaSource, RecordingSource};
 use crate::server::{
     common::processing::{engine, transcode},
     infrastructure::connection_pool::ConnectionPool,
-    workbench::store,
+    workbench::{SingleFlight, store},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::LazyLock,
     time::{Duration, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
 
-type PictureLock = tokio::sync::Mutex<()>;
-static PICTURES: LazyLock<Mutex<BTreeMap<String, Weak<PictureLock>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-fn picture_lock(key: &str) -> Arc<PictureLock> {
-    let mut entries = PICTURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries.retain(|_, entry| entry.strong_count() > 0);
-    if let Some(lock) = entries.get(key).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(PictureLock::new(()));
-    entries.insert(key.to_string(), Arc::downgrade(&lock));
-    lock
-}
+static PICTURES: LazyLock<SingleFlight<String>> = LazyLock::new(SingleFlight::new);
 
 pub async fn source(
     pool: &ConnectionPool,
@@ -251,7 +237,7 @@ pub async fn picture(
     }
     // Different projects or windows can request the same registered file together.
     // Generate its content-keyed picture once, including while waiting for an encoder.
-    let picture = picture_lock(&key);
+    let picture = PICTURES.lock_for(key);
     let _picture = picture.lock().await;
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
         super::touch_cache_file(&output);

@@ -105,10 +105,9 @@ enum StartupPollDecision {
     Failed(String),
 }
 
-/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider`
-/// even when both `aws-lc-rs` and `ring` features are unified in the dependency graph.
+/// Ensures `rustls` has a deterministic process-wide default `CryptoProvider` (`ring`).
 pub(crate) fn ensure_rustls_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn set_startup_phase(app: &AppHandle, phase: StartupPhase) {
@@ -998,26 +997,31 @@ fn request_async_shutdown(app: &AppHandle) -> bool {
     true
 }
 
-#[cfg(desktop)]
-async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
-    let server = app
+async fn stop_server_async(app: &AppHandle, timeout: Duration) {
+    let Some(mut server) = app
         .try_state::<ServerSlot>()
-        .and_then(|slot| take(&slot.0));
-    if let Some(mut server) = server {
-        server.ready.store(false, Ordering::SeqCst);
-        if let Some(stop) = server.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(task) = server.task.take() {
-            match tokio::time::timeout(timeout, task).await {
-                Ok(_) => tracing::info!("biliup server stopped"),
-                Err(_) => tracing::warn!(
-                    "biliup server did not stop within {} s, exiting anyway",
-                    timeout.as_secs()
-                ),
-            }
+        .and_then(|slot| take(&slot.0))
+    else {
+        return;
+    };
+    server.ready.store(false, Ordering::SeqCst);
+    if let Some(stop) = server.stop.take() {
+        let _ = stop.send(());
+    }
+    if let Some(task) = server.task.take() {
+        match tokio::time::timeout(timeout, task).await {
+            Ok(_) => tracing::info!("biliup server stopped"),
+            Err(_) => tracing::warn!(
+                "biliup server did not stop within {} s, exiting anyway",
+                timeout.as_secs()
+            ),
         }
     }
+}
+
+#[cfg(desktop)]
+async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
+    stop_server_async(app, timeout).await;
     if let Some(logging) = app.try_state::<LoggingSlot>() {
         drop(take(&logging.0));
     }
@@ -1026,27 +1030,7 @@ async fn shutdown_server_with_timeout(app: &AppHandle, timeout: Duration) {
 /// Stops the currently managed server instance without tearing down app-wide
 /// tracing file logging (used by startup retry and mobile resume recovery).
 fn stop_server_instance(app: &AppHandle) {
-    let server = app
-        .try_state::<ServerSlot>()
-        .and_then(|slot| take(&slot.0));
-    let Some(mut server) = server else {
-        return;
-    };
-    server.ready.store(false, Ordering::SeqCst);
-    if let Some(stop) = server.stop.take() {
-        let _ = stop.send(());
-    }
-    if let Some(task) = server.task.take() {
-        let stopped =
-            async_runtime::block_on(async { tokio::time::timeout(EXIT_PUMP_TIMEOUT, task).await });
-        match stopped {
-            Ok(_) => tracing::info!("biliup server stopped"),
-            Err(_) => tracing::warn!(
-                "biliup server did not stop within {} s, exiting anyway",
-                EXIT_PUMP_TIMEOUT.as_secs()
-            ),
-        }
-    }
+    async_runtime::block_on(stop_server_async(app, EXIT_PUMP_TIMEOUT));
 }
 
 /// Fallback cleanup inside `RunEvent::Exit` when the event loop is terminated

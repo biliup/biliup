@@ -1,57 +1,30 @@
 //! Transcript and beat tools reuse the editor's registered media and analysis jobs.
-use super::super::{self as editor, Error, text_model::conversation::Tool};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
 use super::{
+    ToolSpec,
     service::{Access, RunContext, Service},
     views,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{sync::LazyLock, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-speech-tools.json"
-    )))
-    .expect("bundled speech tools")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("valid speech schema"),
-            )
-        })
-        .collect()
+        "/../../build/editor-assets/agent-speech-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 pub(super) fn validate(name: &str, args: &Value) -> Result<(), Error> {
     if serde_json::to_vec(args)?.len() > 32 * 1024 {
         return Err(invalid("语音工具请求过大"));
     }
-    VALIDATORS
-        .get(name)
-        .ok_or_else(|| invalid("未知语音工具"))?
-        .validate(args)
-        .map_err(|e| invalid(format!("语音工具参数无效：{e}")))
+    SPEC.validate(name, args, "未知语音工具", "语音工具参数无效：")
 }
 impl Service {
     pub(super) async fn speech_tool(

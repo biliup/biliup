@@ -40,7 +40,9 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+#[cfg(test)]
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::time::Sleep;
 use tracing::{debug, info, warn};
 
@@ -567,6 +569,7 @@ impl LiveUrlCoordinator {
         }
     }
 
+    #[cfg(test)]
     fn recent(&self, id: i64, now: Instant) -> Option<LiveUrlResponse> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -723,11 +726,13 @@ fn live_url_coordinator() -> &'static LiveUrlCoordinator {
 }
 
 /// 去抖窗口内有没有可复用的直链。
+#[cfg(test)]
 pub fn recent_live_url(id: i64, now: Instant) -> Option<LiveUrlResponse> {
     live_url_coordinator().recent(id, now)
 }
 
 /// 记下这次取到的直链；顺手清掉过期很久的条目。
+#[cfg(test)]
 pub fn remember_live_url(id: i64, now: Instant, response: &LiveUrlResponse) {
     live_url_coordinator().remember(id, now, response);
 }
@@ -1212,112 +1217,16 @@ fn danmaku_client_key(
     peer: Option<std::net::SocketAddr>,
     query_session: Option<&str>,
 ) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
-    let session_tok = query_session.filter(|s| lease::valid_id(s));
-    for header_val in headers.get_all(header::COOKIE) {
-        let Ok(raw) = header_val.to_str() else {
-            continue;
-        };
-        for part in raw.split(';') {
-            if let Some(sid) = part.trim().strip_prefix("biliup.sid=")
-                && !sid.is_empty()
-            {
-                let mut hasher = Sha256::new();
-                hasher.update(b"danmaku-sid:");
-                hasher.update(sid.as_bytes());
-                if let Some(tok) = session_tok {
-                    hasher.update(b":");
-                    hasher.update(tok.as_bytes());
-                }
-                let digest = hasher.finalize();
-                let mut hex = String::with_capacity(36);
-                hex.push_str("sid:");
-                for b in &digest[..16] {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                return Some(hex);
-            }
-        }
-    }
-    match (peer, session_tok) {
-        (Some(addr), Some(tok)) => Some(format!("ip:{}:s:{tok}", addr.ip().to_canonical())),
-        (Some(addr), None) => Some(format!("ip:{}", addr.ip().to_canonical())),
-        (None, Some(tok)) => Some(format!("s:{tok}")),
-        (None, None) => None,
-    }
+    lease::stream_client_key(b"danmaku-sid:", headers, peer, query_session)
 }
 
-#[derive(Clone)]
-struct SharedDanmakuPermit(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
-
-impl SharedDanmakuPermit {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
-    }
-
-    fn release(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .is_some()
-    }
-
-    fn is_held(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-}
-
-struct DanmakuLeaseEntry {
-    id: u64,
-    client: String,
-    conn: Option<String>,
-    cancel: tokio_util::sync::CancellationToken,
-    permit: SharedDanmakuPermit,
-}
-
-impl DanmakuLeaseEntry {
-    fn evict(&self) {
-        self.permit.release();
-        self.cancel.cancel();
-    }
-}
-
-#[derive(Clone, Default)]
-struct DanmakuLeases {
-    inner: Arc<std::sync::Mutex<(u64, Vec<DanmakuLeaseEntry>)>>,
-}
+type SharedDanmakuPermit = lease::SharedPermit;
+type DanmakuLeases = lease::StreamLeases<()>;
+type DanmakuLeaseRegistration = lease::StreamLeaseGuard<()>;
 
 fn danmaku_leases() -> &'static DanmakuLeases {
     static LEASES: OnceLock<DanmakuLeases> = OnceLock::new();
     LEASES.get_or_init(DanmakuLeases::default)
-}
-
-struct DanmakuLeaseRegistration {
-    leases: DanmakuLeases,
-    lease_id: Option<u64>,
-    cancel: tokio_util::sync::CancellationToken,
-    permit: SharedDanmakuPermit,
-}
-
-impl Drop for DanmakuLeaseRegistration {
-    fn drop(&mut self) {
-        self.permit.release();
-        self.cancel.cancel();
-        if let Some(id) = self.lease_id {
-            let mut guard = self
-                .leases
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.1.retain(|e| e.id != id && e.permit.is_held());
-        }
-    }
 }
 
 fn acquire_danmaku_lease(
@@ -1328,38 +1237,13 @@ fn acquire_danmaku_lease(
     is_reconnect: bool,
 ) -> Option<(SharedDanmakuPermit, DanmakuLeaseRegistration)> {
     if let Some(client) = client_key.as_deref() {
-        let mut guard = leases
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.1.retain(|e| e.permit.is_held());
-
-        let mut evicted_by_conn = false;
-        if let Some(conn) = conn_id.as_deref() {
-            let mut matched = Vec::new();
-            guard.1.retain(|e| {
-                if e.client == client && e.conn.as_deref() == Some(conn) {
-                    matched.push((e.permit.clone(), e.cancel.clone()));
-                    false
-                } else {
-                    true
-                }
-            });
-            for (permit, cancel) in &matched {
-                permit.release();
-                cancel.cancel();
-            }
-            evicted_by_conn = !matched.is_empty();
-        }
-
-        if !evicted_by_conn {
-            let client_count = guard.1.iter().filter(|e| e.client == client).count();
-            if (is_reconnect || client_count >= PER_CLIENT_DANMAKU_LIMIT)
-                && let Some(pos) = guard.1.iter().position(|e| e.client == client)
-            {
-                guard.1.remove(pos).evict();
-            }
-        }
+        leases.prepare_for_client(
+            client,
+            (),
+            conn_id.as_deref(),
+            is_reconnect,
+            Some(PER_CLIENT_DANMAKU_LIMIT),
+        );
     }
 
     let permit = match limit.clone().try_acquire_owned() {
@@ -1367,14 +1251,7 @@ fn acquire_danmaku_lease(
         Err(_) => {
             // 全局 32 路已满时，若当前客户端自身仍持有旧连接（如 EventSource 自动重连），优先回收自己的旧槽位
             if let Some(client) = client_key.as_deref() {
-                let mut guard = leases
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.1.retain(|e| e.permit.is_held());
-                if let Some(pos) = guard.1.iter().position(|e| e.client == client) {
-                    guard.1.remove(pos).evict();
-                }
+                leases.evict_oldest_for_client(client);
             }
             limit.clone().try_acquire_owned().ok()?
         }
@@ -1382,31 +1259,8 @@ fn acquire_danmaku_lease(
 
     let shared = SharedDanmakuPermit::new(permit);
     let cancel = tokio_util::sync::CancellationToken::new();
-    let lease_id = client_key.map(|client| {
-        let mut guard = leases
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.0 += 1;
-        let id = guard.0;
-        guard.1.push(DanmakuLeaseEntry {
-            id,
-            client,
-            conn: conn_id,
-            cancel: cancel.clone(),
-            permit: shared.clone(),
-        });
-        id
-    });
-    Some((
-        shared.clone(),
-        DanmakuLeaseRegistration {
-            leases: leases.clone(),
-            lease_id,
-            cancel,
-            permit: shared,
-        },
-    ))
+    let guard = leases.register(client_key, (), conn_id, cancel, shared.clone());
+    Some((shared, guard))
 }
 
 fn danmaku_limit_reached() -> Response {
@@ -1445,6 +1299,7 @@ fn danmaku_events(
 
 /// 把若干路弹幕广播合成一条 SSE。许可随响应体活，客户端断开即释放；
 /// 所有路的录制都结束后流结束。
+#[cfg(test)]
 pub fn danmaku_response(
     receivers: Vec<(i64, tokio::sync::broadcast::Receiver<DanmakuEvent>)>,
     permit: OwnedSemaphorePermit,

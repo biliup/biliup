@@ -21,7 +21,7 @@ use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::service_register::ServiceRegister;
 use error_stack::bail;
 use iroh::SecretKey;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -264,7 +264,7 @@ impl LocalNode {
     }
 
     fn remove_file(&self) {
-        remove(&self.file);
+        super::persist::remove_file_if_exists(&self.file, None);
     }
 
     /// 控制面退出时（在停录制调度之前）停掉节点代理
@@ -282,13 +282,5 @@ impl LocalNode {
             .await
             .as_ref()
             .is_some_and(|agent| !agent.is_finished())
-    }
-}
-
-fn remove(path: &Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(error = %e, "could not remove {}", path.display()),
     }
 }

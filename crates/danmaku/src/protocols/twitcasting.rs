@@ -16,10 +16,11 @@ use serde::Deserialize;
 
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DanmakuEvent};
-use crate::protocols::{ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext};
+use crate::protocols::{
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+    build_http_client,
+};
 
-/// User agent for Twitcasting requests.
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const EVENT_PUBSUB_URL: &str = "https://twitcasting.tv/eventpubsuburl.php";
 const PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFLIGHT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,9 +44,6 @@ struct CommentMessage {
 struct UserInfo {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    id: Option<String>,
 }
 
 /// Twitcasting JSON protocol implementation.
@@ -69,11 +67,7 @@ impl Twitcasting {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_http_client(connect_timeout, request_timeout);
         Self {
             client,
             pubsub_url: pubsub_url.into(),
@@ -90,7 +84,7 @@ impl Twitcasting {
         );
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         headers.insert(REFERER, HeaderValue::from_static("https://twitcasting.tv/"));
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers
     }
 }

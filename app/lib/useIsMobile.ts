@@ -17,18 +17,3 @@ export function useIsMobile(breakpoint = 640): boolean {
   }, [breakpoint])
   return isMobile
 }
-
-/**
- * 水合安全的视口宽度。
- * 首屏统一返回 Infinity（与 SSR 一致），挂载后由 effect 填真实值。
- */
-export function useWindowWidth(): number {
-  const [width, setWidth] = useState(Infinity)
-  useEffect(() => {
-    const update = () => setWidth(window.innerWidth)
-    update()
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
-  }, [])
-  return width
-}

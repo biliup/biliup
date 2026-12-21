@@ -127,13 +127,17 @@ async fn load_references(
     Ok(out)
 }
 macro_rules! library {
-    ($name:literal) => {
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../resources/editor/graphic-libs/",
-            $name
-        ))
-    };
+    ($name:literal) => {{
+        static LIB: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            super::decompress_brotli_str(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../build/editor-assets/graphic-lib-",
+                $name,
+                ".br"
+            )))
+        });
+        LIB.as_str()
+    }};
 }
 pub(crate) fn library(name: &str) -> Option<&'static str> {
     match name {
@@ -147,14 +151,19 @@ pub(crate) fn library(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-pub fn resolve(html: &str) -> Result<String, String> {
-    let marker = regex::Regex::new(
+static LIB_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
         r#"(?i)<script\s+src\s*=\s*["']biliup:lib/([^"'<>\s]+)["']\s*>\s*</script\s*>"#,
     )
-    .unwrap();
+    .unwrap()
+});
+static CLOSE_SCRIPT_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new("(?i)</script").unwrap());
+
+pub fn resolve(html: &str) -> Result<String, String> {
     let mut seen = BTreeSet::new();
     let mut failure = None;
-    let html = marker
+    let html = LIB_MARKER_RE
         .replace_all(html, |capture: &regex::Captures<'_>| {
             let name = &capture[1];
             if !seen.insert(name.to_string()) {
@@ -163,9 +172,7 @@ pub fn resolve(html: &str) -> Result<String, String> {
             match library(name) {
                 Some(code) => format!(
                     "<script>{}</script>",
-                    regex::Regex::new("(?i)</script")
-                        .unwrap()
-                        .replace_all(code, "<\\/script")
+                    CLOSE_SCRIPT_RE.replace_all(code, "<\\/script")
                 ),
                 None => {
                     failure = Some(format!("图形库未提供：{name}"));

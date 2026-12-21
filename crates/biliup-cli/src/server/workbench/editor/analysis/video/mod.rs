@@ -2,12 +2,15 @@
 mod log;
 mod phase;
 mod windows;
+use super::process::{
+    ffmpeg_input, is_missing_stream_error, kill_child, race_cancel_timeout,
+    run_blocking_cancellable, spawn_piped,
+};
 use log::VideoLog;
 use phase::{Motion, PhaseCorrelator};
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -214,13 +217,13 @@ pub async fn analyze(
     progress: impl Fn(f64) + Sync,
 ) -> Result<Value, String> {
     check(cancel)?;
-    let mut command = crate::tools::ffmpeg_command();
-    command.args(["-hide_banner","-nostdin","-nostats","-progress","pipe:2","-i"]).arg(path).args(["-map","0:V:0","-an","-sn","-dn","-vf","scale=320:-2:flags=fast_bilinear,format=gray,scdet=threshold=10,freezedetect=n=-60dB:d=0.5,blurdetect,metadata=mode=print:key=lavfi.blur,scale=128:72:force_original_aspect_ratio=increase:flags=area,crop=128:72","-fps_mode","passthrough","-f","rawvideo","-pix_fmt","gray","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("无法启动视频分析：{e}"))?;
-    let mut stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let mut command = ffmpeg_input(path);
+    command.args([
+        "-map", "0:V:0", "-an", "-sn", "-dn", "-vf",
+        "scale=320:-2:flags=fast_bilinear,format=gray,scdet=threshold=10,freezedetect=n=-60dB:d=0.5,blurdetect,metadata=mode=print:key=lavfi.blur,scale=128:72:force_original_aspect_ratio=increase:flags=area,crop=128:72",
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+    ]);
+    let (mut child, mut stdout, stderr) = spawn_piped(&mut command, "无法启动视频分析")?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let worker_cancel = cancel.child_token();
     let worker_guard = worker_cancel.clone().drop_guard();
@@ -308,14 +311,14 @@ pub async fn analyze(
     };
     let started = Instant::now();
     let timeout = Duration::from_secs_f64((seconds * 4.).max(3600.));
-    let decoded = tokio::select! {biased;_=cancel.cancelled()=>Err("视频分析已取消".into()),result=tokio::time::timeout(timeout,work)=>result.map_err(|_|"视频分析超时".to_string()).and_then(|v|v)};
+    let decoded =
+        race_cancel_timeout(cancel, timeout, "视频分析已取消", "视频分析超时", work).await;
     drop(tx);
     let (status, (log, tail)) = match decoded {
         Ok(v) => v,
         Err(e) => {
             drop(worker_guard);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child(&mut child).await;
             let _ = worker.await;
             return Err(e);
         }
@@ -323,10 +326,7 @@ pub async fn analyze(
     let pictures = worker.await.map_err(|e| e.to_string())??;
     drop(worker_guard);
     if !status.success() {
-        if tail.contains("matches no streams")
-            || tail.contains("does not contain any stream")
-            || tail.contains("Failed to set value '0:V:0'")
-        {
+        if is_missing_stream_error(&tail) {
             return Ok(json!({"hasVideo":false}));
         }
         tracing::warn!(stderr=%tail,"视频分析解码失败");
@@ -334,14 +334,12 @@ pub async fn analyze(
     }
     progress(0.92);
     check(cancel)?;
-    let calculation_cancel = cancel.child_token();
-    let guard = calculation_cancel.clone().drop_guard();
-    let mut calculation =
-        tokio::task::spawn_blocking(move || result(pictures, log, seconds, &calculation_cancel));
-    let output = tokio::select! {biased;_=cancel.cancelled()=>Err("视频分析已取消".into()),v=tokio::time::timeout(timeout.saturating_sub(started.elapsed()),&mut calculation)=>v.map_err(|_|"视频分析汇总超时".to_string()).and_then(|v|v.map_err(|e|e.to_string())).and_then(|v|v)};
-    drop(guard);
-    if !calculation.is_finished() {
-        let _ = calculation.await;
-    }
-    output
+    run_blocking_cancellable(
+        cancel,
+        timeout.saturating_sub(started.elapsed()),
+        "视频分析已取消",
+        "视频分析汇总超时",
+        move |calculation_cancel| result(pictures, log, seconds, calculation_cancel),
+    )
+    .await
 }

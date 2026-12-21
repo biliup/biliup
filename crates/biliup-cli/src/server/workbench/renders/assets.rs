@@ -46,18 +46,24 @@ pub async fn get(pool: &ConnectionPool, id: i64) -> sqlx::Result<Option<Asset>> 
     .transpose()
 }
 pub async fn list(pool: &ConnectionPool, session_id: i64) -> sqlx::Result<Vec<AssetView>> {
-    let ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM render_assets WHERE session_id=? ORDER BY id DESC")
-            .bind(session_id)
-            .fetch_all(pool)
-            .await?;
-    let mut out = vec![];
-    for id in ids {
-        if let Some(a) = get(pool, id).await? {
-            out.push(a.view());
-        }
-    }
-    Ok(out)
+    let rows = sqlx::query(
+        "SELECT id,width,height,sha256 FROM render_assets WHERE session_id=? ORDER BY id DESC",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let id: i64 = r.try_get("id")?;
+            Ok(AssetView {
+                id,
+                width: r.try_get::<i64, _>("width")? as u32,
+                height: r.try_get::<i64, _>("height")? as u32,
+                sha256: r.try_get("sha256")?,
+                url: format!("/v1/render-assets/{id}"),
+            })
+        })
+        .collect()
 }
 pub async fn upload(
     pool: &ConnectionPool,

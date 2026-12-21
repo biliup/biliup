@@ -303,7 +303,7 @@ mod tests {
         });
 
         let live = KuaishouLive::new(LiveRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://live.kuaishou.com/u/test_user".to_string(),
             name: "ks".to_string(),
             options: LiveOptions::default(),

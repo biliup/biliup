@@ -582,7 +582,7 @@ impl PluginManager {
             return Ok(PluginStateFile::default());
         }
         let raw = std::fs::read_to_string(&self.state_path).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read plugin state '{}': {e}",
                 self.state_path.display()
             ))
@@ -591,7 +591,7 @@ impl PluginManager {
             return Ok(PluginStateFile::default());
         }
         serde_json::from_str(&raw).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "invalid plugin state JSON '{}': {e}",
                 self.state_path.display()
             ))
@@ -600,7 +600,7 @@ impl PluginManager {
 
     fn save_state(&self, state: &PluginStateFile) -> ExtResult<()> {
         let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize plugin state: {e}")))?;
+            .map_err(|e| AgentExtError::internal_error(format!("failed to serialize plugin state: {e}")))?;
         write_file_atomic(&self.state_path, &bytes, true)
     }
 
@@ -614,7 +614,7 @@ impl PluginManager {
             )));
         }
         let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read manifest '{}': {e}",
                 manifest_path.display()
             ))
@@ -641,13 +641,13 @@ impl PluginManager {
         let state = self.load_state()?;
         let mut results = Vec::new();
         let entries = std::fs::read_dir(&self.plugins_root).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read plugins dir '{}': {e}",
                 self.plugins_root.display()
             ))
         })?;
         for entry in entries {
-            let entry = entry.map_err(|e| AgentExtError::internal(e.to_string()))?;
+            let entry = entry.map_err(|e| AgentExtError::internal_error(e.to_string()))?;
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -683,13 +683,13 @@ impl PluginManager {
             )));
         }
         let canonical_root = std::fs::canonicalize(plugin_dir).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to canonicalize plugin dir '{}': {e}",
                 plugin_dir.display()
             ))
         })?;
         let canonical_entry = std::fs::canonicalize(&candidate).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to canonicalize entrypoint '{}': {e}",
                 candidate.display()
             ))
@@ -723,7 +723,7 @@ impl PluginManager {
         let cli_sha = expected_sha256.map(validate_sha256_hex).transpose()?;
 
         let staging = tempfile::tempdir().map_err(|e| {
-            AgentExtError::internal(format!("failed to create plugin staging dir: {e}"))
+            AgentExtError::internal_error(format!("failed to create plugin staging dir: {e}"))
         })?;
 
         let (resolved_source, manifest, registry_sha) = if source.starts_with("http://")
@@ -819,15 +819,16 @@ impl PluginManager {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            return Err(AgentExtError::confirmation_required(
+            return Err(AgentExtError::new(
+                crate::agent_ext::error_codes::CONFIRMATION_REQUIRED,
                 format!(
                     "plugin '{}' requests high-sensitivity permission(s): {}",
                     manifest.name, missing_csv
                 ),
-                format!(
-                    "Re-run with `--grant {missing_csv}` to explicitly grant these permissions, or `--yes` to install without granting them."
-                ),
-            ));
+            )
+            .with_hint(format!(
+                "Re-run with `--grant {missing_csv}` to explicitly grant these permissions, or `--yes` to install without granting them."
+            )));
         }
 
         // Only grant permissions that the plugin requested (or explicitly listed via --grant).
@@ -896,7 +897,7 @@ impl PluginManager {
             ));
             if let Err(e) = std::fs::rename(&dest_dir, &bak) {
                 let _ = std::fs::remove_dir_all(&tmp_dest);
-                return Err(AgentExtError::internal(format!(
+                return Err(AgentExtError::internal_error(format!(
                     "failed to backup existing plugin dir '{}': {e}",
                     dest_dir.display()
                 )));
@@ -911,7 +912,7 @@ impl PluginManager {
             if let Some(ref bak) = backup_dir {
                 let _ = std::fs::rename(bak, &dest_dir);
             }
-            return Err(AgentExtError::internal(format!(
+            return Err(AgentExtError::internal_error(format!(
                 "failed to atomically install plugin dir '{}': {e}",
                 dest_dir.display()
             )));
@@ -1021,19 +1022,19 @@ impl PluginManager {
             .send()
             .await
             .map_err(|e| {
-                AgentExtError::network(format!(
+                AgentExtError::network_error(format!(
                     "failed to fetch manifest URL: {}",
                     e.without_url()
                 ))
             })?;
         if !resp.status().is_success() {
-            return Err(AgentExtError::network(format!(
+            return Err(AgentExtError::network_error(format!(
                 "manifest URL returned HTTP {}",
                 resp.status().as_u16()
             )));
         }
         let manifest_bytes = resp.bytes().await.map_err(|e| {
-            AgentExtError::network(format!("failed to read manifest body: {}", e.without_url()))
+            AgentExtError::network_error(format!("failed to read manifest body: {}", e.without_url()))
         })?;
         if manifest_bytes.len() > MAX_REMOTE_PLUGIN_BYTES {
             return Err(AgentExtError::invalid_argument("remote manifest exceeds size limit"));
@@ -1065,16 +1066,16 @@ impl PluginManager {
             .send()
             .await
             .map_err(|e| {
-                AgentExtError::network(format!("failed to fetch entrypoint: {}", e.without_url()))
+                AgentExtError::network_error(format!("failed to fetch entrypoint: {}", e.without_url()))
             })?;
         if !entry_resp.status().is_success() {
-            return Err(AgentExtError::network(format!(
+            return Err(AgentExtError::network_error(format!(
                 "entrypoint URL returned HTTP {}",
                 entry_resp.status().as_u16()
             )));
         }
         let entry_bytes = entry_resp.bytes().await.map_err(|e| {
-            AgentExtError::network(format!(
+            AgentExtError::network_error(format!(
                 "failed to read entrypoint bytes: {}",
                 e.without_url()
             ))
@@ -1118,13 +1119,13 @@ impl PluginManager {
             let client =
                 build_safe_http_client_for_url(&url, &addrs, Duration::from_secs(15))?;
             let resp = client.get(url).send().await.map_err(|e| {
-                AgentExtError::network(format!(
+                AgentExtError::network_error(format!(
                     "failed to fetch plugin registry: {}",
                     e.without_url()
                 ))
             })?;
             if !resp.status().is_success() {
-                return Err(AgentExtError::network(format!(
+                return Err(AgentExtError::network_error(format!(
                     "plugin registry returned HTTP {}",
                     resp.status().as_u16()
                 )));
@@ -1194,7 +1195,7 @@ impl PluginManager {
         }
         ctx.check_high_risk_confirmation("plugin.remove", name)?;
         std::fs::remove_dir_all(&dir).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to remove plugin directory '{}': {e}",
                 dir.display()
             ))
@@ -1526,9 +1527,7 @@ impl PluginManager {
             manifest.commands.iter().any(|c| c.mutating)
         };
         if is_mutating && ctx.read_only {
-            return Err(AgentExtError::read_only(format!(
-                "refusing mutating plugin '{name}' while --read-only is active"
-            )));
+            return Err(AgentExtError::read_only_mode(format!("plugin '{name}'")));
         }
 
         let state = self.load_state()?;
@@ -1591,7 +1590,7 @@ impl PluginManager {
                 ))
             })?
             .map_err(|e| {
-                AgentExtError::internal(format!("failed to execute plugin '{name}': {e}"))
+                AgentExtError::internal_error(format!("failed to execute plugin '{name}': {e}"))
             })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1714,7 +1713,7 @@ printf '{"plugin":"%s","version":"%s","permissions":"%s","has_credentials":%s}\n
     };
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| AgentExtError::internal(format!("failed to serialize manifest: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("failed to serialize manifest: {e}")))?;
     write_file_atomic(&target_dir.join("plugin.json"), &manifest_bytes, false)?;
 
     let skill_md = format!(
@@ -1801,17 +1800,17 @@ fn copy_dir_recursive(
     }
     ensure_dir(current_dest, false)?;
     let entries = std::fs::read_dir(current_src).map_err(|e| {
-        AgentExtError::internal(format!(
+        AgentExtError::internal_error(format!(
             "failed to read directory '{}': {e}",
             current_src.display()
         ))
     })?;
     for entry in entries {
-        let entry = entry.map_err(|e| AgentExtError::internal(e.to_string()))?;
+        let entry = entry.map_err(|e| AgentExtError::internal_error(e.to_string()))?;
         let name = entry.file_name();
         let src_path = entry.path();
         let meta = std::fs::symlink_metadata(&src_path).map_err(|e| {
-            AgentExtError::internal(format!("failed to stat '{}': {e}", src_path.display()))
+            AgentExtError::internal_error(format!("failed to stat '{}': {e}", src_path.display()))
         })?;
         if meta.file_type().is_symlink() {
             return Err(AgentExtError::permission_denied(format!(
@@ -1837,7 +1836,7 @@ fn copy_dir_recursive(
                 )));
             }
             std::fs::copy(&src_path, &dest_path).map_err(|e| {
-                AgentExtError::internal(format!(
+                AgentExtError::internal_error(format!(
                     "failed to copy '{}' to '{}': {e}",
                     src_path.display(),
                     dest_path.display()

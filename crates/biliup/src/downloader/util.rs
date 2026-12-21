@@ -1,4 +1,4 @@
-use crate::downloader::index_tap::IndexTap;
+use crate::downloader::index_tap::{FileTap, IndexTap};
 use chrono::{DateTime, Local};
 use std::fs;
 use std::io::Write;
@@ -82,13 +82,6 @@ impl Drop for ByteWatch {
     fn drop(&mut self) {
         self.0.watchers.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-#[derive(Debug)]
-pub enum Segment {
-    Time(Duration, Duration),
-    Size(u64, u64),
-    Never,
 }
 
 #[derive(Debug, Clone)]
@@ -191,19 +184,6 @@ impl Segmentable {
         }
     }
 
-    /// 获取分割原因的描述
-    pub fn get_segment_reason(&self) -> String {
-        let time_exceeded = self.time_needed();
-        let size_exceeded = self.size_needed();
-
-        match (time_exceeded, size_exceeded) {
-            (true, true) => "Time and size limits reached".to_string(),
-            (true, false) => "Time limit reached".to_string(),
-            (false, true) => "Size limit reached".to_string(),
-            (false, false) => "No segmentation needed".to_string(),
-        }
-    }
-
     pub fn increase_time(&mut self, number: Duration) {
         self.time.current += number
     }
@@ -236,69 +216,91 @@ impl Segmentable {
         self.time.current = Duration::ZERO;
         self.time.start = Duration::ZERO;
     }
-
-    /// 格式化进度信息的通用方法
-    fn format_progress<T>(
-        label: &str,
-        current: T,
-        expected: Option<T>,
-        unit: &str,
-        format_fn: impl Fn(T) -> String,
-    ) -> String
-    where
-        T: Copy + Into<f64>,
-    {
-        if let Some(expected_val) = expected {
-            let current_f64 = current.into();
-            let expected_f64 = expected_val.into();
-            let percentage = (current_f64 / expected_f64 * 100.0).min(100.0);
-            format!(
-                "{}: {}/{} {} ({:.1}%)",
-                label,
-                format_fn(current),
-                format_fn(expected_val),
-                unit,
-                percentage
-            )
-        } else {
-            format!("{}: No limit", label)
-        }
-    }
-
-    /// 获取当前状态信息
-    pub fn get_status(&self) -> String {
-        let time_info = Self::format_progress(
-            "Time",
-            self.elapsed_time().as_secs_f64(),
-            self.time.expected.map(|d| d.as_secs_f64()),
-            "s",
-            |t| format!("{:.1}", t),
-        );
-
-        let size_info = Self::format_progress(
-            "Size",
-            self.size.current as f64,
-            self.size.expected.map(|s| s as f64),
-            "bytes",
-            |s| format!("{}", s as u64),
-        );
-
-        format!("{}, {}", time_info, size_info)
-    }
 }
 
 impl Default for Segmentable {
     fn default() -> Self {
-        Segmentable {
-            time: Time {
-                expected: None,
-                start: Duration::ZERO,
-                current: Duration::ZERO,
-            },
-            size: Size {
-                expected: None,
-                current: 0,
-            },
+        Self::new(None, None)
+    }
+}
+
+/// Shared lazy-open/flush/cleanup/Drop state for segment writers (`FlvFile`, `TsFile`).
+#[derive(Default)]
+pub(crate) struct SegmentState {
+    buf_writer: Option<std::io::BufWriter<fs::File>>,
+    finished: bool,
+    pub(crate) pos: u64,
+    pub(crate) index: Option<FileTap>,
+}
+
+impl SegmentState {
+    pub(crate) fn ensure_open<F>(
+        &mut self,
+        file: &mut LifecycleFile<'_>,
+        label: &str,
+        init_pos: u64,
+        init_writer: F,
+    ) -> std::io::Result<&mut std::io::BufWriter<fs::File>>
+    where
+        F: FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,
+    {
+        if self.buf_writer.is_none() {
+            let path = file.create()?;
+            let out = fs::File::create(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("Unable to create {label} {}", path.display()),
+                )
+            })?;
+            info!("create {label} {}", path.display());
+            let mut buf_writer = std::io::BufWriter::new(out);
+            init_writer(&mut buf_writer)?;
+            let index = file.index.as_ref().map(|tap| tap.open(&file.path));
+            self.pos = init_pos;
+            self.index = index;
+            self.buf_writer = Some(buf_writer);
+        }
+        Ok(self.buf_writer.as_mut().expect("buf_writer initialized"))
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        file: &mut LifecycleFile<'_>,
+        keep_segment: bool,
+    ) -> std::io::Result<()> {
+        self.finished = true;
+        if !keep_segment {
+            if let Some(index) = self.index.take() {
+                index.mark_lost();
+            }
+            drop(self.buf_writer.take());
+            if !file.path.as_os_str().is_empty() {
+                let _ = fs::remove_file(&file.path);
+            }
+            return Ok(());
+        }
+        let Some(mut buf_writer) = self.buf_writer.take() else {
+            return Ok(());
+        };
+        // 先于改名钩子发出：录制器收到分段关闭时，索引任务队列里已有这个文件的全部事件
+        if let Some(index) = self.index.take() {
+            index.closed(self.pos);
+        }
+        file.finish(&mut buf_writer)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.buf_writer = None;
+        self.finished = false;
+        self.pos = 0;
+        self.index = None;
+    }
+
+    pub(crate) fn finish_on_drop(&mut self, file: &mut LifecycleFile<'_>, keep_segment: bool) {
+        if !self.finished
+            && let Err(e) = self.finish(file, keep_segment)
+        {
+            error!("{e}");
         }
     }
 }

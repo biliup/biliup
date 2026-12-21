@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use reqwest::Client;
-use reqwest::header::{ACCEPT_LANGUAGE, LOCATION, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, USER_AGENT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -381,32 +381,172 @@ pub fn validate_vod_url(raw: &str) -> VodResult<&str> {
 /// Reads an HTTP response body into memory up to `max_bytes`, failing immediately if the body
 /// exceeds the cap so untrusted servers cannot trigger mobile OOM crashes.
 pub(crate) async fn read_bytes_bounded(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
 ) -> VodResult<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(VodError::custom(format!(
-            "响应体过大 ({len} bytes > {max_bytes} bytes 上限)"
-        )));
-    }
-    let init_cap = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(0)
-        .min(256 * 1024)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(init_cap);
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(VodError::custom(format!(
-                "响应体超过最大允许大小 ({max_bytes} bytes)"
-            )));
+    crate::read_response_bytes_bounded(resp, max_bytes)
+        .await
+        .map_err(|err| match err {
+            crate::BoundedReadError::Reqwest(e) => VodError::Reqwest(e),
+            crate::BoundedReadError::ContentLengthTooLarge {
+                content_length,
+                max_bytes,
+            } => VodError::custom(format!(
+                "响应体过大 ({content_length} bytes > {max_bytes} bytes 上限)"
+            )),
+            crate::BoundedReadError::ExceededLimit { max_bytes } => {
+                VodError::custom(format!("响应体超过最大允许大小 ({max_bytes} bytes)"))
+            }
+        })
+}
+
+/// Fetches a platform HTML page with cookie-scoping validation across manual and automatic
+/// cross-domain redirects, returning `(final_url, html)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_vod_page_with_cookie(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+    user_agent: &str,
+    referer: &str,
+    accept_language: &str,
+    http_err_prefix: &str,
+    redirect_err: &str,
+    can_send_cookie: impl Fn(&url::Url) -> bool,
+) -> VodResult<(String, String)> {
+    validate_vod_url(url)?;
+    let mut current = url.to_string();
+    for _ in 0..MAX_SHORT_LINK_HOPS {
+        let parsed = url::Url::parse(&current)?;
+        if !can_send_cookie(&parsed) {
+            return Err(VodError::UnsupportedUrl(current));
         }
-        buf.extend_from_slice(&chunk);
+        let initial_host = parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        let mut req = client
+            .get(&current)
+            .header(USER_AGENT, user_agent)
+            .header(REFERER, referer)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(ACCEPT_LANGUAGE, accept_language);
+        if let Some(c) = cookie {
+            req = req.header(COOKIE, c);
+        }
+        let resp = req.send().await?;
+        if resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+        {
+            let loc = loc.trim();
+            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(VodError::UnsupportedUrl(loc.to_string()));
+            }
+            let next = parsed.join(loc)?;
+            let next_str = next.to_string();
+            validate_vod_url(&next_str)?;
+            if !can_send_cookie(&next) {
+                return Err(VodError::UnsupportedUrl(next_str));
+            }
+            current = next_str;
+            continue;
+        }
+        let final_parsed = resp.url().clone();
+        let final_url = final_parsed.to_string();
+        validate_vod_url(&final_url)?;
+        if !can_send_cookie(&final_parsed) {
+            return Err(VodError::UnsupportedUrl(final_url));
+        }
+        let final_host = final_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+        if cookie.is_some() && initial_host != final_host && current != final_url {
+            current = final_url;
+            continue;
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VodError::custom(format!("{http_err_prefix}: HTTP {status}")));
+        }
+        let html = read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
+        return Ok((final_url, html));
     }
-    Ok(buf)
+    Err(VodError::custom(redirect_err))
+}
+
+pub(crate) fn sibling_path(output_path: &std::path::Path, name: String) -> PathBuf {
+    match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+pub(crate) fn extract_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    let seg = rest.split('/').next()?.trim();
+    (!seg.is_empty()).then_some(seg)
+}
+
+/// Finds `var_name` followed by `=` and extracts the balanced JSON object `{...}`,
+/// respecting string literals and backslash escapes.
+pub(crate) fn extract_js_assigned_json<'a>(html: &'a str, var_name: &str) -> Option<&'a str> {
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find(var_name) {
+        let after_var = from + rel + var_name.len();
+        let rest = html[after_var..].trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            let trimmed = after_eq.trim_start();
+            if trimmed.starts_with('{')
+                && let Some(json) = extract_balanced_json(trimmed, '{', '}')
+            {
+                return Some(json);
+            }
+        }
+        from = after_var;
+    }
+    None
+}
+
+pub(crate) fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut started = false;
+
+    for (idx, ch) in input.char_indices() {
+        if !started {
+            if ch == open {
+                started = true;
+                depth = 1;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&input[..idx + ch.len_utf8()]);
+            }
+        }
+    }
+    None
 }
 
 /// Reads an HTTP text response up to `max_bytes`, returning an error if the body exceeds `max_bytes`.
@@ -1034,7 +1174,7 @@ pub(crate) fn resolve_m3u8_uri(base: Option<&url::Url>, uri: &str) -> Option<Str
     Some(candidate)
 }
 
-fn parse_m3u8_attrs(raw: &str) -> HashMap<String, String> {
+pub(crate) fn parse_m3u8_attrs(raw: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -1523,7 +1663,7 @@ file:///etc/passwd
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let resp1 = client.get(format!("http://{addr}/big")).send().await.unwrap();
         assert!(read_text_bounded(resp1, 512).await.is_err());
 

@@ -3,15 +3,11 @@ use crate::downloader::flv_parser::{
     SoundSize, SoundType, TagHeader, TagType,
 };
 
-use crate::downloader::index_tap::FileTap;
-use crate::downloader::util::LifecycleFile;
-use byteorder::{BigEndian, WriteBytesExt};
+use crate::downloader::util::{LifecycleFile, SegmentState};
 use bytes::Bytes;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-
-use tracing::{error, info};
 
 const FLV_HEADER: [u8; 9] = [
     0x46, // 'F'
@@ -23,26 +19,18 @@ const FLV_HEADER: [u8; 9] = [
 ]; // 9
 
 pub struct FlvFile<'a> {
-    buf_writer: Option<BufWriter<File>>,
     pub file: LifecycleFile<'a>,
-    /// 当前分段已交给 [`LifecycleFile::finish`]，`Drop` 不再重复改名、触发钩子。
-    finished: bool,
+    state: SegmentState,
     /// 当前分段是否已写入至少一个音视频媒体 tag（避免仅含 13 字节文件头或脚本 tag 的空文件落盘转正）。
     has_media_tag: bool,
-    /// 当前分段已写的字节数（含文件头），即下一个 tag 的偏移。
-    pos: u64,
-    index: Option<FileTap>,
 }
 
 impl<'a> FlvFile<'a> {
     pub fn new(file: LifecycleFile<'a>) -> std::io::Result<Self> {
         Ok(Self {
-            buf_writer: None,
             file,
-            finished: false,
+            state: SegmentState::default(),
             has_media_tag: false,
-            pos: 0,
-            index: None,
         })
     }
 
@@ -51,74 +39,24 @@ impl<'a> FlvFile<'a> {
     }
 
     fn ensure_open(&mut self) -> std::io::Result<&mut BufWriter<File>> {
-        if self.buf_writer.is_none() {
-            let path = self.file.create()?;
-            let buf_writer = Self::create(path)?;
-            let index = self
-                .file
-                .index
-                .as_ref()
-                .map(|tap| tap.open(&self.file.path));
-            self.pos = (FLV_HEADER.len() + 4) as u64;
-            self.index = index;
-            self.buf_writer = Some(buf_writer);
-        }
-        Ok(self.buf_writer.as_mut().expect("buf_writer initialized"))
+        self.state.ensure_open(
+            &mut self.file,
+            "flv file",
+            (FLV_HEADER.len() + 4) as u64,
+            |buf_writer| {
+                buf_writer.write_all(&FLV_HEADER)?;
+                Self::write_previous_tag_size(buf_writer, 0)?;
+                Ok(())
+            },
+        )
     }
 
     /// 结束当前分段并开始下一个。当前分段 flush 失败时返回错误，不再开新文件。
     pub fn create_new(&mut self) -> std::io::Result<()> {
-        self.finish()?;
-        self.buf_writer = None;
-        self.finished = false;
+        self.state.finish(&mut self.file, self.has_media_tag)?;
+        self.state.reset();
         self.has_media_tag = false;
-        self.pos = 0;
-        self.index = None;
         Ok(())
-    }
-
-    /// flush 并检查错误 → 去掉 `.part` → 触发钩子，见 [`LifecycleFile::finish`]。
-    ///
-    /// 若当前分段未写入任何音视频媒体 tag（例如仅创建了文件头或仅收到 `onMetaData` 脚本 tag 即断流），
-    /// 则直接关闭句柄并清理临时 `.part` 文件，不转正为 `.flv`、也不触发分段完成钩子。
-    fn finish(&mut self) -> std::io::Result<()> {
-        self.finished = true;
-        if !self.has_media_tag {
-            if let Some(index) = self.index.take() {
-                index.mark_lost();
-            }
-            drop(self.buf_writer.take());
-            if !self.file.path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&self.file.path);
-            }
-            return Ok(());
-        }
-        let Some(mut buf_writer) = self.buf_writer.take() else {
-            return Ok(());
-        };
-        // 先于改名钩子发出：录制器收到分段关闭时，索引任务队列里已有这个文件的全部事件
-        if let Some(index) = self.index.take() {
-            index.closed(self.pos);
-        }
-        self.file.finish(&mut buf_writer)
-    }
-
-    fn create<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<BufWriter<File>> {
-        let path = path.as_ref();
-        let out = match File::create(path) {
-            Ok(o) => o,
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    e.kind(),
-                    format!("Unable to create flv file {}", path.display()),
-                ));
-            }
-        };
-        info!("create flv file {}", path.display());
-        let mut buf_writer = BufWriter::new(out);
-        buf_writer.write_all(&FLV_HEADER)?;
-        Self::write_previous_tag_size(&mut buf_writer, 0)?;
-        Ok(buf_writer)
     }
 
     pub fn write_tag(
@@ -137,26 +75,34 @@ impl<'a> FlvFile<'a> {
         }
         let len = (11 + body.len() + previous_tag_size.len()) as u64;
         self.file.bytes_written.add(len);
-        if let Some(index) = &self.index {
+        if let Some(index) = &self.state.index {
             index.flv_tag(
-                self.pos,
+                self.state.pos,
                 tag_header.tag_type as u8,
                 tag_header.timestamp,
                 body,
             );
         }
-        self.pos += len;
+        self.state.pos += len;
         Ok(previous_tag_size.len())
     }
 
     pub fn write_tag_header(&mut self, tag_header: &TagHeader) -> std::io::Result<()> {
         let buf_writer = self.ensure_open()?;
-        buf_writer.write_u8(tag_header.tag_type as u8)?;
-        buf_writer.write_u24::<BigEndian>(tag_header.data_size)?;
-        buf_writer.write_u24::<BigEndian>(tag_header.timestamp & 0xffffff)?;
-        let timestamp_ext = ((tag_header.timestamp >> 24) & 0xff) as u8;
-        buf_writer.write_u8(timestamp_ext)?;
-        buf_writer.write_u24::<BigEndian>(tag_header.stream_id)
+        let header = [
+            tag_header.tag_type as u8,
+            (tag_header.data_size >> 16) as u8,
+            (tag_header.data_size >> 8) as u8,
+            tag_header.data_size as u8,
+            (tag_header.timestamp >> 16) as u8,
+            (tag_header.timestamp >> 8) as u8,
+            tag_header.timestamp as u8,
+            (tag_header.timestamp >> 24) as u8,
+            (tag_header.stream_id >> 16) as u8,
+            (tag_header.stream_id >> 8) as u8,
+            tag_header.stream_id as u8,
+        ];
+        buf_writer.write_all(&header)
     }
 
     pub fn write_previous_tag_size(
@@ -175,11 +121,7 @@ impl<'a> FlvFile<'a> {
 /// 读到一半断开的最后一个 tag 在 `httpflv` 里已经丢弃，不会写进文件。
 impl Drop for FlvFile<'_> {
     fn drop(&mut self) {
-        if !self.finished
-            && let Err(e) = self.finish()
-        {
-            error!("{e}");
-        }
+        self.state.finish_on_drop(&mut self.file, self.has_media_tag);
     }
 }
 

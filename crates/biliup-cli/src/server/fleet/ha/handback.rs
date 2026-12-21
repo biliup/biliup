@@ -33,15 +33,15 @@ use super::adopt::{self, HoldBy, SETTLE_MS};
 use super::member::{Member, identity};
 use super::pairing::Refused;
 use super::sync::{ROOM, TEMPLATE, room_key, template_key};
-use crate::server::errors::{AppError, AppResult};
+use crate::server::errors::AppResult;
 use crate::server::fleet::assignments::{self, DeleteTemplate};
 use crate::server::fleet::controller::{Controller, DispatchError};
 use crate::server::fleet::model::{DesiredRoom, DesiredTemplate};
+use crate::server::fleet::persist;
 use crate::server::fleet::protocol::{DesiredState, PAIR_SINCE};
 use crate::server::fleet::reconcile::FleetState;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::service_register::ServiceRegister;
-use error_stack::ResultExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,6 +265,8 @@ pub struct Handbacks {
     /// 主机「本机」挡开录用的
     leaving: HoldBy,
     ledger: Mutex<Ledger>,
+    /// 串行落盘（锁序：`turn` -> `persist` -> `ledger`），避免持有 `ledger` 跨 `fsync`
+    persist: Mutex<()>,
     /// 定时的一步与面板上的手动动作一个一个来：一步里删了 Fleet 房间之后，账本上这一行不能已经被放弃
     turn: tokio::sync::Mutex<()>,
 }
@@ -336,6 +338,7 @@ impl Handbacks {
             path: dir.join(FILE_NAME),
             leaving: HoldBy::Leaving(identity(services)),
             ledger: Mutex::default(),
+            persist: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
         }
     }
@@ -343,15 +346,8 @@ impl Handbacks {
     /// 控制面启动时：接着上次没交完的。等「本机」开始挡的重新等空闲；已经删掉的房间在「本机」撤掉那一行
     /// 之前接着挡住开录（「本机」重启后、落地新的期望状态之前可能又监控起来）
     pub fn load(&self) {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
+        let Some(mut ledger) = persist::load_json_opt::<Ledger>(&self.path) else {
             return;
-        };
-        let mut ledger: Ledger = match serde_json::from_str(&text) {
-            Ok(ledger) => ledger,
-            Err(e) => {
-                warn!(error = %e, "{} is not valid, ignoring it", self.path.display());
-                return;
-            }
         };
         for returning in ledger.nodes.values_mut() {
             for entry in returning.rooms.values_mut() {
@@ -368,10 +364,13 @@ impl Handbacks {
         *self.ledger.lock().unwrap() = ledger;
     }
 
-    fn save(&self, ledger: &Ledger) {
+    /// 在不持有 `ledger` 锁的前提下串行落盘（锁序：`turn` -> `persist` -> `ledger`）。
+    fn save_latest(&self) {
+        let _persist = self.persist.lock().unwrap();
+        let ledger = self.ledger.lock().unwrap().clone();
         if ledger.nodes.is_empty() {
-            remove_file(&self.path);
-        } else if let Err(e) = save_json(&self.path, ledger) {
+            persist::remove_file_if_exists(&self.path, None);
+        } else if let Err(e) = persist::save_json(&self.path, &ledger) {
             warn!(error = ?e, "could not write {}", self.path.display());
         }
     }
@@ -387,9 +386,11 @@ impl Handbacks {
             templates = ?returning.templates.keys().collect::<Vec<_>>(),
             "配对交还：解除配对，从备机纳入的行交还给它（主机那边空闲之后交接）"
         );
-        let mut ledger = self.ledger.lock().unwrap();
-        ledger.nodes.insert(node, returning);
-        self.save(&ledger);
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.nodes.insert(node, returning);
+        }
+        self.save_latest();
     }
 
     fn unblock(&self, entry: &Entry) {
@@ -400,42 +401,47 @@ impl Handbacks {
 
     /// 节点被移除：不再交还，行留在主机
     pub fn forget(&self, node: i64) {
-        let mut ledger = self.ledger.lock().unwrap();
-        let Some(returning) = ledger.nodes.remove(&node) else {
-            return;
-        };
-        for entry in returning.rooms.values() {
-            self.unblock(entry);
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            let Some(returning) = ledger.nodes.remove(&node) else {
+                return;
+            };
+            for entry in returning.rooms.values() {
+                self.unblock(entry);
+            }
+            warn!(node, "配对交还：节点被移除，没交完的行留在主机");
         }
-        warn!(node, "配对交还：节点被移除，没交完的行留在主机");
-        self.save(&ledger);
+        self.save_latest();
     }
 
     /// 同一台又被指定为备机：还没交的回到配对里（[`Ledger::cancel`]），返回它们的房间与模板
     pub fn cancel(&self, node: i64) -> (Vec<i64>, Vec<i64>) {
-        let mut ledger = self.ledger.lock().unwrap();
-        let settling: Vec<Entry> = ledger
-            .nodes
-            .get(&node)
-            .map(|returning| returning.rooms.values().cloned().collect())
-            .unwrap_or_default();
-        let (rooms, templates) = ledger.cancel(node);
-        if rooms.is_empty() && templates.is_empty() {
-            return (rooms, templates);
-        }
-        for entry in settling
-            .iter()
-            .filter(|entry| entry.stage != Stage::Released)
-        {
-            self.unblock(entry);
-        }
-        info!(
-            node,
-            ?rooms,
-            ?templates,
-            "配对交还：又配对了，还没交的行回到配对里"
-        );
-        self.save(&ledger);
+        let (rooms, templates) = {
+            let mut ledger = self.ledger.lock().unwrap();
+            let settling: Vec<Entry> = ledger
+                .nodes
+                .get(&node)
+                .map(|returning| returning.rooms.values().cloned().collect())
+                .unwrap_or_default();
+            let (rooms, templates) = ledger.cancel(node);
+            if rooms.is_empty() && templates.is_empty() {
+                return (rooms, templates);
+            }
+            for entry in settling
+                .iter()
+                .filter(|entry| entry.stage != Stage::Released)
+            {
+                self.unblock(entry);
+            }
+            info!(
+                node,
+                ?rooms,
+                ?templates,
+                "配对交还：又配对了，还没交的行回到配对里"
+            );
+            (rooms, templates)
+        };
+        self.save_latest();
         (rooms, templates)
     }
 
@@ -478,17 +484,7 @@ impl Handbacks {
                 .into_iter()
                 .filter(|room| handback.hold.contains(&room.id))
                 .collect();
-            let used: BTreeSet<i64> = kept.iter().filter_map(|room| room.template_id).collect();
-            for template in primary_templates {
-                if used.contains(&template.id) && !templates.iter().any(|t| t.id == template.id) {
-                    templates.push(template);
-                }
-            }
-            for room in kept {
-                if !rooms.iter().any(|r| r.id == room.id) {
-                    rooms.push(room);
-                }
-            }
+            super::merge_desired_subset(kept, primary_templates, rooms, templates);
         }
         for id in &handback.hold_templates {
             if templates.iter().any(|t| t.id == *id) {
@@ -508,9 +504,9 @@ impl Handbacks {
 
     /// `node` 应答了期望状态 `version`
     pub fn acked(&self, node: i64, version: u64) {
-        let mut ledger = self.ledger.lock().unwrap();
-        if ledger.acked(node, version) {
-            self.save(&ledger);
+        let changed = self.ledger.lock().unwrap().acked(node, version);
+        if changed {
+            self.save_latest();
         }
     }
 
@@ -609,12 +605,14 @@ impl Handbacks {
             }
         }
         if !steps.is_empty() {
-            let mut ledger = self.ledger.lock().unwrap();
-            for (node, step) in steps {
-                self.apply(&mut ledger, node, step);
+            {
+                let mut ledger = self.ledger.lock().unwrap();
+                for (node, step) in steps {
+                    self.apply(&mut ledger, node, step);
+                }
+                ledger.nodes.retain(|_, returning| !returning.is_empty());
             }
-            ledger.nodes.retain(|_, returning| !returning.is_empty());
-            self.save(&ledger);
+            self.save_latest();
         }
         push.into_iter().collect()
     }
@@ -771,21 +769,23 @@ impl Handbacks {
                 )))
             }
             (Action::Abandon, _) => {
-                let mut ledger = self.ledger.lock().unwrap();
-                if let Some(returning) = ledger.nodes.get_mut(&node) {
-                    match kind {
-                        Kind::Room => {
-                            if let Some(entry) = returning.rooms.remove(&id) {
-                                self.unblock(&entry);
+                {
+                    let mut ledger = self.ledger.lock().unwrap();
+                    if let Some(returning) = ledger.nodes.get_mut(&node) {
+                        match kind {
+                            Kind::Room => {
+                                if let Some(entry) = returning.rooms.remove(&id) {
+                                    self.unblock(&entry);
+                                }
+                            }
+                            Kind::Template => {
+                                returning.templates.remove(&id);
                             }
                         }
-                        Kind::Template => {
-                            returning.templates.remove(&id);
-                        }
                     }
+                    ledger.nodes.retain(|_, returning| !returning.is_empty());
                 }
-                ledger.nodes.retain(|_, returning| !returning.is_empty());
-                self.save(&ledger);
+                self.save_latest();
                 info!(
                     node,
                     ?kind,
@@ -819,15 +819,17 @@ impl Handbacks {
                         "本机正在录这个房间：现在交还会让这一场被两台各录一段，等它录完（只剩投稿）再立即交还".into(),
                     ));
                 }
-                let mut ledger = self.ledger.lock().unwrap();
-                if let Some(entry) = ledger
-                    .nodes
-                    .get_mut(&node)
-                    .and_then(|returning| returning.rooms.get_mut(&id))
                 {
-                    entry.force = true;
+                    let mut ledger = self.ledger.lock().unwrap();
+                    if let Some(entry) = ledger
+                        .nodes
+                        .get_mut(&node)
+                        .and_then(|returning| returning.rooms.get_mut(&id))
+                    {
+                        entry.force = true;
+                    }
                 }
-                self.save(&ledger);
+                self.save_latest();
                 info!(
                     node,
                     room = id,
@@ -920,14 +922,12 @@ pub struct NodeHolds {
 impl NodeHolds {
     pub fn resume(dir: &Path, controller: &str, services: &ServiceRegister) -> Self {
         let path = dir.join(HOLDS_FILE_NAME);
-        let saved = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<HoldsFile>(&text).ok());
+        let saved = persist::load_json_opt::<HoldsFile>(&path);
         let rooms = match saved {
             Some(file) if file.controller == controller => file.rooms,
             Some(_) => {
                 warn!("{} belongs to another controller", path.display());
-                remove_file(&path);
+                persist::remove_file_if_exists(&path, None);
                 BTreeMap::new()
             }
             None => BTreeMap::new(),
@@ -1018,14 +1018,14 @@ impl NodeHolds {
 
     fn save(&self) {
         if self.rooms.is_empty() {
-            remove_file(&self.path);
+            persist::remove_file_if_exists(&self.path, None);
             return;
         }
         let file = HoldsFile {
             controller: self.controller.clone(),
             rooms: self.rooms.clone(),
         };
-        if let Err(e) = save_json(&self.path, &file) {
+        if let Err(e) = persist::save_json(&self.path, &file) {
             warn!(error = ?e, "could not write {}", self.path.display());
         }
     }
@@ -1037,34 +1037,7 @@ impl NodeHolds {
         }
         self.rooms.clear();
         self.leaving.clear();
-        remove_file(&self.path);
-    }
-}
-
-fn save_json(path: &Path, value: &impl Serialize) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(value).change_context(AppError::Unknown)?;
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", tmp.display()))?;
-        file.write_all(&body).change_context(AppError::Unknown)?;
-        file.sync_all().change_context(AppError::Unknown)?;
-    }
-    std::fs::rename(&tmp, path)
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("could not write {}", path.display()))
-}
-
-fn remove_file(path: &Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => info!("{} removed", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(error = %e, "could not remove {}", path.display()),
+        persist::remove_file_if_exists(&self.path, None);
     }
 }
 

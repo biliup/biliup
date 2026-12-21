@@ -1,6 +1,5 @@
 import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
-import { editorRoot } from "@/app/lib/editor/environment";
-import { editorEvents } from "@/app/lib/editor/environment";
+import { editorEvents, editorRoot } from "@/app/lib/editor/environment";
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 // Project navigation protects browser drafts, uploads and recordings. Background jobs belong
 // to the biliup service and are neither waited on nor cancelled when this page closes.

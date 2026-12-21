@@ -19,13 +19,14 @@ use crate::codec::protobuf::{ProtoReader, ProtoValue, ProtoWriter};
 use crate::codec::{MAX_DECOMPRESSED_SIZE, decompress_limited};
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DEFAULT_COLOR, DanmakuEvent};
-use crate::protocols::{ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext};
+use crate::protocols::{
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+};
 
 /// Heartbeat packet.
 const HEARTBEAT: &[u8] = b":\x02hb";
 const PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFLIGHT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const DOUYIN_WS_HOSTS: &[&str] = &[
     "wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2/",
     "wss://webcast100-ws-web-hl.douyin.com/webcast/im/push/v2/",
@@ -82,6 +83,7 @@ impl Douyin {
     }
 
     fn build_preflight_client() -> reqwest::Client {
+        crate::ensure_rustls_crypto_provider();
         let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
@@ -279,11 +281,11 @@ impl Douyin {
             .extra
             .get("user-agent")
             .map(String::as_str)
-            .unwrap_or(USER_AGENT_STRING);
+            .unwrap_or(DEFAULT_USER_AGENT);
         if let Ok(value) = HeaderValue::from_str(user_agent) {
             headers.insert(USER_AGENT, value);
         } else {
-            headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+            headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         }
 
         headers.insert(ORIGIN, HeaderValue::from_static("https://live.douyin.com"));
@@ -520,10 +522,11 @@ impl Douyin {
 }
 
 fn hex_md5(input: &[u8]) -> [u8; 32] {
+    use md5::{Digest, Md5};
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = md5::compute(input);
+    let digest = Md5::digest(input);
     let mut output = [0u8; 32];
-    for (i, byte) in digest.0.iter().enumerate() {
+    for (i, byte) in digest.iter().enumerate() {
         output[i * 2] = HEX[(byte >> 4) as usize];
         output[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
@@ -537,12 +540,13 @@ fn hex_byte(h: u8, l: u8) -> u8 {
 }
 
 fn md5_last2(hex_str: &[u8; 32]) -> [u8; 2] {
+    use md5::{Digest, Md5};
     let mut bytes = [0u8; 16];
     for i in 0..16 {
         bytes[i] = hex_byte(hex_str[i * 2], hex_str[i * 2 + 1]);
     }
-    let hash = md5::compute(bytes);
-    [hash.0[14], hash.0[15]]
+    let hash = Md5::digest(bytes);
+    [hash[14], hash[15]]
 }
 
 fn rc4_encrypt(key: u8, data: &mut [u8]) {

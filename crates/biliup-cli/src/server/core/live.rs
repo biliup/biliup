@@ -189,6 +189,7 @@ pub fn downloader_runtime(
     downloader_runtime_with_proxy(config_type, stream, output_format, None)
 }
 
+#[cfg(test)]
 pub fn downloader_runtime_with_config(
     config: &Config,
     stream: &LiveStream,

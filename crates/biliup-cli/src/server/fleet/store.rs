@@ -51,7 +51,7 @@ pub enum Redeem {
     Revoked,
 }
 
-fn db_error(what: &'static str) -> AppError {
+pub(crate) fn db_error(what: &'static str) -> AppError {
     AppError::Custom(format!("fleet database: {what}"))
 }
 
@@ -540,17 +540,7 @@ pub async fn record_seen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::fleet::FLEET_MIGRATOR;
-    use crate::server::infrastructure::connection_pool::ConnectionManager;
-
-    async fn pool() -> (tempfile::TempDir, ConnectionPool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
-        (dir, pool)
-    }
+    use crate::server::fleet::test_support::fleet_pool as pool;
 
     #[tokio::test]
     async fn identity_is_generated_once_and_then_reused() {
@@ -761,9 +751,7 @@ mod tests {
         let db_path = dir.path().join("fleet.sqlite3");
         let wal_path = dir.path().join("fleet.sqlite3-wal");
         let journal_path = dir.path().join("fleet.sqlite3-journal");
-        let pool = ConnectionManager::new_pool_with(db_path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
+        let pool = crate::server::fleet::test_support::fleet_pool_in(dir.path()).await;
         assert!(wal_path.exists(), "WAL file should exist after migrations");
         #[cfg(unix)]
         {

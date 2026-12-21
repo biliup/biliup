@@ -5,8 +5,8 @@
 use super::super::plan::Piece;
 use super::{Cut, VideoClock};
 use crate::server::workbench::dvr::ts::{
-    PACKET, Program, SYNC, TsUnwrapper, WRAP, find_sync_slice, payload_start, pid_of, pusi,
-    read_ts, write_ts,
+    PACKET, Program, SYNC, TsUnwrapper, payload_start, pid_of, pusi, read_pcr, read_ts,
+    resync_packet, write_pcr, write_ts,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -63,26 +63,14 @@ impl TsCut {
     }
 
     fn rewrite_pcr(&mut self, p: &mut [u8]) {
-        let afc = (p[3] >> 4) & 0x3;
-        if afc & 0x2 == 0 || p[4] < 7 || p[5] & 0x10 == 0 || self.raw_origin.is_none() {
+        if self.raw_origin.is_none() {
             return;
         }
-        let base = {
-            let pcr = &p[6..12];
-            (pcr[0] as i64) << 25
-                | (pcr[1] as i64) << 17
-                | (pcr[2] as i64) << 9
-                | (pcr[3] as i64) << 1
-                | (pcr[4] >> 7) as i64
+        let Some(base) = read_pcr(p) else {
+            return;
         };
         let unwrapped = self.unwrapper.unwrap(base);
-        let out = self.out_units(unwrapped).max(0).rem_euclid(WRAP);
-        let pcr = &mut p[6..12];
-        pcr[0] = (out >> 25) as u8;
-        pcr[1] = (out >> 17) as u8;
-        pcr[2] = (out >> 9) as u8;
-        pcr[3] = (out >> 1) as u8;
-        pcr[4] = (pcr[4] & 0x7F) | (((out & 1) as u8) << 7);
+        write_pcr(p, self.out_units(unwrapped).max(0));
     }
 
     /// 处理一个 PES 起始包；返回 `false` 表示这个 PES 要丢掉。
@@ -133,23 +121,11 @@ impl TsCut {
         let mut consumed = 0;
         let mut packet = [0u8; PACKET];
         while input.len() - consumed >= PACKET {
-            if self.need_resync || input[consumed] != SYNC {
-                self.need_resync = true;
+            if !resync_packet(input, &mut consumed, &mut self.need_resync, at_eof, || {
                 self.started.clear();
                 self.dropping.clear();
-                match find_sync_slice(&input[consumed..], at_eof) {
-                    Ok(rel) => {
-                        consumed += rel;
-                        self.need_resync = false;
-                        if input.len() - consumed < PACKET {
-                            break;
-                        }
-                    }
-                    Err(skip) => {
-                        consumed += skip;
-                        break;
-                    }
-                }
+            }) {
+                break;
             }
             packet.copy_from_slice(&input[consumed..consumed + PACKET]);
             consumed += PACKET;

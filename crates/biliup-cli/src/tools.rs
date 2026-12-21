@@ -209,11 +209,6 @@ pub fn render_emoji_font() -> Option<PathBuf> {
     font.is_file().then_some(font)
 }
 
-pub fn render_font_path() -> Result<PathBuf, String> {
-    render_font()
-        .ok_or_else(|| "找不到弹幕字体：请在配置里填写 render_fonts_dir，或安装随包字体".into())
-}
-
 /// Font files exposed to the browser font endpoint. Paths are always under
 /// the shared bundled font directory.
 pub fn render_font_files() -> Vec<PathBuf> {
@@ -230,6 +225,122 @@ pub fn locate_ffmpeg() -> (PathBuf, FfmpegSource) {
         locations.configured.as_deref(),
         locations.bundled.as_deref(),
     )
+}
+
+/// Locates `ffprobe` beside the resolved `ffmpeg` binary, falling back to `ffprobe` on `PATH`.
+pub fn locate_ffprobe() -> PathBuf {
+    let (ffmpeg_path, _) = locate_ffmpeg();
+    if let Some(parent) = ffmpeg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let sibling = parent.join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("ffprobe")
+}
+
+/// Returns `true` if `name` (or its stem before `.`) is a Windows reserved DOS device name.
+pub fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Total and available bytes on the filesystem containing a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    pub total: u64,
+    pub available: u64,
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+pub fn query_disk_space(path: &Path) -> std::io::Result<DiskSpaceInfo> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = std::path::absolute(path)?;
+    let c_path = CString::new(abs.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+    loop {
+        // SAFETY: `c_path` is NUL-terminated and `stat` points to valid memory.
+        if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } == 0 {
+            break;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    // SAFETY: `statvfs` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    let block = if stat.f_frsize != 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok(DiskSpaceInfo {
+        total: block.saturating_mul(stat.f_blocks as u64),
+        available: block.saturating_mul(stat.f_bavail as u64),
+    })
+}
+
+#[cfg(windows)]
+pub fn query_disk_space(path: &Path) -> std::io::Result<DiskSpaceInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let abs = std::path::absolute(path)?;
+    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    if !matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and output pointers are valid local u64s.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(DiskSpaceInfo { total, available })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn query_disk_space(_path: &Path) -> std::io::Result<DiskSpaceInfo> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "disk space query unsupported on this target",
+    ))
 }
 
 /// The ffmpeg program to run.

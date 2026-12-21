@@ -1,17 +1,18 @@
 //! Danmaku (live chat) recording client for various streaming platforms.
 //!
 //! This crate provides a Rust implementation for recording live stream chat
-//! messages (danmaku) from various platforms like Twitch, Twitcasting, Bilibili,
-//! Douyu, Huya, and Douyin.
+//! messages (danmaku) from various platforms including Twitch, Twitcasting,
+//! Bilibili, Douyu, Huya, Douyin, and YouTube.
 //!
 //! # Supported Platforms
 //!
 //! - **Twitch**: IRC over WebSocket
 //! - **Twitcasting**: JSON over WebSocket
-//! - **Bilibili**: Binary protocol with compression (planned)
-//! - **Douyu**: STT protocol (planned)
-//! - **Huya**: TARS protocol (planned)
-//! - **Douyin**: Protobuf protocol (planned)
+//! - **Bilibili**: Binary protocol with zlib/brotli compression and Protobuf gifts
+//! - **Douyu**: STT protocol over TCP
+//! - **Huya**: TARS protocol over WebSocket
+//! - **Douyin**: Protobuf protocol over WebSocket
+//! - **YouTube**: HTTP live chat polling
 //!
 //! # Example
 //!
@@ -42,6 +43,12 @@ pub mod error;
 pub mod message;
 pub mod output;
 pub mod protocols;
+
+/// Ensures `rustls` has a process-wide default `CryptoProvider` (`ring`) installed
+/// before constructing `reqwest` or `tokio-tungstenite` TLS clients.
+pub fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 // Re-exports
 pub use client::{DanmakuRecorder, RecorderConfig, RecorderHandle};

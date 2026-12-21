@@ -110,7 +110,7 @@ mod tests {
     async fn probe_vod_future_is_send_across_tokio_spawn() {
         let handle = tokio::spawn(async move {
             let req = VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "ftp://invalid.example/video.mp4".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),

@@ -1,5 +1,5 @@
 //! Reference contact sheets use registered brand files and the existing FFmpeg/export compositor.
-use super::super::{self as editor, Error, text_model::conversation::Image};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Image};
 use super::{
     service::{RunContext, Service},
     views,
@@ -8,9 +8,6 @@ use crate::server::common::processing::{engine, transcode};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::time::Duration;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 
 impl Service {
     pub(super) async fn brand_reference(

@@ -16,13 +16,13 @@ use crate::codec::stt;
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DEFAULT_COLOR, DanmakuEvent, EnterMessage, GiftMessage};
 use crate::protocols::{
-    ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext, RegistrationData,
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+    RegistrationData,
 };
 
 /// TCP endpoints for Douyu danmaku.
 const TCP_URL: &str = "tcp://danmuproxy.douyu.com:8601";
 const FALLBACK_TCP_URL: &str = "tcp://danmuproxy.douyu.com:8602";
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// Message type code (client -> server = 689, server -> client = 690).
 const MSG_TYPE: u32 = 689; // 0x02b1
@@ -83,7 +83,7 @@ impl Douyu {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_static("https://www.douyu.com"));
         headers.insert(REFERER, HeaderValue::from_static("https://www.douyu.com"));
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers
     }
 

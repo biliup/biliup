@@ -1,17 +1,17 @@
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 import type { Canvas as CoreCanvas } from "@/app/lib/editor/core/timeline/types";
 
+const pad = (n: number) => String(n).padStart(2, "0");
+
 /** Frames → HH:MM:SS, whole seconds (media durations). */
 export const timecode = (frames: number, fps: number) => {
   const total = Math.floor(frames / fps);
-  const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(Math.floor(total / 3600))}:${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}`;
 };
 
 /** Frames → HH:MM:SS:FF, the transport's timecode (frame f is the moment f / fps, D38). */
 export const frameTimecode = (frames: number, fps: number) => {
   const f = Math.max(0, Math.floor(frames));
-  const pad = (n: number) => String(n).padStart(2, "0");
   // The frame within its second; at 29.97 (D209) a second starts at the first frame at or after it.
   const second = Math.floor(f / fps);
   return `${timecode(f, fps)}:${pad(f - Math.ceil(second * fps - 1e-9))}`;

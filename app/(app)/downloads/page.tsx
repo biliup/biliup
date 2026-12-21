@@ -99,58 +99,23 @@ function Thumbnail({
   )
 }
 
+const STATUS_META: Record<string, { label: string; className: string; icon: React.ReactNode }> = {
+  queued: { label: '排队中', className: styles.statusInfo, icon: <Clock size={14} strokeWidth={1.75} aria-hidden="true" /> },
+  probing: { label: '解析中', className: styles.statusInfo, icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" /> },
+  downloading: { label: '下载中', className: styles.statusInfo, icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" /> },
+  muxing: { label: '合并封装', className: styles.statusWarn, icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" /> },
+  completed: { label: '已完成', className: styles.statusOk, icon: <CheckCircle2 size={14} strokeWidth={1.75} aria-hidden="true" /> },
+  failed: { label: '失败', className: styles.statusDanger, icon: <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" /> },
+  canceled: { label: '已取消', className: styles.statusIdle, icon: <Ban size={14} strokeWidth={1.75} aria-hidden="true" /> },
+  cancelled: { label: '已取消', className: styles.statusIdle, icon: <Ban size={14} strokeWidth={1.75} aria-hidden="true" /> },
+}
+
 function getStatusMeta(status: VodTaskStatus | string, stage: string | null) {
-  switch (status) {
-    case 'queued':
-      return {
-        label: '排队中',
-        className: styles.statusInfo,
-        icon: <Clock size={14} strokeWidth={1.75} aria-hidden="true" />,
-      }
-    case 'probing':
-      return {
-        label: '解析中',
-        className: styles.statusInfo,
-        icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" />,
-      }
-    case 'downloading':
-      return {
-        label: stage ? getVodStageLabel(stage) : '下载中',
-        className: styles.statusInfo,
-        icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" />,
-      }
-    case 'muxing':
-      return {
-        label: '合并封装',
-        className: styles.statusWarn,
-        icon: <Loader2 size={14} strokeWidth={1.75} className={styles.spinIcon} aria-hidden="true" />,
-      }
-    case 'completed':
-      return {
-        label: '已完成',
-        className: styles.statusOk,
-        icon: <CheckCircle2 size={14} strokeWidth={1.75} aria-hidden="true" />,
-      }
-    case 'failed':
-      return {
-        label: '失败',
-        className: styles.statusDanger,
-        icon: <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />,
-      }
-    case 'canceled':
-    case 'cancelled':
-      return {
-        label: '已取消',
-        className: styles.statusIdle,
-        icon: <Ban size={14} strokeWidth={1.75} aria-hidden="true" />,
-      }
-    default:
-      return {
-        label: status || '未知状态',
-        className: styles.statusIdle,
-        icon: <Clock size={14} strokeWidth={1.75} aria-hidden="true" />,
-      }
+  const meta = STATUS_META[status]
+  if (meta) {
+    return status === 'downloading' && stage ? { ...meta, label: getVodStageLabel(stage) } : meta
   }
+  return { label: status || '未知状态', className: styles.statusIdle, icon: <Clock size={14} strokeWidth={1.75} aria-hidden="true" /> }
 }
 
 export default function DownloadsPage() {
@@ -1217,25 +1182,17 @@ export default function DownloadsPage() {
             Toast.warning({ content: '请先选择一个投稿模板' })
             throw new Error('template_required')
           }
-          let toastShown = false
           setUploading(true)
           try {
             const res = await uploadVodTask(uploadTarget.id, {
               template_id: chosenId,
               title: uploadTitle.trim() || undefined,
             })
-            if (res.ok) {
-              Toast.success({ content: res.message || '已提交到 B 站投稿队列' })
-              setUploadTarget(null)
-            } else {
-              toastShown = true
-              Toast.error({ content: res.message || '提交投稿失败' })
-              throw new Error(res.message || 'upload_failed')
-            }
+            if (!res.ok) throw new Error(res.message || '提交投稿失败')
+            Toast.success({ content: res.message || '已提交到 B 站投稿队列' })
+            setUploadTarget(null)
           } catch (err) {
-            if (!toastShown) {
-              Toast.error({ content: parseVodErrorMessage(err, '提交投稿失败') })
-            }
+            Toast.error({ content: parseVodErrorMessage(err, '提交投稿失败') })
             throw err
           } finally {
             setUploading(false)

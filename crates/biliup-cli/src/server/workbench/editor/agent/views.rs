@@ -1,50 +1,26 @@
 //! Grounded visual tools: model-visible images and a persistent evidence record at one revision.
 use super::super::{
-    self as editor, ConnectionPool, Error,
+    self as editor, ConnectionPool, Error, invalid,
     text_model::conversation::{Image, Tool},
 };
 use super::{
-    plan,
+    ToolSpec, begin_turn_tx, plan,
     service::{RunContext, Service},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-view-tools.json"
-    )))
-    .expect("bundled view tools")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| {
-            (
-                tool["name"].as_str().unwrap().to_string(),
-                jsonschema::validator_for(&tool["inputSchema"]).expect("valid view schema"),
-            )
-        })
-        .collect()
+        "/../../build/editor-assets/agent-view-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 #[derive(Default)]
 pub(super) struct Evidence {
@@ -69,15 +45,34 @@ pub async fn keep(
     revision: i64,
     jpeg: &[u8],
 ) -> Result<String, Error> {
+    keep_bounded(
+        pool,
+        project,
+        turn,
+        revision,
+        jpeg,
+        None,
+        256,
+        "助手画面已达到工程或本轮上限",
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn keep_bounded(
+    pool: &ConnectionPool,
+    project: i64,
+    turn: &str,
+    revision: i64,
+    jpeg: &[u8],
+    cancel: Option<&CancellationToken>,
+    max_turn_count: i64,
+    limit_message: &str,
+) -> Result<String, Error> {
     if jpeg.len() > 5 * 1024 * 1024 {
         return Err(invalid("助手画面超过 5 MiB"));
     }
     let id = editor::generate::random_id().map_err(invalid)?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-    if !active {
-        return Err(invalid("助手已停止"));
-    }
+    let mut tx = begin_turn_tx(pool, project, turn, cancel, None).await?;
     let size: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(length(jpeg)),0) FROM editor_agent_images WHERE project_id=?",
     )
@@ -88,8 +83,8 @@ pub async fn keep(
         .bind(turn)
         .fetch_one(&mut *tx)
         .await?;
-    if size + jpeg.len() as i64 > 256 * 1024 * 1024 || count >= 256 {
-        return Err(invalid("助手画面已达到工程或本轮上限"));
+    if size + jpeg.len() as i64 > 256 * 1024 * 1024 || count >= max_turn_count {
+        return Err(invalid(limit_message));
     }
     sqlx::query("INSERT INTO editor_agent_images(id,project_id,turn_id,revision,jpeg,created_at) VALUES(?,?,?,?,?,?)").bind(&id).bind(project).bind(turn).bind(revision).bind(jpeg).bind(editor::now_ms()).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -105,18 +100,14 @@ impl Service {
         if serde_json::to_vec(args)?.len() > 32 * 1024 {
             return Err(invalid("界面定位请求过大"));
         }
-        VALIDATORS
-            .get("ui_show")
-            .unwrap()
-            .validate(args)
-            .map_err(|error| invalid(format!("界面定位参数无效：{error}")))?;
+        SPEC.validate("ui_show", args, "未知界面定位工具", "界面定位参数无效：")?;
         let saved = editor::get(&self.pool, project).await?;
         let mut ui = eval(
             &format!("BiliupExport.agentUi({},{args})", saved.document.project),
             cancel,
         )
         .await?;
-        if editor::get(&self.pool, project).await?.summary.revision != saved.summary.revision {
+        if editor::project_revision(&self.pool, project).await? != saved.summary.revision {
             return Err(invalid("工程已改变，请重新读取工程后定位"));
         }
         ui["id"] = json!(editor::generate::random_id().map_err(invalid)?);
@@ -135,11 +126,7 @@ impl Service {
         if serde_json::to_vec(args)?.len() > 32 * 1024 {
             return Err(invalid("查看请求过大"));
         }
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知查看工具"))?
-            .validate(args)
-            .map_err(|e| invalid(format!("查看参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知查看工具", "查看参数无效：")?;
         let saved = editor::get(&self.pool, project).await?;
         let revision = saved.summary.revision;
         if name == "project_check" {

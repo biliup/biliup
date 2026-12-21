@@ -1,5 +1,5 @@
 //! Bounded temporal evidence. The reference's pure scan runs on FFmpeg area-scaled pixels.
-use super::super::{self as editor, ConnectionPool, Error};
+use super::super::{self as editor, ConnectionPool, Error, invalid};
 use crate::server::common::processing::engine;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -10,9 +10,6 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-fn invalid(value: impl Into<String>) -> Error {
-    Error::Invalid(value.into())
-}
 pub struct Evidence {
     pub analysis: Value,
     pub images: Vec<(String, Vec<u8>)>,

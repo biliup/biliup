@@ -140,7 +140,7 @@ impl SessionFiles {
             .map(|chunk| format!("{}\n", chunk.key))
             .collect();
         tokio::fs::create_dir_all(&self.dir).await?;
-        write_atomic(&self.done(), body.as_bytes()).await?;
+        crate::server::common::util::write_file_atomically(&self.done(), body.as_bytes()).await?;
         self.save_plan(plan).await
     }
 
@@ -174,7 +174,7 @@ impl SessionFiles {
         if !body.is_empty() {
             body.push('\n');
         }
-        write_atomic(&path, body.as_bytes()).await
+        crate::server::common::util::write_file_atomically(&path, body.as_bytes()).await
     }
 
     /// 一块转写完：先追加它的句子，再记完成。
@@ -266,16 +266,7 @@ async fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 
 async fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     let body = serde_json::to_vec(value).map_err(io::Error::other)?;
-    write_atomic(path, &body).await
-}
-
-async fn write_atomic(path: &Path, body: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let part = path.with_extension("part");
-    tokio::fs::write(&part, body).await?;
-    tokio::fs::rename(&part, path).await
+    crate::server::common::util::write_file_atomically(path, &body).await
 }
 
 async fn append(path: &Path, body: &[u8]) -> io::Result<()> {

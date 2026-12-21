@@ -12,7 +12,6 @@ tempfile = "3.14"
 
 [dev-dependencies]
 serde_json = { workspace = true }
-tempfile = "3.14"
 
 # Integration-test hosts set LC_NUMERIC and, on Unix, a process file-size limit.
 libc = "0.2"

@@ -1,7 +1,6 @@
 import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
 import {matchesEditorAsset} from '@/app/lib/editor/asset-search';
-import { editorEvents } from "@/app/lib/editor/environment";
-import { editorRoot } from "@/app/lib/editor/environment";
+import { editorEvents, editorRoot } from "@/app/lib/editor/environment";
 import { isTextComposition } from '@/app/lib/editor/keyboard';
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 // The Transitions tab (D73, D133): every transition the preview and export draw (core TRANSITIONS),

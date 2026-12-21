@@ -27,10 +27,40 @@ pub use crate::server::common::processing::transcode;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use index::Container;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use store::{SegmentRow, SegmentState};
 use tracing::{info, warn};
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Content-keyed single-flight lock table; entries are pruned automatically once dropped.
+pub(crate) struct SingleFlight<K> {
+    entries: Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<K: Eq + Hash> SingleFlight<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn lock_for(&self, key: K) -> Arc<tokio::sync::Mutex<()>> {
+        let mut entries = lock(&self.entries);
+        entries.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(gate) = entries.get(&key).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        entries.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+}
 
 /// 分段路径在库里的写法：去掉所有 `.` 组件。同一个文件，下载器在开段、关段和删除点可能分别报成
 /// `./x.flv` 与 `x.flv`（输出目录为 `.` 时），记录和查找都按这个写法才能对上同一行。

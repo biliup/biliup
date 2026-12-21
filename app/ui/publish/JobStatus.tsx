@@ -2,6 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Banner, Button, Progress, Toast, Tooltip, Typography } from '@douyinfe/semi-ui'
 import { IconExternalOpen } from '@douyinfe/semi-icons'
+import { errorText } from '@/app/lib/api-streamer'
 import { ReportedError } from '@/app/lib/markers'
 import { useMe } from '@/app/lib/use-me'
 import {
@@ -20,10 +21,6 @@ import styles from './publish.module.scss'
 
 export const NO_SUBMIT = '发布需要 upload.submit 权限，请让管理员把你的角色改成操作员'
 export const RATE_LIMITED_TITLE = 'B 站提示上传太频繁，已暂停'
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 function stepState(job: PublishJob, step: JobStep): 'done' | 'current' | 'todo' {
   if (job.state === 'done') return 'done'

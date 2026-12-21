@@ -589,62 +589,8 @@ pub async fn get_user_seasons(
         .and_then(|p| p.get("total"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let seasons = root
-        .get("seasons_list")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|it| {
-                    let meta = it.get("meta").unwrap_or(it);
-                    SpaceCollection {
-                        kind: "season".into(),
-                        id: meta.get("season_id").and_then(Value::as_u64).unwrap_or(0),
-                        name: meta.get("name").and_then(Value::as_str).unwrap_or("").into(),
-                        description: meta
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .into(),
-                        cover: meta
-                            .get("cover")
-                            .and_then(Value::as_str)
-                            .map(normalize_https_url)
-                            .unwrap_or_default(),
-                        total: meta.get("total").and_then(Value::as_u64).unwrap_or(0),
-                        mtime: meta.get("mtime").and_then(Value::as_i64).unwrap_or(0),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let series = root
-        .get("series_list")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|it| {
-                    let meta = it.get("meta").unwrap_or(it);
-                    SpaceCollection {
-                        kind: "series".into(),
-                        id: meta.get("series_id").and_then(Value::as_u64).unwrap_or(0),
-                        name: meta.get("name").and_then(Value::as_str).unwrap_or("").into(),
-                        description: meta
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .into(),
-                        cover: meta
-                            .get("cover")
-                            .and_then(Value::as_str)
-                            .map(normalize_https_url)
-                            .unwrap_or_default(),
-                        total: meta.get("total").and_then(Value::as_u64).unwrap_or(0),
-                        mtime: meta.get("mtime").and_then(Value::as_i64).unwrap_or(0),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let seasons = parse_space_collections(root, "seasons_list", "season", "season_id");
+    let series = parse_space_collections(root, "series_list", "series", "series_id");
     Ok(UserSeasonsResult {
         uid,
         page: pn,
@@ -653,6 +599,41 @@ pub async fn get_user_seasons(
         seasons,
         series,
     })
+}
+
+fn parse_space_collections(
+    root: &Value,
+    list_key: &str,
+    kind: &str,
+    id_key: &str,
+) -> Vec<SpaceCollection> {
+    root.get(list_key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|it| {
+                    let meta = it.get("meta").unwrap_or(it);
+                    SpaceCollection {
+                        kind: kind.into(),
+                        id: meta.get(id_key).and_then(Value::as_u64).unwrap_or(0),
+                        name: meta.get("name").and_then(Value::as_str).unwrap_or("").into(),
+                        description: meta
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .into(),
+                        cover: meta
+                            .get("cover")
+                            .and_then(Value::as_str)
+                            .map(normalize_https_url)
+                            .unwrap_or_default(),
+                        total: meta.get("total").and_then(Value::as_u64).unwrap_or(0),
+                        mtime: meta.get("mtime").and_then(Value::as_i64).unwrap_or(0),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_relation_users(data: &Value) -> (u64, Vec<RelationUser>) {
@@ -685,6 +666,46 @@ fn parse_relation_users(data: &Value) -> (u64, Vec<RelationUser>) {
     (total, list)
 }
 
+fn resolve_target_uid(client: &BiliApiClient, uid: Option<u64>) -> BiliApiResult<u64> {
+    match uid {
+        Some(id) if id > 0 => Ok(id),
+        _ => client.require_auth_uid(),
+    }
+}
+
+async fn fetch_relation_page(
+    client: &BiliApiClient,
+    endpoint: &str,
+    kind: &str,
+    uid: u64,
+    include_vmid: bool,
+    page: u32,
+    page_size: u32,
+    order: Option<&str>,
+) -> BiliApiResult<RelationPage> {
+    let pn = page.max(1);
+    let ps = page_size.clamp(1, 50);
+    let mut params = BTreeMap::new();
+    if include_vmid {
+        params.insert("vmid".to_string(), uid.to_string());
+    }
+    params.insert("pn".to_string(), pn.to_string());
+    params.insert("ps".to_string(), ps.to_string());
+    if let Some(ord) = order.map(str::trim).filter(|s| !s.is_empty()) {
+        params.insert("order_type".to_string(), ord.to_string());
+    }
+    let data: Value = client.get_envelope(endpoint, &params).await?;
+    let (total, items) = parse_relation_users(&data);
+    Ok(RelationPage {
+        kind: kind.into(),
+        uid,
+        page: pn,
+        page_size: ps,
+        total,
+        items,
+    })
+}
+
 pub async fn get_followings(
     client: &BiliApiClient,
     uid: Option<u64>,
@@ -692,29 +713,18 @@ pub async fn get_followings(
     page_size: u32,
     order: Option<&str>,
 ) -> BiliApiResult<RelationPage> {
-    let target_uid = match uid {
-        Some(id) if id > 0 => id,
-        _ => client.require_auth_uid()?,
-    };
-    let pn = page.max(1);
-    let ps = page_size.clamp(1, 50);
-    let mut params = BTreeMap::new();
-    params.insert("vmid".to_string(), target_uid.to_string());
-    params.insert("pn".to_string(), pn.to_string());
-    params.insert("ps".to_string(), ps.to_string());
-    if let Some(ord) = order.map(str::trim).filter(|s| !s.is_empty()) {
-        params.insert("order_type".to_string(), ord.to_string());
-    }
-    let data: Value = client.get_envelope("/x/relation/followings", &params).await?;
-    let (total, items) = parse_relation_users(&data);
-    Ok(RelationPage {
-        kind: "following".into(),
-        uid: target_uid,
-        page: pn,
-        page_size: ps,
-        total,
-        items,
-    })
+    let target_uid = resolve_target_uid(client, uid)?;
+    fetch_relation_page(
+        client,
+        "/x/relation/followings",
+        "following",
+        target_uid,
+        true,
+        page,
+        page_size,
+        order,
+    )
+    .await
 }
 
 pub async fn get_followers(
@@ -723,26 +733,18 @@ pub async fn get_followers(
     page: u32,
     page_size: u32,
 ) -> BiliApiResult<RelationPage> {
-    let target_uid = match uid {
-        Some(id) if id > 0 => id,
-        _ => client.require_auth_uid()?,
-    };
-    let pn = page.max(1);
-    let ps = page_size.clamp(1, 50);
-    let mut params = BTreeMap::new();
-    params.insert("vmid".to_string(), target_uid.to_string());
-    params.insert("pn".to_string(), pn.to_string());
-    params.insert("ps".to_string(), ps.to_string());
-    let data: Value = client.get_envelope("/x/relation/followers", &params).await?;
-    let (total, items) = parse_relation_users(&data);
-    Ok(RelationPage {
-        kind: "followers".into(),
-        uid: target_uid,
-        page: pn,
-        page_size: ps,
-        total,
-        items,
-    })
+    let target_uid = resolve_target_uid(client, uid)?;
+    fetch_relation_page(
+        client,
+        "/x/relation/followers",
+        "followers",
+        target_uid,
+        true,
+        page,
+        page_size,
+        None,
+    )
+    .await
 }
 
 pub async fn get_mutuals(
@@ -751,21 +753,17 @@ pub async fn get_mutuals(
     page_size: u32,
 ) -> BiliApiResult<RelationPage> {
     let uid = client.require_auth_uid()?;
-    let pn = page.max(1);
-    let ps = page_size.clamp(1, 50);
-    let mut params = BTreeMap::new();
-    params.insert("pn".to_string(), pn.to_string());
-    params.insert("ps".to_string(), ps.to_string());
-    let data: Value = client.get_envelope("/x/relation/friends", &params).await?;
-    let (total, items) = parse_relation_users(&data);
-    Ok(RelationPage {
-        kind: "mutuals".into(),
+    fetch_relation_page(
+        client,
+        "/x/relation/friends",
+        "mutuals",
         uid,
-        page: pn,
-        page_size: ps,
-        total,
-        items,
-    })
+        false,
+        page,
+        page_size,
+        None,
+    )
+    .await
 }
 
 fn parse_simple_space_videos(value: Value) -> Vec<SimpleSpaceVideo> {
@@ -826,32 +824,30 @@ fn parse_simple_space_videos(value: Value) -> Vec<SimpleSpaceVideo> {
         .collect()
 }
 
+async fn fetch_simple_space_videos(
+    client: &BiliApiClient,
+    uid: Option<u64>,
+    endpoint: &str,
+) -> BiliApiResult<Vec<SimpleSpaceVideo>> {
+    let target_uid = resolve_target_uid(client, uid)?;
+    let mut params = BTreeMap::new();
+    params.insert("vmid".to_string(), target_uid.to_string());
+    let data: Value = client.get_envelope(endpoint, &params).await?;
+    Ok(parse_simple_space_videos(data))
+}
+
 pub async fn get_user_likes(
     client: &BiliApiClient,
     uid: Option<u64>,
 ) -> BiliApiResult<Vec<SimpleSpaceVideo>> {
-    let target_uid = match uid {
-        Some(id) if id > 0 => id,
-        _ => client.require_auth_uid()?,
-    };
-    let mut params = BTreeMap::new();
-    params.insert("vmid".to_string(), target_uid.to_string());
-    let data: Value = client.get_envelope("/x/space/like/video", &params).await?;
-    Ok(parse_simple_space_videos(data))
+    fetch_simple_space_videos(client, uid, "/x/space/like/video").await
 }
 
 pub async fn get_user_coins(
     client: &BiliApiClient,
     uid: Option<u64>,
 ) -> BiliApiResult<Vec<SimpleSpaceVideo>> {
-    let target_uid = match uid {
-        Some(id) if id > 0 => id,
-        _ => client.require_auth_uid()?,
-    };
-    let mut params = BTreeMap::new();
-    params.insert("vmid".to_string(), target_uid.to_string());
-    let data: Value = client.get_envelope("/x/space/coin/video", &params).await?;
-    Ok(parse_simple_space_videos(data))
+    fetch_simple_space_videos(client, uid, "/x/space/coin/video").await
 }
 
 pub async fn get_user_live(client: &BiliApiClient, uid: u64) -> BiliApiResult<UserLiveStatus> {

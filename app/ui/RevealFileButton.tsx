@@ -2,22 +2,8 @@
 import { useState } from 'react'
 import { Button, Toast } from '@douyinfe/semi-ui'
 import { getFileLocation, revealFile, type FileLocationRequest } from '@/app/lib/files'
+import { copyText } from '@/app/lib/utils'
 import styles from './reveal-file-button.module.scss'
-
-async function copyText(text: string) {
-  if (navigator.clipboard?.writeText) {
-    try { await navigator.clipboard.writeText(text); return } catch { /* use fallback below */ }
-  }
-  const input = document.createElement('textarea')
-  input.value = text
-  input.style.position = 'fixed'
-  input.style.opacity = '0'
-  document.body.appendChild(input)
-  input.select()
-  const copied = document.execCommand('copy')
-  input.remove()
-  if (!copied) throw new Error('浏览器无法访问剪贴板，请手动复制路径。')
-}
 
 export default function RevealFileButton({ request, allowed = true }: { request: FileLocationRequest; allowed?: boolean }) {
   const [busy, setBusy] = useState(false)
@@ -47,7 +33,8 @@ export default function RevealFileButton({ request, allowed = true }: { request:
   const copy = async () => {
     if (!path) return
     try {
-      await copyText(path)
+      const ok = await copyText(path)
+      if (!ok) throw new Error('浏览器无法访问剪贴板，请手动复制路径。')
       Toast.success({ content: '服务器文件路径已复制。' })
     } catch (error) {
       Toast.error({ content: error instanceof Error ? error.message : String(error) })

@@ -1018,7 +1018,7 @@ mod tests {
         cache: &'a Mutex<Option<(String, Instant)>>,
     ) -> DouyinLive<'a> {
         DouyinLive {
-            client: Client::new(),
+            client: crate::http_client(),
             url: format!("{DOUYIN_LIVE_URL}123"),
             name: "fixture".into(),
             douyin_quality: quality.into(),
@@ -1125,7 +1125,7 @@ mod tests {
         let test_url = std::env::var("DOUYIN_TEST_URL")
             .unwrap_or_else(|_| "https://www.douyin.com/live/68621666216".to_string());
         let request = LiveRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: test_url.clone(),
             name: "sync-test".to_string(),
             options: LiveOptions::default(),
@@ -1140,7 +1140,7 @@ mod tests {
                 assert!(!stream.raw_stream_url.is_empty(), "开播时应返回直链");
                 assert_eq!(stream.platform, "douyin");
                 assert_eq!(stream.suffix, "flv");
-                let client = reqwest::Client::new();
+                let client = crate::http_client();
                 let mut req = client.get(&stream.raw_stream_url);
                 for (key, value) in &stream.stream_headers {
                     if let (Ok(name), Ok(val)) = (

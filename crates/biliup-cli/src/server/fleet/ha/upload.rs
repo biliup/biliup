@@ -276,40 +276,7 @@ pub(crate) async fn run_standby(
     ctx: &Context,
     segments: Vec<SegmentInfo>,
 ) -> AppResult<Submitted> {
-    let upload_config = ctx
-        .upload_config()
-        .clone()
-        .ok_or_else(|| AppError::Custom("这个房间没有投稿模板".into()))?;
-    let session = Session::login_standby(standby, ctx, &upload_config).await?;
-    let processors = segment_processors(ctx);
-    let bytes = AtomicU64::new(0);
-    let uploaded =
-        pipeline_upload_videos(futures::stream::iter(segments), &processors, ctx, |path| {
-            session.upload(path, &bytes)
-        })
-        .await?;
-    if uploaded.videos.is_empty() {
-        return Err(AppError::Custom("没有一个分段上传成功".into()).into());
-    }
-    if !standby.begin_submit(id) {
-        return Ok(Submitted::Fenced);
-    }
-    let bvid = session.submit(ctx, &upload_config, uploaded.videos).await?;
-    crate::server::common::upload::remember_parts(
-        ctx,
-        &bvid,
-        uploaded
-            .part_paths
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p, Some(i as i64 + 1))),
-    )
-    .await;
-    super::trigger_standby_auto_clip(ctx).await;
-    Ok(Submitted::Done {
-        bvid,
-        paths: uploaded.paths,
-    })
+    run_standby_inner(standby, id, ctx, segments, None).await
 }
 
 /// 模式 2：主机投成了它那半，备机把收下的分段追加为主机稿件（`bvid` / `av{aid}`）的后续分 P（§4）。
@@ -326,6 +293,16 @@ pub(crate) async fn run_append(
             "主机返回的稿件号 `{bvid}` 不是有效的 BV 号或 av 号，无法自动追加分 P"
         ))
     })?;
+    run_standby_inner(standby, id, ctx, segments, Some((vid, bvid))).await
+}
+
+async fn run_standby_inner(
+    standby: &Arc<Standby>,
+    id: &str,
+    ctx: &Context,
+    segments: Vec<SegmentInfo>,
+    append: Option<(Vid, &str)>,
+) -> AppResult<Submitted> {
     let upload_config = ctx
         .upload_config()
         .clone()
@@ -344,16 +321,35 @@ pub(crate) async fn run_append(
     if !standby.begin_submit(id) {
         return Ok(Submitted::Fenced);
     }
-    session.append(ctx, &vid, bvid, uploaded.videos).await?;
-    crate::server::common::upload::remember_parts(
-        ctx,
-        bvid,
-        uploaded.part_paths.iter().map(|p| (p, None)),
-    )
-    .await;
+    let bvid = match append {
+        Some((vid, bvid)) => {
+            session.append(ctx, &vid, bvid, uploaded.videos).await?;
+            crate::server::common::upload::remember_parts(
+                ctx,
+                bvid,
+                uploaded.part_paths.iter().map(|p| (p, None)),
+            )
+            .await;
+            bvid.to_string()
+        }
+        None => {
+            let bvid = session.submit(ctx, &upload_config, uploaded.videos).await?;
+            crate::server::common::upload::remember_parts(
+                ctx,
+                &bvid,
+                uploaded
+                    .part_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p, Some(i as i64 + 1))),
+            )
+            .await;
+            bvid
+        }
+    };
     super::trigger_standby_auto_clip(ctx).await;
     Ok(Submitted::Done {
-        bvid: bvid.to_string(),
+        bvid,
         paths: uploaded.paths,
     })
 }
@@ -487,7 +483,7 @@ async fn resume_input(
         .iter()
         .filter(|row| row.state == SegmentState::Finished)
     {
-        let written = modified_ms(Path::new(&row.path));
+        let written = super::modified_ms(Path::new(&row.path));
         let Some(written) = written.filter(|at| (job.unit_started_at..started).contains(at)) else {
             continue;
         };
@@ -811,7 +807,7 @@ impl Session {
         &self,
         ctx: &Context,
         vid: &Vid,
-        bvid: &str,
+        _bvid: &str,
         mut videos: Vec<Video>,
     ) -> AppResult<()> {
         match self {
@@ -827,18 +823,9 @@ impl Session {
                 Ok(())
             }
             #[cfg(test)]
-            Session::Double(double) => double.append(vid, bvid, &videos),
+            Session::Double(double) => double.append(vid, _bvid, &videos),
         }
     }
-}
-
-/// 文件最后修改时间（毫秒）；读不到时为 `None`
-fn modified_ms(path: &Path) -> Option<i64> {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
 }
 
 #[cfg(test)]
@@ -1046,27 +1033,9 @@ mod ha_upload_regression_tests {
     use crate::server::fleet::ha::wire::HaAssignment;
     use crate::server::fleet::protocol::DesiredState;
     use crate::server::fleet::reconcile::{self, Reconciler};
+    use crate::server::fleet::test_support::StuckPlatform;
     use crate::server::workbench;
-    use async_trait::async_trait;
-    use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
     use serde_json::json;
-
-    struct StuckPlatform;
-
-    #[async_trait]
-    impl LivePlugin for StuckPlatform {
-        fn name(&self) -> &'static str {
-            "stuck"
-        }
-
-        fn matches(&self, url: &str) -> bool {
-            url.starts_with("https://stuck.example/")
-        }
-
-        async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-            std::future::pending().await
-        }
-    }
 
     #[test]
     fn parse_append_vid_and_archive_id_handle_bvid_aid_and_unknown() {

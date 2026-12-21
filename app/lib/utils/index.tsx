@@ -1,48 +1,43 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 
-export const responsiveMap = {
-  xs: '(max-width: 575px)',
-  sm: '(min-width: 576px)',
-  md: '(min-width: 768px)',
-  lg: '(min-width: 992px)',
-  xl: '(min-width: 1200px)',
-  xxl: '(min-width: 1600px)',
-}
+export const clamp = (value: number, min: number, max: number): number =>
+  Math.max(min, Math.min(max, value))
 
-export interface RegisterMediaQueryOption {
-  match?: (e: MediaQueryList | MediaQueryListEvent) => void
-  unmatch?: (e: MediaQueryList | MediaQueryListEvent) => void
-  callInInit?: boolean
+export const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n))
+
+export const formatClock = (sec: number): string => {
+  const d = new Date(sec * 1000)
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
 }
 
 /**
- * register matchFn and unMatchFn callback while media query
- * @param {string} media media string
- * @param {object} param param object
- * @returns function
+ * 复制到剪贴板。通过局域网 IP 用 http 打开时不是安全上下文，`navigator.clipboard` 不存在，
+ * 退回到选中隐藏文本框再 execCommand。
  */
-export const registerMediaQuery = (
-  media: string,
-  { match, unmatch, callInInit = true }: RegisterMediaQueryOption
-): (() => void) => {
-  if (typeof window !== 'undefined') {
-    const mediaQueryList = window.matchMedia(media)
-    const handlerMediaChange = function (e: MediaQueryList | MediaQueryListEvent): void {
-      if (e.matches) {
-        match && match(e)
-      } else {
-        unmatch && unmatch(e)
-      }
+export async function copyText(text: string): Promise<boolean> {
+  if (typeof window !== 'undefined' && window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 权限被拒时走下面的退路
     }
-    callInInit && handlerMediaChange(mediaQueryList)
-    if (Object.prototype.hasOwnProperty.call(mediaQueryList, 'addEventListener')) {
-      mediaQueryList.addEventListener('change', handlerMediaChange)
-      return (): void => mediaQueryList.removeEventListener('change', handlerMediaChange)
-    }
-    mediaQueryList.addListener(handlerMediaChange)
-    return (): void => mediaQueryList.removeListener(handlerMediaChange)
   }
-  return () => undefined
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-1000px'
+  document.body.appendChild(area)
+  area.select()
+  let ok = false
+  try {
+    ok = document.execCommand('copy')
+  } catch {
+    ok = false
+  }
+  document.body.removeChild(area)
+  return ok
 }
 
 export const humDate = (time: number): string =>
@@ -79,26 +74,41 @@ export const useSystemTheme = () =>
 const storageListeners = new Map<string, Set<() => void>>()
 /** localStorage 写入失败(配额满、被禁用)时的内存兜底,保证本页内仍能切换,只是刷新后不保留 */
 const storageFallback = new Map<string, string | null>()
+let windowStorageBound = false
 
-const readStorage = (key: string): string | null => {
+const onWindowStorage = (event: StorageEvent) => {
+  if (event.key === null) {
+    storageListeners.forEach(group => group.forEach(listener => listener()))
+    return
+  }
+  storageFallback.delete(event.key)
+  storageListeners.get(event.key)?.forEach(listener => listener())
+}
+
+export const readStorageValue = (key: string): string | null => {
+  if (typeof window === 'undefined') return null
   if (storageFallback.has(key)) return storageFallback.get(key) ?? null
   try {
-    return localStorage.getItem(key)
+    return window.localStorage.getItem(key)
   } catch {
     return null
   }
 }
-const writeStorage = (key: string, value: string | null) => {
+export const writeStorageValue = (key: string, value: string | null) => {
   try {
-    if (value === null) localStorage.removeItem(key)
-    else localStorage.setItem(key, value)
+    if (value === null) window.localStorage.removeItem(key)
+    else window.localStorage.setItem(key, value)
     storageFallback.delete(key)
   } catch {
     storageFallback.set(key, value)
   }
   storageListeners.get(key)?.forEach(listener => listener())
 }
-const subscribeStorage = (key: string, onChange: () => void) => {
+export const subscribeStorageKey = (key: string, onChange: () => void) => {
+  if (typeof window !== 'undefined' && !windowStorageBound) {
+    window.addEventListener('storage', onWindowStorage)
+    windowStorageBound = true
+  }
   let listeners = storageListeners.get(key)
   if (!listeners) {
     listeners = new Set()
@@ -112,16 +122,15 @@ const subscribeStorage = (key: string, onChange: () => void) => {
 const getServerStorage = () => null
 
 /**
- * 读写 localStorage 里的一个键,并订阅它在本页内的变化。
+ * 读写 localStorage 里的一个键,并订阅它在本页及跨标签页的变化。
  * 替代「useState + 挂载 effect 里 setState」的写法:服务端与水合期快照固定为 null(与 SSR 输出一致),
  * 水合完成后 React 自己用真实值重渲染一次,既没有水合不一致也没有级联渲染。
- * 同一个键的写入都要走返回的 setter,订阅者才会收到通知;不要在别处直接改 localStorage 里的这个键。
  */
 export const useLocalStorageValue = (key: string) => {
-  const subscribe = useCallback((onChange: () => void) => subscribeStorage(key, onChange), [key])
-  const getSnapshot = useCallback(() => readStorage(key), [key])
+  const subscribe = useCallback((onChange: () => void) => subscribeStorageKey(key, onChange), [key])
+  const getSnapshot = useCallback(() => readStorageValue(key), [key])
   const value = useSyncExternalStore(subscribe, getSnapshot, getServerStorage)
-  const setValue = useCallback((next: string | null) => writeStorage(key, next), [key])
+  const setValue = useCallback((next: string | null) => writeStorageValue(key, next), [key])
   return [value, setValue] as const
 }
 

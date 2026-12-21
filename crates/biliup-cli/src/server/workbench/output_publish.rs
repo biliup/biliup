@@ -8,7 +8,6 @@ use crate::server::{
 use biliup::bilibili::Studio;
 use chrono::{DateTime, Utc};
 use ormlite::Model;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -164,9 +163,9 @@ pub async fn preview(pool: &ConnectionPool, jobs: &RenderJobs, kind: &str, outpu
     };
     studio.cover.clear();
     let previous=latest(pool,kind,output_id).await?;
-    let mut receipt_id=[0u8;16];
-    SystemRandom::new().fill(&mut receipt_id).map_err(|_|invalid("无法生成投稿收据标识"))?;
-    let id:String=receipt_id.iter().map(|byte|format!("{byte:02x}")).collect();let now=now_ms();
+    let id = super::editor::generate::random_id()
+        .map_err(|_| invalid("无法生成投稿收据标识"))?;
+    let now = now_ms();
     let studio_json=serde_json::to_string(&studio)?;
     sqlx::query("DELETE FROM output_publications WHERE state='draft' AND created_at<?").bind(now-DRAFT_LIFETIME_MS).execute(pool).await?;
     // Invalid previews cannot be submitted, including an unreadable requested cover.

@@ -20,6 +20,22 @@ use reqwest::header::HeaderMap;
 use crate::error::{DanmakuError, Result};
 use crate::message::DanmakuEvent;
 
+/// Default browser User-Agent shared across platform preflight and socket headers.
+pub(crate) const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// Build a bounded-timeout HTTP client, falling back to a default client on builder failure.
+pub(crate) fn build_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> reqwest::Client {
+    crate::ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Registration data sent to WebSocket after connection.
 #[derive(Debug, Clone)]
 pub enum RegistrationData {

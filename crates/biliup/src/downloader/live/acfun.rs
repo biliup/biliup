@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn parses_room_id() {
         let live = AcfunLive {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: "https://live.acfun.cn/live/12345".to_string(),
             name: String::new(),
         };

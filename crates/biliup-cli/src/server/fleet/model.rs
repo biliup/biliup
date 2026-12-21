@@ -116,6 +116,16 @@ impl RoomSpec {
             })
         }) || !ffmpeg_args(self.opt_args.as_ref()).is_empty()
     }
+
+    /// 复制受 `streamer.hooks` 保护的 6 个钩子/覆写字段（与 `strip_hooks` 对应）。
+    pub(crate) fn copy_hooks_from(&mut self, source: &RoomSpec) {
+        self.override_cfg = source.override_cfg.clone();
+        self.preprocessor = source.preprocessor.clone();
+        self.segment_processor = source.segment_processor.clone();
+        self.downloaded_processor = source.downloaded_processor.clone();
+        self.postprocessor = source.postprocessor.clone();
+        self.opt_args = source.opt_args.clone();
+    }
 }
 
 /// 一个投稿模板（不含 id 与时间戳）

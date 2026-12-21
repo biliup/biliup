@@ -1,14 +1,11 @@
-use super::super::{self as editor, Error};
+use super::super::{self as editor, Error, invalid};
 use super::{
     plan,
     service::{Access, RunContext, Service},
-    store,
+    store, views,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-fn invalid(text: impl Into<String>) -> Error {
-    Error::Invalid(text.into())
-}
 pub fn add(data: &mut Value, card: Value, text: &str) {
     data["items"]
         .as_array_mut()
@@ -151,28 +148,17 @@ impl Service {
                 .jpeg(&self.pool, &self.root, project, document, frame, 540)
                 .await
                 .map_err(invalid)?;
-            let id = editor::generate::random_id().map_err(invalid)?;
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-            if !active || cancel.is_cancelled() {
-                return Err(invalid("助手已停止"));
-            }
-            let size: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(length(jpeg)),0) FROM editor_agent_images WHERE project_id=?",
+            let id = views::keep_bounded(
+                &self.pool,
+                project,
+                turn,
+                revision,
+                &jpeg,
+                Some(cancel),
+                64,
+                "分镜图片已达到工程或本轮上限",
             )
-            .bind(project)
-            .fetch_one(&mut *tx)
             .await?;
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM editor_agent_images WHERE turn_id=?")
-                    .bind(turn)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if size + jpeg.len() as i64 > 256 * 1024 * 1024 || count >= 64 {
-                return Err(invalid("分镜图片已达到工程或本轮上限"));
-            }
-            sqlx::query("INSERT INTO editor_agent_images(id,project_id,turn_id,revision,jpeg,created_at) VALUES(?,?,?,?,?,?)").bind(&id).bind(project).bind(turn).bind(revision).bind(jpeg).bind(editor::now_ms()).execute(&mut *tx).await?;
-            tx.commit().await?;
             beat["still"] = json!(id);
             rendered += 1;
         }

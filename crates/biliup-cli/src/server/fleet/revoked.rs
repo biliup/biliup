@@ -8,8 +8,8 @@
 //! 只有真的被吊销过才会有这个文件；`biliup node leave`（节点主人主动离开）不经过这里，房间照常录。
 //! 协议不变：控制面不知道这份清单，也不需要知道。
 
+use super::persist;
 use super::reconcile::apply_paused;
-use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::context::WorkerStatus;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use axum::body::Body;
@@ -17,12 +17,11 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use error_stack::ResultExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info, warn};
 
 pub const REVOKED_FILE_NAME: &str = "fleet-revoked.json";
@@ -51,41 +50,9 @@ pub fn revoked_path(node_file: &Path) -> PathBuf {
 }
 
 fn load(path: &Path) -> Option<RevokedFile> {
-    let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<RevokedFile>(&text) {
-        Ok(file) if file.version == REVOKED_FILE_VERSION => Some(file),
-        Ok(file) => {
-            warn!(
-                version = file.version,
-                "{} has an unsupported version, ignoring it",
-                path.display()
-            );
-            None
-        }
-        Err(e) => {
-            warn!(error = %e, "{} is not valid, ignoring it", path.display());
-            None
-        }
-    }
-}
-
-fn save(path: &Path, file: &RevokedFile) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(file).change_context(AppError::Unknown)?;
-    {
-        use std::io::Write;
-        let mut out = std::fs::File::create(&tmp)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", tmp.display()))?;
-        out.write_all(&body).change_context(AppError::Unknown)?;
-        out.sync_all().change_context(AppError::Unknown)?;
-    }
-    std::fs::rename(&tmp, path)
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("could not write {}", path.display()))
+    persist::load_versioned_json(path, REVOKED_FILE_VERSION, |file: &RevokedFile| {
+        file.version
+    })
 }
 
 /// 被移除后等管理员确认恢复的主播；节点代理与 HTTP 层共享
@@ -93,6 +60,8 @@ pub struct Revoked {
     path: PathBuf,
     services: ServiceRegister,
     file: RwLock<Option<RevokedFile>>,
+    /// 串行落盘（锁序：`persist` -> `file`），避免持有 `file` 写锁跨 `fsync`
+    persist: Mutex<()>,
 }
 
 pub type RevokedHandle = Arc<Revoked>;
@@ -114,6 +83,7 @@ impl Revoked {
             path,
             services,
             file: RwLock::new(file),
+            persist: Mutex::new(()),
         }
     }
 
@@ -170,33 +140,31 @@ impl Revoked {
         Some(view)
     }
 
-    /// 改清单并落盘；空了删文件
+    /// 改清单并落盘；空了删文件（释放 `file` 锁后再落盘，不持锁跨 `fsync`）
     fn update(&self, change: impl FnOnce(&mut Option<RevokedFile>)) {
-        let mut file = self.file.write().unwrap();
-        let before = file.clone();
-        change(&mut file);
-        if file.as_ref().is_some_and(|file| file.streamers.is_empty()) {
-            *file = None;
+        {
+            let mut file = self.file.write().unwrap();
+            let before = file.clone();
+            change(&mut file);
+            if file.as_ref().is_some_and(|file| file.streamers.is_empty()) {
+                *file = None;
+            }
+            if *file == before {
+                return;
+            }
         }
-        if *file == before {
-            return;
-        }
-        let result = match file.as_ref() {
-            Some(file) => save(&self.path, file),
-            None => match std::fs::remove_file(&self.path) {
-                Ok(()) => {
-                    info!(
-                        "{} removed, no streamers wait for confirmation any more",
-                        self.path.display()
-                    );
-                    Ok(())
+        let _persist = self.persist.lock().unwrap();
+        let snapshot = self.file.read().unwrap().clone();
+        match snapshot.as_ref() {
+            Some(file) => {
+                if let Err(e) = persist::save_json(&self.path, file) {
+                    warn!(error = ?e, "could not update {}", self.path.display());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e).change_context(AppError::Unknown),
-            },
-        };
-        if let Err(e) = result {
-            warn!(error = ?e, "could not update {}", self.path.display());
+            }
+            None => persist::remove_file_if_exists(
+                &self.path,
+                Some("no streamers wait for confirmation any more"),
+            ),
         }
     }
 
@@ -331,9 +299,12 @@ pub async fn pending_only(
     next: Next,
 ) -> Response {
     if revoked.is_empty() {
-        return crate::server::api::spa::static_handler(request.uri().clone())
-            .await
-            .into_response();
+        return crate::server::api::spa::static_handler(
+            request.headers().clone(),
+            request.uri().clone(),
+        )
+        .await
+        .into_response();
     }
     next.run(request).await
 }
@@ -386,6 +357,7 @@ mod tests {
     use super::*;
     use crate::server::config::Config;
     use crate::server::core::download_manager::DownloadManager;
+    use crate::server::fleet::test_support::StuckPlatform;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
     use crate::server::infrastructure::models::live_streamer::LiveStreamer;
     use crate::server::services::streamers::{
@@ -394,28 +366,9 @@ mod tests {
     use axum::extract::Path as UrlPath;
     use axum::routing::{delete, put};
     use axum::{Json, Router};
-    use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
     use ormlite::Model;
     use tower::ServiceExt;
     use tracing_subscriber::{EnvFilter, reload};
-
-    /// 只认 `https://stuck.example/` 的平台；检测一直不返回，不会向任何真实平台发请求
-    struct StuckPlatform;
-
-    #[async_trait::async_trait]
-    impl LivePlugin for StuckPlatform {
-        fn name(&self) -> &'static str {
-            "stuck"
-        }
-
-        fn matches(&self, url: &str) -> bool {
-            url.starts_with("https://stuck.example/")
-        }
-
-        async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-            std::future::pending().await
-        }
-    }
 
     async fn services(dir: &Path) -> ServiceRegister {
         let pool = ConnectionManager::new_pool(dir.join("data.sqlite3").to_str().unwrap())
@@ -587,7 +540,7 @@ mod tests {
         assert!(revoked.is_paused(a.id).await);
 
         // 清单里的 id 已换了主播（地址对不上）：启动时不暂停，拿掉
-        save(
+        persist::save_json(
             &path,
             &RevokedFile {
                 version: REVOKED_FILE_VERSION,

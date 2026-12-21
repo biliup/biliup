@@ -5,6 +5,8 @@
 //! 只按场次 id、切片 id 寻址，产物路径不出现在请求和响应里（响应只带文件名）。
 
 use crate::server::api::access::Caller;
+use crate::server::api::renders::{content_disposition, serve_sandboxed_file};
+use crate::server::errors::{text_error, text_internal};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::workbench::clips::export::{ClipExports, DownloadError, Progress};
 use crate::server::workbench::clips::publish::queue::{ClipPublisher, JobState};
@@ -19,28 +21,28 @@ use crate::server::workbench::{live, recorder, session_groups, store};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::server::common::util::{deserialize_present as present, sanitize_filename};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+#[cfg(test)]
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
-use tracing::{debug, error};
+use tracing::debug;
 
 /// 「剪下刚才 N 秒」最长多少（毫秒）。
 pub const MAX_LAST_MS: i64 = 600_000;
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    error!(error = %error, "切片接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, "切片接口出错").into_response()
+    text_internal("切片接口出错", error)
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
-    (StatusCode::BAD_REQUEST, message.into()).into_response()
+    text_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn conflict(message: impl Into<String>) -> Response {
-    (StatusCode::CONFLICT, message.into()).into_response()
+    text_error(StatusCode::CONFLICT, message)
 }
 
 fn session_not_found() -> Response {
@@ -378,11 +380,6 @@ pub async fn create_clip(
     (StatusCode::CREATED, Json(view(clip, &exports))).into_response()
 }
 
-/// 区分「没给」和「给了 null」。
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 /// `PATCH /v1/sessions/{id}/clips/{cid}` 的请求体：只改给出的字段。
 /// 改了范围的话之前导出的文件作废，要重新导出。`template_id: null` = 改回主播绑定的模板，
 /// `studio_override: null` = 清掉覆盖（切片封面文件保留，`cover` 不再指向它）。
@@ -656,19 +653,9 @@ pub struct DownloadQuery {
 
 /// 下载时的文件名：标题（去掉文件名里不能用的字符）或 `切片-<id>`，加扩展名。
 fn download_name(clip: &Clip, extension: &str) -> String {
-    let title: String = clip
-        .title
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let title = title.trim().trim_matches('.');
-    if title.is_empty() {
+    let cleaned = sanitize_filename(clip.title.trim());
+    let title = cleaned.trim().trim_matches('.');
+    if title.is_empty() || (title == "_" && clip.title.trim().trim_matches('.').is_empty()) {
         format!("切片-{}.{extension}", clip.id)
     } else {
         format!("{title}.{extension}")
@@ -728,21 +715,15 @@ pub async fn download_clip(
         .unwrap_or("bin")
         .to_ascii_lowercase();
     let name = download_name(&clip, &extension);
-    let disposition = format!(
-        "{}; filename=\"clip-{cid}.{extension}\"; filename*=UTF-8''{}",
-        if query.inline { "inline" } else { "attachment" },
-        urlencoding::encode(&name)
-    );
-    let mut response = match ServeFile::new(&path).oneshot(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(e) => return internal(e),
-    };
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
+    let mut response = serve_sandboxed_file(&path, request).await;
+    if let Some(value) =
+        content_disposition(query.inline, &format!("clip-{cid}.{extension}"), &name)
+    {
         response
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
-    crate::server::api::renders::sandbox_media_response(response)
+    response
 }
 
 #[cfg(test)]

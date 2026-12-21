@@ -78,76 +78,64 @@ pub(super) async fn render(
                 browser
                     .eval(&format!("BiliupExport.drawGraphic({},{info})", initial[0]))
                     .await?;
-                let png = browser.png().await?;
-                disk_bytes += png.len() as u64;
-                if disk_bytes > 16 * 1024 * 1024 * 1024 {
-                    return Err("动态图形临时帧超过 16 GiB".into());
-                }
-                tokio::fs::write(
-                    root.join(format!("graphic-{}-{index:08}.png", graphic.index)),
-                    png,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                report();
-                continue;
-            }
-            let started = Instant::now();
-            let mut times = initial.clone();
-            let mut per_sub = 0.;
-            loop {
-                let pass = async {
-                    browser
-                        .eval(
-                            "BiliupExport.beginGraphicSamples(); BiliupExport.showGraphicSource()",
-                        )
-                        .await?;
-                    for time in &times {
-                        if cancel.is_cancelled() {
-                            return Err("导出已取消".to_string());
-                        }
+            } else {
+                let started = Instant::now();
+                let mut times = initial.clone();
+                let mut per_sub = 0.;
+                loop {
+                    let pass = async {
                         browser
-                            .eval(&format!("BiliupExport.drawGraphic({time},{info})"))
+                            .eval(
+                                "BiliupExport.beginGraphicSamples(); BiliupExport.showGraphicSource()",
+                            )
                             .await?;
-                        let png = browser.png().await?;
+                        for time in &times {
+                            if cancel.is_cancelled() {
+                                return Err("导出已取消".to_string());
+                            }
+                            browser
+                                .eval(&format!("BiliupExport.drawGraphic({time},{info})"))
+                                .await?;
+                            let png = browser.png().await?;
+                            browser
+                                .eval(&format!(
+                                    "BiliupExport.addGraphicSample({})",
+                                    json!(STANDARD.encode(png))
+                                ))
+                                .await?;
+                        }
+                        browser.eval("BiliupExport.finishGraphicSamples()").await?;
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if let Err(error) = pass {
+                        if cancel.is_cancelled() || times == initial {
+                            return Err(format!("图形 {} 第 {index} 帧：{error}", graphic.index));
+                        }
+                        tracing::warn!("图形运动模糊保留上一采样级别：{error}");
+                        break;
+                    }
+                    if times == initial {
+                        per_sub = started.elapsed().as_secs_f64() / times.len() as f64
+                    }
+                    let next: Vec<f64> = serde_json::from_value(
                         browser
                             .eval(&format!(
-                                "BiliupExport.addGraphicSample({})",
-                                json!(STANDARD.encode(png))
+                                "BiliupExport.nextGraphicSamples({})",
+                                json!(times)
                             ))
-                            .await?;
+                            .await?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if next.is_empty()
+                        || started.elapsed().as_secs_f64() + per_sub * next.len() as f64 > 12.
+                    {
+                        break;
                     }
-                    browser.eval("BiliupExport.finishGraphicSamples()").await?;
-                    Ok::<(), String>(())
+                    times = next;
                 }
-                .await;
-                if let Err(error) = pass {
-                    if cancel.is_cancelled() || times == initial {
-                        return Err(format!("图形 {} 第 {index} 帧：{error}", graphic.index));
-                    }
-                    tracing::warn!("图形运动模糊保留上一采样级别：{error}");
-                    break;
-                }
-                if times == initial {
-                    per_sub = started.elapsed().as_secs_f64() / times.len() as f64
-                }
-                let next: Vec<f64> = serde_json::from_value(
-                    browser
-                        .eval(&format!(
-                            "BiliupExport.nextGraphicSamples({})",
-                            json!(times)
-                        ))
-                        .await?,
-                )
-                .map_err(|e| e.to_string())?;
-                if next.is_empty()
-                    || started.elapsed().as_secs_f64() + per_sub * next.len() as f64 > 12.
-                {
-                    break;
-                }
-                times = next;
+                browser.eval("BiliupExport.showGraphicMean()").await?;
             }
-            browser.eval("BiliupExport.showGraphicMean()").await?;
             let png = browser.png().await?;
             disk_bytes += png.len() as u64;
             if disk_bytes > 16 * 1024 * 1024 * 1024 {

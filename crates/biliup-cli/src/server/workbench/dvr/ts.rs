@@ -1,7 +1,7 @@
 //! MPEG-TS：按 188 字节包转发，改写 PES 的 PTS / DTS 和适配域里的 PCR；
 //! 接上下一个分段时把各 PID 的连续计数器接着上一段往下数。
 
-use super::{Clock, TimeMap, Tracker};
+use super::{Clock, TimeMap, VideoClock};
 use bytes::{BufMut, BytesMut};
 use std::collections::HashMap;
 use std::io;
@@ -268,6 +268,57 @@ pub(in crate::server::workbench) fn find_sync_slice(
     Err(input.len())
 }
 
+pub(in crate::server::workbench) fn read_pcr(p: &[u8]) -> Option<i64> {
+    let afc = (p[3] >> 4) & 0x3;
+    if afc & 0x2 == 0 || p[4] < 7 || p[5] & 0x10 == 0 {
+        return None;
+    }
+    let pcr = &p[6..12];
+    Some(
+        (pcr[0] as i64) << 25
+            | (pcr[1] as i64) << 17
+            | (pcr[2] as i64) << 9
+            | (pcr[3] as i64) << 1
+            | (pcr[4] >> 7) as i64,
+    )
+}
+
+pub(in crate::server::workbench) fn write_pcr(p: &mut [u8], out: i64) {
+    let out = out.rem_euclid(WRAP);
+    let pcr = &mut p[6..12];
+    pcr[0] = (out >> 25) as u8;
+    pcr[1] = (out >> 17) as u8;
+    pcr[2] = (out >> 9) as u8;
+    pcr[3] = (out >> 1) as u8;
+    pcr[4] = (pcr[4] & 0x7F) | (((out & 1) as u8) << 7);
+}
+
+/// 遇到失步时用 [`find_sync_slice`] 推进 `consumed`；返回 `true` 表示当前 `consumed` 处至少有一整个同步包。
+pub(in crate::server::workbench) fn resync_packet(
+    input: &[u8],
+    consumed: &mut usize,
+    need_resync: &mut bool,
+    at_eof: bool,
+    on_resync: impl FnOnce(),
+) -> bool {
+    if !*need_resync && input[*consumed] == SYNC {
+        return true;
+    }
+    *need_resync = true;
+    on_resync();
+    match find_sync_slice(&input[*consumed..], at_eof) {
+        Ok(rel) => {
+            *consumed += rel;
+            *need_resync = false;
+            input.len() - *consumed >= PACKET
+        }
+        Err(skip) => {
+            *consumed += skip;
+            false
+        }
+    }
+}
+
 /// 一条 TS 输出流的状态：各 PID 的连续计数器偏移与滚动时间戳状态。
 #[derive(Default)]
 pub(super) struct Ts {
@@ -311,7 +362,7 @@ impl Ts {
         p: &mut [u8],
         map: &TimeMap,
         clock: &mut Clock,
-        video: &mut Tracker,
+        video: &mut VideoClock,
     ) {
         let pid = pid_of(p);
         let afc = (p[3] >> 4) & 0x3;
@@ -326,23 +377,9 @@ impl Ts {
             p[3] = (p[3] & 0xF0) | out;
             self.next_cc.insert(pid, (out + 1) & 0x0F);
         }
-        if afc & 0x2 != 0 && p[4] >= 7 && p[5] & 0x10 != 0 {
-            let base = {
-                let pcr = &p[6..12];
-                (pcr[0] as i64) << 25
-                    | (pcr[1] as i64) << 17
-                    | (pcr[2] as i64) << 9
-                    | (pcr[3] as i64) << 1
-                    | (pcr[4] >> 7) as i64
-            };
+        if let Some(base) = read_pcr(p) {
             let delta = self.delta_from_base(base, map);
-            let out = map.out_units(delta).rem_euclid(WRAP);
-            let pcr = &mut p[6..12];
-            pcr[0] = (out >> 25) as u8;
-            pcr[1] = (out >> 17) as u8;
-            pcr[2] = (out >> 9) as u8;
-            pcr[3] = (out >> 1) as u8;
-            pcr[4] = (pcr[4] & 0x7F) | (((out & 1) as u8) << 7);
+            write_pcr(p, map.out_units(delta));
         }
         if !pusi(p) || !self.program.is_pes(pid) {
             return;
@@ -382,28 +419,16 @@ impl Ts {
         limit: usize,
         map: &TimeMap,
         clock: &mut Clock,
-        video: &mut Tracker,
+        video: &mut VideoClock,
         at_eof: bool,
     ) -> io::Result<usize> {
         let mut consumed = 0;
         let mut packet = [0u8; PACKET];
         while out.len() < limit && input.len() - consumed >= PACKET {
-            if self.need_resync || input[consumed] != SYNC {
-                self.need_resync = true;
+            if !resync_packet(input, &mut consumed, &mut self.need_resync, at_eof, || {
                 self.cc_shift.clear();
-                match find_sync_slice(&input[consumed..], at_eof) {
-                    Ok(rel) => {
-                        consumed += rel;
-                        self.need_resync = false;
-                        if input.len() - consumed < PACKET {
-                            break;
-                        }
-                    }
-                    Err(skip) => {
-                        consumed += skip;
-                        break;
-                    }
-                }
+            }) {
+                break;
             }
             packet.copy_from_slice(&input[consumed..consumed + PACKET]);
             consumed += PACKET;
@@ -421,7 +446,7 @@ impl Ts {
         limit: usize,
         map: &TimeMap,
         clock: &mut Clock,
-        video: &mut Tracker,
+        video: &mut VideoClock,
     ) -> io::Result<usize> {
         self.process_chunk(input, out, limit, map, clock, video, true)
     }
@@ -430,7 +455,7 @@ impl Ts {
     pub(super) fn stream_header(&mut self, region: &[u8], map: &TimeMap) -> BytesMut {
         let mut out = BytesMut::new();
         let mut clock = Clock::default();
-        let mut video = Tracker::default();
+        let mut video = VideoClock::default();
         let usable = region.len() / PACKET * PACKET;
         let _ = self.process_chunk(
             &region[..usable],
@@ -563,7 +588,7 @@ pub(super) mod tests {
         input.extend(packet(0x100, false, 6, &[]));
         input.extend(packet(0x100, true, 7, &pes(90_000, None, &[0, 0, 1, 0x41])));
         let mut out = BytesMut::new();
-        let (mut clock, mut video) = (Clock::default(), Tracker::default());
+        let (mut clock, mut video) = (Clock::default(), VideoClock::default());
         let used = ts
             .process(&input, &mut out, usize::MAX, &map, &mut clock, &mut video)
             .unwrap();
@@ -597,7 +622,7 @@ pub(super) mod tests {
         };
         let step_sec = 2 * 3600i64; // 每步推进 2 小时（< 13.25h 半周期）
         let step_ticks = step_sec * 90_000;
-        let (mut clock, mut video) = (Clock::default(), Tracker::default());
+        let (mut clock, mut video) = (Clock::default(), VideoClock::default());
 
         let mut prev_ms = 0i64;
         for step in 0..=15 {

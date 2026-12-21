@@ -296,34 +296,28 @@ pub fn decompress_danmaku_bytes(raw: &[u8]) -> Result<String> {
         return String::from_utf8(xml.to_vec())
             .map_err(|e| Kind::Custom(format!("invalid UTF-8 in danmaku XML: {e}")));
     }
-    let limit = (MAX_API_RESPONSE_BYTES as u64).saturating_add(1);
-    let mut out = Vec::new();
-    if DeflateDecoder::new(raw)
-        .take(limit)
-        .read_to_end(&mut out)
-        .is_ok()
-    {
+    fn read_bounded_decoder(mut reader: impl Read) -> std::io::Result<Result<Vec<u8>>> {
+        let limit = (MAX_API_RESPONSE_BYTES as u64).saturating_add(1);
+        let mut out = Vec::new();
+        reader.by_ref().take(limit).read_to_end(&mut out)?;
         if out.len() > MAX_API_RESPONSE_BYTES {
-            return Err(Kind::Custom(format!(
+            return Ok(Err(Kind::Custom(format!(
                 "decompressed danmaku XML exceeded maximum size ({MAX_API_RESPONSE_BYTES} bytes)"
-            )));
+            ))));
         }
+        Ok(Ok(out))
+    }
+
+    if let Ok(decompressed) = read_bounded_decoder(DeflateDecoder::new(raw)) {
+        let out = decompressed?;
         if let Ok(text) = String::from_utf8(out)
             && !text.is_empty()
         {
             return Ok(text);
         }
     }
-    let mut zout = Vec::new();
-    ZlibDecoder::new(raw)
-        .take(limit)
-        .read_to_end(&mut zout)
-        .map_err(|e| Kind::Custom(format!("failed to decompress danmaku XML (deflate/zlib): {e}")))?;
-    if zout.len() > MAX_API_RESPONSE_BYTES {
-        return Err(Kind::Custom(format!(
-            "decompressed danmaku XML exceeded maximum size ({MAX_API_RESPONSE_BYTES} bytes)"
-        )));
-    }
+    let zout = read_bounded_decoder(ZlibDecoder::new(raw))
+        .map_err(|e| Kind::Custom(format!("failed to decompress danmaku XML (deflate/zlib): {e}")))??;
     String::from_utf8(zout)
         .map_err(|e| Kind::Custom(format!("invalid UTF-8 in decompressed danmaku XML: {e}")))
 }
@@ -593,14 +587,13 @@ pub fn validate_history_date(date: &str) -> Result<()> {
 /// 解析 RGB 颜色字符串（支持 `FFFFFF` / `#FFFFFF` / `0xFFFFFF` / 十进制）。
 pub fn parse_color_rgb(raw: &str) -> Result<u32> {
     let s = raw.trim();
-    let value = if let Some(hex) = s.strip_prefix('#') {
+    let hex_candidate = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix("0x"))
+        .or_else(|| s.strip_prefix("0X"))
+        .or_else(|| (s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s));
+    let value = if let Some(hex) = hex_candidate {
         u32::from_str_radix(hex, 16)
-            .map_err(|_| Kind::Custom(format!("invalid RGB hex color '{raw}'")))?
-    } else if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16)
-            .map_err(|_| Kind::Custom(format!("invalid RGB hex color '{raw}'")))?
-    } else if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        u32::from_str_radix(s, 16)
             .map_err(|_| Kind::Custom(format!("invalid RGB hex color '{raw}'")))?
     } else {
         s.parse::<u32>()
@@ -892,7 +885,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let bili = BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [{"name": "bili_jct", "value": "dm-csrf"}]},
                 "sso": [],
@@ -1029,7 +1022,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let bili = BiliBili {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": []},
                 "sso": [],

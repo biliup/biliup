@@ -22,22 +22,10 @@ export interface Marker {
 
 export const markersUrl = (sessionId: number) => `/v1/sessions/${sessionId}/markers`
 
-/** 相邻小旗共享一个入口，列表保留所有重合标记的鼠标和键盘访问。 */
-export function markerClusters(markers: Marker[], from: number, to: number): Marker[][] {
-  const clusters: Marker[][] = []
-  const distance = Math.max(1, to - from) * 0.018
-  for (const marker of markers.filter(marker => marker.at_ms >= from && marker.at_ms <= to).sort((a, b) => a.at_ms - b.at_ms || a.id - b.id)) {
-    const previous = clusters.at(-1)
-    if (previous && marker.at_ms - previous[0].at_ms < distance) previous.push(marker)
-    else clusters.push([marker])
-  }
-  return clusters
-}
-
 /** 401 / 403：`handleResponse` 已经跳登录页或提示过，调用方不必再弹一次 */
 export class ReportedError extends Error {}
 
-async function send(url: string, init: RequestInit): Promise<Response> {
+export async function send(url: string, init: RequestInit): Promise<Response> {
   const res = await apiFetch(url, init)
   try {
     return await handleResponse(res)
@@ -49,12 +37,13 @@ async function send(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-async function sendJson<T>(url: string, method: string, body: unknown): Promise<T> {
-  const res = await send(url, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+export async function sendJson<T>(url: string, method: string, body?: unknown): Promise<T> {
+  const res = await send(
+    url,
+    body === undefined
+      ? { method }
+      : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  )
   return res.json()
 }
 

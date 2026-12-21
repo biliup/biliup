@@ -1,3 +1,4 @@
+use crate::server::common::process_tree::ProcessTreeGuard;
 use crate::server::common::util::{FileValidator, redact_process_debug};
 use crate::server::core::downloader::{
     DownloadConfig as RuntimeDownloadConfig, DownloadStatus, SegmentEvent, SegmentInfo,
@@ -112,6 +113,7 @@ impl YouTubeDownloader {
         Self { cfg, stop_tx }
     }
 
+    #[cfg(test)]
     pub(crate) fn proxy(&self) -> Option<&str> {
         self.cfg.proxy.as_deref()
     }
@@ -464,7 +466,7 @@ impl YouTubeDownloader {
         let handle = tokio::spawn(async move {
             fs::create_dir_all(&working_dir).await.ok();
 
-            let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+            let mut builder = biliup::http_client_builder().timeout(Duration::from_secs(15));
             if let Some(proxy_url) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty())
                 && let Ok(reqwest_proxy) = reqwest::Proxy::all(proxy_url)
             {
@@ -552,119 +554,6 @@ async fn drain_pipe<R: AsyncRead + Unpin>(mut reader: R) -> String {
     String::from_utf8_lossy(&tail).into_owned()
 }
 
-#[cfg(windows)]
-struct ProcessTreeGuard {
-    job: windows_sys::Win32::Foundation::HANDLE,
-}
-
-// SAFETY: Win32 job object handles can be terminated and closed from any thread.
-#[cfg(windows)]
-unsafe impl Send for ProcessTreeGuard {}
-#[cfg(windows)]
-unsafe impl Sync for ProcessTreeGuard {}
-
-#[cfg(windows)]
-impl ProcessTreeGuard {
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-        };
-        let proc_handle = child.raw_handle()?;
-        // SAFETY: null security attributes and null name create an unnamed job object.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `info` matches `JobObjectExtendedLimitInformation` layout and size.
-        let configured = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        // SAFETY: `job` and `proc_handle` are valid Win32 handles.
-        if unsafe { AssignProcessToJobObject(job, proc_handle) } == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        Some(Self { job })
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        // SAFETY: `self.job` is a valid job object handle owned by `self`.
-        unsafe {
-            TerminateJobObject(self.job, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        // SAFETY: `self.job` is closed once on drop.
-        unsafe {
-            CloseHandle(self.job);
-        }
-    }
-}
-
-#[cfg(unix)]
-struct UnixGroupGuard {
-    pgid: Option<i32>,
-    armed: bool,
-}
-
-#[cfg(unix)]
-impl UnixGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self {
-            pgid: pid.and_then(|p| i32::try_from(p).ok()),
-            armed: true,
-        }
-    }
-
-    fn terminate(&self) {
-        if let Some(pgid) = self.pgid {
-            // SAFETY: `cmd.process_group(0)` placed the child into its own process group `pgid`.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for UnixGroupGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.terminate();
-        }
-    }
-}
-
 async fn run_child(
     mut cmd: tokio::process::Command,
     stop_rx: &mut watch::Receiver<bool>,
@@ -683,14 +572,11 @@ async fn run_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    ProcessTreeGuard::configure_command(&mut cmd);
 
+    let mut tree_guard = ProcessTreeGuard::new();
     let mut child = cmd.spawn().change_context_lazy(spawn_err)?;
-    #[cfg(windows)]
-    let tree_guard = ProcessTreeGuard::attach(&child);
-    #[cfg(unix)]
-    let mut group_guard = UnixGroupGuard::new(child.id());
+    tree_guard.attach(&child);
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -702,12 +588,7 @@ async fn run_child(
         biased;
         () = wait_for_stop(stop_rx) => {
             killed_by_stop = true;
-            #[cfg(windows)]
-            if let Some(guard) = &tree_guard {
-                guard.terminate();
-            }
-            #[cfg(unix)]
-            group_guard.terminate();
+            tree_guard.terminate();
             let _ = child.kill().await;
             child.wait().await.ok()
         }
@@ -717,10 +598,8 @@ async fn run_child(
     };
 
     let stopped = killed_by_stop || *stop_rx.borrow();
-    #[cfg(windows)]
+    tree_guard.disarm();
     drop(tree_guard);
-    #[cfg(unix)]
-    group_guard.disarm();
 
     let (stdout, stderr) = if killed_by_stop {
         let stdout = match timeout(Duration::from_millis(200), &mut stdout_task).await {

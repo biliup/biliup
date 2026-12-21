@@ -17,7 +17,7 @@ import { type ClipFx, clipFx, fxSkips, needsPicturePass, fxPictureSize, hasOverl
 import { FxRenderer, frameKeyOf, presentedFrames } from "@/app/ui/editor/preview/fx";
 import { type ShaderUse, clipShader, shaderTime } from "@/app/lib/editor/core/visual/shaders";
 import { ShaderCanvas, whenRunner, shaderProblem } from "@/app/ui/editor/preview/shader";
-import { type MediaEl, type ScrubView, type PictureEl, pictureReady, FX_POOL, FX_CONTEXTS, setStyle, placeContent, px, previewSrc, wanted, reachable, SCRUB_SETTLE_MS, renderTimes, previewStats, playSeek } from "@/app/ui/editor/preview/compositor/media";
+import { type MediaEl, type ScrubView, type PictureEl, pictureReady, FX_POOL, FX_CONTEXTS, placeContent, px, previewSrc, wanted, reachable, SCRUB_SETTLE_MS, renderTimes, previewStats, playSeek } from "@/app/ui/editor/preview/compositor/media";
 
 export type IdleTaskHandle =
   | { readonly kind: "idle"; readonly id: number }
@@ -99,26 +99,22 @@ export function observeVideoFrames(
       raf = globalThis.requestAnimationFrame(tick);
     }
   };
-  video.addEventListener("loadeddata", bump);
-  video.addEventListener("seeked", bump);
-  video.addEventListener("timeupdate", bump);
-  video.addEventListener("play", startRaf);
-  video.addEventListener("playing", startRaf);
-  video.addEventListener("pause", stopRaf);
-  video.addEventListener("ended", stopRaf);
-  video.addEventListener("emptied", stopRaf);
+  const listeners: ReadonlyArray<readonly [string, () => void]> = [
+    ["loadeddata", bump],
+    ["seeked", bump],
+    ["timeupdate", bump],
+    ["play", startRaf],
+    ["playing", startRaf],
+    ["pause", stopRaf],
+    ["ended", stopRaf],
+    ["emptied", stopRaf],
+  ];
+  for (const [ev, fn] of listeners) video.addEventListener(ev, fn);
   if (!video.paused && !video.ended) startRaf();
   return () => {
     disposed = true;
     stopRaf();
-    video.removeEventListener("loadeddata", bump);
-    video.removeEventListener("seeked", bump);
-    video.removeEventListener("timeupdate", bump);
-    video.removeEventListener("play", startRaf);
-    video.removeEventListener("playing", startRaf);
-    video.removeEventListener("pause", stopRaf);
-    video.removeEventListener("ended", stopRaf);
-    video.removeEventListener("emptied", stopRaf);
+    for (const [ev, fn] of listeners) video.removeEventListener(ev, fn);
   };
 }
 
@@ -153,7 +149,7 @@ export abstract class CompositorBase {
   protected readonly graphicDocuments = new Map<string,string>();
   // Clip looks and effects (D136): each clip's compiled effects (by its effects' JSON), its WebGL
   // canvas over the hidden picture element, and its overlay (vignette, grain, bars).
-  protected readonly fxOf = new Map<string, { key: string; fx: ClipFx | undefined }>();
+  protected readonly fxOf = new Map<string, { key: string; value: ClipFx | undefined }>();
   protected readonly fxCanvas = new Map<string, FxRenderer>();
   protected readonly fxOverlay = new Map<string, { el: HTMLDivElement; html: string }>();
   protected readonly fxPool: Array<FxRenderer> = [];
@@ -167,7 +163,7 @@ export abstract class CompositorBase {
   protected fxBroken = false;
   // Shader effects (D213): a WebGPU canvas per clip that has one, and the "not drawn here" badges.
   protected readonly shaderCanvas = new Map<string, ShaderCanvas>();
-  protected readonly shaderOf = new Map<string, { key: string; use: ShaderUse | undefined }>();
+  protected readonly shaderOf = new Map<string, { key: string; value: ShaderUse | undefined }>();
   protected readonly shaderBadge = new Map<string, HTMLDivElement>();
   protected readonly offRunner: () => void;
   protected graphicSeq = 0;
@@ -313,14 +309,18 @@ export abstract class CompositorBase {
     this.shaderBadge.delete(id);
   }
 
+  private memoEffects<T>(cache: Map<string, { key: string; value: T | undefined }>, item: Item, build: (item: Item) => T | undefined): T | undefined {
+    const key = item.effects?.length ? JSON.stringify(item.effects) : "";
+    const known = cache.get(item.id);
+    if (known && known.key === key) return known.value;
+    const value = key ? build(item) : undefined;
+    cache.set(item.id, { key, value });
+    return value;
+  }
+
   /** A clip's shader effect (D213), remade only when its effects change. */
   protected shaderUseOf(item: Item): ShaderUse | undefined {
-    const key = item.effects?.length ? JSON.stringify(item.effects) : "";
-    const known = this.shaderOf.get(item.id);
-    if (known && known.key === key) return known.use;
-    const use = key ? clipShader(item) : undefined;
-    this.shaderOf.set(item.id, { key, use });
-    return use;
+    return this.memoEffects(this.shaderOf, item, clipShader);
   }
 
   /**
@@ -400,6 +400,15 @@ export abstract class CompositorBase {
     return r;
   }
 
+  protected ensureSharedFx(): FxRenderer {
+    if (!this.fxShared) {
+      this.fxShared = this.newFxRenderer();
+      this.fxShared.onLost = () => this.render();
+      this.fxShared.onRestored = () => this.render();
+    }
+    return this.fxShared;
+  }
+
   /**
    * Issue #55: a clip with picture effects about to start (warmed up 2 s ahead): a renderer for it
    * made now, its programs compiled (a WebGL compile blocks the frame; 20 clips starting at once at
@@ -419,12 +428,7 @@ export abstract class CompositorBase {
         r.warm(fx);
         this.fxPool.push(r);
       } else {
-        if (!this.fxShared) {
-          this.fxShared = this.newFxRenderer();
-          this.fxShared.onLost = () => this.render();
-          this.fxShared.onRestored = () => this.render();
-        }
-        this.fxShared.warm(fx);
+        this.ensureSharedFx().warm(fx);
       }
     } catch {
       if (!this.hasLostWebGl()) this.fxBroken = true;
@@ -455,12 +459,7 @@ export abstract class CompositorBase {
 
   /** A clip's compiled effects (D136), remade only when its effects change. */
   protected effectsOf(item: Item): ClipFx | undefined {
-    const key = item.effects?.length ? JSON.stringify(item.effects) : "";
-    const known = this.fxOf.get(item.id);
-    if (known && known.key === key) return known.fx;
-    const fx = key ? clipFx(item) : undefined;
-    this.fxOf.set(item.id, { key, fx });
-    return fx;
+    return this.memoEffects(this.fxOf, item, clipFx);
   }
 
   /**
@@ -473,9 +472,11 @@ export abstract class CompositorBase {
     const fx = fxSkips(media) ? undefined : this.effectsOf(item);
     const picture = !this.fxBroken && needsPicturePass(fx);
     let shown: HTMLElement = el;
+    const size = fxPictureSize(box, media?.probe);
+    const localFrame = Math.floor(frame) - start;
     // A shader effect (D213) runs first, on the picture; its canvas is then the picture.
     const use = fxSkips(media) ? undefined : this.shaderUseOf(item);
-    const shaded = this.drawShader(item, el, wrap, use, fxPictureSize(box, media?.probe), shaderTime(frame, start, fps));
+    const shaded = this.drawShader(item, el, wrap, use, size, shaderTime(frame, start, fps));
     const shaderCanvas = this.shaderCanvas.get(item.id)?.canvas;
     if (shaderCanvas) {
       placeContent(shaderCanvas, box, shaderCanvas.style.objectFit);
@@ -502,11 +503,7 @@ export abstract class CompositorBase {
             this.fxCanvas.set(item.id, r);
             el.after(r.canvas);
           } else {
-            if (!this.fxShared) {
-              this.fxShared = this.newFxRenderer();
-              this.fxShared.onLost = () => this.render();
-              this.fxShared.onRestored = () => this.render();
-            }
+            this.ensureSharedFx();
             const canvas = document.createElement("canvas");
             canvas.className = "pv-fx-canvas";
             canvas.dataset.fx = item.id;
@@ -527,8 +524,7 @@ export abstract class CompositorBase {
         const c = r ? r.canvas : copy!.canvas;
         placeContent(c, box, c.style.objectFit);
         c.style.opacity = el.style.opacity;
-        const size = fxPictureSize(box, media?.probe);
-        const t = (Math.floor(frame) - start) / fps;
+        const t = localFrame / fps;
         const key = shaded ? undefined : this.fxOf.get(item.id)?.key;
         const ok = pictureReady(el) && (r ? r.render(shaded ?? el, fx, size.w, size.h, t, 1, key) : this.drawShared(copy!, shaded ?? el, fx, size.w, size.h, t, key));
         // Until the canvas has a picture (loading, a lost context, a source it can't read) the plain picture shows.
@@ -550,7 +546,7 @@ export abstract class CompositorBase {
     if (shown.style.filter !== blur) shown.style.filter = blur;
     if (shown !== el && el.style.filter) el.style.filter = "";
     // Vignette, grain and bars: core's HTML over the picture's visible part, with the clip's opacity.
-    const html = fx && hasOverlay(fx) ? fxOverlayInner(fx, visibleRect(box), Math.floor(frame) - start) : "";
+    const html = fx && hasOverlay(fx) ? fxOverlayInner(fx, visibleRect(box), localFrame) : "";
     let o = this.fxOverlay.get(item.id);
     if (!html) {
       if (o) {

@@ -201,10 +201,8 @@ pub fn resolve_before_runtime(
     ))
 }
 
-/// Resolves non-interactive data directories via `AppHandle::path()` on the
-/// main setup thread before any WebView or background worker is spawned.
 #[cfg(desktop)]
-pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDataDir, String> {
+fn app_data_and_settings(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -214,6 +212,28 @@ pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDa
         .app_config_dir()
         .map_err(|err| format!("无法确定应用配置目录：{err}"))?
         .join(SETTINGS_FILE);
+    Ok((app_data_dir, settings_file))
+}
+
+#[cfg(desktop)]
+fn show_message_dialog(
+    app: &AppHandle,
+    window: Option<&WebviewWindow>,
+    message: String,
+    kind: MessageDialogKind,
+) {
+    let mut dialog = app.dialog().message(message).title(DIALOG_TITLE).kind(kind);
+    if let Some(window) = window {
+        dialog = dialog.parent(window);
+    }
+    dialog.blocking_show();
+}
+
+/// Resolves non-interactive data directories via `AppHandle::path()` on the
+/// main setup thread before any WebView or background worker is spawned.
+#[cfg(desktop)]
+pub fn resolve_with_app(app: &AppHandle, install_dir: &Path) -> Result<InitialDataDir, String> {
+    let (app_data_dir, settings_file) = app_data_and_settings(app)?;
     let system_drive = std::env::var("SystemDrive").ok();
     resolve_initial_dir(
         cfg!(windows),
@@ -233,15 +253,7 @@ pub fn prompt(
     install_dir: &Path,
     legacy_roots: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("无法确定应用数据目录：{err}"))?;
-    let settings_file = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("无法确定应用配置目录：{err}"))?
-        .join(SETTINGS_FILE);
+    let (app_data_dir, settings_file) = app_data_and_settings(app)?;
     let system_drive = std::env::var("SystemDrive").ok();
     let on_sys = on_system_drive(install_dir, system_drive.as_deref());
     let legacy = find_legacy_root(legacy_roots);
@@ -252,19 +264,16 @@ pub fn prompt(
         data_dir: Some(dir.clone()),
     };
     if let Err(err) = save_settings(&settings_file, &settings) {
-        let mut dialog = app
-            .dialog()
-            .message(format!(
+        show_message_dialog(
+            app,
+            window,
+            format!(
                 "无法保存数据目录的选择到 {}：{err}\n本次仍使用 {}，下次启动会再次询问。",
                 settings_file.display(),
                 dir.display()
-            ))
-            .title(DIALOG_TITLE)
-            .kind(MessageDialogKind::Warning);
-        if let Some(window) = window {
-            dialog = dialog.parent(window);
-        }
-        dialog.blocking_show();
+            ),
+            MessageDialogKind::Warning,
+        );
     }
     Ok(Some(dir))
 }
@@ -343,15 +352,12 @@ fn ask(
         match ensure_writable(&dir) {
             Ok(()) => return Some(dir),
             Err(err) => {
-                let mut err_dialog = app
-                    .dialog()
-                    .message(format!("无法使用 {}：{err}\n请换一个目录。", dir.display()))
-                    .title(DIALOG_TITLE)
-                    .kind(MessageDialogKind::Error);
-                if let Some(window) = window {
-                    err_dialog = err_dialog.parent(window);
-                }
-                err_dialog.blocking_show();
+                show_message_dialog(
+                    app,
+                    window,
+                    format!("无法使用 {}：{err}\n请换一个目录。", dir.display()),
+                    MessageDialogKind::Error,
+                );
             }
         }
     }

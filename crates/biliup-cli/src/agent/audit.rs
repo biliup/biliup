@@ -1,13 +1,13 @@
 //! Persistent redacted audit log for all mutating CLI operations (Issue #1963, Part 1.5).
 
-use crate::agent::context::{GlobalAgentFlags, ensure_private_dir, resolve_config_dir};
+use crate::agent::context::{GlobalAgentFlags, append_jsonl_line};
 use crate::agent::error::{AgentError, AgentResult, EXIT_SUCCESS};
 use crate::agent::protocol::{redact_str, redact_value};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// Audit log filename inside `<config_home>`.
@@ -95,38 +95,15 @@ impl AuditLogger {
         }
     }
 
-    pub fn default_logger() -> Self {
-        Self::new(resolve_config_dir())
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Appends one redacted record as a single JSON line.
     pub fn log(&self, record: AuditRecord) -> AgentResult<()> {
-        if let Some(parent) = self.path.parent() {
-            ensure_private_dir(parent)?;
-        }
         let safe = record.redacted();
         let line = serde_json::to_string(&safe)?;
-
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&self.path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
-        }
-        writeln!(file, "{line}")?;
-        file.flush()?;
-        Ok(())
+        append_jsonl_line(&self.path, &line, true)
     }
 
     /// Convenience helper recording the outcome of a write operation using `flags.account`.
@@ -194,6 +171,7 @@ impl AuditLogger {
     }
 
     /// Reads up to `limit` most recent audit entries (oldest-to-newest within the tail).
+    #[cfg(test)]
     pub fn read_recent(&self, limit: usize) -> AgentResult<Vec<AuditRecord>> {
         if !self.path.exists() || limit == 0 {
             return Ok(Vec::new());

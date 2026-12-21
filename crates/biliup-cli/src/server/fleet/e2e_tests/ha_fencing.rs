@@ -35,21 +35,11 @@ fn make_context(
     started_at: i64,
 ) -> Context {
     let date = chrono::DateTime::from_timestamp_millis(started_at).unwrap();
-    let stream = serde_json::from_value(json!({
-        "name": "n",
-        "url": url,
-        "title": "分区防双投测试直播",
-        "date": date.to_rfc3339(),
-        "live_cover_url": "",
-        "raw_stream_url": "http://127.0.0.1:9/x.flv",
-        "platform": "stuck",
-        "stream_headers": {},
-        "suffix": "flv",
-        "danmaku": null,
-        "downloader_hint": "StreamGears",
-        "runtime_options": null,
-    }))
-    .unwrap();
+    let stream = crate::server::fleet::test_support::fake_live_stream(
+        url,
+        "分区防双投测试直播",
+        &date.to_rfc3339(),
+    );
     Context::new(1, worker, services.pool.clone(), stream)
 }
 

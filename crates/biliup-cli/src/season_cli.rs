@@ -8,6 +8,7 @@ use biliup::uploader::season::{
 };
 use clap::{Args, Subcommand};
 use error_stack::{Report, ResultExt, bail};
+#[cfg(test)]
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -66,16 +67,6 @@ pub enum SeasonAction {
     },
 }
 
-pub async fn run(
-    args: SeasonArgs,
-    user_cookie: PathBuf,
-    proxy: Option<&str>,
-    json: bool,
-) -> AppResult<()> {
-    let bili = login_by_cookies(user_cookie, proxy).await?;
-    execute(&bili.season_api(), args, json, &mut std::io::stdout()).await
-}
-
 pub async fn run_structured(
     args: SeasonArgs,
     user_cookie: PathBuf,
@@ -85,6 +76,7 @@ pub async fn run_structured(
     execute_structured(&bili.season_api(), args).await
 }
 
+#[cfg(test)]
 async fn execute(
     api: &SeasonApi<'_>,
     args: SeasonArgs,
@@ -291,6 +283,7 @@ fn print_episode(out: &mut impl Write, index: usize, episode: &Episode) -> AppRe
     .map_err(io)
 }
 
+#[cfg(test)]
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> AppResult<()> {
     let text = serde_json::to_string_pretty(value).change_context(AppError::Unknown)?;
     writeln!(out, "{text}").map_err(io)
@@ -508,7 +501,7 @@ mod tests {
 
     fn bili() -> BiliBili {
         BiliBili {
-            client: reqwest::Client::new(),
+            client: biliup::http_client(),
             login_info: serde_json::from_value(json!({
                 "cookie_info": {"cookies": [
                     {"name": "SESSDATA", "value": "sess"},

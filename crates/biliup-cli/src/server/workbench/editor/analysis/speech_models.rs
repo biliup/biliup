@@ -264,7 +264,7 @@ impl Models {
                     .map_err(|e| e.to_string())?;
                 have = 0;
             }
-            let client = reqwest::Client::builder()
+            let client = biliup::http_client_builder()
                 .connect_timeout(Duration::from_secs(30))
                 .read_timeout(Duration::from_secs(60))
                 .build()

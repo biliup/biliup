@@ -9,6 +9,7 @@ use super::local::LocalNode;
 use super::node::{self, NodeAgent};
 use super::relay::{EmbeddedRelay, FleetAccess};
 use super::revoked::{Revoked, RevokedHandle, revoked_path};
+use super::test_support::{StuckPlatform, fleet_pool_in};
 use super::ticket::JoinTicket;
 use super::{FLEET_MIGRATOR, assignments, net, now_ms, store};
 use crate::server::config::Config;
@@ -16,30 +17,11 @@ use crate::server::core::download_manager::DownloadManager;
 use crate::server::infrastructure::connection_pool::ConnectionManager;
 use crate::server::infrastructure::models::live_streamer::LiveStreamer;
 use crate::server::infrastructure::service_register::ServiceRegister;
-use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
 use iroh_tickets::Ticket;
 use ormlite::Model;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, reload};
-
-/// 只认 `https://stuck.example/` 的平台；检测一直不返回，不会向任何真实平台发请求
-struct StuckPlatform;
-
-#[async_trait::async_trait]
-impl LivePlugin for StuckPlatform {
-    fn name(&self) -> &'static str {
-        "stuck"
-    }
-
-    fn matches(&self, url: &str) -> bool {
-        url.starts_with("https://stuck.example/")
-    }
-
-    async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-        std::future::pending().await
-    }
-}
 
 #[tokio::test]
 async fn default_startup_keeps_local_work_and_accepts_remote_nodes() {
@@ -311,12 +293,7 @@ async fn start_controller(
     url::Url,
     crate::server::infrastructure::connection_pool::ConnectionPool,
 ) {
-    let pool = ConnectionManager::new_pool_with(
-        dir.join("fleet.sqlite3").to_str().unwrap(),
-        &FLEET_MIGRATOR,
-    )
-    .await
-    .unwrap();
+    let pool = fleet_pool_in(dir).await;
     let secret = store::identity(&pool, now_ms()).await.unwrap();
     let relay = EmbeddedRelay::spawn(
         "127.0.0.1:0".parse().unwrap(),
@@ -410,12 +387,7 @@ async fn wait_removed(controller: &Controller, id: i64, within: Duration) -> Rem
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_joins_reports_and_is_revoked_through_the_embedded_relay() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = ConnectionManager::new_pool_with(
-        dir.path().join("fleet.sqlite3").to_str().unwrap(),
-        &FLEET_MIGRATOR,
-    )
-    .await
-    .unwrap();
+    let pool = fleet_pool_in(dir.path()).await;
     let secret = store::identity(&pool, now_ms()).await.unwrap();
     let relay = EmbeddedRelay::spawn(
         "127.0.0.1:0".parse().unwrap(),
@@ -913,7 +885,7 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
     );
 
     // 移除在线的 B 并自动改派：先迁移，B 确认释放后 A 才接手，然后才吊销 B
-    let started = controller.revoke_and_reassign(b).await.unwrap().unwrap();
+    let started = controller.remove_node(b, true).await.unwrap().unwrap();
     assert_eq!(started.state, RemovalState::Removing);
     assert_eq!(
         (started.rooms[0].room_id, started.rooms[0].node_id),
@@ -937,13 +909,13 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
         async move { finished }
     })
     .await;
-    assert!(controller.revoke_and_reassign(b).await.unwrap().is_none());
+    assert!(controller.remove_node(b, true).await.unwrap().is_none());
 
     // A 离线时移除 A：当场吊销；没有节点可去，房间留在未分派
     let (_, _, agent_a) = nodes.remove(0);
     agent_a.shutdown().await;
     wait_for_node(&controller, a, false, Duration::from_secs(10)).await;
-    let done = controller.revoke_and_reassign(a).await.unwrap().unwrap();
+    let done = controller.remove_node(a, true).await.unwrap().unwrap();
     assert_eq!(done.state, RemovalState::Done);
     assert_eq!(done.rooms.len(), 2);
     for room in &done.rooms {
@@ -954,7 +926,7 @@ async fn automatic_placement_respects_accounts_and_spreads_rooms() {
         );
         assert_eq!(room.release, Release::Offline);
     }
-    assert!(controller.revoke_and_reassign(a).await.unwrap().is_none());
+    assert!(controller.remove_node(a, true).await.unwrap().is_none());
     assert!(controller.nodes().await.unwrap().is_empty());
 
     for (_, _, agent) in nodes {
@@ -1906,26 +1878,8 @@ async fn the_local_node_is_mirrored_to_a_designated_standby() {
     wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
     let mut nodes = Vec::new();
     for name in ["standby", "other"] {
-        let root = dir.path().join(name);
-        let node_file = root.join("data/node.json");
-        let joined = node::join(
-            &ticket_for(&controller, &pool, &url).await,
-            false,
-            &node_file,
-        )
-        .await
-        .unwrap();
-        let services = node_services(&root).await;
-        let agent = NodeAgent::start(
-            node_file.clone(),
-            services.clone(),
-            ManagedHandle::default(),
-            revoked_for(&node_file, &services),
-        )
-        .await
-        .unwrap();
-        wait_for_node(&controller, joined.node_id, true, Duration::from_secs(30)).await;
-        nodes.push((joined.node_id, services, agent, node_file));
+        let node = join_node(dir.path(), name, &controller, &pool, &url, false).await;
+        nodes.push((node.id, node.services, node.agent, node.node_file));
     }
     let (standby, other) = (nodes[0].0, nodes[1].0);
     let (standby_services, other_services) = (nodes[0].1.clone(), nodes[1].1.clone());
@@ -2159,47 +2113,33 @@ async fn edit_remark(services: &ServiceRegister, url: &str, remark: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paired_standby_edits_rooms_and_the_pair_converges() {
     use super::ha::member::member_for;
-    use super::ha::pairing::{Designate, Pairing};
+    use super::ha::pairing::Designate;
     use crate::server::services::streamers::delete_streamer;
     use axum::http::{Method, StatusCode};
     use tower::ServiceExt;
 
     let _role = super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let (controller, url, pool) = start_controller(dir.path()).await;
-    let fx = LocalFixture::new(dir.path()).await;
-    let pairing = Arc::new(Pairing::new(fx.services.clone(), dir.path()));
-    controller.attach_ha(pairing.clone());
-    let local = fx.attach(&controller).await;
-    controller.attach_local(local.clone());
-    pairing.resume(&controller, local.node_id()).await;
-    let primary = local.enable(&controller, false).await.unwrap().unwrap();
-    wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
-
+    let ha = HaPairFixture::start(dir.path()).await;
     let mut nodes = Vec::new();
     for name in ["standby", "other"] {
-        let root = dir.path().join(name);
-        let node_file = root.join("data/node.json");
-        let joined = node::join(
-            &ticket_for(&controller, &pool, &url).await,
-            false,
-            &node_file,
-        )
-        .await
-        .unwrap();
-        let services = node_services(&root).await;
-        let managed = ManagedHandle::default();
-        let agent = NodeAgent::start(
-            node_file.clone(),
-            services.clone(),
-            managed.clone(),
-            revoked_for(&node_file, &services),
-        )
-        .await
-        .unwrap();
-        wait_for_node(&controller, joined.node_id, true, Duration::from_secs(30)).await;
-        nodes.push((joined.node_id, services, Some(agent), node_file, managed));
+        let node = ha.join(dir.path(), name).await;
+        nodes.push((
+            node.id,
+            node.services,
+            Some(node.agent),
+            node.node_file,
+            node.managed,
+        ));
     }
+    let HaPairFixture {
+        controller,
+        fx,
+        pairing,
+        local,
+        primary,
+        ..
+    } = ha;
     let (standby, other) = (nodes[0].0, nodes[1].0);
     let s = nodes[0].1.clone();
     let standby_file = nodes[0].3.clone();
@@ -2746,6 +2686,81 @@ async fn start_standby(
     .unwrap()
 }
 
+struct JoinedNode {
+    id: i64,
+    services: ServiceRegister,
+    agent: NodeAgent,
+    node_file: std::path::PathBuf,
+    managed: ManagedHandle,
+}
+
+async fn join_node(
+    dir: &std::path::Path,
+    name: &str,
+    controller: &Arc<Controller>,
+    pool: &crate::server::infrastructure::connection_pool::ConnectionPool,
+    url: &url::Url,
+    allow_hooks: bool,
+) -> JoinedNode {
+    let root = dir.join(name);
+    let node_file = root.join("data/node.json");
+    let joined = node::join(
+        &ticket_for(controller, pool, url).await,
+        allow_hooks,
+        &node_file,
+    )
+    .await
+    .unwrap();
+    let services = node_services(&root).await;
+    let managed = ManagedHandle::default();
+    let agent = start_standby(&node_file, &services, &managed).await;
+    wait_for_node(controller, joined.node_id, true, Duration::from_secs(30)).await;
+    JoinedNode {
+        id: joined.node_id,
+        services,
+        agent,
+        node_file,
+        managed,
+    }
+}
+
+struct HaPairFixture {
+    controller: Arc<Controller>,
+    url: url::Url,
+    pool: crate::server::infrastructure::connection_pool::ConnectionPool,
+    fx: LocalFixture,
+    pairing: Arc<super::ha::pairing::Pairing>,
+    local: Arc<LocalNode>,
+    primary: i64,
+}
+
+impl HaPairFixture {
+    async fn start(dir: &std::path::Path) -> Self {
+        let (controller, url, pool) = start_controller(dir).await;
+        let fx = LocalFixture::new(dir).await;
+        let pairing = Arc::new(super::ha::pairing::Pairing::new(fx.services.clone(), dir));
+        controller.attach_ha(pairing.clone());
+        let local = fx.attach(&controller).await;
+        controller.attach_local(local.clone());
+        pairing.resume(&controller, local.node_id()).await;
+        let primary = local.enable(&controller, false).await.unwrap().unwrap();
+        wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
+        Self {
+            controller,
+            url,
+            pool,
+            fx,
+            pairing,
+            local,
+            primary,
+        }
+    }
+
+    async fn join(&self, dir: &std::path::Path, name: &str) -> JoinedNode {
+        join_node(dir, name, &self.controller, &self.pool, &self.url, false).await
+    }
+}
+
 /// 经节点本地的 `/v1/node/ha*` 发一个请求
 async fn node_ha_request(
     services: &ServiceRegister,
@@ -2783,37 +2798,28 @@ async fn node_ha_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_upload_primary_switches_from_either_side_only_while_both_are_online() {
     use super::ha::agent::{load as load_ha_state, state_path as ha_state_path};
-    use super::ha::pairing::{Designate, Pairing, Refused};
+    use super::ha::pairing::{Designate, Refused};
     use super::ha::params::HaMode;
     use super::ha::sync::Side;
     use axum::http::{Method, StatusCode};
 
     let _role = super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let (controller, url, pool) = start_controller(dir.path()).await;
-    let fx = LocalFixture::new(dir.path()).await;
-    let pairing = Arc::new(Pairing::new(fx.services.clone(), dir.path()));
-    controller.attach_ha(pairing.clone());
-    let local = fx.attach(&controller).await;
-    controller.attach_local(local.clone());
-    pairing.resume(&controller, local.node_id()).await;
-    let primary = local.enable(&controller, false).await.unwrap().unwrap();
-    wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
-
-    let root = dir.path().join("standby");
-    let node_file = root.join("data/node.json");
-    let joined = node::join(
-        &ticket_for(&controller, &pool, &url).await,
-        false,
-        &node_file,
-    )
-    .await
-    .unwrap();
-    let standby = joined.node_id;
-    let s = node_services(&root).await;
-    let managed = ManagedHandle::default();
-    let agent = start_standby(&node_file, &s, &managed).await;
-    wait_for_node(&controller, standby, true, Duration::from_secs(30)).await;
+    let ha = HaPairFixture::start(dir.path()).await;
+    let JoinedNode {
+        id: standby,
+        services: s,
+        agent,
+        node_file,
+        ..
+    } = ha.join(dir.path(), "standby").await;
+    let HaPairFixture {
+        controller,
+        pairing,
+        local,
+        primary,
+        ..
+    } = ha;
     let template = controller
         .create_template(
             serde_json::from_value(
@@ -2877,7 +2883,7 @@ async fn the_upload_primary_switches_from_either_side_only_while_both_are_online
     assert_eq!(view["local_role"], "standby");
     assert_eq!(view["local_standby"]["role"], "standby");
     assert_eq!(leader_on_node(), Some(Side::Node));
-    assert!(root.join("data/ha-primary.sqlite3").exists());
+    assert!(dir.path().join("standby/data/ha-primary.sqlite3").exists());
     eventually(
         "the node primary got the controller's report",
         Duration::from_secs(20),
@@ -3029,36 +3035,28 @@ fn listed(view: &serde_json::Value, kind: &str, id: i64) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_local_rows_join_the_pair_by_default_or_later_without_a_rebuild() {
     use super::ha::member::member_for;
-    use super::ha::pairing::{Designate, Join, Pairing, Refused};
+    use super::ha::pairing::{Designate, Join, Refused};
     use crate::server::infrastructure::context::WorkerStatus;
     use axum::http::{Method, StatusCode};
 
     let _role = super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let (controller, url, pool) = start_controller(dir.path()).await;
-    let fx = LocalFixture::new(dir.path()).await;
-    let pairing = Arc::new(Pairing::new(fx.services.clone(), dir.path()));
-    controller.attach_ha(pairing.clone());
-    let local = fx.attach(&controller).await;
-    controller.attach_local(local.clone());
-    pairing.resume(&controller, local.node_id()).await;
-    let primary = local.enable(&controller, false).await.unwrap().unwrap();
-    wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
-
-    let root = dir.path().join("standby");
-    let node_file = root.join("data/node.json");
-    let joined = node::join(
-        &ticket_for(&controller, &pool, &url).await,
-        false,
-        &node_file,
-    )
-    .await
-    .unwrap();
-    let standby = joined.node_id;
-    let s = node_services(&root).await;
-    let managed = ManagedHandle::default();
-    let agent = start_standby(&node_file, &s, &managed).await;
-    wait_for_node(&controller, standby, true, Duration::from_secs(30)).await;
+    let ha = HaPairFixture::start(dir.path()).await;
+    let JoinedNode {
+        id: standby,
+        services: s,
+        agent,
+        node_file,
+        managed,
+    } = ha.join(dir.path(), "standby").await;
+    let HaPairFixture {
+        controller,
+        fx,
+        pairing,
+        local,
+        primary,
+        ..
+    } = ha;
     let c = fx.services.clone();
 
     // 备机上的本地行：用模板的主播 a、要勾掉的 b、带 run 命令的 h、没有主播用的模板；主机「本机」上的 p
@@ -3368,35 +3366,27 @@ async fn existing_local_rows_join_the_pair_by_default_or_later_without_a_rebuild
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_adopted_from_the_standby_go_back_to_it_when_the_pair_is_dissolved() {
     use super::ha::member::member_for;
-    use super::ha::pairing::{Designate, Pairing};
+    use super::ha::pairing::Designate;
     use crate::server::infrastructure::context::WorkerStatus;
 
     let _role = super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let (controller, url, pool) = start_controller(dir.path()).await;
-    let fx = LocalFixture::new(dir.path()).await;
-    let pairing = Arc::new(Pairing::new(fx.services.clone(), dir.path()));
-    controller.attach_ha(pairing.clone());
-    let local = fx.attach(&controller).await;
-    controller.attach_local(local.clone());
-    pairing.resume(&controller, local.node_id()).await;
-    let primary = local.enable(&controller, false).await.unwrap().unwrap();
-    wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
-
-    let root = dir.path().join("standby");
-    let node_file = root.join("data/node.json");
-    let joined = node::join(
-        &ticket_for(&controller, &pool, &url).await,
-        false,
-        &node_file,
-    )
-    .await
-    .unwrap();
-    let standby = joined.node_id;
-    let s = node_services(&root).await;
-    let managed = ManagedHandle::default();
-    let agent = start_standby(&node_file, &s, &managed).await;
-    wait_for_node(&controller, standby, true, Duration::from_secs(30)).await;
+    let ha = HaPairFixture::start(dir.path()).await;
+    let JoinedNode {
+        id: standby,
+        services: s,
+        agent,
+        managed,
+        ..
+    } = ha.join(dir.path(), "standby").await;
+    let HaPairFixture {
+        controller,
+        fx,
+        pairing,
+        local,
+        primary,
+        ..
+    } = ha;
     let c = fx.services.clone();
 
     // 备机上已有的主播 a，用备机的模板
@@ -3569,7 +3559,7 @@ async fn rows_adopted_from_the_standby_go_back_to_it_when_the_pair_is_dissolved(
     assert!(on_primary(fleet_room(n_url).await));
     assert_eq!(sorted_urls(&c).await, [n_url]);
     assert_eq!(sorted_urls(&s).await, [a_url]);
-    assert!(!root.join("data/pair-holds.json").exists());
+    assert!(!dir.path().join("standby/data/pair-holds.json").exists());
     assert!(!dir.path().join("pair-handback.json").exists());
 
     agent.shutdown().await;

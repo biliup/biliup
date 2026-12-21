@@ -167,19 +167,6 @@ export function planTransform(project: ProjectModel, itemId: string, patch: { re
   return planUpdate(project, itemId, { transform: transform as Transform }, summary);
 }
 
-/**
- * "Centre on the canvas": the box spans the canvas between the safe margins and the lines are
- * centred, so the text stays centred whatever it says (no measuring involved).
- */
-export function planCentre(project: ProjectModel, itemId: string): Plan | Problem {
-  const margin = safeMargin(project);
-  const item = itemOf(project, itemId);
-  if (!item) return { problem: "That item isn't in the project any more." };
-  const transform = { ...(item.transform ?? {}), x: margin, y: textBox(item, project).y, w: project.canvas.width - 2 * margin };
-  const style = { ...(item.style ?? {}), align: "center" as const };
-  return planUpdate(project, itemId, { transform, style }, "Centre text");
-}
-
 /** Where "align to the frame" puts a box (D129): an edge or the centre of the safe area, on one axis. */
 export type FrameEdge = "left" | "hcenter" | "right" | "top" | "vcenter" | "bottom";
 
@@ -362,15 +349,6 @@ export function swatches(project: RenderTarget): Array<{ readonly value: string;
   return [...tokens, ...plain];
 }
 
-/** The Elements tab's backgrounds: a colour or a gradient (component.solid props). */
-export const BACKGROUNDS = [
-  { id: "theme", get label() { return editorText("Theme"); }, props: { color: "bg" } },
-  { id: "black", get label() { return editorText("Black"); }, props: { color: "#000000" } },
-  { id: "white", get label() { return editorText("White"); }, props: { color: "#FFFFFF" } },
-  { id: "dark-blue", get label() { return editorText("Dark blue"); }, props: { color: "#0B1D3A" } },
-  { id: "dusk", get label() { return editorText("Dusk"); }, props: { color: "#0B1D3A", to: "#3B1E54", angle: 160 } },
-  { id: "ember", get label() { return editorText("Ember"); }, props: { color: "#1A0F0A", to: "#5A2A12", angle: 180 } },
-] as const;
 export type BackgroundProps = { readonly color: string; readonly to?: string; readonly angle?: number };
 
 export type PlannedAdd = (Plan & { readonly itemId: string; readonly start: number }) | Problem;

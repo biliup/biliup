@@ -10,15 +10,9 @@ import stepsJson from "@/resources/editor/modules/builtin/component.steps.json" 
 
 import { backOut, easeOut, fitSize, inkOn, markInk, platformMark } from "@/app/lib/editor/core/visual/elementsMore";
 import { DEFAULT_THEME, DM_SANS, esc, num, resolveColor } from "@/app/lib/editor/core/visual/render";
-import { mediaSrc, safeSrc, type Draw } from "@/app/lib/editor/core/visual/components/shared";
+import { clamp, len, mediaSrc, numOr, px, safeSrc, str, type Draw } from "@/app/lib/editor/core/visual/components/shared";
 
 export { followCardJson, stepsJson };
-
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-const px = (n: number) => `${num(n)}px`;
-const numOr = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const len = (s: string) => [...s].length;
 
 // ---- follow card ----
 

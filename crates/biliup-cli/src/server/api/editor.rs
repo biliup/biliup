@@ -351,27 +351,20 @@ pub async fn export_download(
         .and_then(|s| s.to_str())
         .unwrap_or("mp4")
         .to_string();
-    match tower_http::services::ServeFile::new(path)
-        .oneshot(request)
-        .await
+    let mut response =
+        crate::server::api::renders::serve_sandboxed_file(path, request).await;
+    if query.attachment
+        && let Some(value) = crate::server::api::renders::content_disposition(
+            false,
+            &format!("export-{job}.{extension}"),
+            &name,
+        )
     {
-        Ok(response) => {
-            let mut response = response.into_response();
-            if query.attachment {
-                response.headers_mut().insert(
-                    axum::http::header::CONTENT_DISPOSITION,
-                    format!(
-                        "attachment; filename=\"export-{job}.{extension}\"; filename*=UTF-8''{}",
-                        urlencoding::encode(&name)
-                    )
-                    .parse()
-                    .unwrap(),
-                );
-            }
-            crate::server::api::renders::sandbox_media_response(response)
-        }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_DISPOSITION, value);
     }
+    response
 }
 
 fn response<T: serde::Serialize>(result: Result<T, Error>) -> Response {
@@ -489,24 +482,12 @@ pub async fn brand_file(
         Ok(path) => path,
         Err(error) => return response::<()>(Err(error)),
     };
-    match tower_http::services::ServeFile::new(path)
-        .oneshot(request)
-        .await
-    {
-        Ok(response) => {
-            let mut response = response.into_response();
-            response.headers_mut().insert(
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; sandbox".parse().unwrap(),
-            );
-            response.headers_mut().insert(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                "nosniff".parse().unwrap(),
-            );
-            response
-        }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
+    let mut response = crate::server::api::renders::serve_sandboxed_file(path, request).await;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    response
 }
 pub async fn resource_list(
     State(pool): State<ConnectionPool>,
@@ -658,15 +639,7 @@ pub async fn library_sound(
     if kind != "file" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tower_http::services::ServeFile::new(path)
-        .oneshot(request)
-        .await
-    {
-        Ok(response) => {
-            crate::server::api::renders::sandbox_media_response(response.into_response())
-        }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
+    crate::server::api::renders::serve_sandboxed_file(path, request).await
 }
 pub async fn resource_save(
     State(pool): State<ConnectionPool>,
@@ -692,27 +665,28 @@ pub async fn transcription_state(State(jobs): State<Arc<RenderJobs>>) -> Respons
 pub struct ModelRequest {
     model: Option<String>,
 }
+async fn resolve_transcription_model(
+    jobs: &RenderJobs,
+    requested: Option<String>,
+) -> String {
+    match requested {
+        Some(id) => id,
+        None => jobs.editor_analysis.models.selected().await,
+    }
+}
 pub async fn transcription_download(
     State(jobs): State<Arc<RenderJobs>>,
     Json(input): Json<ModelRequest>,
 ) -> Response {
-    let models = &jobs.editor_analysis.models;
-    let id = match input.model {
-        Some(id) => id,
-        None => models.selected().await,
-    };
-    export_response(models.download(id).await)
+    let id = resolve_transcription_model(&jobs, input.model).await;
+    export_response(jobs.editor_analysis.models.download(id).await)
 }
 pub async fn transcription_cancel(
     State(jobs): State<Arc<RenderJobs>>,
     Json(input): Json<ModelRequest>,
 ) -> Response {
-    let models = &jobs.editor_analysis.models;
-    let id = match input.model {
-        Some(id) => id,
-        None => models.selected().await,
-    };
-    export_response(models.cancel(&id))
+    let id = resolve_transcription_model(&jobs, input.model).await;
+    export_response(jobs.editor_analysis.models.cancel(&id))
 }
 pub async fn transcription_select(
     State(jobs): State<Arc<RenderJobs>>,
@@ -737,15 +711,7 @@ pub async fn setup_checks(State(pool): State<ConnectionPool>) -> Response {
         .any(|k| k["provider"] == model.provider && k["set"] == true);
     let browser = editor::export::available();
     let whisper = editor::analysis::speech_models::binary();
-    let ffmpeg = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        crate::tools::ffmpeg_command()
-            .arg("-version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let ready = ffmpeg.is_ok_and(|result| result.is_ok_and(|output| output.status.success()));
+    let ready = crate::tools::ffmpeg_status().await.available;
     Json(json!([
         {"id":"model","name":"文本与图形模型","status":if model_ready{"ready"}else{"missing"},"optional":true,"detail":if model_ready{format!("{} · {}",model.provider,model.model)}else{"尚未设置 API 密钥".into()}},
         {"id":"renderer","name":"Chromium","status":if browser.is_ok(){"ready"}else{"missing"},"optional":false,"detail":browser.err().unwrap_or("图形渲染器已就绪".into())},

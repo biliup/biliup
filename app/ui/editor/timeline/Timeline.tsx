@@ -1,8 +1,7 @@
 import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
-import { editorDialogOpen, editorEvents } from "@/app/lib/editor/environment";
-import { editorRoot } from "@/app/lib/editor/environment";
+import { editorDialogOpen, editorEvents, editorRoot } from "@/app/lib/editor/environment";
 import { isTextComposition } from '@/app/lib/editor/keyboard';
-import { isEditable } from '@/app/ui/editor/workspace/keys';
+import { deleteSelection, isEditable } from '@/app/ui/editor/workspace/keys';
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 // The timeline: a ruler with the playhead (click or drag to scrub), every track in CapCut order
 // (D28: visual tracks above Main, audio below), items at their resolved starts and lengths, and
@@ -43,7 +42,6 @@ import { ItemBox, type TimelineHorizontalWindow } from "@/app/ui/editor/timeline
 import { Playhead, Skimmer } from "@/app/ui/editor/timeline/Playhead";
 import { Sections } from "@/app/ui/editor/timeline/Sections";
 import { Markers } from "@/app/ui/editor/timeline/Markers";
-import { deleteSelection } from '@/app/ui/editor/workspace/keys';
 import { BottomTabs } from "@/app/ui/editor/timeline/BottomTabs";
 import { CutMarkers } from "@/app/ui/editor/timeline/CutMarkers";
 import { activeEditorDrag, onTransitionDrop, subscribeEditorDrag, useDraggedTransition, useTilePointer } from "@/app/ui/editor/timeline/dnd";
@@ -166,19 +164,23 @@ function TimelineView({ project }: { project: ProjectModel }) {
   const [dropLane, setDropLane] = useState<string | undefined>();
   // A text or element tile dragged over the lanes (X2, D132): where it would start and how long it lasts.
   const [dropSpan, setDropSpan] = useState<{ frame: number; frames: number } | undefined>();
-  useEffect(() => subscribeEditorDrag(() => {
-    if (activeEditorDrag()) return;
+  const clearDropState = () => {
     setDropping(false);
     setDropLane(undefined);
     setDropSpan(undefined);
+  };
+  const syncScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const next = quantizeScrollLeft(el.scrollLeft);
+    setScrollLeftBucket((prev) => (prev === next ? prev : next));
+  };
+  useEffect(() => subscribeEditorDrag(() => {
+    if (!activeEditorDrag()) clearDropState();
   }), []);
   useLayoutEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const syncScroll = () => {
-      const next = quantizeScrollLeft(el.scrollLeft);
-      setScrollLeftBucket((prev) => (prev === next ? prev : next));
-    };
     const update = () => {
       setVisible(el.clientWidth);
       setViewHeight(el.clientHeight);
@@ -203,12 +205,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
   const ppf = ((lanesVisible - 40) / fitFrames) * zoom;
   const width = Math.max(lanesVisible, markerEnd * ppf + 200);
   useTimelineWheel(bodyRef, HEAD_WIDTH, ppf);
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el) return;
-    const next = quantizeScrollLeft(el.scrollLeft);
-    setScrollLeftBucket((prev) => (prev === next ? prev : next));
-  }, [ppf, width]);
+  useLayoutEffect(syncScroll, [ppf, width]);
   const viewportWindow = useMemo(
     () => timelineViewportWindow(scrollLeftBucket, lanesVisible + SCROLL_QUANTUM_PX, width),
     [scrollLeftBucket, lanesVisible, width],
@@ -229,6 +226,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
   // The main track's cuts as drawn (a drag's planned result included).
   const cuts = cutsOf(view.tracks.find((t) => t.role === "main"));
   const selection = new Set(selected === undefined ? [] : [selected, ...also]);
+  const serverItems = useMemo(() => new Map(project.tracks.flatMap((t) => t.items.map((item) => [item.id, item] as const))), [project]);
 
   /* eslint-disable react-hooks/refs -- gesture factories only read refs inside DOM event callbacks */
   const { laneEls, laneHit, laneAt, laneIndexAt, frameAt } = makeLaneGeometry({ project, lanesRef, laneOrder, ppf });
@@ -315,6 +313,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
     live.current = { project, online, onItemDown, onItemMenu };
   });
 
+  const snapAt = drag ? drag.snapAt : scrubSnap;
   const newTrackY = drag?.newTrack?.y;
 
   return (
@@ -427,10 +426,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
             }}
             onDragOver={onDragOver}
             onDragLeave={(e) => {
-              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-              setDropping(false);
-              setDropLane(undefined);
-              setDropSpan(undefined);
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) clearDropState();
             }}
             onDrop={onDrop}
             onPointerDown={(e) => onEmptyDown(e)}
@@ -491,7 +487,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
                     const extent = item.type === "captions" ? (captionExtent(view, item) ?? { from: viewStarts.get(item.id) ?? 0, to: (viewStarts.get(item.id) ?? 0) + 1 }) : undefined;
                     const start = ghost?.start ?? extent?.from ?? viewStarts.get(item.id) ?? 0;
                     const duration = ghost?.duration ?? (extent ? extent.to - extent.from : item.duration);
-                    const server = findItem(project, item.id);
+                    const serverItem = serverItems.get(item.id);
                     return (
                       <ItemBox
                         key={item.id}
@@ -502,7 +498,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
                         ppf={ppf}
                         beats={item.media ? beatMap.get(item.media) : undefined}
                         className={`${selection.has(item.id) ? "selected" : ""} ${flash.has(item.id) ? "agent-flash" : ""} ${dragged && (drag.mode === "move" || drag.mode === "group") ? "landing" : ""} ${dragged && (drag.mode === "start" || drag.mode === "end") ? "trimming" : ""} ${dragged && drag.refused ? "refused" : ""}`}
-                        data={{ "data-testid": "timeline-item", "data-item": item.id, "data-start": server?.start ?? start, "data-duration": server?.item.duration ?? duration }}
+                        data={{ "data-testid": "timeline-item", "data-item": item.id, "data-start": starts.get(item.id) ?? start, "data-duration": serverItem?.duration ?? duration }}
                         labelInset={track.role === "main" && item.transitionIn ? Math.max(14, item.transitionIn.duration * ppf) / 2 + 4 : 0}
                         edges={editable && item.type !== "captions"}
                         envelope={item.id === selected && !also.length && editable && !dragged ? "edit" : "show"}
@@ -539,7 +535,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
                   )}
                   {drag?.float?.track === track.id &&
                     (() => {
-                      const item = findItem(project, drag.itemId)?.item;
+                      const item = serverItems.get(drag.itemId);
                       return item ? (
                         <ItemBox project={project} item={item} start={drag.float.start} duration={item.duration} ppf={ppf} className={`dragging ${drag.refused ? "refused" : ""}`} data={{ "data-testid": "drag-float" }} edges={false} />
                       ) : null;
@@ -567,8 +563,7 @@ function TimelineView({ project }: { project: ProjectModel }) {
                 style={{ left: shownBlade.frame * ppf, top: shownBlade.top, height: shownBlade.height }}
               />
             )}
-            {drag?.snapAt !== undefined && <div className="snap-line" data-testid="snap-line" data-frame={drag.snapAt} style={{ left: drag.snapAt * ppf }} />}
-            {!drag && scrubSnap !== undefined && <div className="snap-line" data-testid="snap-line" data-frame={scrubSnap} style={{ left: scrubSnap * ppf }} />}
+            {snapAt !== undefined && <div className="snap-line" data-testid="snap-line" data-frame={snapAt} style={{ left: snapAt * ppf }} />}
             {drag && (
               <div className={`drag-tip ${drag.refused ? "refused" : ""}`} data-testid="drag-tip" data-refused={drag.refused ? "true" : undefined} style={{ left: drag.tipAt * ppf }}>
                 {drag.tip}

@@ -44,6 +44,10 @@ pub mod node;
 #[cfg(feature = "fleet-net")]
 pub mod node_config;
 #[cfg(feature = "fleet-net")]
+pub(crate) mod outbox;
+#[cfg(feature = "fleet-net")]
+pub(crate) mod persist;
+#[cfg(feature = "fleet-net")]
 pub mod placement;
 #[cfg(feature = "fleet-net")]
 pub mod protocol;
@@ -55,6 +59,8 @@ pub mod relay;
 pub mod revoked;
 #[cfg(feature = "fleet-net")]
 pub mod store;
+#[cfg(all(test, feature = "fleet-net"))]
+pub(crate) mod test_support;
 #[cfg(feature = "fleet-net")]
 pub mod ticket;
 

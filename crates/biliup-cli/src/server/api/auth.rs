@@ -20,9 +20,7 @@ const PROXY_HEADERS: &[&str] = &[
     "true-client-ip",
 ];
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
-}
+use crate::server::app::is_loopback_ip;
 
 pub(crate) fn is_loopback_host(raw_host: &str) -> bool {
     let raw_host = raw_host.trim();

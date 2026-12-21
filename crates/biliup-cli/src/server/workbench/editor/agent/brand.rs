@@ -1,52 +1,29 @@
 //! Brand tools share the editor's resource store, imported assets and confirmation cards.
 //! Adapted from Uncut agent/tools/brand.ts (MIT); see licenses/uncut/LICENSE.
 use super::super::{
-    self as editor, Error,
+    self as editor, Error, invalid,
     text_model::conversation::{Image, Tool},
 };
 use super::{
+    ToolSpec,
     service::{Access, RunContext, Service},
     views,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-brand-tools.json"
-    )))
-    .expect("brand tools")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().to_string(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("brand schema"),
-            )
-        })
-        .collect()
+        "/../../build/editor-assets/agent-brand-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 pub(super) async fn instructions(
     pool: &editor::ConnectionPool,
@@ -94,11 +71,7 @@ impl Service {
         if serde_json::to_vec(args)?.len() > 256 * 1024 {
             return Err(invalid("品牌请求过大"));
         }
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知品牌工具"))?
-            .validate(args)
-            .map_err(|e| invalid(format!("品牌参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知品牌工具", "品牌参数无效：")?;
         let saved = editor::get(&self.pool, project).await?;
         let snapshot = editor::resources::brand::snapshot(&self.pool, project).await?;
         if cancel.is_cancelled() {

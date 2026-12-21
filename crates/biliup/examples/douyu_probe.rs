@@ -123,7 +123,7 @@ fn trim_flv(data: &mut Vec<u8>) -> Result<(), &'static str> {
 }
 
 async fn run(options: Options) -> Result<(), &'static str> {
-    let client = reqwest::Client::builder()
+    let client = biliup::http_client_builder()
         .timeout(Duration::from_secs(25))
         .build()
         .map_err(|_| "http_client_creation_failed")?;

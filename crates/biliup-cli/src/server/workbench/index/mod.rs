@@ -16,7 +16,7 @@
 
 mod cache;
 mod flv;
-mod fmp4;
+pub(in crate::server::workbench) mod fmp4;
 pub mod live;
 mod ts;
 

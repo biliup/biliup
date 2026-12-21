@@ -15,6 +15,7 @@ use super::{Clip, Exported, Mode};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::workbench::dvr::{self, flv};
 use crate::server::workbench::index::Container;
+use crate::server::workbench::lock;
 use crate::server::workbench::recorder::now_ms;
 use crate::server::workbench::renders::encoding::QualityPreset;
 use serde::Serialize;
@@ -23,7 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::Semaphore;
@@ -73,10 +74,6 @@ pub struct ClipExports {
     precise: Semaphore,
     /// 下载 MP4 时按需转封装，同一个切片同时只转一次。
     remuxing: tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 写切片文件出错时给人看的话。
@@ -617,60 +614,55 @@ impl ClipExports {
         }
         let target = source.with_extension("mp4");
         let mut entry_guard = RemuxEntryGuard::acquire(&self.remuxing, clip.id).await;
-        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-            entry_guard.finish().await;
-            return Ok(target);
-        }
-        if let Some(error) = ffmpeg_unavailable().await {
-            entry_guard.finish().await;
-            return Err(DownloadError::Ffmpeg(format!(
-                "转成 MP4 要用 FFmpeg，但{error}；可以先下载源格式"
-            )));
-        }
         let part = source.with_extension("mp4.part");
         let mut part_guard = PartFileGuard::new(part.clone());
-        let output = match crate::tools::ffmpeg_command()
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-            .arg(&source)
-            .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
-            .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
-            .arg(&part)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output()
-            .await
-        {
-            Ok(output) => output,
-            Err(e) => {
-                part_guard.cleanup().await;
-                entry_guard.finish().await;
-                return Err(DownloadError::Ffmpeg(format!("启动 FFmpeg 失败：{e}")));
+        let result = async {
+            if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                return Ok(target.clone());
             }
-        };
-        if !output.status.success() {
-            part_guard.cleanup().await;
-            let legacy = legacy_hevc_flv(&source).await;
-            entry_guard.finish().await;
-            if legacy {
+            if let Some(error) = ffmpeg_unavailable().await {
                 return Err(DownloadError::Ffmpeg(format!(
-                    "转成 MP4 失败：{LEGACY_HEVC_HINT}"
+                    "转成 MP4 要用 FFmpeg，但{error}；可以先下载源格式"
                 )));
             }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(DownloadError::Ffmpeg(
-                ffmpeg_message(&stderr, Some(output.status)).replace("转码", "转封装"),
-            ));
+            let output = crate::tools::ffmpeg_command()
+                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+                .arg(&source)
+                .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
+                .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
+                .arg(&part)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| DownloadError::Ffmpeg(format!("启动 FFmpeg 失败：{e}")))?;
+            if !output.status.success() {
+                if legacy_hevc_flv(&source).await {
+                    return Err(DownloadError::Ffmpeg(format!(
+                        "转成 MP4 失败：{LEGACY_HEVC_HINT}"
+                    )));
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(DownloadError::Ffmpeg(
+                    ffmpeg_message(&stderr, Some(output.status)).replace("转码", "转封装"),
+                ));
+            }
+            tokio::fs::rename(&part, &target)
+                .await
+                .map_err(|e| DownloadError::Io(io_message(&e)))?;
+            part_guard.disarm();
+            Ok(target)
         }
-        if let Err(e) = tokio::fs::rename(&part, &target).await {
+        .await;
+        if result.is_ok() {
+            part_guard.disarm();
+        } else {
             part_guard.cleanup().await;
-            entry_guard.finish().await;
-            return Err(DownloadError::Io(io_message(&e)));
         }
-        part_guard.disarm();
         entry_guard.finish().await;
-        Ok(target)
+        result
     }
 }
 

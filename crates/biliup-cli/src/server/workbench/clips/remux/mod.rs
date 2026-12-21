@@ -14,7 +14,7 @@ mod fmp4;
 mod ts;
 
 use super::plan::{Piece, Plan};
-use crate::server::workbench::dvr;
+use crate::server::workbench::dvr::{self, VideoClock};
 use crate::server::workbench::index::Container;
 use std::io::{self, SeekFrom};
 use std::path::Path;
@@ -22,34 +22,6 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 const READ_CHUNK: usize = 1024 * 1024;
-const DEFAULT_FRAME_MS: i64 = 33;
-
-/// 视频轨在产物上最后的时间与帧间隔，接段时保证时间戳严格递增。
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct VideoClock {
-    last: Option<i64>,
-    frame: Option<i64>,
-}
-
-impl VideoClock {
-    pub(super) fn observe(&mut self, ms: i64) {
-        if let Some(last) = self.last {
-            let step = ms - last;
-            if (1..=100).contains(&step) {
-                self.frame = Some(step);
-            }
-            self.last = Some(last.max(ms));
-        } else {
-            self.last = Some(ms);
-        }
-    }
-
-    /// 视频轨结束的时刻：最后一帧的时间 + 一帧。
-    pub(super) fn end(&self) -> Option<i64> {
-        self.last
-            .map(|last| last + self.frame.unwrap_or(DEFAULT_FRAME_MS))
-    }
-}
 
 /// 一种容器的写入端。
 pub(super) trait Cut {

@@ -23,6 +23,7 @@ use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
 use crate::server::workbench::clips::export::ClipExports;
 use crate::server::workbench::clips::{self, Clip, Mode, State as ClipState};
+use crate::server::workbench::lock;
 use crate::server::workbench::recorder::now_ms;
 use crate::server::workbench::store;
 use async_trait::async_trait;
@@ -433,10 +434,6 @@ pub struct ClipPublisher {
     wake: Notify,
     cancel_wake: Notify,
     next_id: AtomicU64,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 任务出错后怎么收场。

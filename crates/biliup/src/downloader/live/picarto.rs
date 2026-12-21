@@ -299,7 +299,7 @@ mod tests {
         let res = plugin
             .batch_check_with_template(
                 BatchCheckRequest {
-                    client: reqwest::Client::new(),
+                    client: crate::http_client(),
                     urls: vec!["https://picarto.tv/offline_artist".to_string()],
                     options: LiveOptions::default(),
                     credentials: LiveCredentials::default(),
@@ -336,7 +336,7 @@ mod tests {
         let res = plugin
             .batch_check_with_template(
                 BatchCheckRequest {
-                    client: reqwest::Client::new(),
+                    client: crate::http_client(),
                     urls: vec!["https://picarto.tv/never_online".to_string()],
                     options: LiveOptions::default(),
                     credentials: LiveCredentials::default(),

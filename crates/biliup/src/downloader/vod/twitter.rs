@@ -956,7 +956,7 @@ mod tests {
         let plugin = TwitterVod::with_bases(&base, &base, &base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://x.com/alicedev/status/1800000000000000000".to_string(),
                 page: None,
                 credentials: VodCredentials {
@@ -1011,7 +1011,7 @@ mod tests {
         let plugin = TwitterVod::with_bases(&base, &base, &base);
         let info = plugin
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: "https://x.com/bob/status/1800000000000000001".to_string(),
                 page: None,
                 credentials: VodCredentials::default(),

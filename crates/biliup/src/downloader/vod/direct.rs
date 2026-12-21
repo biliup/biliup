@@ -665,47 +665,7 @@ fn iter_html_tags(html: &str) -> Vec<(String, HashMap<String, String>)> {
     tags
 }
 
-fn unescape_html(raw: &str) -> String {
-    if !raw.contains('&') {
-        return raw.to_string();
-    }
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let max_end = (i + 14).min(bytes.len());
-            if let Some(rel_semi) = raw[i + 1..max_end].find(';') {
-                let entity = &raw[i + 1..i + 1 + rel_semi];
-                let decoded = if let Some(hex) =
-                    entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                } else if let Some(dec) = entity.strip_prefix('#') {
-                    dec.parse::<u32>().ok().and_then(char::from_u32)
-                } else {
-                    match entity.to_ascii_lowercase().as_str() {
-                        "amp" => Some('&'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        _ => None,
-                    }
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += 1 + rel_semi + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+use crate::decode_html_entities as unescape_html;
 
 fn ext_from_url(raw: &str) -> Option<String> {
     let parsed = url::Url::parse(raw).ok()?;
@@ -842,7 +802,7 @@ mod tests {
         let url = format!("http://{addr}/media/my%20clip.mp4");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -880,7 +840,7 @@ mod tests {
         let url = format!("http://{addr}/stream/master.m3u8");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -916,7 +876,7 @@ mod tests {
         let url = format!("http://{addr}/watch/123");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -952,7 +912,7 @@ mod tests {
         let url = format!("http://{addr}/article");
         let err = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials::default(),
@@ -989,7 +949,7 @@ mod tests {
         let url = format!("http://{addr}/viewer/landing.mp4");
         let info = DirectVod::new()
             .extract(VodRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url,
                 page: None,
                 credentials: VodCredentials {

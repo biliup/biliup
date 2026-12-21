@@ -32,6 +32,46 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tracing::warn;
 
+/// 把 HTTP 请求头格式化成 FFmpeg `-headers` 接受的 `Key: Value\r\n` 串。
+pub(crate) fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect()
+}
+
+/// 追加 FFmpeg 拉流共用的 HTTP 头、读写超时（20s）及 HLS 列表重载上限。
+pub(crate) fn push_ffmpeg_http_input_args(
+    args: &mut Vec<String>,
+    headers: &HashMap<String, String>,
+    is_hls: bool,
+) {
+    if !headers.is_empty() {
+        args.extend(["-headers".to_string(), format_ffmpeg_headers(headers)]);
+    }
+    args.extend(["-rw_timeout".to_string(), "20000000".to_string()]);
+    if is_hls {
+        args.extend(["-max_reload".to_string(), "1000".to_string()]);
+    }
+}
+
+/// 追加 Streamlink 共用的线程数、HLS 重载次数与 `--http-header` 参数。
+pub(crate) fn push_streamlink_base_args(
+    args: &mut Vec<String>,
+    headers: &HashMap<String, String>,
+) {
+    args.extend([
+        "--stream-segment-threads".to_string(),
+        "3".to_string(),
+        "--hls-playlist-reload-attempts".to_string(),
+        "1".to_string(),
+    ]);
+    for (key, value) in headers {
+        args.push("--http-header".to_string());
+        args.push(format!("{key}={value}"));
+    }
+}
+
 /// 下载器配置
 /// 包含下载过程中需要的各种参数和设置
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

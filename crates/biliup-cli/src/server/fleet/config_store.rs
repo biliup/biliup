@@ -3,7 +3,8 @@
 //!
 //! 这里只管存取，不做校验；写进来的 JSON 由调用方保证只含白名单键（见 [`super::layers`]）。
 
-use crate::server::errors::{AppError, AppResult};
+use super::store::db_error;
+use crate::server::errors::AppResult;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use error_stack::ResultExt;
 use serde::Serialize;
@@ -40,10 +41,6 @@ impl ConfigRow {
     }
 }
 
-fn db_error(what: &'static str) -> AppError {
-    AppError::Custom(format!("fleet database: {what}"))
-}
-
 fn parse_object(text: &str) -> AppResult<Map<String, Value>> {
     serde_json::from_str(text).change_context(db_error("stored config is not a JSON object"))
 }
@@ -62,6 +59,31 @@ pub async fn latest_config(pool: &ConnectionPool) -> AppResult<Option<ConfigVers
     row.map(ConfigRow::decode).transpose()
 }
 
+async fn insert_and_prune_config(
+    tx: &mut sqlx::SqliteConnection,
+    text: &str,
+    updated_by: Option<i64>,
+    now: i64,
+    insert_err: &'static str,
+    prune_err: &'static str,
+) -> AppResult<ConfigRow> {
+    let row: ConfigRow = sqlx::query_as(
+        "INSERT INTO fleet_config (config, updated_at, updated_by) VALUES (?, ?, ?) RETURNING *",
+    )
+    .bind(text)
+    .bind(now)
+    .bind(updated_by)
+    .fetch_one(&mut *tx)
+    .await
+    .change_context(db_error(insert_err))?;
+    sqlx::query("DELETE FROM fleet_config WHERE version <= ?")
+        .bind(row.version - KEEP_VERSIONS)
+        .execute(&mut *tx)
+        .await
+        .change_context(db_error(prune_err))?;
+    Ok(row)
+}
+
 /// 保存一版全局配置，返回新版本；同一事务里删掉超出 [`KEEP_VERSIONS`] 的旧版本
 pub async fn save_config(
     pool: &ConnectionPool,
@@ -74,20 +96,15 @@ pub async fn save_config(
         .begin()
         .await
         .change_context(db_error("begin transaction"))?;
-    let row: ConfigRow = sqlx::query_as(
-        "INSERT INTO fleet_config (config, updated_at, updated_by) VALUES (?, ?, ?) RETURNING *",
+    let row = insert_and_prune_config(
+        &mut tx,
+        &text,
+        updated_by,
+        now,
+        "insert fleet config",
+        "prune fleet config history",
     )
-    .bind(&text)
-    .bind(now)
-    .bind(updated_by)
-    .fetch_one(&mut *tx)
-    .await
-    .change_context(db_error("insert fleet config"))?;
-    sqlx::query("DELETE FROM fleet_config WHERE version <= ?")
-        .bind(row.version - KEEP_VERSIONS)
-        .execute(&mut *tx)
-        .await
-        .change_context(db_error("prune fleet config history"))?;
+    .await?;
     tx.commit()
         .await
         .change_context(db_error("commit transaction"))?;
@@ -129,20 +146,15 @@ pub async fn save_config_if_version(
             return Ok(ConditionalGlobal::Unchanged(current));
         }
     }
-    let row: ConfigRow = sqlx::query_as(
-        "INSERT INTO fleet_config (config, updated_at, updated_by) VALUES (?, ?, ?) RETURNING *",
+    let row = insert_and_prune_config(
+        &mut tx,
+        &text,
+        updated_by,
+        now,
+        "insert conditional fleet config",
+        "prune conditional fleet config history",
     )
-    .bind(&text)
-    .bind(now)
-    .bind(updated_by)
-    .fetch_one(&mut *tx)
-    .await
-    .change_context(db_error("insert conditional fleet config"))?;
-    sqlx::query("DELETE FROM fleet_config WHERE version <= ?")
-        .bind(row.version - KEEP_VERSIONS)
-        .execute(&mut *tx)
-        .await
-        .change_context(db_error("prune conditional fleet config history"))?;
+    .await?;
     tx.commit()
         .await
         .change_context(db_error("commit conditional fleet config"))?;
@@ -289,19 +301,9 @@ pub async fn set_node_override_if_current(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::fleet::FLEET_MIGRATOR;
     use crate::server::fleet::store;
-    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use crate::server::fleet::test_support::fleet_pool as pool;
     use serde_json::json;
-
-    async fn pool() -> (tempfile::TempDir, ConnectionPool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
-        (dir, pool)
-    }
 
     fn object(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()

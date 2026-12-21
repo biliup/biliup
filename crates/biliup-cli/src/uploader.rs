@@ -554,7 +554,6 @@ pub async fn upload(
         Some(UploadLine::Akbd) => line::akbd(),
         _ => Probe::probe(&client.client).await.unwrap_or_default(),
     };
-    // let line = line::kodo();
     for video_path in video_path {
         // 检查文件是否已经上传
         if checkpoint.is_uploaded(video_path) {
@@ -700,7 +699,7 @@ pub async fn upload(
     Ok(videos)
 }
 
-fn default_title_from_path(path: &Path) -> AppResult<String> {
+pub(crate) fn default_title_from_path(path: &Path) -> AppResult<String> {
     let candidate = path
         .file_stem()
         .filter(|stem| !stem.is_empty())
@@ -900,18 +899,6 @@ impl From<Progressbar> for Body {
     fn from(async_stream: Progressbar) -> Self {
         Body::wrap_stream(async_stream)
     }
-}
-
-#[inline]
-pub fn fopen_rw<P: AsRef<Path>>(path: P) -> AppResult<std::fs::File> {
-    let path = path.as_ref();
-    std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(path)
-        .change_context_lazy(|| {
-            AppError::Custom(String::from("open cookies file: ") + &path.to_string_lossy())
-        })
 }
 
 #[derive(Clone)]

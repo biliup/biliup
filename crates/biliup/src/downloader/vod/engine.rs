@@ -4,7 +4,7 @@ use super::muxer::{
 use super::types::{
     CancelToken, ExternalMuxHook, ProgressCallback, VodDownloadOptions, VodDownloadResult,
     VodError, VodFormat, VodProgress, VodResult, VodStage, VodStreamKind,
-    parse_hls_master_qualities, validate_vod_url,
+    parse_hls_master_qualities, parse_m3u8_attrs, sibling_path, validate_vod_url,
 };
 use futures::stream::{self, StreamExt};
 use reqwest::header::{CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE};
@@ -44,38 +44,15 @@ pub async fn download_format(
     match &format.kind {
         VodStreamKind::Progressive { url, backup_urls } => {
             let candidates = build_candidates(url, backup_urls);
-            let part_path = part_path_for(&options.output_path, url);
-            let bytes = download_file_resumable(
+            download_single_stream(
                 client,
                 &candidates,
+                url,
                 &headers,
-                &part_path,
-                VodStage::DownloadingVideo,
-                0,
-                None,
-                &options.cancel,
-                options.on_progress.as_ref(),
+                options,
                 max_retries,
             )
-            .await?;
-
-            atomic_rename(&part_path, &options.output_path).await?;
-            emit_progress(
-                options.on_progress.as_ref(),
-                VodProgress {
-                    stage: VodStage::Completed,
-                    downloaded_bytes: bytes,
-                    total_bytes: Some(bytes),
-                    speed_bytes_per_sec: 0,
-                    segments_done: None,
-                    segments_total: None,
-                },
-            );
-            Ok(VodDownloadResult {
-                output_path: options.output_path,
-                bytes_written: bytes,
-                muxed_in_process: false,
-            })
+            .await
         }
         VodStreamKind::Dash {
             video_url,
@@ -85,37 +62,15 @@ pub async fn download_format(
         } => {
             let video_candidates = build_candidates(video_url, video_backup_urls);
             let Some(aud_url) = audio_url.as_deref() else {
-                let part_path = part_path_for(&options.output_path, video_url);
-                let bytes = download_file_resumable(
+                return download_single_stream(
                     client,
                     &video_candidates,
+                    video_url,
                     &headers,
-                    &part_path,
-                    VodStage::DownloadingVideo,
-                    0,
-                    None,
-                    &options.cancel,
-                    options.on_progress.as_ref(),
+                    options,
                     max_retries,
                 )
-                .await?;
-                atomic_rename(&part_path, &options.output_path).await?;
-                emit_progress(
-                    options.on_progress.as_ref(),
-                    VodProgress {
-                        stage: VodStage::Completed,
-                        downloaded_bytes: bytes,
-                        total_bytes: Some(bytes),
-                        speed_bytes_per_sec: 0,
-                        segments_done: None,
-                        segments_total: None,
-                    },
-                );
-                return Ok(VodDownloadResult {
-                    output_path: options.output_path,
-                    bytes_written: bytes,
-                    muxed_in_process: false,
-                });
+                .await;
             };
 
             let audio_candidates = build_candidates(aud_url, audio_backup_urls);
@@ -260,6 +215,48 @@ fn short_url_hash(url: &str) -> String {
     format!("{h:016x}")[..12].to_string()
 }
 
+async fn download_single_stream(
+    client: &Client,
+    candidates: &[String],
+    primary_url: &str,
+    headers: &HeaderMap,
+    options: VodDownloadOptions,
+    max_retries: usize,
+) -> VodResult<VodDownloadResult> {
+    let part_path = part_path_for(&options.output_path, primary_url);
+    let bytes = download_file_resumable(
+        client,
+        candidates,
+        headers,
+        &part_path,
+        VodStage::DownloadingVideo,
+        0,
+        None,
+        &options.cancel,
+        options.on_progress.as_ref(),
+        max_retries,
+    )
+    .await?;
+
+    atomic_rename(&part_path, &options.output_path).await?;
+    emit_progress(
+        options.on_progress.as_ref(),
+        VodProgress {
+            stage: VodStage::Completed,
+            downloaded_bytes: bytes,
+            total_bytes: Some(bytes),
+            speed_bytes_per_sec: 0,
+            segments_done: None,
+            segments_total: None,
+        },
+    );
+    Ok(VodDownloadResult {
+        output_path: options.output_path,
+        bytes_written: bytes,
+        muxed_in_process: false,
+    })
+}
+
 fn safe_file_name(output_path: &Path) -> &str {
     output_path
         .file_name()
@@ -269,45 +266,27 @@ fn safe_file_name(output_path: &Path) -> &str {
 }
 
 fn part_path_for(output_path: &Path, primary_url: &str) -> PathBuf {
-    let file_name = safe_file_name(output_path);
-    let hash = short_url_hash(primary_url);
-    let name = format!(".{file_name}.{hash}.part");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    }
+    sibling_part_path(output_path, primary_url, "part")
 }
 
 fn sibling_part_path(output_path: &Path, primary_url: &str, suffix: &str) -> PathBuf {
     let file_name = safe_file_name(output_path);
     let hash = short_url_hash(primary_url);
-    let name = format!(".{file_name}.{hash}.{suffix}");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    }
+    sibling_path(output_path, format!(".{file_name}.{hash}.{suffix}"))
 }
 
 fn unique_hls_part_path(output_path: &Path, label: &str) -> PathBuf {
     let seq = TMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = safe_file_name(output_path);
-    let name = format!(".{file_name}.{label}.{pid}.{seq}.hls.part");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    }
+    sibling_path(output_path, format!(".{file_name}.{label}.{pid}.{seq}.hls.part"))
 }
 
 fn sibling_hls_temp_dir(output_path: &Path, label: &str) -> PathBuf {
     let seq = TMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = safe_file_name(output_path);
-    let name = format!(".vod_hls_{file_name}_{label}_{pid}_{seq}");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    }
+    sibling_path(output_path, format!(".vod_hls_{file_name}_{label}_{pid}_{seq}"))
 }
 
 struct TempDirGuard {
@@ -635,7 +614,7 @@ async fn download_file_resumable(
                     .map(str::to_string);
 
                 let (file, total_for_this_file, chunk_expected_len) = match status {
-                    StatusCode::PARTIAL_CONTENT if existing_len > 0 => {
+                    StatusCode::PARTIAL_CONTENT => {
                         let parsed_cr = content_range.as_deref().and_then(parse_content_range);
                         match parsed_cr {
                             Some(cr) if cr.start == Some(existing_len) => {
@@ -646,14 +625,19 @@ async fn download_file_resumable(
                                 let total = cr.total.or_else(|| {
                                     resp_content_len.map(|len| existing_len.saturating_add(len))
                                 });
-                                let file = tokio::fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(part_path)
-                                    .await?;
+                                let file = if existing_len > 0 {
+                                    tokio::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(part_path)
+                                        .await?
+                                } else {
+                                    meter = SpeedMeter::new(0);
+                                    tokio::fs::File::create(part_path).await?
+                                };
                                 (file, total, range_len.or(resp_content_len))
                             }
-                            other => {
+                            other if existing_len > 0 => {
                                 // Missing, unparseable, or mismatched Content-Range start:
                                 // NEVER blindly append! Reset .part and retry same URL once immediately.
                                 let _ = tokio::fs::remove_file(part_path).await;
@@ -666,20 +650,6 @@ async fn download_file_resumable(
                                     continue;
                                 }
                                 break;
-                            }
-                        }
-                    }
-                    StatusCode::PARTIAL_CONTENT => {
-                        // existing_len == 0 but server responded 206 (e.g. capped partial chunk):
-                        // require Content-Range start == 0 and use cr.total as overall file length!
-                        let parsed_cr = content_range.as_deref().and_then(parse_content_range);
-                        match parsed_cr {
-                            Some(cr) if cr.start == Some(0) => {
-                                let range_len = cr.end.and_then(|e| e.checked_add(1));
-                                let total = cr.total.or(resp_content_len);
-                                meter = SpeedMeter::new(0);
-                                let file = tokio::fs::File::create(part_path).await?;
-                                (file, total, range_len.or(resp_content_len))
                             }
                             other => {
                                 last_err = Some(VodError::custom(format!(
@@ -894,6 +864,7 @@ async fn mux_video_and_audio(
     .await
     .map_err(|e| VodError::Mux(format!("检测容器格式任务失败: {e}")))?;
 
+    let mut fallback_err = None;
     if both_isobmff {
         let v_path = video_part.to_path_buf();
         let a_path = audio_part.to_path_buf();
@@ -921,16 +892,7 @@ async fn mux_video_and_audio(
                 if cancel.is_cancelled() {
                     return Err(VodError::Cancelled);
                 }
-                if let Some(hook) = external_mux {
-                    hook(
-                        video_part.to_path_buf(),
-                        Some(audio_part.to_path_buf()),
-                        output_path.to_path_buf(),
-                    )
-                    .await?;
-                    return Ok(false);
-                }
-                return Err(mux_err);
+                fallback_err = Some(mux_err);
             }
         }
     }
@@ -948,9 +910,11 @@ async fn mux_video_and_audio(
         return Ok(false);
     }
 
-    Err(VodError::Mux(
-        "当前视频/音频并非 ISO-BMFF (MP4/fMP4) 容器（例如 WebM VP9+Opus），无法在无 FFmpeg 环境下本地封装，请选择 MP4/AVC/HEVC 清晰度或安装 FFmpeg".into(),
-    ))
+    Err(fallback_err.unwrap_or_else(|| {
+        VodError::Mux(
+            "当前视频/音频并非 ISO-BMFF (MP4/fMP4) 容器（例如 WebM VP9+Opus），无法在无 FFmpeg 环境下本地封装，请选择 MP4/AVC/HEVC 清晰度或安装 FFmpeg".into(),
+        )
+    }))
 }
 
 // ============================================================================
@@ -1546,48 +1510,6 @@ fn parse_byterange(raw: &str) -> VodResult<(u64, Option<u64>)> {
     Ok(parsed)
 }
 
-fn parse_m3u8_attrs(raw: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
-            i += 1;
-        }
-        let key_start = i;
-        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            break;
-        }
-        let key = raw[key_start..i].trim().to_ascii_uppercase();
-        i += 1;
-        let val = if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += 1;
-            }
-            let s = raw[val_start..i].to_string();
-            if i < bytes.len() {
-                i += 1;
-            }
-            s
-        } else {
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
-            }
-            raw[val_start..i].trim().to_string()
-        };
-        if !key.is_empty() {
-            out.insert(key, val);
-        }
-    }
-    out
-}
-
 struct HlsProgressState {
     bytes_done: u64,
     segments_done: usize,
@@ -2159,7 +2081,7 @@ mod tests {
             url: url.clone(),
             backup_urls: vec![],
         });
-        let client = Client::new();
+        let client = crate::http_client();
 
         // 1. Fresh download
         let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2218,7 +2140,7 @@ mod tests {
             url: format!("http://{addr}/primary.mp4"),
             backup_urls: vec![format!("http://{addr}/backup.mp4")],
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
         assert_eq!(res.bytes_written, body.len() as u64);
@@ -2261,7 +2183,7 @@ mod tests {
             url: format!("http://{addr}/slow.mp4"),
             backup_urls: vec![],
         });
-        let err = download_format(&Client::new(), &fmt, opts).await.unwrap_err();
+        let err = download_format(&crate::http_client(), &fmt, opts).await.unwrap_err();
         assert!(matches!(err, VodError::Cancelled));
         assert!(!out_path.exists());
     }
@@ -2299,7 +2221,7 @@ mod tests {
             audio_url: Some(a_url.clone()),
             audio_backup_urls: vec![],
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
         assert!(res.muxed_in_process);
@@ -2359,7 +2281,7 @@ mod tests {
         });
         let mut opts = VodDownloadOptions::new(out_path.clone());
         opts.hls_concurrency = 4;
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(
             tokio::fs::read(&out_path).await.unwrap(),
             b"[INIT][SEG0][SEG1][SEG2]"
@@ -2391,7 +2313,7 @@ mod tests {
             url: "file:///etc/passwd".into(),
             backup_urls: vec![],
         });
-        let err = download_format(&Client::new(), &fmt, VodDownloadOptions::new(out_path))
+        let err = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(out_path))
             .await
             .unwrap_err();
         assert!(matches!(err, VodError::UnsupportedUrl(_)));
@@ -2485,7 +2407,7 @@ mod tests {
             fmt.headers.insert("Range".into(), "bytes=0-1".into());
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             assert_eq!(dup_range_seen.load(Ordering::SeqCst), 0);
@@ -2523,7 +2445,7 @@ mod tests {
             });
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             server.await.unwrap();
@@ -2558,7 +2480,7 @@ mod tests {
             });
             let mut opts = VodDownloadOptions::new(out_path.clone());
             opts.max_retries = 1;
-            let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+            let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
             assert_eq!(res.bytes_written, payload.len() as u64);
             assert_eq!(tokio::fs::read(&out_path).await.unwrap(), payload);
             server.await.unwrap();
@@ -2601,7 +2523,7 @@ mod tests {
             url: format!("http://{addr}/primary.mp4"),
             backup_urls: vec!["file:///etc/passwd".into()],
         });
-        let client = Client::new();
+        let client = crate::http_client();
         let res = download_format(&client, &fmt, VodDownloadOptions::new(out_path.clone()))
             .await
             .unwrap();
@@ -2782,7 +2704,7 @@ mod tests {
         let mut opts = VodDownloadOptions::new(out_path.clone());
         opts.hls_concurrency = 2;
         opts.max_retries = 3;
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(seg0_hits.load(Ordering::SeqCst), 2);
         assert_eq!(tokio::fs::read(&out_path).await.unwrap(), monolithic);
         assert_eq!(res.bytes_written, monolithic.len() as u64);
@@ -2825,7 +2747,7 @@ mod tests {
             manifest_url: format!("http://{addr}/ts.m3u8"),
             audio_manifest_url: None,
         });
-        let res = download_format(&Client::new(), &fmt, VodDownloadOptions::new(requested_mp4.clone()))
+        let res = download_format(&crate::http_client(), &fmt, VodDownloadOptions::new(requested_mp4.clone()))
             .await
             .unwrap();
         assert_eq!(res.output_path, expected_ts);
@@ -2934,7 +2856,7 @@ mod tests {
             }
         }));
 
-        let res = download_format(&Client::new(), &fmt, opts).await.unwrap();
+        let res = download_format(&crate::http_client(), &fmt, opts).await.unwrap();
         assert_eq!(res.output_path, out_path);
         assert!(res.muxed_in_process);
 

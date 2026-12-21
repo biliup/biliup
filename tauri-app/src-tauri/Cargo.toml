@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 biliup-cli = { path = "../../crates/biliup-cli", default-features = false }
 dunce = "1"
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
@@ -46,6 +46,22 @@ windows-registry = "0.6"
 
 # 与根 workspace 的 release 配置一致（独立 workspace 不继承根 profile）
 [profile.release]
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.danmaku-factory]
+opt-level = 3

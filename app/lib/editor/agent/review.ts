@@ -2,7 +2,7 @@
 import type {AgentPlan, Review} from '../contracts'
 import type {Project} from '../core/timeline/types'
 import {layout} from '../core/timeline/timeline'
-import {CHECK_IDS, projectChecks, disabledChecks, soundHard, soundSheet,type Check} from '../core/checks/checks'
+import {CHECK_IDS, projectChecks, soundHard, soundSheet} from '../core/checks/checks'
 import {LAYOUT_RULES, LAYOUT_HARD} from '../core/checks/layoutCheck'
 import {fontRule, familyKey} from '../core/visual/fonts'
 import {reviewRubric} from '../core/skills/rubric'

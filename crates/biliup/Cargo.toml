@@ -36,11 +36,11 @@ time = "0.3"
 m3u8-rs = "6"
 nom = "8"
 chrono = { workspace = true }
-byteorder = "1.5.0"
 flate2 = "1.0"
 regex = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true, features = ["charset", "http2", "brotli", "gzip", "json", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 urlencoding = "2.1"
 libsm = "0.6.0"
 
@@ -55,7 +55,7 @@ tokio = { workspace = true, features = ["test-util"] }
 cli = ["clap"]
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-reqwest = { workspace = true, features = ["default"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "system-proxy"] }

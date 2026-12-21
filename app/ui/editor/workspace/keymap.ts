@@ -220,7 +220,6 @@ export const PRESETS: ReadonlyArray<{ readonly id: PresetId; readonly label: str
   },
 ];
 
-export const presetLabel = (id: PresetId) => PRESETS.find((p) => p.id === id)!.label;
 const isPresetId = (id: unknown): id is PresetId => PRESETS.some((p) => p.id === id);
 
 /** A preset's keys for every action. */

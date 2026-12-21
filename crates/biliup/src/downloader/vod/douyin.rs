@@ -367,62 +367,6 @@ fn find_first_item_in_value(val: &Value) -> Option<Value> {
     }
 }
 
-fn extract_js_assigned_json<'a>(html: &'a str, var_name: &str) -> Option<&'a str> {
-    let mut from = 0usize;
-    while let Some(rel) = html[from..].find(var_name) {
-        let after_var = from + rel + var_name.len();
-        let rest = html[after_var..].trim_start();
-        if let Some(after_eq) = rest.strip_prefix('=') {
-            let trimmed = after_eq.trim_start();
-            if trimmed.starts_with('{') {
-                return extract_balanced_json(trimmed, '{', '}');
-            }
-        }
-        from = after_var;
-    }
-    None
-}
-
-fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut started = false;
-
-    for (idx, ch) in input.char_indices() {
-        if !started {
-            if ch == open {
-                started = true;
-                depth = 1;
-            } else {
-                return None;
-            }
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-        } else if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&input[..idx + ch.len_utf8()]);
-            }
-        }
-    }
-    None
-}
-
 fn parse_douyin_item(item: &Value, fallback_id: &str, webpage_url: &str) -> VodResult<VodInfo> {
     validate_vod_url(webpage_url)?;
     let id = item
@@ -887,7 +831,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

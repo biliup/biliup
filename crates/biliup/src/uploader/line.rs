@@ -51,7 +51,6 @@ pub trait UploadObserver: Send + Sync {
 }
 
 pub struct Parcel {
-    // line: &'a Line,
     line: Bucket,
     video_file: VideoFile,
 }
@@ -96,9 +95,8 @@ impl Parcel {
         S: Stream<Item = Result<(B, usize)>>,
         B: Into<Body> + Clone,
     {
-        let mut video = match self.line {
+        let video = match self.line {
             Bucket::Upos(bucket) => {
-                // let bucket: crate::uploader::upos::Bucket = self.pre_upload(client).await?;
                 let chunk_size = bucket.chunk_size;
                 let upos = Upos::from(client, bucket).await?;
                 let mut parts = Vec::new();
@@ -118,18 +116,7 @@ impl Parcel {
                     .await?
             }
         };
-
-        if video.title.is_none()
-            && let Some(filename) = self.video_file.filepath.file_stem().and_then(OsStr::to_str)
-        {
-            // B站限制分P视频标题不能超过80字符，需要截断
-            video.title = Some(if filename.chars().count() >= 80 {
-                Video::truncate_title(filename, 80)
-            } else {
-                filename.to_string()
-            });
-        };
-        Ok(video)
+        Ok(with_default_video_title(video, &self.video_file.filepath))
     }
 }
 
@@ -323,11 +310,9 @@ impl UploadedStream {
     }
 
     pub async fn complete(self) -> Result<Video> {
-        let video = self
-            .upos
-            .get_ret_video_info(&self.parts, Path::new(&self.file_name))
-            .await?;
-        Ok(with_stream_video_title(video, &self.file_name))
+        let path = Path::new(&self.file_name);
+        let video = self.upos.get_ret_video_info(&self.parts, path).await?;
+        Ok(with_default_video_title(video, path))
     }
 }
 
@@ -414,10 +399,11 @@ impl StreamParcel {
     }
 }
 
-fn with_stream_video_title(mut video: Video, file_name: &str) -> Video {
+fn with_default_video_title(mut video: Video, path: &Path) -> Video {
     if video.title.is_none()
-        && let Some(stem) = Path::new(file_name).file_stem().and_then(OsStr::to_str)
+        && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
     {
+        // B站限制分P视频标题不能超过80字符，需要截断
         video.title = Some(if stem.chars().count() >= 80 {
             Video::truncate_title(stem, 80)
         } else {
@@ -446,7 +432,7 @@ impl Line {
         bili: &BiliBili,
         file_name: &str,
         total_size: u64,
-    ) -> Result<Bucket> {
+    ) -> Result<upos::Bucket> {
         if self.os != Uploader::Upos {
             return Err(Custom(format!("不支持的上传线路存储类型: {:?}", self.os)));
         }
@@ -502,10 +488,7 @@ impl Line {
             )));
         }
 
-        match self.os {
-            Uploader::Upos => Ok(Bucket::Upos(response.json().await?)),
-            ref other => Err(Custom(format!("不支持的上传线路存储类型: {other:?}"))),
-        }
+        Ok(response.json().await?)
     }
 
     pub async fn pre_upload(&self, bili: &BiliBili, video_file: VideoFile) -> Result<Parcel> {
@@ -513,7 +496,7 @@ impl Line {
             .request_bucket(bili, &video_file.file_name, video_file.total_size)
             .await?;
         Ok(Parcel {
-            line: bucket,
+            line: Bucket::Upos(bucket),
             video_file,
         })
     }
@@ -528,7 +511,7 @@ impl Line {
         let file_name = file_name.into();
         let bucket = self.request_bucket(bili, &file_name, total_size).await?;
         Ok(StreamParcel {
-            line: bucket,
+            line: Bucket::Upos(bucket),
             file_name,
             total_size,
         })
@@ -544,164 +527,141 @@ impl Default for Line {
     }
 }
 
-/// B站自建DSA
-pub fn bldsa() -> Line {
+fn upos_line(query: &str, probe_url: &str) -> Line {
     Line {
         os: Uploader::Upos,
-        query: "zone=cs&upcdn=bldsa&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdnbldsa.bilivideo.com/OK".into(),
+        query: query.into(),
+        probe_url: probe_url.into(),
         cost: 0,
     }
+}
+
+/// B站自建DSA
+pub fn bldsa() -> Line {
+    upos_line(
+        "zone=cs&upcdn=bldsa&probe_version=20221109",
+        "//upos-cs-upcdnbldsa.bilivideo.com/OK",
+    )
 }
 
 /// B站自建DSA
 pub fn cnbldsa() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=cnbldsa&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdnbldsa.bilivideo.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=cnbldsa&probe_version=20221109",
+        "//upos-cs-upcdnbldsa.bilivideo.cn/OK",
+    )
 }
 
 /// B站自建DSA
 pub fn andsa() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=andsa&probe_version=20221109".into(),
-        probe_url: "//c3350892csdsa.anitama.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=andsa&probe_version=20221109",
+        "//c3350892csdsa.anitama.cn/OK",
+    )
 }
 
 /// B站自建DSA
 pub fn atdsa() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=atdsa&probe_version=20221109".into(),
-        probe_url: "//c3350892csdsa.anitama.net/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=atdsa&probe_version=20221109",
+        "//c3350892csdsa.anitama.net/OK",
+    )
 }
 
 /// 百度云
 pub fn bda2() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20221109&upcdn=bda2&zone=cs".into(),
-        probe_url: "//upos-cs-upcdnbda2.bilivideo.com/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20221109&upcdn=bda2&zone=cs",
+        "//upos-cs-upcdnbda2.bilivideo.com/OK",
+    )
 }
 
 /// 百度云
 pub fn cnbd() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20221109&upcdn=cnbd&zone=cs".into(),
-        probe_url: "//upos-cs-upcdnbd.bilivideo.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20221109&upcdn=cnbd&zone=cs",
+        "//upos-cs-upcdnbd.bilivideo.cn/OK",
+    )
 }
 
 /// 百度云
 pub fn anbd() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20221109&upcdn=anbd&zone=cs".into(),
-        probe_url: "//c3350892csbd.anitama.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20221109&upcdn=anbd&zone=cs",
+        "//c3350892csbd.anitama.cn/OK",
+    )
 }
 
 /// 百度云
 pub fn atbd() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20221109&upcdn=atbd&zone=cs".into(),
-        probe_url: "//c3350892csbd.anitama.net/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20221109&upcdn=atbd&zone=cs",
+        "//c3350892csbd.anitama.net/OK",
+    )
 }
 
 /// 腾讯云EO
 pub fn tx() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=tx&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdntx.bilivideo.com/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=tx&probe_version=20221109",
+        "//upos-cs-upcdntx.bilivideo.com/OK",
+    )
 }
 
 /// 腾讯云EO
 pub fn cntx() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=cntx&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdntx.bilivideo.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=cntx&probe_version=20221109",
+        "//upos-cs-upcdntx.bilivideo.cn/OK",
+    )
 }
 
 /// 腾讯云EO
 pub fn antx() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=antx&probe_version=20221109".into(),
-        probe_url: "//c3350892cstx.anitama.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=antx&probe_version=20221109",
+        "//c3350892cstx.anitama.cn/OK",
+    )
 }
 
 /// 腾讯云EO
 pub fn attx() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=attx&probe_version=20221109".into(),
-        probe_url: "//c3350892cstx.anitama.net/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=attx&probe_version=20221109",
+        "//c3350892cstx.anitama.net/OK",
+    )
 }
 
 /// 腾讯云EO海外
 pub fn txa() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=txa&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdntxa.bilivideo.com/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=txa&probe_version=20221109",
+        "//upos-cs-upcdntxa.bilivideo.com/OK",
+    )
 }
 
 /// 阿里云海外
 pub fn alia() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "zone=cs&upcdn=alia&probe_version=20221109".into(),
-        probe_url: "//upos-cs-upcdnalia.bilivideo.com/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "zone=cs&upcdn=alia&probe_version=20221109",
+        "//upos-cs-upcdnalia.bilivideo.com/OK",
+    )
 }
 
 /// B站自建
 pub fn estx() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20250923&upcdn=estx&zone=cs".into(),
-        probe_url: "//e17962d5cstx.esheep.com/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20250923&upcdn=estx&zone=cs",
+        "//e17962d5cstx.esheep.com/OK",
+    )
 }
 
 /// B站自建
 pub fn akbd() -> Line {
-    Line {
-        os: Uploader::Upos,
-        query: "probe_version=20250923&upcdn=akbd&zone=cs".into(),
-        probe_url: "//bb27c891csbd.aikobo.cn/OK".into(),
-        cost: 0,
-    }
+    upos_line(
+        "probe_version=20250923&upcdn=akbd&zone=cs",
+        "//bb27c891csbd.aikobo.cn/OK",
+    )
 }
 
 #[cfg(test)]
@@ -748,7 +708,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client_builder().no_proxy().build().unwrap();
         let url = format!("http://{address}/preupload");
         let response = retry_with_config(
             || send_preupload_request(client.get(&url)),
@@ -795,7 +755,7 @@ mod tests {
     /// 单条线路 send 失败不应中断测速，全部失败时返回统一错误而不是首条线路的网络错误。
     #[tokio::test]
     async fn select_line_skips_failed_lines_and_reports_all_failed() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let result = Probe::select_line(
             &client,
             &serde_json::json!({"get": {}}),
@@ -812,7 +772,7 @@ mod tests {
     /// 无候选线路时同样返回错误，而不是把未测速的默认线路当作结果。
     #[tokio::test]
     async fn select_line_rejects_empty_lines() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let result = Probe::select_line(
             &client,
             &serde_json::json!({"get": {}}),
@@ -882,7 +842,7 @@ mod tests {
     /// 卡死的线路必须在单条超时内被跳过，最终仍选出可用线路，而不是无限挂起。
     #[tokio::test]
     async fn select_line_skips_hanging_line_within_timeout_and_picks_healthy_one() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let (hanging, hang_server) = hanging_line("hang").await;
         let (healthy, ok_server) = healthy_line("ok").await;
         let per_line_timeout = Duration::from_millis(500);
@@ -911,7 +871,7 @@ mod tests {
     /// 全部线路都卡死时要在有限时间内报错，交给调用方回退默认线路。
     #[tokio::test]
     async fn select_line_fails_in_bounded_time_when_every_line_hangs() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let (first, server_a) = hanging_line("a").await;
         let (second, server_b) = hanging_line("b").await;
         let per_line_timeout = Duration::from_millis(300);
@@ -1097,7 +1057,7 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client_builder().no_proxy().build().unwrap();
         let selected = Probe::probe_from_url(
             &client,
             &format!("http://{addr}/probe"),
@@ -1142,7 +1102,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires network access to member.bilibili.com"]
     async fn probe_selects_line_over_network() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let line = Probe::probe(&client).await.expect("测速应选出可用线路");
         assert_ne!(line.cost, u128::MAX);
         println!("selected line: {} cost={}ms", line.query, line.cost);

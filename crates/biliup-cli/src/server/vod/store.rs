@@ -135,6 +135,7 @@ pub async fn recover_stale_tasks(
     Ok(result.rows_affected())
 }
 
+#[cfg(test)]
 pub async fn update_status(
     pool: &ConnectionPool,
     id: i64,

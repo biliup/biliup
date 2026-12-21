@@ -52,8 +52,6 @@ export const TEMPLATE_SYNTAX = `Placeholders: ${Object.keys(TEMPLATE_KEYS)
   .map((k) => `{{${k}}}`)
   .join(" ")}. {{name|fallback}} uses the fallback when the project has no value; \\{{ is a literal {{.`;
 
-/** Ids of templates: lowercase letters, digits and dashes (also the file name, <id>.md). */
-export const TEMPLATE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const TEMPLATE_BODY_MAX = 40000;
 
 export interface Template {
@@ -79,12 +77,6 @@ export function parseTemplate(text: string, id: string): Template {
   return { id, name: (meta.name ?? "").slice(0, 80).trim() || id, description: (meta.description ?? "").slice(0, 300).trim(), body };
 }
 const unquote = (v: string) => (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v.at(-1) === v[0] ? v.slice(1, -1) : v);
-
-/** A template as its file's text (what parseTemplate reads back). */
-export function formatTemplate(t: Pick<Template, "name" | "description" | "body">): string {
-  const one = (s: string) => s.replace(/\s*\n\s*/g, " ").trim();
-  return `---\nname: ${one(t.name)}\ndescription: ${one(t.description)}\n---\n\n${t.body.replace(/^\n+/, "").replace(/\s*$/, "\n")}`;
-}
 
 /** A free id for a template named `name` (slug of the name; -2, -3 … when taken). */
 export function templateId(name: string, taken: ReadonlyArray<string>): string {
@@ -317,13 +309,6 @@ export const TEMPLATE_MISSING: Readonly<Record<TemplateKey, string>> = {
 };
 
 const PLACEHOLDER = /\\\{\{|\{\{\s*([a-z][a-z0-9-]*)\s*(?:\|([^{}]*))?\}\}/g;
-
-/** The placeholders a template uses (known ones, in order, once each). */
-export function templatePlaceholders(body: string): Array<TemplateKey> {
-  const out = new Set<TemplateKey>();
-  for (const m of body.matchAll(PLACEHOLDER)) if (m[1] && isTemplateKey(m[1])) out.add(m[1]);
-  return [...out];
-}
 
 /**
  * The body with its placeholders filled: a value, else the placeholder's fallback, else its

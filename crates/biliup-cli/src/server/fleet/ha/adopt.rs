@@ -25,11 +25,10 @@ use super::sync_downloader;
 use crate::server::config::{Config, ConfigPatch};
 use crate::server::fleet::accounts::{self, LocalAccount};
 use crate::server::fleet::assignments;
-use crate::server::fleet::controller::{Controller, check_room_spec};
+use crate::server::fleet::controller::Controller;
 use crate::server::fleet::model::RoomSpec;
 use crate::server::fleet::now_ms;
 use crate::server::fleet::reconcile::{self, FleetState};
-use crate::server::fleet::store;
 use crate::server::infrastructure::context::WorkerStatus;
 use crate::server::infrastructure::models::live_streamer::LiveStreamer;
 use crate::server::infrastructure::models::upload_streamer::UploadStreamer;
@@ -727,23 +726,9 @@ impl Member {
         }
         let linked = self.linked();
         changed |= self.hold_idle(state, fleet, now, linked).await;
-        for (local, joining) in state.file.adoption.joining.clone() {
-            if joining.sent() {
-                if now - joining.since >= HOLD_MS {
-                    self.expire(state, local);
-                    changed = true;
-                }
-                continue;
-            }
-            if now - joining.since < SETTLE_MS {
-                continue;
-            }
-            changed = true;
-            if !linked || busy(&self.services, local).await {
-                release(owner, &joining.url);
-                state.file.adoption.joining.remove(&local);
-                continue;
-            }
+        let (ready, settled) = self.next_ready_joining(state, now, linked).await;
+        changed |= settled;
+        for (local, joining) in ready {
             match rooms::join_room(&mut state.file, &self.services, local, now).await {
                 Some(key) => {
                     info!(streamer = local, key, "配对：本机的主播空闲，加入配对");
@@ -764,6 +749,39 @@ impl Member {
             }
         }
         changed
+    }
+
+    /// 清理超时的已发加入项，并挑出满 [`SETTLE_MS`] 且仍空闲（非离线/非忙）的候选主播；
+    /// 忙或离线时释放挡录标记并移出 `joining`。
+    async fn next_ready_joining(
+        &self,
+        state: &mut State,
+        now: i64,
+        linked: bool,
+    ) -> (Vec<(i64, Joining)>, bool) {
+        let owner = identity(&self.services);
+        let mut ready = Vec::new();
+        let mut changed = false;
+        for (local, joining) in state.file.adoption.joining.clone() {
+            if joining.sent() {
+                if now - joining.since >= HOLD_MS {
+                    self.expire(state, local);
+                    changed = true;
+                }
+                continue;
+            }
+            if now - joining.since < SETTLE_MS {
+                continue;
+            }
+            changed = true;
+            if !linked || busy(&self.services, local).await {
+                release(owner, &joining.url);
+                state.file.adoption.joining.remove(&local);
+                continue;
+            }
+            ready.push((local, joining));
+        }
+        (ready, changed)
     }
 
     /// 控制面：主机「本机」上要加入的本地行往前走一步（[`super::pairing::Pairing::adopt_tick`]）。模板直接建成
@@ -802,23 +820,9 @@ impl Member {
             }
         }
         changed |= self.hold_idle(&mut state, fleet, now, true).await;
-        for (local, joining) in state.file.adoption.joining.clone() {
-            if joining.sent() {
-                if now - joining.since >= HOLD_MS {
-                    self.expire(&mut state, local);
-                    changed = true;
-                }
-                continue;
-            }
-            if now - joining.since < SETTLE_MS {
-                continue;
-            }
-            changed = true;
-            if busy(&self.services, local).await {
-                release(owner, &joining.url);
-                state.file.adoption.joining.remove(&local);
-                continue;
-            }
+        let (ready, settled) = self.next_ready_joining(&mut state, now, true).await;
+        changed |= settled;
+        for (local, joining) in ready {
             match self
                 .fleet_room(controller, node, &mut state, fleet, local, now)
                 .await
@@ -904,16 +908,9 @@ impl Member {
             .await
             .map_err(|_| "读不出这个主播的设置（监控还没建好），稍后再加".to_string())?;
         let spec = room.spec.normalized();
-        check_room_spec(&spec).map_err(|e| e.message())?;
         let config = self.services.config.read().unwrap().clone();
-        if sync_downloader(&config, spec.override_cfg.clone()) {
-            return Err(SYNC_DOWNLOADER.into());
-        }
         let pool = controller.pool();
-        let node_row = store::node(pool, node)
-            .await
-            .map_err(internal)?
-            .ok_or("主机「本机」节点不在了")?;
+        let node_row = rooms::prepare_pair_room(pool, node, &config, &spec).await?;
         controller
             .check_target(&node_row, &spec, None, &[])
             .await

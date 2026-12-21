@@ -1,7 +1,7 @@
 'use client'
 import { useId, useState } from 'react'
 import Link from 'next/link'
-import useSWR from 'swr'
+import { usePolledKey } from '@/app/lib/clips'
 import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers } from 'lucide-react'
 import { Tag } from '@douyinfe/semi-ui'
 import { recordingEditorHref } from '@/app/lib/workbench'
@@ -190,17 +190,14 @@ function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFi
 
 function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
   const detailsId = useId()
-  const [pollMs, setPollMs] = useState(0)
-  const detail = useSWR(expanded && task.files == null ? ['upload-task', task.id] as const : null,
+  const detail = usePolledKey(expanded && task.files == null ? ['upload-task', task.id] as const : null,
     ([, id]) => fetchUploadQueueTask(id),
+    (latest, err) => expandedTaskFilesPollInterval(expanded, task, latest, err),
     {
-      refreshInterval: pollMs,
       refreshWhenHidden: false,
       revalidateOnFocus: isUploadTaskActive(task),
       dedupingInterval: 800,
     })
-  const wantedPollMs = expandedTaskFilesPollInterval(expanded, task, detail.data, detail.error)
-  if (wantedPollMs !== pollMs) setPollMs(wantedPollMs)
   const files = expanded ? task.files ?? detail.data?.files : undefined
   const featureSession = task.source === 'clip' || task.source === 'ha_resume'
   const featurePublication = task.source === 'clip' || task.source === 'ha_append'

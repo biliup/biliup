@@ -10,12 +10,21 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
+pub(crate) fn decompress_brotli_str(compressed: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = Vec::new();
+    brotli_decompressor::Decompressor::new(compressed, 4096)
+        .read_to_end(&mut out)
+        .expect("valid bundled brotli editor asset");
+    String::from_utf8(out).expect("valid UTF-8 bundled editor asset")
+}
+
 static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-    let schema: Value = serde_json::from_str(include_str!(concat!(
+    let raw = decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../schemas/editor/project.schema.json"
-    )))
-    .expect("bundled project schema");
+        "/../../build/editor-assets/project.schema.json.br"
+    )));
+    let schema: Value = serde_json::from_str(&raw).expect("bundled project schema");
     jsonschema::validator_for(&schema).expect("valid bundled project schema")
 });
 
@@ -59,8 +68,34 @@ pub(crate) mod suggestions;
 pub(crate) mod svg;
 pub(crate) mod text_model;
 pub(crate) mod waveform;
-fn invalid(message: &str) -> Error {
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
+}
+
+pub(crate) async fn ensure_project<'e, E>(executor: E, id: i64) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_projects WHERE id=?)")
+            .bind(id)
+            .fetch_one(executor)
+            .await?;
+    if !exists {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+pub(crate) async fn project_revision<'e, E>(executor: E, id: i64) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_scalar("SELECT revision FROM editor_projects WHERE id=?")
+        .bind(id)
+        .fetch_optional(executor)
+        .await?
+        .ok_or(Error::NotFound)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

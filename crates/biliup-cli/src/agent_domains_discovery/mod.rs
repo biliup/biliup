@@ -9,7 +9,7 @@ pub use search_cli::{
     SearchArgs, SearchFilterArgs, SearchSubcommand, TrendingArgs, TrendingSubcommand,
     execute_search, execute_trending,
 };
-pub use user_cli::{UserArgs, UserSubcommand, execute_user_bili, is_web_admin_action};
+pub use user_cli::{UserSubcommand, execute_user_bili, is_web_admin_action};
 pub use video_read_cli::{SubtitleFormatArg, VideoArgs, VideoSubcommand, execute_video};
 
 use biliup::bilibili_api::{BiliApiClient, BiliApiError, BiliApiResult};

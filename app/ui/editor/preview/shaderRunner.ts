@@ -26,18 +26,6 @@ export interface ShaderDraw {
   readonly height: number;
 }
 
-/** Why there's no WebGPU here, or undefined when there is. */
-export async function webGpuProblem(): Promise<string | undefined> {
-  const gpu = (globalThis.navigator as Navigator | undefined)?.gpu;
-  if (!gpu) return "This renderer has no WebGPU.";
-  try {
-    const adapter = await gpu.requestAdapter();
-    return adapter ? undefined : "No usable WebGPU adapter is available.";
-  } catch (error) {
-    return `WebGPU didn't start: ${(error as Error).message}`;
-  }
-}
-
 export class ShaderRunner {
   /** The device went away (a GPU reset): make a new runner. */
   lost = false;

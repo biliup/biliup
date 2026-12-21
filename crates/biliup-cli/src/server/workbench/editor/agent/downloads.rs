@@ -1,45 +1,24 @@
 //! Download/import tools use the same media registration and edit journal as manual imports.
 use super::super::{self as editor, Error, downloads, invalid, text_model::conversation::Tool};
 use super::{
-    plan, planner,
+    ToolSpec, plan, planner,
     service::{Access, RunContext, Service},
     store,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    let raw = crate::server::workbench::editor::decompress_brotli_str(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../resources/editor/agent-download-tools.json"
-    )))
-    .expect("bundled download tools")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("download schema"),
-            )
-        })
-        .collect()
+        "/../../build/editor-assets/agent-download-tools.json.br"
+    )));
+    ToolSpec::from_tools_json(&raw)
 });
 static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 impl Service {
     pub(super) async fn download_tool(
@@ -55,11 +34,7 @@ impl Service {
             id: turn,
             cancel,
         } = scope;
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知素材导入工具"))?
-            .validate(args)
-            .map_err(|e| Error::Invalid(format!("素材导入参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知素材导入工具", "素材导入参数无效：")?;
         if name == "media_downloads" {
             if let Some(id) = args["job"].as_str() {
                 let mut state = downloads::get(&self.pool, project, id).await?;

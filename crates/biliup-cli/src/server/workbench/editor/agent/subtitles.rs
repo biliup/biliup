@@ -1,14 +1,12 @@
 //! Downloadable subtitle output is project-owned; model-provided paths never reach the filesystem.
-use super::super::{self as editor, Error};
+use super::super::{self as editor, Error, invalid};
 use super::{
+    begin_turn_tx,
     service::{Access, RunContext, Service},
     speech, views,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 impl Service {
     pub(super) async fn subtitles_tool(
         &self,
@@ -112,19 +110,14 @@ impl Service {
         if cancel.is_cancelled() {
             return Err(invalid("助手已停止"));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM editor_projects WHERE id=?")
-                .bind(project)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if current != Some(saved.summary.revision) {
-            return Err(Error::Conflict);
-        }
-        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-        if !active || cancel.is_cancelled() {
-            return Err(invalid("助手已停止"));
-        }
+        let mut tx = begin_turn_tx(
+            &self.pool,
+            project,
+            turn,
+            Some(cancel),
+            Some(saved.summary.revision),
+        )
+        .await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM editor_agent_files WHERE project_id=? AND name=?)",
         )

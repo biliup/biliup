@@ -193,7 +193,7 @@ mod tests {
         ] {
             assert!(!plugin.matches(malicious));
             let req = LiveRequest {
-                client: reqwest::Client::new(),
+                client: crate::http_client(),
                 url: malicious.to_string(),
                 name: "nico".to_string(),
                 options: LiveOptions::default(),
@@ -203,7 +203,7 @@ mod tests {
         }
 
         let live = NiconicoLive::new(LiveRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: valid_url.to_string(),
             name: "nico".to_string(),
             options: LiveOptions::default(),
@@ -226,7 +226,7 @@ mod tests {
         assert!(args[..dash_pos].contains(&"--niconico-password=-leading-dash-secret".to_string()));
 
         let bad_purge = NiconicoLive::new(LiveRequest {
-            client: reqwest::Client::new(),
+            client: crate::http_client(),
             url: valid_url.to_string(),
             name: "nico".to_string(),
             options: LiveOptions::default(),

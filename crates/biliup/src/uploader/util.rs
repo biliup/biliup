@@ -6,7 +6,6 @@ use std::str::FromStr;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum SubmitOption {
-    // Client,
     App,
     Web,
     BCutAndroid,

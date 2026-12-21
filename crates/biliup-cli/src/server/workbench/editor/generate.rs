@@ -574,7 +574,7 @@ impl Jobs {
             return self.graphic(project, job, req, key, cancel).await;
         }
         let p = provider(&req.generator)?;
-        let client = reqwest::Client::builder()
+        let client = biliup::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(12 * 60))
@@ -672,7 +672,7 @@ fn without_nulls(mut value: Value) -> Value {
     }
     value
 }
-pub(super) fn random_id() -> Result<String, String> {
+pub(in crate::server::workbench) fn random_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)

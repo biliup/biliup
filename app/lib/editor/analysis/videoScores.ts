@@ -158,7 +158,6 @@ export function bestStretch(result: VideoResult, seconds = DEFAULT_BEST_SECONDS)
 }
 
 export type RankBy = "clean" | "best" | "stability" | "sharpness" | "exposure";
-export const RANK_BY: ReadonlyArray<RankBy> = ["clean", "best", "stability", "sharpness", "exposure"];
 
 /** The number a take is ranked by (higher first); unmeasured components rank last. */
 export function rankValue(scores: Scores, best: BestStretch | undefined, by: RankBy): number {

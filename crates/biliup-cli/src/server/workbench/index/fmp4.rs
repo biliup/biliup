@@ -7,12 +7,13 @@
 
 use super::{KeyframeIndex, Source, read_at};
 use bytes::Bytes;
+use std::collections::HashMap;
 use std::io::{self, SeekFrom};
 
 /// `moov` / `moof` 超过这个大小就当文件损坏。
 const MAX_META_BOX: u64 = 64 * 1024 * 1024;
 /// 单个 `trun` 允许的最大样本数（正常分片仅数十至数百帧；防止无每样本表项的畸形 `trun` 令 `count = u32::MAX`）。
-const MAX_TRUN_SAMPLES: u32 = 1_000_000;
+pub(in crate::server::workbench) const MAX_TRUN_SAMPLES: u32 = 1_000_000;
 const SAMPLE_IS_NON_SYNC: u32 = 0x0001_0000;
 
 struct BoxHeader {
@@ -60,37 +61,171 @@ fn read_box_header(
     Ok(Some(BoxHeader { kind, size, header }))
 }
 
-/// 在一段已读入内存的 box 内容里按顺序遍历子 box：`(类型, 内容)`。
-fn children(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+/// 在一段已读入内存的 box 内容里按顺序遍历子 box：`(类型, 起点, 头长, 总长)`。
+pub(in crate::server::workbench) fn iter_boxes(
+    data: &[u8],
+) -> impl Iterator<Item = ([u8; 4], usize, usize, usize)> + '_ {
+    let mut at = 0usize;
     std::iter::from_fn(move || {
-        if data.len() < 8 {
+        if at + 8 > data.len() {
             return None;
         }
-        let size32 = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
-        let kind: [u8; 4] = data[4..8].try_into().unwrap();
+        let size32 = be_u32(data, at)? as usize;
+        let kind: [u8; 4] = data[at + 4..at + 8].try_into().ok()?;
         let (size, header) = match size32 {
-            0 => (data.len(), 8),
-            1 if data.len() >= 16 => (
-                u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize,
-                16,
-            ),
+            0 => (data.len() - at, 8),
+            1 => (usize::try_from(be_u64(data, at + 8)?).ok()?, 16),
             n => (n, 8),
         };
-        if size < header || size > data.len() {
+        // `at + 8 <= data.len()`，减法不会下溢；不写成 `at + size`：坏数据里的 largesize 会让它溢出
+        if size < header || size > data.len() - at {
             return None;
         }
-        let body = &data[header..size];
-        data = &data[size..];
-        Some((kind, body))
+        let start = at;
+        at += size;
+        Some((kind, start, header, size))
     })
 }
 
-fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+/// 在一段已读入内存的 box 内容里按顺序遍历子 box：`(类型, 内容)`。
+fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    iter_boxes(data).map(|(kind, at, header, size)| (kind, &data[at + header..at + size]))
+}
+
+pub(in crate::server::workbench) fn be_u32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn be_u64(data: &[u8], at: usize) -> Option<u64> {
+pub(in crate::server::workbench) fn be_u64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::server::workbench) struct TrackDefaults {
+    pub timescale: u32,
+    pub default_duration: u32,
+    pub default_flags: u32,
+}
+
+pub(in crate::server::workbench) struct MoovInfo {
+    pub fragmented: bool,
+    pub tracks: HashMap<u32, TrackDefaults>,
+    pub video_id: Option<u32>,
+}
+
+/// 解析 `moov` 里的各轨 timescale、`trex` 默认值、视频轨 ID 以及是否存在 `mvex`。
+pub(in crate::server::workbench) fn parse_moov_info(moov: &[u8]) -> MoovInfo {
+    let mut tracks: HashMap<u32, TrackDefaults> = HashMap::new();
+    let mut video_id = None;
+    let mut fragmented = false;
+    for (kind, body) in children(moov) {
+        match &kind {
+            b"trak" => {
+                let (mut id, mut timescale, mut is_video) = (0, 0, false);
+                for (kind, body) in children(body) {
+                    match &kind {
+                        b"tkhd" => {
+                            let pos = if body.first() == Some(&1) { 20 } else { 12 };
+                            id = be_u32(body, pos).unwrap_or(0);
+                        }
+                        b"mdia" => {
+                            for (kind, body) in children(body) {
+                                match &kind {
+                                    b"mdhd" => {
+                                        let pos = if body.first() == Some(&1) { 20 } else { 12 };
+                                        timescale = be_u32(body, pos).unwrap_or(0);
+                                    }
+                                    b"hdlr" => is_video = body.get(8..12) == Some(b"vide"),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                tracks.entry(id).or_default().timescale = timescale;
+                if is_video && video_id.is_none() {
+                    video_id = Some(id);
+                }
+            }
+            b"mvex" => {
+                fragmented = true;
+                for (kind, body) in children(body) {
+                    if &kind == b"trex"
+                        && let (Some(id), Some(duration)) = (be_u32(body, 4), be_u32(body, 12))
+                    {
+                        let entry = tracks.entry(id).or_default();
+                        entry.default_duration = duration;
+                        if let Some(flags) = be_u32(body, 20) {
+                            entry.default_flags = flags;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    MoovInfo {
+        fragmented,
+        tracks,
+        video_id,
+    }
+}
+
+pub(in crate::server::workbench) struct TrunHeader {
+    pub version: u8,
+    pub flags: u32,
+    pub count: u32,
+    pub first_flags: Option<u32>,
+    pub table_start: usize,
+    pub per_sample: usize,
+}
+
+/// 校验并解析 `trun` 头部与每样本表长度，防止畸形 `sample_count` 越界或空转。
+pub(in crate::server::workbench) fn parse_trun_header(body: &[u8]) -> io::Result<TrunHeader> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+    let version = *body.first().ok_or_else(|| invalid("truncated trun"))?;
+    let flags = be_u32(body, 0).ok_or_else(|| invalid("truncated trun"))? & 0x00FF_FFFF;
+    let count = be_u32(body, 4).ok_or_else(|| invalid("truncated trun"))?;
+    if count > MAX_TRUN_SAMPLES {
+        return Err(invalid(&format!(
+            "MP4 trun sample_count {count} exceeds limit"
+        )));
+    }
+    let mut at = 8usize;
+    if flags & 0x01 != 0 {
+        at += 4;
+    }
+    let first_flags = if flags & 0x04 != 0 {
+        let v = be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
+        at += 4;
+        Some(v)
+    } else {
+        None
+    };
+    if at > body.len() {
+        return Err(invalid("truncated trun header"));
+    }
+    let per_sample = [0x100u32, 0x200, 0x400, 0x800]
+        .into_iter()
+        .filter(|f| flags & *f != 0)
+        .count()
+        * 4;
+    let table_end = (count as usize)
+        .checked_mul(per_sample)
+        .and_then(|n| at.checked_add(n))
+        .ok_or_else(|| invalid("MP4 trun sample table overflow"))?;
+    if table_end > body.len() {
+        return Err(invalid("MP4 trun sample_count exceeds box payload"));
+    }
+    Ok(TrunHeader {
+        version,
+        flags,
+        count,
+        first_flags,
+        table_start: at,
+        per_sample,
+    })
 }
 
 #[derive(Default)]
@@ -103,79 +238,22 @@ struct VideoTrack {
 
 /// 从 `moov` 内容里找视频轨。没有 `mvex`（不是分片 MP4）返回 `Unsupported`。
 fn parse_moov(moov: &[u8]) -> io::Result<Option<VideoTrack>> {
-    let mut video: Option<VideoTrack> = None;
-    let mut fragmented = false;
-    let mut trex: Vec<(u32, u32, u32)> = Vec::new();
-    for (kind, body) in children(moov) {
-        match &kind {
-            b"trak" => {
-                let mut id = 0;
-                let mut timescale = 0;
-                let mut is_video = false;
-                for (kind, body) in children(body) {
-                    match &kind {
-                        b"tkhd" => {
-                            id = if body.first() == Some(&1) {
-                                be_u32(body, 20)
-                            } else {
-                                be_u32(body, 12)
-                            }
-                            .unwrap_or(0);
-                        }
-                        b"mdia" => {
-                            for (kind, body) in children(body) {
-                                match &kind {
-                                    b"mdhd" => {
-                                        timescale = if body.first() == Some(&1) {
-                                            be_u32(body, 20)
-                                        } else {
-                                            be_u32(body, 12)
-                                        }
-                                        .unwrap_or(0);
-                                    }
-                                    b"hdlr" => is_video = body.get(8..12) == Some(b"vide"),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if is_video && video.is_none() {
-                    video = Some(VideoTrack {
-                        id,
-                        timescale,
-                        ..Default::default()
-                    });
-                }
-            }
-            b"mvex" => {
-                fragmented = true;
-                for (kind, body) in children(body) {
-                    if &kind == b"trex"
-                        && let (Some(id), Some(duration), Some(flags)) =
-                            (be_u32(body, 4), be_u32(body, 12), be_u32(body, 20))
-                    {
-                        trex.push((id, duration, flags));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !fragmented {
+    let info = parse_moov_info(moov);
+    if !info.fragmented {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "不是分片 MP4（moov 里没有 mvex），不建关键帧索引",
         ));
     }
-    if let Some(video) = video.as_mut()
-        && let Some(&(_, duration, flags)) = trex.iter().find(|(id, _, _)| *id == video.id)
-    {
-        video.default_duration = duration;
-        video.default_flags = flags;
-    }
-    Ok(video)
+    Ok(info.video_id.map(|id| {
+        let d = info.tracks.get(&id).copied().unwrap_or_default();
+        VideoTrack {
+            id,
+            timescale: d.timescale,
+            default_duration: d.default_duration,
+            default_flags: d.default_flags,
+        }
+    }))
 }
 
 struct Fragment {
@@ -242,44 +320,13 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> io::Result<Option<Fragment>> {
                     };
                 }
                 b"trun" => {
-                    let version = *body.first().ok_or_else(|| invalid("truncated trun"))?;
-                    let flags =
-                        be_u32(body, 0).ok_or_else(|| invalid("truncated trun"))? & 0x00FF_FFFF;
-                    let count = be_u32(body, 4).ok_or_else(|| invalid("truncated trun"))?;
-                    if count > MAX_TRUN_SAMPLES {
-                        return Err(invalid(&format!(
-                            "MP4 trun sample_count {count} exceeds limit"
-                        )));
-                    }
-                    let mut at = 8usize;
-                    if flags & 0x01 != 0 {
-                        at += 4;
-                    }
-                    let run_first_flags = if flags & 0x04 != 0 {
-                        let v = be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
-                        at += 4;
-                        Some(v)
-                    } else {
-                        None
-                    };
-                    if at > body.len() {
-                        return Err(invalid("truncated trun header"));
-                    }
-                    let per_sample = [0x100u32, 0x200, 0x400, 0x800]
-                        .into_iter()
-                        .filter(|f| flags & *f != 0)
-                        .count()
-                        * 4;
-                    let table_end = (count as usize)
-                        .checked_mul(per_sample)
-                        .and_then(|n| at.checked_add(n))
-                        .ok_or_else(|| invalid("MP4 trun sample table overflow"))?;
-                    if table_end > body.len() {
-                        return Err(invalid("MP4 trun sample_count exceeds box payload"));
-                    }
-                    if per_sample == 0 {
+                    let trun = parse_trun_header(body)?;
+                    let mut at = trun.table_start;
+                    let flags = trun.flags;
+                    let count = trun.count;
+                    if trun.per_sample == 0 {
                         if count > 0 && first_flags.is_none() {
-                            first_flags = Some(run_first_flags.unwrap_or(default_flags));
+                            first_flags = Some(trun.first_flags.unwrap_or(default_flags));
                             first_cto = 0;
                         }
                         duration = duration
@@ -306,7 +353,7 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> io::Result<Option<Fragment>> {
                             if flags & 0x800 != 0 {
                                 let raw =
                                     be_u32(body, at).ok_or_else(|| invalid("truncated trun"))?;
-                                cto = if version == 0 {
+                                cto = if trun.version == 0 {
                                     raw as i64
                                 } else {
                                     raw as i32 as i64
@@ -315,7 +362,7 @@ fn parse_moof(moof: &[u8], track: &VideoTrack) -> io::Result<Option<Fragment>> {
                             }
                             if i == 0 && first_flags.is_none() {
                                 first_flags = Some(
-                                    run_first_flags.or(sample_flags).unwrap_or(default_flags),
+                                    trun.first_flags.or(sample_flags).unwrap_or(default_flags),
                                 );
                                 first_cto = cto;
                             }

@@ -110,6 +110,19 @@ async fn stale_render_completion_cannot_replace_new_clip_product() {
     )
     .await
     .unwrap();
+    async fn insert_job(pool: &ConnectionPool, session: i64, job_id: i64, clip_id: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO render_jobs(id,session_id,clip_id,state,phase,spec_json,created_at,updated_at)
+             VALUES(?,?,?,'running','rendering','{\"in_ms\":1000,\"out_ms\":2000}',5,5)",
+        )
+        .bind(job_id)
+        .bind(session)
+        .bind(clip_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    insert_job(&pool, session, 10, Some(clip.id)).await;
     assert!(
         begin_render_export(&pool, clip.id, 10, 6)
             .await
@@ -122,20 +135,26 @@ async fn stale_render_completion_cannot_replace_new_clip_product() {
             .unwrap()
     );
     assert!(
+        crate::server::workbench::renders::store::terminal(
+            &pool,
+            10,
+            "cancelled",
+            Some("cancelled"),
+            7
+        )
+        .await
+        .unwrap()
+    );
+    insert_job(&pool, session, 11, Some(clip.id)).await;
+    insert_job(&pool, session, 12, None).await;
+    assert!(
         begin_render_export(&pool, clip.id, 11, 8)
             .await
             .unwrap()
             .is_some()
     );
-    let old = Exported {
-        cut_in_ms: 1000,
-        cut_out_ms: 2000,
-        output_path: "old.mp4".into(),
-        output_bytes: 1,
-        duration_ms: 1000,
-    };
     assert!(
-        !finish_render_export(&pool, clip.id, 10, &old, 9)
+        !crate::server::workbench::renders::store::finish(&pool, 10, "old.mp4", 1, 1000, 9)
             .await
             .unwrap()
     );
@@ -144,12 +163,16 @@ async fn stale_render_completion_cannot_replace_new_clip_product() {
             .await
             .unwrap()
     );
-    let new = Exported {
-        output_path: "new.mp4".into(),
-        ..old
-    };
     assert!(
-        finish_render_export(&pool, clip.id, 11, &new, 10)
+        crate::server::workbench::renders::store::finish(&pool, 12, "other.mp4", 1, 1000, 9)
+            .await
+            .unwrap()
+    );
+    let current = get(&pool, clip.id).await.unwrap().unwrap();
+    assert_eq!(current.state, State::Exporting);
+    assert_eq!(current.output_path, None);
+    assert!(
+        crate::server::workbench::renders::store::finish(&pool, 11, "new.mp4", 1, 1000, 10)
             .await
             .unwrap()
     );
