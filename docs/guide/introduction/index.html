@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="x-ua-compatible" content="ie=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+
+  <link rel="preload" as="font" href="/biliup/fonts/vendor/jost/jost-v4-latin-regular.woff2" type="font/woff2" crossorigin>
+  <link rel="preload" as="font" href="/biliup/fonts/vendor/jost/jost-v4-latin-700.woff2"  type="font/woff2" crossorigin>
+
+
+<link rel="stylesheet" href="/biliup/main.css">
+
+
+
+  
+  
+    
+  
+
+  
+  
+    
+    
+  
+  
+  
+    
+  
+  
+  
+  
+    
+  
+  
+  
+
+
+  <meta name="robots" content="index, follow">
+  <meta name="googlebot" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+  <meta name="bingbot" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+
+
+	
+
+
+	
+
+<title>Introduction | Biliup</title>
+<meta name="description" content="biliup 安装、Docker 部署、配置与使用指南">
+<link rel="canonical" href="/biliup/docs/guide/introduction/">
+
+
+  <meta name="twitter:card" content="summary_large_image">
+  
+    <meta name="twitter:image" content="/biliup/doks.png">
+  
+  <meta name="twitter:title" content="Introduction">
+  <meta name="twitter:description" content="biliup 安装、Docker 部署、配置与使用指南">
+  <meta name="twitter:site" content="@aaranxu">
+  <meta name="twitter:creator" content="@aaranxu">
+  
+  <meta property="og:title" content="Introduction">
+  <meta property="og:description" content="biliup 安装、Docker 部署、配置与使用指南">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="/biliup/docs/guide/introduction/">
+
+  
+    <meta property="og:image" content="/biliup/doks.png">
+  
+
+  <meta property="og:updated_time" content="2026-12-16T00:00:00+00:00">
+  <meta property="og:site_name" content="Introduction">
+
+  
+
+  
+
+  
+  <meta property="article:publisher" content="https://www.facebook.com/ichunyun">
+  <meta property="article:author" content="https://www.facebook.com/ichunyun">
+  <meta property="og:locale" content="en_US">
+
+
+
+
+
+  
+
+
+
+
+
+<script type="application/ld+json">
+  {
+    "@context": "http://schema.org",
+    "@type": "BreadcrumbList",
+    
+      
+      
+        
+        
+        
+        
+        
+        
+        
+        
+          {
+            "@type": "ListItem",
+            "position":  1 ,
+            "name": "Home",
+            "item": "/biliup:///biliup/"
+          },
+          
+          
+          {
+            "@type": "ListItem",
+            "position":  2 ,
+            "name": "Docs",
+            "item": "/biliup:///biliup/docs/"
+          },
+        
+      
+        
+        
+        
+        
+        
+        
+        
+        
+          
+          
+          {
+            "@type": "ListItem",
+            "position":  3 ,
+            "name": "Guide",
+            "item": "/biliup:///biliup/docs/guide/"
+          },
+        
+      
+        
+        
+        
+        
+        
+        
+        
+        
+          
+          
+          {
+            "@type": "ListItem",
+            "position":  4 ,
+            "name": "Introduction",
+            "item": "/biliup:///biliup/docs/guide/introduction/"
+          },
+        
+      
+    
+  }
+</script>
+
+
+
+
+
+
+  <meta name="theme-color" content="#fff">
+  <link rel="apple-touch-icon" sizes="180x180" href="/biliup/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/biliup/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/biliup/favicon-16x16.png">
+  
+    <link rel="manifest" href="/biliup/site.webmanifest" crossorigin>
+  
+
+
+  
+
+</head>
+
+  
+
+<body class="docs single">
+  
+  
+  
+  
+<div class="header-bar fixed-top"></div>
+<header class="navbar fixed-top navbar-expand-md navbar-light">
+	<div class="container">
+		<input class="menu-btn order-0" type="checkbox" id="menu-btn">
+		<label class="menu-icon d-md-none" for="menu-btn"><span class="navicon"></span></label>
+		<a class="navbar-brand order-1 order-md-0 me-auto" href="/biliup">Biliup</a>
+		<button id="mode" class="btn btn-link order-2 order-md-4" type="button" aria-label="Toggle mode">
+			<span class="toggle-dark"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-moon"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
+			<span class="toggle-light"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-sun"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg></span>
+		</button>
+		<ul class="navbar-nav fork-me order-3 order-md-5">
+			
+				
+					<li class="nav-item">
+						<a class="nav-link" href="https://biliup.github.io/"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-twitter"><path d="M23 3a10.9 10.9 0 0 1-3.14 1.53 4.48 4.48 0 0 0-7.86 3v1A10.66 10.66 0 0 1 3 4s-4 9 5 13a11.64 11.64 0 0 1-7 2c9 5 20 0 20-11.5a4.5 4.5 0 0 0-.08-.83A7.72 7.72 0 0 0 23 3z"></path></svg><span class="ms-2 visually-hidden">Twitter</span></a>
+					</li>
+				
+					<li class="nav-item">
+						<a class="nav-link" href="https://github.com/biliup/biliup"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-github"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path></svg><span class="ms-2 visually-hidden">GitHub</span></a>
+					</li>
+				
+			
+		</ul>
+		<div class="collapse navbar-collapse order-4 order-md-1">
+			<ul class="navbar-nav main-nav me-auto order-5 order-md-2">
+				
+					
+				
+				
+				
+					
+						<li class="nav-item docs active">
+							<a class="nav-link" href="/biliup/docs/getting-started/introduction/">Docs</a>
+						</li>
+					
+						<li class="nav-item">
+							<a class="nav-link" href="/biliup/blog/">Blog</a>
+						</li>
+					
+				
+			</ul>
+			<div class="break order-6 d-md-none"></div>
+			
+				<form class="navbar-form flex-grow-1 order-7 order-md-3">
+					<input id="userinput" class="form-control is-search" type="search" placeholder="Search docs..."
+						aria-label="Search docs..." autocomplete="off">
+					<div id="suggestions" class="shadow bg-white rounded"></div>
+				</form>
+			
+		</div>
+	</div>
+</header>
+
+
+
+  
+<div class="wrap container" role="document">
+  <div class="content">
+    <div class="row flex-xl-nowrap">
+	  
+<div class="col-lg-5 col-xl-4 docs-sidebar">
+	<nav class="docs-links" aria-label="Main navigation">
+			
+			
+			
+			
+					
+					
+					
+							<h3>使用指南</h3>
+							<ul class="list-unstyled">
+							                           
+									<li><a class="docs-link" href="/biliup/docs/getting-started/introduction/">说明</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/getting-started/quick-start/">Quick Start</a></li>
+							
+					</ul>
+					
+					
+					
+					
+							<h3>Getting Started</h3>
+							<ul class="list-unstyled">
+							                           
+									<li><a class="docs-link active" href="/biliup/docs/guide/introduction/">Introduction</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/guide/changelog/">更新日志</a></li>
+							
+					</ul>
+					
+					
+					
+					
+							<h3>Contributing</h3>
+							<ul class="list-unstyled">
+							                           
+									<li><a class="docs-link" href="/biliup/docs/contributing/how-to-contribute/">How to Contribute</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/contributing/code-of-conduct/">Code of Conduct</a></li>
+							
+					</ul>
+					
+					
+					
+					
+							<h3>Help</h3>
+							<ul class="list-unstyled">
+							                           
+									<li><a class="docs-link" href="/biliup/docs/help/faq/">FAQ</a></li>
+							
+					</ul>
+					
+					
+					
+					
+							<h3>教程</h3>
+							<ul class="list-unstyled">
+							                           
+									<li><a class="docs-link" href="/biliup/docs/tutorials/douyu-cookie-guide/">斗鱼登录、Cookie 续期与画质设置</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/tutorials/recording-and-masking/">录制分段、画面遮挡与本地合并</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/tutorials/mesio-media-proxy/">按直播间设置 Mesio 媒体代理</a></li>
+							                           
+									<li><a class="docs-link" href="/biliup/docs/tutorials/post-recording-render/">录后弹幕合成</a></li>
+							
+					</ul>
+					
+					
+			
+	</nav>
+</div>
+
+	  
+  
+  <nav class="docs-toc d-none d-xl-block col-xl-3" aria-label="Secondary navigation">
+  	<div class="page-links">
+  			<h3>On this page</h3>
+  			<nav id="TableOfContents">
+  					<ul>
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#xiang-xi-an-zhuang-jiao-cheng">详细安装教程:</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#installation">INSTALLATION</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#dockershi-yong-hammer">Docker使用 🔨</a></li>
+  							
+  									<ul>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#fang-shi-yi-shi-yong-docker-compose-huo-la-qu-guan-fang-jing-xiang">方式一 使用 Docker Compose 或拉取官方镜像</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#fang-shi-er-shou-dong-gou-jian-jing-xiang">方式二 手动构建镜像</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#jin-ru-rong-qi-package">进入容器 📦</a></li>
+  											
+  									</ul>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#cong-yuan-ma-yun-xing-biliup">从源码运行biliup</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#yamlpei-zhi-wen-jian-shi-li">yaml配置文件示例</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#embedding-biliup">EMBEDDING BILIUP</a></li>
+  							
+  									<ul>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#shang-chuan">上传</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#xia-zai">下载</a></li>
+  											
+  									</ul>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#shi-yong-jian-yi">使用建议</a></li>
+  							
+  									<ul>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#1-vpsshang-chuan-xian-lu-xuan-ze">1. VPS上传线路选择</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#2-deng-lu-fang-an">2. 登录方案</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#3-tui-jian-biliuppei-zhi">3. 推荐biliup配置</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#4-guan-yu-lu-zhi-de-xmldan-mu-wen-jian-ru-he-shi-yong">4. 关于录制的XML弹幕文件如何使用</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#5-lu-zhi-zhong-duan-shi-de-wei-wan-cheng-lu-xiang">5. 录制中断时的未完成录像</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#6-lu-zhi-fen-duan-hua-mian-zhe-dang-he-ben-di-he-bing">6. 录制分段、画面遮挡和本地合并</a></li>
+  											
+  											<li><a href="/biliup/docs/guide/introduction/#7-dou-yu-lu-zhi-zhong-de-non-monotonous-dts-ri-zhi">7. 斗鱼录制中的 Non-monotonous DTS 日志</a></li>
+  											
+  									</ul>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#ping-tai-kuo-zhan-yu-chu-li-gou-zi">平台扩展与处理钩子</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#linuxxia-pei-zhi-kai-ji-zi-qi">LINUX下配置开机自启</a></li>
+  							
+  							
+  							<li><a href="/biliup/docs/guide/introduction/#deprecated">Deprecated</a></li>
+  							
+  							
+  					</ul>
+  			</nav>
+  	</div>
+  </nav>
+  
+
+      <main class="docs-content col-lg-11 col-xl-9">
+        <h1>Introduction</h1>
+        <p class="lead"> <a href="https://github.com/biliup/biliup">biliup</a>是一套集直播录制、弹幕保存、工作台剪辑压制与自动化 B 站投稿于一体的工具集，支持多 P 投稿、线路选择、并发控制、多机 Fleet 协同与边录边传。</p>
+        <h2 id="xiang-xi-an-zhuang-jiao-cheng">详细安装教程:</h2>
+<ul>
+<li><a href="https://www.bilibili.com/video/BV1jB4y1p7TK/">快速上手视频教程</a> by <a href="https://github.com/by123456by">@milk</a></li>
+<li><a href="https://blog.waitsaber.org/archives/129">Ubuntu</a> 、<a href="https://blog.waitsaber.org/archives/163">CentOS</a>
+、<a href="https://blog.waitsaber.org/archives/169">Windows</a> 教程 by <a href="https://github.com/waitsaber">@waitsaber</a></li>
+<li><a href="https://blog.waitsaber.org/archives/167">常见问题解决方案</a> by <a href="https://github.com/waitsaber">@waitsaber</a></li>
+</ul>
+<h2 id="installation">INSTALLATION</h2>
+<p>当前 <code>biliup</code> 为原生 Rust 构建（内嵌 WebUI 及 <code>mesio</code>、<code>stream-gears</code> 下载引擎），运行录制服务和命令行<strong>无需安装 Python</strong>。</p>
+<blockquote>
+<ul>
+<li>PyPI 上的 <code>pip install biliup</code> 仅提供 <code>stream_gears</code> Python 编程接口绑定，<strong>不包含</strong> <code>biliup</code> 命令行入口或 Web 录制服务。</li>
+<li>当前 Rust 版斗鱼插件内置网页播放签名，无需额外安装 JavaScript 解释器。部分房间的原画需配置网页版 Cookie；HEVC 录制请使用 mesio、stream-gears 或兼容的新版 FFmpeg。详见 <a href="/biliup/docs/tutorials/douyu-cookie-guide/">斗鱼 Cookie 与画质设置</a>。</li>
+</ul>
+</blockquote>
+<ol>
+<li>安装 <strong>biliup</strong>：
+<ul>
+<li><strong>Windows 桌面版</strong>：从 <a href="https://github.com/biliup/biliup/releases/latest">GitHub Releases</a> 下载 <code>biliup_*_x64-setup.exe</code>（或 <code>.msi</code>）安装即可，内置 FFmpeg，无需额外依赖。</li>
+<li><strong>原生命令行（Linux / macOS / Windows）</strong>：从 <a href="https://github.com/biliup/biliup/releases/latest">GitHub Releases</a> 下载对应平台的 <code>biliupR-*</code> 压缩包，解压后将可执行文件 <code>biliup</code> 与同目录的 <code>render-tools/</code>（随包中文字体与 Emoji 字体）一并保留在安装目录并加入 <code>PATH</code>。</li>
+<li><strong>npm（跨平台）</strong>：直接运行 <code>npx @biliup/cli server --auth</code>，或全局安装 <code>npm i -g @biliup/cli</code> 后运行 <code>biliup server --auth</code>。</li>
+</ul>
+</li>
+<li>（可选）创建配置文件 <strong><a href="https://github.com/biliup/biliup/tree/master/public/config.toml">config.toml</a></strong>（也可启动后直接在 WebUI 中配置并持久化至 <code>data/data.sqlite3</code>）：<pre data-lang="toml" style="background-color:#2e3440;color:#d8dee9;" class="language-toml "><code class="language-toml" data-lang="toml"><span>[streamers</span><span style="color:#eceff4;">.</span><span style="color:#a3be8c;">&quot;1xx直播录像&quot;</span><span>] </span><span style="color:#616e88;"># 替换 1xx直播录像 为主播名
+</span><span style="color:#81a1c1;">url </span><span>= [</span><span style="color:#a3be8c;">&quot;https://www.twitch.tv/1xx&quot;</span><span>]
+</span><span style="color:#81a1c1;">tags </span><span>= [</span><span style="color:#a3be8c;">&quot;biliup&quot;</span><span>]
+</span><span>
+</span><span>[streamers</span><span style="color:#eceff4;">.</span><span style="color:#a3be8c;">&quot;2xx直播录像&quot;</span><span>] </span><span style="color:#616e88;"># 注意不能与其他主播名重复
+</span><span style="color:#81a1c1;">url </span><span>= [</span><span style="color:#a3be8c;">&quot;https://www.twitch.tv/2xx&quot;</span><span>]
+</span><span style="color:#81a1c1;">tags </span><span>= [</span><span style="color:#a3be8c;">&quot;biliup&quot;</span><span>]
+</span></code></pre>
+</li>
+<li>启动与使用 <strong>biliup</strong>：</li>
+</ol>
+<pre data-lang="shell" style="background-color:#2e3440;color:#d8dee9;" class="language-shell "><code class="language-shell" data-lang="shell"><span># 启动 Web 服务（默认仅监听本机 127.0.0.1:19159）
+</span><span>$ biliup server --auth
+</span><span># 需要从局域网或远程访问时，显式绑定 0.0.0.0（非回环地址必须同时开启 --auth）
+</span><span>$ biliup server --bind 0.0.0.0 --auth
+</span><span># 指定配置文件启动服务
+</span><span>$ biliup server --auth --config ./config.toml
+</span><span># 命令行登录 B 站并生成 cookies.json
+</span><span>$ biliup login
+</span><span># 查看版本与命令帮助
+</span><span>$ biliup --version
+</span><span>$ biliup --help
+</span><span>$ biliup server --help
+</span></code></pre>
+<p>配置文件同时支持 TOML 与 YAML 格式，完整示例详见 <a href="https://github.com/biliup/biliup/tree/master/public/config.toml">config.toml</a> 与 <a href="https://github.com/biliup/biliup/tree/master/public/config.yaml">config.yaml</a>。
+<strong>FFmpeg</strong> 在使用 <code>ffmpeg</code> 下载器、画面遮挡、弹幕压制或精确剪辑时作为依赖；YouTube、niconico 等平台及通用适配器依赖 <code>yt-dlp</code> 或 <code>streamlink</code>（Docker 镜像均已内置）。如果还有问题可以 <a href="https://github.com/biliup/biliup/discussions/58#discussioncomment-2388776">加群讨论</a>。</p>
+<blockquote>
+<p>使用上传功能需要登录 B 站：可在 WebUI「投稿管理 → 新增账号」中直接扫码登录（凭据保存在 <code>data/&lt;mid&gt;.json</code>），或在命令行执行 <code>biliup login</code> 获取 <code>cookies.json</code>。请定期备份工作目录下的 <code>data/</code>（含 <code>data/data.sqlite3</code>）。</p>
+</blockquote>
+<blockquote>
+<p>首次使用 <code>--auth</code> 打开 WebUI 时，页面会引导初始化管理员密码（默认管理员用户名为 <code>biliup</code>）。若通过 HTTPS 反向代理访问，请附加 <code>--secure-session-cookie</code>；直接通过 HTTP 访问时不要开启该参数。</p>
+</blockquote>
+<blockquote>
+<p>原生 <code>biliup server</code> 在前台运行，Linux 服务器推荐使用下方 <code>systemd</code> 或 Docker 托管后台运行并自动重启。</p>
+</blockquote>
+<h2 id="dockershi-yong-hammer">Docker使用 🔨</h2>
+<h3 id="fang-shi-yi-shi-yong-docker-compose-huo-la-qu-guan-fang-jing-xiang">方式一 使用 Docker Compose 或拉取官方镜像</h3>
+<blockquote>
+<p>请注意替换 <code>/host/path</code> 为宿主机数据与录像保存目录。镜像 <code>ENTRYPOINT</code> 为 <code>biliup</code>，默认命令已内置 <code>server --bind 0.0.0.0 --auth</code>，<strong>不支持</strong>旧版 <code>--password</code> 命令行参数；首次启动后请立即访问 <code>http://&lt;服务器IP&gt;:19159</code> 设置管理员密码（用户名固定为 <code>biliup</code>）。</p>
+</blockquote>
+<ul>
+<li>使用仓库自带的 <code>docker-compose.yml</code> 启动（默认将当前目录 <code>./data</code> 挂载到 <code>/opt</code>）：</li>
+</ul>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#88c0d0;">docker</span><span> compose up -d
+</span></code></pre>
+<ul>
+<li>使用 <code>docker run</code> 直接启动：</li>
+</ul>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#88c0d0;">docker</span><span> run -d --name biliup </span><span style="color:#81a1c1;">\
+</span><span>  --restart unless-stopped </span><span style="color:#81a1c1;">\
+</span><span>  -p 19159:19159 </span><span style="color:#81a1c1;">\
+</span><span>  -v /host/path:/opt </span><span style="color:#81a1c1;">\
+</span><span>  ghcr.io/biliup/caution:latest
+</span></code></pre>
+<ul>
+<li>使用自定义配置文件启动（覆盖命令时必须保留 <code>--bind 0.0.0.0 --auth</code>，否则宿主机端口映射无法访问容器内服务）：</li>
+</ul>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#616e88;"># 在挂载目录准备配置文件 /host/path/config.toml
+</span><span style="color:#88c0d0;">docker</span><span> run -d --name biliup </span><span style="color:#81a1c1;">\
+</span><span>  --restart unless-stopped </span><span style="color:#81a1c1;">\
+</span><span>  -p 19159:19159 </span><span style="color:#81a1c1;">\
+</span><span>  -v /host/path:/opt </span><span style="color:#81a1c1;">\
+</span><span>  ghcr.io/biliup/caution:latest </span><span style="color:#81a1c1;">\
+</span><span>  server --bind 0.0.0.0 --auth --config /opt/config.toml
+</span></code></pre>
+<h3 id="fang-shi-er-shou-dong-gou-jian-jing-xiang">方式二 手动构建镜像</h3>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#88c0d0;">cd</span><span> biliup
+</span><span style="color:#88c0d0;">docker</span><span> build -t biliup .
+</span><span style="color:#88c0d0;">docker</span><span> run -d --name biliup -p 19159:19159 -v /host/path:/opt biliup
+</span></code></pre>
+<h3 id="jin-ru-rong-qi-package">进入容器 📦</h3>
+<ol>
+<li>查看运行中的容器：</li>
+</ol>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#88c0d0;">docker</span><span> ps
+</span></code></pre>
+<ol start="2">
+<li>进入容器终端：</li>
+</ol>
+<pre data-lang="bash" style="background-color:#2e3440;color:#d8dee9;" class="language-bash "><code class="language-bash" data-lang="bash"><span style="color:#88c0d0;">docker</span><span> exec -it biliup /bin/bash
+</span></code></pre>
+<h2 id="cong-yuan-ma-yun-xing-biliup">从源码运行biliup</h2>
+<ul>
+<li>克隆仓库：<code>git clone https://github.com/biliup/biliup.git &amp;&amp; cd biliup</code></li>
+<li>构建前端静态产物（需 Node.js ≥ 20.9，<code>biliup-cli</code> 编译时通过 <code>rust-embed</code> 内嵌 <code>out/</code>）：<pre data-lang="shell" style="background-color:#2e3440;color:#d8dee9;" class="language-shell "><code class="language-shell" data-lang="shell"><span>$ npm ci
+</span><span>$ npm run build
+</span></code></pre>
+</li>
+<li>编译并运行原生 CLI / 服务端（需 Rust ≥ 1.95）：<pre data-lang="shell" style="background-color:#2e3440;color:#d8dee9;" class="language-shell "><code class="language-shell" data-lang="shell"><span>$ cargo build --locked --release -p biliup-cli --bin biliup
+</span><span>$ ./target/release/biliup server --auth
+</span></code></pre>
+</li>
+<li>前端独立热更新调试：<code>npm run dev</code>（访问 <code>http://localhost:3000</code>）</li>
+<li>（可选）本地开发安装 Python API 绑定：<code>maturin develop -m crates/stream-gears/Cargo.toml</code></li>
+</ul>
+<h2 id="yamlpei-zhi-wen-jian-shi-li">yaml配置文件示例</h2>
+<p>可选项见<a href="https://github.com/biliup/biliup/tree/master/public/config.yaml">完整配置文件</a>,
+tid投稿分区见<a href="https://github.com/biliup/biliup/wiki">Wiki</a>；可选 <code>tid_v2</code> 指定新版分区 ID（与旧版 <code>tid</code> 可同时设置）</p>
+<pre data-lang="yaml" style="background-color:#2e3440;color:#d8dee9;" class="language-yaml "><code class="language-yaml" data-lang="yaml"><span style="color:#8fbcbb;">streamers</span><span style="color:#eceff4;">:
+</span><span>    </span><span style="color:#8fbcbb;">xxx直播录像</span><span style="color:#eceff4;">:
+</span><span>        </span><span style="color:#8fbcbb;">url</span><span style="color:#eceff4;">:
+</span><span>            - </span><span style="color:#a3be8c;">https://www.twitch.tv/xxx
+</span><span>        </span><span style="color:#8fbcbb;">tags</span><span style="color:#eceff4;">:
+</span><span>            - </span><span style="color:#a3be8c;">biliup
+</span></code></pre>
+<h2 id="embedding-biliup">EMBEDDING BILIUP</h2>
+<p>如果只需要在 Python 脚本中嵌入上传、登录或直链录制能力，可通过 <code>pip install biliup</code> 安装 <code>stream_gears</code> 原生扩展包：</p>
+<h3 id="shang-chuan">上传</h3>
+<p>使用 <code>stream_gears.upload</code> 上传并投稿视频：</p>
+<pre data-lang="python" style="background-color:#2e3440;color:#d8dee9;" class="language-python "><code class="language-python" data-lang="python"><span style="color:#81a1c1;">import </span><span>stream_gears
+</span><span>
+</span><span>stream_gears</span><span style="color:#81a1c1;">.</span><span style="color:#88c0d0;">upload</span><span>(
+</span><span>    video_path</span><span style="color:#81a1c1;">=</span><span>file_list</span><span style="color:#eceff4;">,
+</span><span>    cookie_file</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;bili.cookie&quot;</span><span style="color:#eceff4;">,
+</span><span>    title</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;视频标题&quot;</span><span style="color:#eceff4;">,
+</span><span>    tid</span><span style="color:#81a1c1;">=</span><span style="color:#b48ead;">171</span><span style="color:#eceff4;">,  </span><span style="color:#616e88;"># 视频分区；可选传入 tid_v2=2102 指定新版分区 ID
+</span><span>    tag</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;星际争霸2,电子竞技&quot;</span><span style="color:#eceff4;">,
+</span><span>    copyright</span><span style="color:#81a1c1;">=</span><span style="color:#b48ead;">2</span><span style="color:#eceff4;">,
+</span><span>    source</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;添加转载地址说明&quot;</span><span style="color:#eceff4;">,
+</span><span>    desc</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;视频简介&quot;</span><span style="color:#eceff4;">,
+</span><span>    dynamic</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;动态内容&quot;</span><span style="color:#eceff4;">,
+</span><span>    cover</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;/cover_path&quot;</span><span style="color:#eceff4;">,
+</span><span>    dtime</span><span style="color:#81a1c1;">=</span><span style="color:#b48ead;">14400</span><span style="color:#eceff4;">,  </span><span style="color:#616e88;"># 延后时间，单位秒（4小时~15天）
+</span><span>    line</span><span style="color:#81a1c1;">=None</span><span style="color:#eceff4;">,  </span><span style="color:#616e88;"># None 为 AUTO 自动选线，或指定 stream_gears.UploadLine.*
+</span><span>    limit</span><span style="color:#81a1c1;">=</span><span style="color:#b48ead;">3</span><span style="color:#eceff4;">,
+</span><span>)
+</span></code></pre>
+<h3 id="xia-zai">下载</h3>
+<pre data-lang="python" style="background-color:#2e3440;color:#d8dee9;" class="language-python "><code class="language-python" data-lang="python"><span style="color:#81a1c1;">import </span><span>stream_gears
+</span><span>
+</span><span>segment </span><span style="color:#81a1c1;">= </span><span>stream_gears</span><span style="color:#81a1c1;">.</span><span style="color:#88c0d0;">PySegment</span><span>()
+</span><span>segment</span><span style="color:#81a1c1;">.</span><span>time </span><span style="color:#81a1c1;">= </span><span style="color:#b48ead;">600  </span><span style="color:#616e88;"># 按 600 秒分段
+</span><span>
+</span><span>stream_gears</span><span style="color:#81a1c1;">.</span><span style="color:#88c0d0;">download</span><span>(
+</span><span>    url</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;https://example.com/live.flv&quot;</span><span style="color:#eceff4;">,
+</span><span>    header_map</span><span style="color:#81a1c1;">=</span><span>{</span><span style="color:#a3be8c;">&quot;user-agent&quot;</span><span style="color:#eceff4;">: </span><span style="color:#a3be8c;">&quot;Mozilla/5.0&quot;</span><span>}</span><span style="color:#eceff4;">,
+</span><span>    file_name</span><span style="color:#81a1c1;">=</span><span style="color:#a3be8c;">&quot;recording_</span><span style="color:#ebcb8b;">%Y</span><span style="color:#a3be8c;">-</span><span style="color:#ebcb8b;">%m</span><span style="color:#a3be8c;">-</span><span style="color:#ebcb8b;">%d</span><span style="color:#a3be8c;">T</span><span style="color:#ebcb8b;">%H</span><span style="color:#a3be8c;">_</span><span style="color:#ebcb8b;">%M</span><span style="color:#a3be8c;">_</span><span style="color:#ebcb8b;">%S</span><span style="color:#a3be8c;">&quot;</span><span style="color:#eceff4;">,
+</span><span>    segment</span><span style="color:#81a1c1;">=</span><span>segment</span><span style="color:#eceff4;">,
+</span><span>    proxy</span><span style="color:#81a1c1;">=None</span><span style="color:#eceff4;">,
+</span><span>)
+</span></code></pre>
+<h2 id="shi-yong-jian-yi">使用建议</h2>
+<h3 id="1-vpsshang-chuan-xian-lu-xuan-ze">1. VPS上传线路选择</h3>
+<p>国内VPS网络费用较高，建议使用国外VPS，根据机器的硬盘等资源设置合理并发量。</p>
+<p>b站上传目前有两种模式，分别为bup和bupfetch模式。</p>
+<blockquote>
+<p>bup：国内常用模式，视频直接上传到b站投稿系统。</p>
+<p>bupfetch：目前见于国外网络环境，视频首先上传至第三方文件系统，上传结束后通知bilibili投稿系统，再由b站投稿系统从第三方系统拉取视频，以保证某些地区用户的上传体验。</p>
+</blockquote>
+<p>bup模式支持的上传方式为upos，其线路有：</p>
+<ul>
+<li>ws（网宿）</li>
+<li>qn（七牛）</li>
+<li>bda2（百度）</li>
+</ul>
+<p>bupfetch模式支持的上传方式及线路有：</p>
+<ul>
+<li><del>kodo（七牛）已失效</del></li>
+<li><del>gcs (谷歌）已失效</del></li>
+<li><del>bos (百度）已失效</del></li>
+</ul>
+<p>国内基本选择upos模式的bda2线路，国外多为upos模式的ws和qn线路。bilibili采用客户端和服务器端线路探测相结合的方式，服务器会返回可选线路，客户端上传前会先发包测试选择一条延迟最低的线路，保证各个地区的上传质量。</p>
+<h3 id="2-deng-lu-fang-an">2. 登录方案</h3>
+<p>推荐使用 WebUI「投稿管理 → 新增账号」扫码登录或命令行 <code>biliup login</code>（支持扫码登录、短信登录、浏览器登录及网页 Cookie 登录），登录凭据保存在 <code>data/&lt;mid&gt;.json</code> 或 <code>cookies.json</code> 中并支持自动续期与 <code>biliup renew</code> 刷新。</p>
+<h3 id="3-tui-jian-biliuppei-zhi">3. 推荐biliup配置</h3>
+<p>合理控制下载与上传并发数，并结合「空间配置」中的 <code>retention_hours</code>（投稿后保留时长）与 <code>min_free_space</code>（最小剩余磁盘水位）避免磁盘占满。</p>
+<h3 id="4-guan-yu-lu-zhi-de-xmldan-mu-wen-jian-ru-he-shi-yong">4. 关于录制的XML弹幕文件如何使用</h3>
+<p>使用方法有很多种：</p>
+<ul>
+<li>直接在 biliup Web「剪辑台 → 直播场次 → 回看」中预览弹幕，或将遮挡图层与弹幕一次压制导出为 MP4，详见<a href="/biliup/docs/tutorials/post-recording-render/">录后弹幕合成</a></li>
+<li>使用 <a href="https://github.com/hihkm/DanmakuFactory">DanmakuFactory</a> 将XML弹幕文件转化为ASS字幕文件，然后使用一般播放器外挂加载字幕</li>
+<li><a href="https://alist.nn.ci/zh/">AList</a> 检测到同文件夹下的XML文件会自动挂载弹幕，实现带弹幕的录播效果</li>
+<li>使用 <a href="https://www.dandanplay.com/">弹弹play</a> 可直接挂载XML弹幕文件观看</li>
+</ul>
+<h3 id="5-lu-zhi-zhong-duan-shi-de-wei-wan-cheng-lu-xiang">5. 录制中断时的未完成录像</h3>
+<p>biliup <strong>不会删除未完成的录像</strong>。断流、CDN 切换、下载器出错、暂停或删除房间、退出程序时，已经写下的内容都会保留：</p>
+<ul>
+<li>FLV / TS（stream-gears、mesio、ffmpeg 录 FLV / TS 时）：截断后前面的内容仍可播放，照常作为一个分段保存，并照常进入上传和后处理（stream-gears 遇到读到一半断开的最后一个 tag 时只丢弃这一个 tag）。</li>
+<li>HLS fMP4（stream-gears、mesio 录 fMP4 时）：整片收齐了才写进文件，截断在分片中间的最后一小段直接丢掉（半个分片会让整个文件的结尾解不出来）；init segment 加完整分片拼起来照常可播。</li>
+<li>ffmpeg 录 MP4（<code>format: mp4</code>）：MP4 的索引（moov）在录制结束时才写，被中止的 MP4 无法播放，因此<strong>不进入上传流程</strong>；但文件不会被删除，会以 <code>.mp4.part</code> 的名字留在录像目录里，可以用 untrunc 等工具尝试修复，或自行删除。</li>
+</ul>
+<h3 id="6-lu-zhi-fen-duan-hua-mian-zhe-dang-he-ben-di-he-bing">6. 录制分段、画面遮挡和本地合并</h3>
+<p>录制分段时长可以使用预设或自定义值；启用画面遮挡时，可以在当前直播截帧上圈选区域，分段关闭后自动处理。程序默认不会将多个本地分段拼成单个文件；处理完成后可使用 FFmpeg <code>-c copy</code> 快速合并，也可自行配置后处理脚本。</p>
+<p>入口、截图说明、碎片过滤与无重编码合并步骤见<a href="/biliup/docs/tutorials/recording-and-masking/">录制分段、画面遮挡与本地合并</a>。斗鱼账号和自动续期见<a href="/biliup/docs/tutorials/douyu-cookie-guide/">斗鱼登录、Cookie 续期与画质设置</a>。</p>
+<h3 id="7-dou-yu-lu-zhi-zhong-de-non-monotonous-dts-ri-zhi">7. 斗鱼录制中的 <code>Non-monotonous DTS</code> 日志</h3>
+<p>斗鱼 CDN 切换节点或主播推流重连时，FLV 流里的时间戳常会归 0（日志形如 <code>Non-monotonous DTS ... previous: 4877, current: 0</code>），切换瞬间还可能夹着空的 tag、重发的 onMetaData / 序列头，甚至重发整个 FLV 文件头。stream-gears 会按音频、视频轨道分别把后续时间戳平移接上，跳过残缺的 tag，录制继续进行；连接在 tag 中间断开时按正常断流结束，已录内容全部保留。这条日志只是提示，不需要处理。</p>
+<h2 id="ping-tai-kuo-zhan-yu-chu-li-gou-zi">平台扩展与处理钩子</h2>
+<p>内置直播平台解析器均以 Rust 实现在 <code>crates/biliup/src/downloader/live/</code> 下；未匹配内置规则的 <code>http(s)</code> 地址会自动回退到通用适配器（调用本机的 <code>yt-dlp</code> 或 <code>streamlink</code>）。</p>
+<p>如需在录制流程中接入自定义转封装、压制、脚本或通知回调，可在 WebUI 直播间配置或配置文件中使用四阶段处理器钩子：</p>
+<ul>
+<li><code>preprocessor</code>（下载前处理）：开始下载前执行 <code>run</code> 命令；</li>
+<li><code>segment_processor</code>（分段时后处理）：每个分段关闭后依次执行 <code>run</code>、<code>remux</code>、<code>render</code>；</li>
+<li><code>downloaded_processor</code>（下载后处理）：整场下载及分段处理完成后执行一次 <code>run</code>，普通录制会等待其完成（可通过 <code>BILIUP_OUTPUT</code> 返回替换文件列表）后再上传；</li>
+<li><code>postprocessor</code>（后处理）：上传投稿完成后执行 <code>webhook</code>、<code>run</code>、<code>mv</code>、<code>rm</code>。</li>
+</ul>
+<p>各阶段的输入输出协议与示例见<a href="/biliup/docs/tutorials/post-recording-render/">录后弹幕合成</a>与<a href="/biliup/docs/tutorials/recording-and-masking/">录制分段、画面遮挡与本地合并</a>。</p>
+<h2 id="linuxxia-pei-zhi-kai-ji-zi-qi">LINUX下配置开机自启</h2>
+<p>开机自启可参照以下模板创建systemd unit:</p>
+<ol>
+<li>创建service文件：</li>
+</ol>
+<pre data-lang="shell" style="background-color:#2e3440;color:#d8dee9;" class="language-shell "><code class="language-shell" data-lang="shell"><span>$ nano ~/.config/systemd/user/biliupd.service
+</span></code></pre>
+<ol start="2">
+<li>service文件的内容</li>
+</ol>
+<pre style="background-color:#2e3440;color:#d8dee9;"><code><span>[Unit]
+</span><span>Description=Biliup Startup
+</span><span>Documentation=&quot;https://biliup.github.io/biliup&quot;
+</span><span>Wants=network-online.target
+</span><span>After=network-online.target
+</span><span>
+</span><span>[Service]
+</span><span>Type=simple
+</span><span>WorkingDirectory=[在此填入你的config所在目录]
+</span><span>ExecStart=/usr/bin/biliup server --auth
+</span><span>
+</span><span>[Install]
+</span><span>WantedBy=default.target
+</span></code></pre>
+<ol start="3">
+<li>启用service并启动：</li>
+</ol>
+<pre data-lang="shell" style="background-color:#2e3440;color:#d8dee9;" class="language-shell "><code class="language-shell" data-lang="shell"><span>$ systemctl --user enable biliupd
+</span><span>$ systemctl --user start biliupd
+</span></code></pre>
+<h2 id="deprecated">Deprecated</h2>
+<ul>
+<li><del>selenium操作浏览器上传两种方式(详见bili_chromeup.py)</del></li>
+<li><del>Windows图形界面版在release中下载AutoTool.msi进行安装</del><a href="https://github.com/ForgQi/bilibiliupload/releases/tag/v0.1.0"><del>AutoTool.msi</del></a></li>
+<li>相关配置示例在<a href="https://github.com/biliup/biliup/tree/master/public/config.yaml">config.yaml</a>、<a href="https://github.com/biliup/biliup/tree/master/public/config.toml">config.toml</a>文件中，如直播间地址、投稿模板参数等</li>
+<li>由于账号密码登录大概率触发风控验证，推荐使用 WebUI 扫码登录或命令行 <code>biliup login</code> 登录</li>
+<li>旧版 Python <code>pip install biliup</code> 守护进程命令（<code>biliup start</code> / <code>stop</code> / <code>restart</code>）及 Python 插件目录 <code>engine/plugins/</code> 已被原生 Rust <code>biliup server</code> 取代</li>
+</ul>
+<blockquote>
+<p>关于B站为什么不能多p上传<br />
+目前bilibili网页端是根据用户权重来限制分p数量的，权重不够的用户切换到客户端的提交接口即可解除这一限制。
+用户等级大于3，且粉丝数&gt;1000，web端投稿不限制分p数量</p>
+</blockquote>
+
+        
+        
+<div class="docs-navigation d-flex justify-content-between">
+  
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+          
+        
+      
+        
+        
+          
+        
+      
+        
+        
+          
+        
+      
+        
+        
+          
+        
+      
+        
+        
+          
+            
+              
+              <a href="&#x2F;biliup&#x2F;docs&#x2F;getting-started&#x2F;quick-start&#x2F;">
+                <div class="card my-1">
+                  <div class="card-body py-2">
+                    &larr; Quick Start
+                  </div>
+                </div>
+              </a>
+            
+            
+            
+          
+        
+      
+    
+  
+
+  
+  
+  
+  
+  
+    
+    
+    
+      
+      
+        
+      
+    
+      
+      
+        
+      
+    
+      
+      
+        
+          
+          
+          <a class="ms-auto" href="&#x2F;biliup&#x2F;docs&#x2F;contributing&#x2F;how-to-contribute&#x2F;">
+            <div class="card my-1">
+              <div class="card-body py-2">
+                How to Contribute &rarr;
+              </div>
+            </div>
+          </a>
+          
+          
+          
+        
+      
+    
+      
+      
+        
+      
+    
+      
+      
+        
+      
+    
+  
+</div>
+
+      </main>
+    </div>
+  </div>
+</div>
+
+
+  
+    
+<footer class="footer text-muted">
+	<div class="container">
+		<div class="row">
+			<div class="col-lg-8 order-last order-lg-first">
+				<ul class="list-inline">
+					
+						<li class="list-inline-item">Powered by <a href="https://www.netlify.com/">Netlify</a>, <a href="https://www.getzola.org/">Zola</a>, and <a href="https://github.com/aaranxu/adidoks">AdiDoks</a></li>
+					
+				</ul>
+			</div>
+			<div class="col-lg-8 order-first order-lg-last text-lg-end">
+				<ul class="list-inline">
+					
+						
+							<li class="list-inline-item"><a href="/biliup/privacy-policy/">Privacy</a></li>
+						
+							<li class="list-inline-item"><a href="/biliup/docs/contributing/code-of-conduct/">Code of Conduct</a></li>
+						
+					
+				</ul>
+			</div>
+		</div>
+	</div>
+</footer>
+
+  
+
+  
+<script type="text/javascript" src="/biliup/js/main.js" defer></script>
+
+  <script type="text/javascript" src="/biliup/plugins/elasticlunr.min.js" defer></script>
+  <script type="text/javascript" src="/biliup/search_index.en.js" defer></script>
+  <script type="text/javascript" src="/biliup/js/search.js" defer></script>
+
+  
+</body>
+</html>
