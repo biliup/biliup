@@ -1,43 +1,22 @@
 //! Uncut tools/exportVideo.ts adapted to biliup's shared managed export queue.
 use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
 use super::{
+    ToolSpec,
     service::{Access, RunContext, Service},
     store, views,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+use std::{sync::LazyLock, time::Duration};
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-export-tools.json"
     )))
-    .expect("export tool schemas")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("export schema"),
-            )
-        })
-        .collect()
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 fn id(value: &str) -> Result<i64, Error> {
     value
@@ -66,11 +45,7 @@ impl Service {
             id: turn,
             cancel,
         } = scope;
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知导出工具"))?
-            .validate(args)
-            .map_err(|e| Error::Invalid(format!("导出参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知导出工具", "导出参数无效：")?;
         let job = args["job"].as_str().map(id).transpose()?;
         if name == "export_status" {
             if let Some(job) = job {

@@ -26,6 +26,7 @@ import PageHeader from '../components/PageHeader'
 
 // 注册各平台组件
 import { PlatformPanels } from '../../ui/plugins'
+import PlatformTabs from '../../ui/PlatformTabs'
 import Global from '../../ui/plugins/global'
 import Developer from '../../ui/plugins/developer'
 import LocalSecretsSheet, { ManagedConfigBanner, PairConfigBanner } from './LocalSecretsSheet'
@@ -41,30 +42,6 @@ const Dashboard: React.FC = () => {
   const formRef = useRef<FormApi>(undefined)
   const formHostRef = useRef<HTMLDivElement>(null)
   const savingRef = useRef(false)
-  // const [formKey, setFormKey] = useState(0); // 初始化一个key
-  // 触发表单重新挂载
-  // const remountForm = () => {
-  //     setFormKey((prevKey) => prevKey + 1); // 更新key的值
-  // };
-
-  // const [labelPosition, setLabelPosition] = useState<
-  //     "top" | "left" | "inset"
-  // >("inset");
-  // useEffect(() => {
-  //     const unRegister = registerMediaQuery(responsiveMap.lg, {
-  //         match: () => {
-  //             setLabelPosition("left");
-  //         },
-  //         unmatch: () => {
-  //             setLabelPosition("top");
-  //         },
-  //     });
-  //     return () => unRegister();
-  // }, []);
-
-  // useEffect(() => {
-  //     remountForm();
-  // }, [entity]);
 
   const { biliUsers } = useBiliUsers()
   const { can, me } = useMe()
@@ -130,10 +107,6 @@ const Dashboard: React.FC = () => {
       ),
     }
   })
-  // const handleSelectChange = (value) => {
-  //         let text = value === 'male' ? 'Hi male' : 'Hi female!';
-  //         formRef.current?.setValue('Note', text);
-  //     };
 
   return (
     <>
@@ -232,40 +205,14 @@ const Dashboard: React.FC = () => {
               </div>
             </TabPane>
             <TabPane tab="平台设置" itemKey={TAB_PLATFORM}>
-              {/* 左列平台列表 + 右栏选中平台的字段，两栏并排、各自独立滚动 */}
-              <div className={styles.platformLayout} data-tab={TAB_PLATFORM}>
-                <nav className={styles.platformNav} aria-label="平台列表">
-                  {PlatformPanels.map(p => (
-                    <button
-                      key={p.key}
-                      type="button"
-                      className={`${styles.platformNavItem} ${
-                        activePlatform === p.key ? styles.platformNavItemActive : ''
-                      }`}
-                      aria-pressed={activePlatform === p.key}
-                      onClick={() => setActivePlatform(p.key)}
-                    >
-                      {p.name}
-                    </button>
-                  ))}
-                </nav>
-                <div className={styles.platformBody}>
-                  {/* 所有平台的字段始终保持挂载，只用 hidden 切换显示。
-                      卸载会注销 Semi Form 字段状态，提交时仅剩挂载字段；后端 PUT /configuration
-                      整表覆盖保存，会清空其他平台的参数与凭据 */}
-                  {PlatformPanels.map(p => (
-                    <section
-                      key={p.key}
-                      className={styles.platformPanel}
-                      hidden={activePlatform !== p.key}
-                      aria-label={p.name}
-                      data-platform={p.key}
-                    >
-                      <p.Component entity={entity} list={list} bare />
-                    </section>
-                  ))}
-                </div>
-              </div>
+              {/* 所有平台的字段始终保持挂载，只用 hidden 切换显示，防止 PUT /configuration 清空未选中平台 */}
+              <PlatformTabs
+                panels={PlatformPanels}
+                activeKey={activePlatform}
+                onChange={setActivePlatform}
+                entity={entity}
+                list={list ?? []}
+              />
             </TabPane>
             <TabPane tab="开发者选项" itemKey={TAB_DEVELOPER}>
               <div className={styles.pane} data-tab={TAB_DEVELOPER}>

@@ -232,6 +232,10 @@ fn development_cors_with(enabled: bool) -> CorsLayer {
         ])
 }
 
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 pub(crate) fn parse_valid_host_authority(raw: &str) -> Option<http::uri::Authority> {
     if raw.is_empty() || raw != raw.trim() || raw.contains('@') || raw.ends_with(':') {
         return None;
@@ -241,6 +245,34 @@ pub(crate) fn parse_valid_host_authority(raw: &str) -> Option<http::uri::Authori
         return None;
     }
     Some(authority)
+}
+
+/// 解析严格的 `Origin` 头（无空白、无尾斜杠、无凭据/查询/锚点/非根路径）。
+pub(crate) fn parse_strict_origin(raw: &str) -> Option<url::Url> {
+    if raw.is_empty() || raw != raw.trim() || raw.ends_with('/') {
+        return None;
+    }
+    let origin = url::Url::parse(raw).ok()?;
+    if !origin.username().is_empty()
+        || origin.password().is_some()
+        || !matches!(origin.path(), "" | "/")
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return None;
+    }
+    Some(origin)
+}
+
+/// 校验已解析的 `Origin` URL 与 `Host` authority 是否同主机同端口。
+pub(crate) fn origin_matches_authority(origin: &url::Url, authority: &http::uri::Authority) -> bool {
+    origin
+        .host_str()
+        .is_some_and(|oh| oh.eq_ignore_ascii_case(authority.host()))
+        && match authority.port_u16() {
+            Some(port) => origin.port_or_known_default() == Some(port),
+            None => authority.port().is_none() && origin.port().is_none(),
+        }
 }
 
 /// 校验 `Host` 头或 URI authority 是否为本机环回主机（`127.0.0.1`、`localhost`、`::1`、`[::1]`）。
@@ -275,20 +307,9 @@ pub(crate) fn is_tauri_webview_origin(origin: &url::Url) -> bool {
 
 /// 免密模式下校验 `Origin` 头：仅允许本机环回源或 Tauri WebView 源，且 `:3000` 受开发态 CORS 开关门控。
 pub(crate) fn is_loopback_or_tauri_origin(raw: &str, allow_dev_cors: bool) -> bool {
-    if raw.is_empty() || raw != raw.trim() || raw.ends_with('/') {
-        return false;
-    }
-    let Ok(origin) = url::Url::parse(raw) else {
+    let Some(origin) = parse_strict_origin(raw) else {
         return false;
     };
-    if origin.username() != ""
-        || origin.password().is_some()
-        || !matches!(origin.path(), "" | "/")
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-    {
-        return false;
-    }
     if is_tauri_webview_origin(&origin) {
         return true;
     }

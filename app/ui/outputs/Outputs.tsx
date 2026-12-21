@@ -3,10 +3,9 @@ import {useEffect,useRef,useState} from 'react'
 import {archiveHref} from '@/app/lib/replay'
 import {useSearchParams} from 'next/navigation'
 import Link from 'next/link'
-import useSWR from 'swr'
 import {apiFetch,fetcher,handleResponse} from '@/app/lib/api-streamer'
 import {apiResourceUrl} from '@/app/lib/renders'
-import {clipUrl,downloadClip,type Clip} from '@/app/lib/clips'
+import {clipUrl,downloadClip,usePolled,type Clip} from '@/app/lib/clips'
 import {displayOutput as display,outputLabels as labels,outputArchive,outputClip,outputHref,outputEditorHref,type OutputEntry as Entry} from '@/app/lib/outputs'
 import {PublishDrawer,type PublishTarget} from '@/app/ui/publish/PublishDrawer'
 import {PublishOutput} from './PublishOutput'
@@ -43,10 +42,7 @@ export default function Outputs(){
  const processingTask=focus?null:params.get('task')
  const showExports=!processingTask&&(!!focus||state!=='interrupted')
  const filter=state,base='/outputs'
- const [pollMs,setPollMs]=useState(0)
- const {data,error:loadError,mutate,isValidating}=useSWR<{jobs:Entry[];total:number}>(can('file.view')&&showExports?`/v1/outputs?limit=25&offset=${focus?0:page*25}${!focus&&filter?`&state=${filter}`:''}${focus?`&kind=${focus[1]}&id=${focus[2]}`:''}`:null,fetcher,{refreshInterval:pollMs,refreshWhenHidden:false})
- const wantedPollMs=outputsPollInterval(data,loadError)
- if(wantedPollMs!==pollMs)setPollMs(wantedPollMs)
+ const {data,error:loadError,mutate,isValidating}=usePolled<{jobs:Entry[];total:number}>(can('file.view')&&showExports?`/v1/outputs?limit=25&offset=${focus?0:page*25}${!focus&&filter?`&state=${filter}`:''}${focus?`&kind=${focus[1]}&id=${focus[2]}`:''}`:null,outputsPollInterval,{refreshWhenHidden:false})
  const maxPage=data?Math.max(0,Math.ceil(data.total/25)-1):page
  if(data&&!focus&&page>maxPage)setPage(maxPage)
  const run=async(key:string,work:(current:()=>boolean)=>Promise<void>)=>{if(working.current)return;const current=()=>mounted.current&&currentView.current===view;working.current=true;setBusy(key);setError('');try{await work(current)}catch(error){if(current())setError(error instanceof Error?error.message:String(error))}finally{working.current=false;if(mounted.current)setBusy(undefined)}}

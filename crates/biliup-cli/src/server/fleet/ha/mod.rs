@@ -31,12 +31,51 @@ pub mod wire;
 
 use crate::server::config::{Config, ConfigPatch};
 use crate::server::core::downloader::DownloaderType;
+use crate::server::fleet::model::{DesiredRoom, DesiredTemplate};
 use crate::server::fleet::protocol::{ControllerMessage, NodeMessage};
 use crate::server::infrastructure::context::Context;
+use crate::server::infrastructure::service_register::ServiceRegister;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use struct_patch::Patch;
 use tokio::sync::{mpsc, watch};
+
+/// 场次对齐窗口（毫秒），按配置的 `live_merge_minutes` 换算。
+pub(super) fn merge_window_ms(services: &ServiceRegister) -> i64 {
+    let minutes = services.config.read().unwrap().live_merge_minutes;
+    i64::try_from(minutes.saturating_mul(60_000)).unwrap_or(i64::MAX)
+}
+
+/// 文件最后修改时间（Unix 毫秒）；读不到时返回 `None`。
+pub(super) fn modified_ms(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
+}
+
+/// 把 `kept` 房间与它们引用的模板去重追加到期望状态里，返回 `kept` 的房间 id 列表。
+pub(super) fn merge_desired_subset(
+    kept: Vec<DesiredRoom>,
+    source_templates: Vec<DesiredTemplate>,
+    rooms: &mut Vec<DesiredRoom>,
+    templates: &mut Vec<DesiredTemplate>,
+) -> Vec<i64> {
+    let used: BTreeSet<i64> = kept.iter().filter_map(|room| room.template_id).collect();
+    for template in source_templates {
+        if used.contains(&template.id) && !templates.iter().any(|t| t.id == template.id) {
+            templates.push(template);
+        }
+    }
+    let ids = kept.iter().map(|room| room.id).collect();
+    for room in kept {
+        if !rooms.iter().any(|r| r.id == room.id) {
+            rooms.push(room);
+        }
+    }
+    ids
+}
 
 /// 发往配对对端的帧：控制面这一侧发 `ControllerMessage`，节点这一侧发 `NodeMessage`。
 /// 场次消息与同步消息走同一条通道，先后不乱

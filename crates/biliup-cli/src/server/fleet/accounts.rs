@@ -12,6 +12,8 @@ use tracing::debug;
 /// 本机的一个账号与它的凭据文件
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAccount {
+    /// `configuration` 表的行 id
+    pub id: i64,
     pub mid: u64,
     pub uname: String,
     /// 登记时的规范路径，与 `uploadstreamers.user_cookie` 同一写法
@@ -47,20 +49,20 @@ pub fn parse_credential(text: &str) -> Option<(u64, String)> {
 
 /// 本机登记的账号，按登记顺序；同一个 mid 登记了几份凭据文件时取最早登记的那份
 pub async fn scan(pool: &ConnectionPool) -> Vec<LocalAccount> {
-    let paths: Vec<String> = match sqlx::query_scalar(
-        "SELECT value FROM configuration WHERE key = 'bilibili-cookies' ORDER BY id",
+    let rows: Vec<(i64, String)> = match sqlx::query_as(
+        "SELECT id, value FROM configuration WHERE key = 'bilibili-cookies' ORDER BY id",
     )
     .fetch_all(pool)
     .await
     {
-        Ok(paths) => paths,
+        Ok(rows) => rows,
         Err(e) => {
             debug!(error = %e, "could not list bilibili credentials");
             return Vec::new();
         }
     };
     let mut accounts: Vec<LocalAccount> = Vec::new();
-    for path in paths {
+    for (id, path) in rows {
         let Ok(text) = tokio::fs::read_to_string(Path::new(&path)).await else {
             continue;
         };
@@ -70,7 +72,12 @@ pub async fn scan(pool: &ConnectionPool) -> Vec<LocalAccount> {
         if accounts.iter().any(|account| account.mid == mid) {
             continue;
         }
-        accounts.push(LocalAccount { mid, uname, path });
+        accounts.push(LocalAccount {
+            id,
+            mid,
+            uname,
+            path,
+        });
     }
     accounts
 }

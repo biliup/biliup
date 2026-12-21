@@ -5,103 +5,11 @@
 
 use super::super::plan::Piece;
 use super::{Cut, VideoClock};
+use crate::server::workbench::index::fmp4::{
+    TrackDefaults, be_u32, be_u64, iter_boxes, parse_moov_info, parse_trun_header,
+};
 use std::collections::HashMap;
 use std::io;
-
-/// 单个 `trun` 允许的最大样本数（防止畸形小 box 携带 `count = u32::MAX` 造成数十亿次空转）。
-const MAX_TRUN_SAMPLES: u32 = 1_000_000;
-
-fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn be_u64(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
-}
-
-/// 一个 box 在所给字节里的位置：`(类型, 起点, 头长, 总长)`。
-fn boxes(data: &[u8]) -> Vec<([u8; 4], usize, usize, usize)> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at + 8 <= data.len() {
-        let size32 = be_u32(data, at).unwrap_or(0) as usize;
-        let kind: [u8; 4] = data[at + 4..at + 8].try_into().unwrap();
-        let (size, header) = match size32 {
-            0 => (data.len() - at, 8),
-            1 => match be_u64(data, at + 8) {
-                Some(size) => (size as usize, 16),
-                None => break,
-            },
-            n => (n, 8),
-        };
-        // `at + 8 <= data.len()`，减法不会下溢；不写成 `at + size`：坏数据里的 largesize 会让它溢出
-        if size < header || size > data.len() - at {
-            break;
-        }
-        out.push((kind, at, header, size));
-        at += size;
-    }
-    out
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Track {
-    timescale: u32,
-    default_duration: u32,
-}
-
-/// `moov` 里各轨的 timescale 与 `trex` 默认 sample 时长，以及视频轨的 track_ID。
-fn parse_moov(moov: &[u8]) -> (HashMap<u32, Track>, Option<u32>) {
-    let mut tracks: HashMap<u32, Track> = HashMap::new();
-    let mut video = None;
-    for (kind, at, header, size) in boxes(moov) {
-        let body = &moov[at + header..at + size];
-        match &kind {
-            b"trak" => {
-                let (mut id, mut timescale, mut is_video) = (0, 0, false);
-                for (kind, at, header, size) in boxes(body) {
-                    let inner = &body[at + header..at + size];
-                    match &kind {
-                        b"tkhd" => {
-                            let pos = if inner.first() == Some(&1) { 20 } else { 12 };
-                            id = be_u32(inner, pos).unwrap_or(0);
-                        }
-                        b"mdia" => {
-                            for (kind, at, header, size) in boxes(inner) {
-                                let leaf = &inner[at + header..at + size];
-                                match &kind {
-                                    b"mdhd" => {
-                                        let pos = if leaf.first() == Some(&1) { 20 } else { 12 };
-                                        timescale = be_u32(leaf, pos).unwrap_or(0);
-                                    }
-                                    b"hdlr" => is_video = leaf.get(8..12) == Some(b"vide"),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                tracks.entry(id).or_default().timescale = timescale;
-                if is_video && video.is_none() {
-                    video = Some(id);
-                }
-            }
-            b"mvex" => {
-                for (kind, at, header, size) in boxes(body) {
-                    let inner = &body[at + header..at + size];
-                    if &kind == b"trex"
-                        && let (Some(id), Some(duration)) = (be_u32(inner, 4), be_u32(inner, 12))
-                    {
-                        tracks.entry(id).or_default().default_duration = duration;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (tracks, video)
-}
 
 /// `traf` 里要改的位置。
 struct Traf {
@@ -118,7 +26,7 @@ fn parse_traf(
     moof: &[u8],
     traf_body: usize,
     traf_end: usize,
-    tracks: &HashMap<u32, Track>,
+    tracks: &HashMap<u32, TrackDefaults>,
 ) -> io::Result<Traf> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
     let data = &moof[traf_body..traf_end];
@@ -130,7 +38,7 @@ fn parse_traf(
         duration: 0,
     };
     let mut default_duration = 0u32;
-    for (kind, at, header, size) in boxes(data) {
+    for (kind, at, header, size) in iter_boxes(data) {
         let body = &data[at + header..at + size];
         let body_at = traf_body + at + header;
         match &kind {
@@ -161,47 +69,19 @@ fn parse_traf(
                 traf.tfdt_at = Some((body_at + 4, version));
             }
             b"trun" => {
-                let flags =
-                    be_u32(body, 0).ok_or_else(|| invalid("truncated trun"))? & 0x00FF_FFFF;
-                let count = be_u32(body, 4).ok_or_else(|| invalid("truncated trun"))?;
-                if count > MAX_TRUN_SAMPLES {
-                    return Err(invalid(&format!(
-                        "MP4 trun sample_count {count} exceeds limit"
-                    )));
-                }
-                let mut pos = 8usize;
-                if flags & 0x01 != 0 {
-                    pos += 4;
-                }
-                if flags & 0x04 != 0 {
-                    pos += 4;
-                }
-                if pos > body.len() {
-                    return Err(invalid("truncated trun header"));
-                }
-                let per_sample = [0x100u32, 0x200, 0x400, 0x800]
-                    .into_iter()
-                    .filter(|f| flags & *f != 0)
-                    .count()
-                    * 4;
-                let table_end = (count as usize)
-                    .checked_mul(per_sample)
-                    .and_then(|n| pos.checked_add(n))
-                    .ok_or_else(|| invalid("MP4 trun sample table overflow"))?;
-                if table_end > body.len() {
-                    return Err(invalid("MP4 trun sample_count exceeds box payload"));
-                }
-                if flags & 0x100 == 0 {
+                let trun = parse_trun_header(body)?;
+                if trun.flags & 0x100 == 0 {
                     traf.duration = traf
                         .duration
-                        .saturating_add((count as u64).saturating_mul(default_duration as u64));
+                        .saturating_add((trun.count as u64).saturating_mul(default_duration as u64));
                 } else {
-                    for i in 0..count as usize {
-                        let duration = be_u32(body, pos + i * per_sample).unwrap_or(default_duration);
+                    for i in 0..trun.count as usize {
+                        let duration = be_u32(body, trun.table_start + i * trun.per_sample)
+                            .unwrap_or(default_duration);
                         traf.duration = traf.duration.saturating_add(duration as u64);
                     }
                 }
-                traf.samples = traf.samples.saturating_add(count as u64);
+                traf.samples = traf.samples.saturating_add(trun.count as u64);
             }
             _ => {}
         }
@@ -235,7 +115,7 @@ fn rescale_u128(value: u128, from: u32, to: u32) -> u128 {
 
 #[derive(Debug, Default)]
 pub(super) struct Fmp4Cut {
-    tracks: HashMap<u32, Track>,
+    tracks: HashMap<u32, TrackDefaults>,
     video_id: Option<u32>,
     sequence: u32,
     written: u64,
@@ -256,7 +136,8 @@ impl Fmp4Cut {
         let video_scale = self.timescale(video_id);
         let mut trafs = Vec::new();
         let moof_header = if be_u32(moof, 0) == Some(1) { 16 } else { 8 };
-        for (kind, at, header, size) in boxes(&moof[moof_header..]) {
+        let children: Vec<_> = iter_boxes(&moof[moof_header..]).collect();
+        for (kind, at, header, size) in children {
             let at = at + moof_header;
             match &kind {
                 b"mfhd" if size >= header + 8 => {
@@ -320,13 +201,13 @@ impl Fmp4Cut {
 
 impl Cut for Fmp4Cut {
     fn header(&mut self, region: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        for (kind, at, header, size) in boxes(region) {
+        for (kind, at, header, size) in iter_boxes(region) {
             match &kind {
                 b"ftyp" => out.extend_from_slice(&region[at..at + size]),
                 b"moov" => {
-                    let (tracks, video) = parse_moov(&region[at + header..at + size]);
-                    self.tracks = tracks;
-                    self.video_id = video;
+                    let info = parse_moov_info(&region[at + header..at + size]);
+                    self.tracks = info.tracks;
+                    self.video_id = info.video_id;
                     out.extend_from_slice(&region[at..at + size]);
                 }
                 _ => {}

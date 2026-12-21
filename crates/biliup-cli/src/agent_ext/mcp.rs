@@ -24,10 +24,8 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -80,74 +78,10 @@ pub struct McpServeArgs {
 // ---------------------------------------------------------------------------
 
 /// Callback interface decoupling MCP tool execution from CLI argument parsing / dispatch.
-/// Wave 2 injects the in-process unified CLI dispatcher; standalone invocations can use
-/// [`SubprocessMcpExecutor`].
+/// `entry.rs` injects the in-process unified CLI dispatcher (`InProcessMcpExecutor`).
 #[async_trait::async_trait]
 pub trait McpCommandExecutor: Send + Sync {
     async fn run_cli_json(&self, args: Vec<String>) -> Result<Value, Value>;
-}
-
-/// Default executor that invokes the current `biliup` executable with `--json --no-interactive`.
-pub struct SubprocessMcpExecutor {
-    pub account: Option<String>,
-    pub user_cookie: Option<PathBuf>,
-}
-
-impl Default for SubprocessMcpExecutor {
-    fn default() -> Self {
-        Self {
-            account: None,
-            user_cookie: None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl McpCommandExecutor for SubprocessMcpExecutor {
-    async fn run_cli_json(&self, args: Vec<String>) -> Result<Value, Value> {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("biliup"));
-        let mut cmd = Command::new(exe);
-        cmd.arg("--json").arg("--no-interactive").kill_on_drop(true);
-        if let Some(ref acct) = self.account {
-            cmd.arg("--account").arg(acct);
-        }
-        if let Some(ref cookie) = self.user_cookie {
-            cmd.arg("--user-cookie").arg(cookie);
-        }
-        cmd.args(&args);
-
-        let output = cmd.output().await.map_err(|e| {
-            json!({
-                "code": error_codes::INTERNAL_ERROR,
-                "message": format!("failed to spawn biliup subprocess: {e}"),
-                "retryable": false,
-            })
-        })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-        if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
-            if output.status.success() {
-                if parsed.get("success") == Some(&Value::Bool(false)) {
-                    return Err(parsed.get("error").cloned().unwrap_or(parsed));
-                }
-                return Ok(parsed.get("data").cloned().unwrap_or(parsed));
-            }
-            return Err(parsed.get("error").cloned().unwrap_or(parsed));
-        }
-
-        if output.status.success() {
-            Ok(json!({ "output": stdout }))
-        } else {
-            Err(json!({
-                "code": error_codes::UPSTREAM_ERROR,
-                "message": if stderr.is_empty() { stdout } else { stderr },
-                "exit_code": output.status.code(),
-                "retryable": false,
-            }))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -810,15 +744,137 @@ fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str, tool_name: &
     )))
 }
 
+fn validate_enum<'a>(
+    raw: &str,
+    field: &str,
+    tool_name: &str,
+    allowed: &[&'a str],
+) -> ExtResult<&'a str> {
+    allowed
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == raw)
+        .ok_or_else(|| {
+            AgentExtError::invalid_argument(format!(
+                "invalid '{field}' '{raw}' for tool '{tool_name}': expected one of {}",
+                allowed.join(", ")
+            ))
+        })
+}
+
 fn validate_task_kind(raw: &str, tool_name: &str) -> ExtResult<&'static str> {
-    match raw {
-        "vod" => Ok("vod"),
-        "render" => Ok("render"),
-        "autoclip" => Ok("autoclip"),
-        "upload" => Ok("upload"),
-        other => Err(AgentExtError::invalid_argument(format!(
-            "invalid 'kind' '{other}' for tool '{tool_name}': expected one of vod, render, autoclip, upload"
-        ))),
+    validate_enum(raw, "kind", tool_name, &["vod", "render", "autoclip", "upload"])
+}
+
+fn push_opt_u64(cli: &mut Vec<String>, flag: &str, val: Option<u64>) {
+    if let Some(n) = val {
+        cli.extend([flag.into(), n.to_string()]);
+    }
+}
+
+fn push_opt_safe(cli: &mut Vec<String>, flag: &str, val: Option<String>) {
+    if let Some(s) = val {
+        cli.extend([flag.into(), s]);
+    }
+}
+
+fn push_opt_val(cli: &mut Vec<String>, flag: &str, val: Option<String>) {
+    if let Some(s) = val {
+        push_opt_flag_value(cli, flag, s);
+    }
+}
+
+fn push_flag(cli: &mut Vec<String>, flag: &str, enabled: bool) {
+    if enabled {
+        cli.push(flag.into());
+    }
+}
+
+fn map_favorite_read_action(
+    action: &str,
+    obj: &serde_json::Map<String, Value>,
+    tool_name: &str,
+    opt_str: &impl Fn(&str) -> ExtResult<Option<String>>,
+    req_u64_id: &impl Fn(&str) -> ExtResult<String>,
+    opt_u64: &impl Fn(&str) -> Option<u64>,
+) -> Option<ExtResult<Vec<String>>> {
+    match action {
+        "list" => Some((|| {
+            let mut v = vec!["favorite".into(), "list".into()];
+            push_opt_safe(&mut v, "--uid", parse_u64_field(obj, "uid", tool_name)?);
+            Ok(v)
+        })()),
+        "items" => Some((|| {
+            let mut v = vec!["favorite".into(), "items".into(), req_u64_id("folder_id")?];
+            push_opt_val(&mut v, "--keyword", opt_str("keyword")?);
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_opt_u64(&mut v, "--page-size", opt_u64("page_size"));
+            Ok(v)
+        })()),
+        _ => None,
+    }
+}
+
+fn map_record_read_action(
+    action: &str,
+    opt_str: &impl Fn(&str) -> ExtResult<Option<String>>,
+    req_safe_str: &impl Fn(&str) -> ExtResult<String>,
+    opt_safe_str: &impl Fn(&str) -> ExtResult<Option<String>>,
+    opt_u64: &impl Fn(&str) -> Option<u64>,
+) -> Option<ExtResult<Vec<String>>> {
+    match action {
+        "list" => Some(Ok(vec!["record".into(), "list".into()])),
+        "get" => Some((|| Ok(vec!["record".into(), "get".into(), req_safe_str("id")?]))()),
+        "history" => Some((|| {
+            let mut v = vec!["record".into(), "history".into()];
+            push_opt_val(&mut v, "--streamer", opt_str("id")?);
+            push_opt_u64(&mut v, "--limit", opt_u64("limit"));
+            Ok(v)
+        })()),
+        "files" => Some((|| {
+            let mut v = vec!["record".into(), "files".into()];
+            push_opt_safe(&mut v, "--dir", opt_safe_str("dir")?);
+            push_opt_u64(&mut v, "--limit", opt_u64("limit"));
+            Ok(v)
+        })()),
+        _ => None,
+    }
+}
+
+fn map_task_read_action(
+    action: &str,
+    tool_name: &str,
+    opt_str: &impl Fn(&str) -> ExtResult<Option<String>>,
+    req_safe_str: &impl Fn(&str) -> ExtResult<String>,
+    opt_safe_str: &impl Fn(&str) -> ExtResult<Option<String>>,
+    opt_u64: &impl Fn(&str) -> Option<u64>,
+) -> Option<ExtResult<Vec<String>>> {
+    match action {
+        "list" => Some((|| {
+            let mut v = vec!["task".into(), "list".into()];
+            if let Some(k) = opt_str("kind")? {
+                v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+            }
+            push_opt_safe(&mut v, "--status", opt_safe_str("status")?);
+            push_opt_u64(&mut v, "--limit", opt_u64("limit"));
+            Ok(v)
+        })()),
+        "get" => Some((|| {
+            let mut v = vec!["task".into(), "get".into(), req_safe_str("task_id")?];
+            if let Some(k) = opt_str("kind")? {
+                v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+            }
+            Ok(v)
+        })()),
+        "logs" => Some((|| {
+            let mut v = vec!["task".into(), "logs".into(), req_safe_str("task_id")?];
+            if let Some(k) = opt_str("kind")? {
+                v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+            }
+            push_opt_u64(&mut v, "--lines", opt_u64("lines"));
+            Ok(v)
+        })()),
+        _ => None,
     }
 }
 
@@ -881,74 +937,39 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             let keyword = req_str("keyword")?;
             let mut v = vec!["search".into(), "video".into()];
             if let Some(s) = opt_str("order")? {
-                let valid = match s.as_str() {
-                    "totalrank" => "totalrank",
-                    "plays" => "plays",
-                    "pubdate" => "pubdate",
-                    "dm" => "dm",
-                    "stow" => "stow",
-                    other => {
-                        return Err(AgentExtError::invalid_argument(format!(
-                            "invalid 'order' '{other}' for tool '{tool_name}': expected one of totalrank, plays, pubdate, dm, stow"
-                        )));
-                    }
-                };
+                let valid = validate_enum(
+                    &s,
+                    "order",
+                    tool_name,
+                    &["totalrank", "plays", "pubdate", "dm", "stow"],
+                )?;
                 v.extend(["--order".into(), valid.into()]);
             }
-            if let Some(n) = opt_u64("days") {
-                v.extend(["--days".into(), n.to_string()]);
-            }
-            if let Some(s) = opt_safe_str("duration")? {
-                v.extend(["--duration".into(), s]);
-            }
-            if let Some(s) = opt_safe_str("category")? {
-                v.extend(["--category".into(), s]);
-            }
-            if let Some(n) = opt_u64("page") {
-                v.extend(["--page".into(), n.to_string()]);
-            }
-            if let Some(n) = opt_u64("page_size") {
-                v.extend(["--page-size".into(), n.to_string()]);
-            }
+            push_opt_u64(&mut v, "--days", opt_u64("days"));
+            push_opt_safe(&mut v, "--duration", opt_safe_str("duration")?);
+            push_opt_safe(&mut v, "--category", opt_safe_str("category")?);
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_opt_u64(&mut v, "--page-size", opt_u64("page_size"));
             v.push("--".into());
             v.push(keyword);
             v
         }
         "biliup_trending" => {
             let kind = opt_str("kind")?.unwrap_or_else(|| "hot".to_string());
-            match kind.as_str() {
-                "hot" => vec!["trending".into(), "hot".into()],
-                "rank" => {
-                    let mut v = vec!["trending".into(), "rank".into()];
-                    if let Some(s) = opt_safe_str("category")? {
-                        v.extend(["--category".into(), s]);
-                    }
-                    v
-                }
-                "weekly" => {
-                    let mut v = vec!["trending".into(), "weekly".into()];
-                    if let Some(n) = opt_u64("number") {
-                        v.extend(["--number".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "precious" => vec!["trending".into(), "precious".into()],
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'kind' '{other}' for tool '{tool_name}': expected one of hot, rank, weekly, precious"
-                    )));
-                }
+            let valid = validate_enum(&kind, "kind", tool_name, &["hot", "rank", "weekly", "precious"])?;
+            let mut v = vec!["trending".into(), valid.into()];
+            match valid {
+                "rank" => push_opt_safe(&mut v, "--category", opt_safe_str("category")?),
+                "weekly" => push_opt_u64(&mut v, "--number", opt_u64("number")),
+                _ => {}
             }
+            v
         }
         "biliup_video_get" => vec!["video".into(), "get".into(), req_safe_str("target")?],
         "biliup_video_text" => {
             let mut v = vec!["video".into(), "text".into(), req_safe_str("target")?];
-            if let Some(n) = opt_u64("page") {
-                v.extend(["--page".into(), n.to_string()]);
-            }
-            if opt_bool("timestamps") {
-                v.push("--timestamps".into());
-            }
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_flag(&mut v, "--timestamps", opt_bool("timestamps"));
             v
         }
         "biliup_video_upload" => {
@@ -976,15 +997,9 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
                 validated_files.push(s.to_string());
             }
             let mut v = vec!["video".into(), "upload".into()];
-            if let Some(s) = opt_str("title")? {
-                push_opt_flag_value(&mut v, "--title", s);
-            }
-            if let Some(s) = opt_str("desc")? {
-                push_opt_flag_value(&mut v, "--desc", s);
-            }
-            if let Some(n) = opt_u64("tid") {
-                v.extend(["--tid".into(), n.to_string()]);
-            }
+            push_opt_val(&mut v, "--title", opt_str("title")?);
+            push_opt_val(&mut v, "--desc", opt_str("desc")?);
+            push_opt_u64(&mut v, "--tid", opt_u64("tid"));
             if let Some(tags) = obj.get("tags").and_then(Value::as_array) {
                 let mut joined = Vec::with_capacity(tags.len());
                 for t in tags {
@@ -1000,15 +1015,9 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
                     push_opt_flag_value(&mut v, "--tag", joined.join(","));
                 }
             }
-            if let Some(s) = opt_safe_str("cover")? {
-                v.extend(["--cover".into(), s]);
-            }
-            if let Some(s) = opt_safe_str("template")? {
-                v.extend(["--template".into(), s]);
-            }
-            if let Some(n) = opt_u64("dtime") {
-                v.extend(["--dtime".into(), n.to_string()]);
-            }
+            push_opt_safe(&mut v, "--cover", opt_safe_str("cover")?);
+            push_opt_safe(&mut v, "--template", opt_safe_str("template")?);
+            push_opt_u64(&mut v, "--dtime", opt_u64("dtime"));
             // Place `--` before positional file paths so filenames can NEVER inject CLI flags!
             v.push("--".into());
             v.extend(validated_files);
@@ -1021,160 +1030,79 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
         },
         "biliup_history_list" => {
             let kind = opt_str("kind")?.unwrap_or_else(|| "all".to_string());
-            let valid_kind = match kind.as_str() {
-                "all" => "all",
-                "video" => "video",
-                "live" => "live",
-                "article" => "article",
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'kind' '{other}' for tool '{tool_name}': expected one of all, video, live, article"
-                    )));
-                }
-            };
+            let valid_kind = validate_enum(&kind, "kind", tool_name, &["all", "video", "live", "article"])?;
             let mut v = vec!["history".into(), valid_kind.into()];
-            if let Some(n) = opt_u64("days") {
-                v.extend(["--days".into(), n.to_string()]);
-            }
-            if let Some(s) = opt_str("keyword")? {
-                push_opt_flag_value(&mut v, "--keyword", s);
-            }
-            if let Some(n) = opt_u64("max_items") {
-                v.extend(["--max-items".into(), n.to_string()]);
-            }
+            push_opt_u64(&mut v, "--days", opt_u64("days"));
+            push_opt_val(&mut v, "--keyword", opt_str("keyword")?);
+            push_opt_u64(&mut v, "--max-items", opt_u64("max_items"));
             v
         }
         "biliup_favorite_get" => {
             let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
-            match action.as_str() {
-                "list" => {
-                    let mut v = vec!["favorite".into(), "list".into()];
-                    if let Some(uid) = parse_u64_field(obj, "uid", tool_name)? {
-                        v.extend(["--uid".into(), uid]);
-                    }
-                    v
-                }
-                "items" => {
-                    let folder_id = req_u64_id("folder_id")?;
-                    let mut v = vec!["favorite".into(), "items".into(), folder_id];
-                    if let Some(s) = opt_str("keyword")? {
-                        push_opt_flag_value(&mut v, "--keyword", s);
-                    }
-                    if let Some(n) = opt_u64("page") {
-                        v.extend(["--page".into(), n.to_string()]);
-                    }
-                    if let Some(n) = opt_u64("page_size") {
-                        v.extend(["--page-size".into(), n.to_string()]);
-                    }
-                    v
-                }
-                other => {
+            match map_favorite_read_action(&action, obj, tool_name, &opt_str, &req_u64_id, &opt_u64) {
+                Some(res) => res?,
+                None => {
                     return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected list or items"
+                        "invalid 'action' '{action}' for tool '{tool_name}': expected list or items"
                     )));
                 }
             }
         }
         "biliup_favorite_manage" => {
             let action = req_str("action")?;
-            match action.as_str() {
-                "list" => {
-                    let mut v = vec!["favorite".into(), "list".into()];
-                    if let Some(uid) = parse_u64_field(obj, "uid", tool_name)? {
-                        v.extend(["--uid".into(), uid]);
+            if let Some(res) =
+                map_favorite_read_action(&action, obj, tool_name, &opt_str, &req_u64_id, &opt_u64)
+            {
+                res?
+            } else {
+                match action.as_str() {
+                    "create" => {
+                        let title = req_str("title")?;
+                        let mut v = vec!["favorite".into(), "create".into()];
+                        push_opt_val(&mut v, "--intro", opt_str("intro")?);
+                        push_flag(&mut v, "--private", opt_bool("private"));
+                        v.extend(["--".into(), title]);
+                        v
                     }
-                    v
-                }
-                "items" => {
-                    let folder_id = req_u64_id("folder_id")?;
-                    let mut v = vec!["favorite".into(), "items".into(), folder_id];
-                    if let Some(s) = opt_str("keyword")? {
-                        push_opt_flag_value(&mut v, "--keyword", s);
+                    "edit" => {
+                        let folder_id = req_u64_id("folder_id")?;
+                        let title = req_str("title")?;
+                        let mut v = vec!["favorite".into(), "edit".into()];
+                        push_opt_val(&mut v, "--intro", opt_str("intro")?);
+                        push_flag(&mut v, "--private", opt_bool("private"));
+                        v.extend(["--".into(), folder_id, title]);
+                        v
                     }
-                    if let Some(n) = opt_u64("page") {
-                        v.extend(["--page".into(), n.to_string()]);
+                    "delete" | "clean" => vec!["favorite".into(), action, req_u64_id("folder_id")?],
+                    "add" | "remove" => vec![
+                        "favorite".into(),
+                        action,
+                        req_u64_id("folder_id")?,
+                        req_safe_str("vid")?,
+                    ],
+                    "move" => vec![
+                        "favorite".into(),
+                        "move".into(),
+                        req_u64_id("folder_id")?,
+                        req_u64_id("target_folder_id")?,
+                        req_safe_str("vid")?,
+                    ],
+                    other => {
+                        return Err(AgentExtError::invalid_argument(format!(
+                            "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, items, create, edit, delete, add, remove, move, clean"
+                        )));
                     }
-                    if let Some(n) = opt_u64("page_size") {
-                        v.extend(["--page-size".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "create" => {
-                    let title = req_str("title")?;
-                    let mut v = vec!["favorite".into(), "create".into()];
-                    if let Some(intro) = opt_str("intro")? {
-                        push_opt_flag_value(&mut v, "--intro", intro);
-                    }
-                    if opt_bool("private") {
-                        v.push("--private".into());
-                    }
-                    v.push("--".into());
-                    v.push(title);
-                    v
-                }
-                "edit" => {
-                    let folder_id = req_u64_id("folder_id")?;
-                    let title = req_str("title")?;
-                    let mut v = vec!["favorite".into(), "edit".into()];
-                    if let Some(intro) = opt_str("intro")? {
-                        push_opt_flag_value(&mut v, "--intro", intro);
-                    }
-                    if opt_bool("private") {
-                        v.push("--private".into());
-                    }
-                    v.push("--".into());
-                    v.push(folder_id);
-                    v.push(title);
-                    v
-                }
-                "delete" => vec!["favorite".into(), "delete".into(), req_u64_id("folder_id")?],
-                "add" => vec![
-                    "favorite".into(),
-                    "add".into(),
-                    req_u64_id("folder_id")?,
-                    req_safe_str("vid")?,
-                ],
-                "remove" => vec![
-                    "favorite".into(),
-                    "remove".into(),
-                    req_u64_id("folder_id")?,
-                    req_safe_str("vid")?,
-                ],
-                "move" => vec![
-                    "favorite".into(),
-                    "move".into(),
-                    req_u64_id("folder_id")?,
-                    req_u64_id("target_folder_id")?,
-                    req_safe_str("vid")?,
-                ],
-                "clean" => vec!["favorite".into(), "clean".into(), req_u64_id("folder_id")?],
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, items, create, edit, delete, add, remove, move, clean"
-                    )));
                 }
             }
         }
         "biliup_comment_list" => {
             let mut v = vec!["comment".into(), "list".into(), req_safe_str("vid")?];
             if let Some(s) = opt_str("sort")? {
-                let valid = match s.as_str() {
-                    "hot" => "hot",
-                    "time" => "time",
-                    other => {
-                        return Err(AgentExtError::invalid_argument(format!(
-                            "invalid 'sort' '{other}' for tool '{tool_name}': expected hot or time"
-                        )));
-                    }
-                };
+                let valid = validate_enum(&s, "sort", tool_name, &["hot", "time"])?;
                 v.extend(["--sort".into(), valid.into()]);
             }
-            if let Some(n) = opt_u64("page") {
-                v.extend(["--page".into(), n.to_string()]);
-            }
-            if let Some(n) = opt_u64("page_size") {
-                v.extend(["--page-size".into(), n.to_string()]);
-            }
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_opt_u64(&mut v, "--page-size", opt_u64("page_size"));
             v
         }
         "biliup_comment_reply" => {
@@ -1195,23 +1123,10 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
         "biliup_danmaku_export" => {
             let mut v = vec!["danmaku".into(), "export".into(), req_safe_str("vid")?];
             let fmt = opt_str("format")?.unwrap_or_else(|| "json".to_string());
-            let valid_fmt = match fmt.as_str() {
-                "json" => "json",
-                "xml" => "xml",
-                "ass" => "ass",
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'format' '{other}' for tool '{tool_name}': expected json, xml, or ass"
-                    )));
-                }
-            };
+            let valid_fmt = validate_enum(&fmt, "format", tool_name, &["json", "xml", "ass"])?;
             v.extend(["--format".into(), valid_fmt.into()]);
-            if let Some(n) = opt_u64("page") {
-                v.extend(["--page".into(), n.to_string()]);
-            }
-            if let Some(s) = opt_safe_str("output")? {
-                v.extend(["--output".into(), s]);
-            }
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_opt_safe(&mut v, "--output", opt_safe_str("output")?);
             v
         }
         "biliup_danmaku_density" => {
@@ -1226,15 +1141,9 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             if let Some(vid) = vid {
                 v.push(vid);
             }
-            if let Some(xml) = xml {
-                v.extend(["--local-xml".into(), xml]);
-            }
-            if let Some(n) = opt_u64("bucket_secs") {
-                v.extend(["--bucket-secs".into(), n.to_string()]);
-            }
-            if let Some(n) = opt_u64("top") {
-                v.extend(["--top".into(), n.to_string()]);
-            }
+            push_opt_safe(&mut v, "--local-xml", xml);
+            push_opt_u64(&mut v, "--bucket-secs", opt_u64("bucket_secs"));
+            push_opt_u64(&mut v, "--top", opt_u64("top"));
             v
         }
         "biliup_dynamic_list" => match parse_u64_field(obj, "uid", tool_name)? {
@@ -1242,17 +1151,7 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
             None => {
                 let mut v = vec!["dynamic".into(), "feed".into()];
                 if let Some(t) = opt_str("type")? {
-                    let valid = match t.as_str() {
-                        "all" => "all",
-                        "video" => "video",
-                        "article" => "article",
-                        "draw" => "draw",
-                        other => {
-                            return Err(AgentExtError::invalid_argument(format!(
-                                "invalid 'type' '{other}' for tool '{tool_name}': expected all, video, article, or draw"
-                            )));
-                        }
-                    };
+                    let valid = validate_enum(&t, "type", tool_name, &["all", "video", "article", "draw"])?;
                     v.extend(["--type".into(), valid.into()]);
                 }
                 v
@@ -1260,246 +1159,126 @@ pub fn map_tool_to_cli_args(tool_name: &str, args: &Value) -> ExtResult<Vec<Stri
         },
         "biliup_analytics_overview" => {
             let mut v = vec!["analytics".into(), "overview".into()];
-            if let Some(n) = opt_u64("days") {
-                v.extend(["--days".into(), n.to_string()]);
-            }
+            push_opt_u64(&mut v, "--days", opt_u64("days"));
             v
         }
         "biliup_live_following" => {
             let mut v = vec!["live".into(), "following".into()];
-            if opt_bool("online") {
-                v.push("--online".into());
-            }
+            push_flag(&mut v, "--online", opt_bool("online"));
             v
         }
         "biliup_record_get" => {
             let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
-            match action.as_str() {
-                "list" => vec!["record".into(), "list".into()],
-                "get" => vec!["record".into(), "get".into(), req_safe_str("id")?],
-                "history" => {
-                    let mut v = vec!["record".into(), "history".into()];
-                    if let Some(s) = opt_str("id")? {
-                        push_opt_flag_value(&mut v, "--streamer", s);
-                    }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "files" => {
-                    let mut v = vec!["record".into(), "files".into()];
-                    if let Some(d) = opt_safe_str("dir")? {
-                        v.extend(["--dir".into(), d]);
-                    }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
-                    }
-                    v
-                }
-                other => {
+            match map_record_read_action(&action, &opt_str, &req_safe_str, &opt_safe_str, &opt_u64) {
+                Some(res) => res?,
+                None => {
                     return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, history, files"
+                        "invalid 'action' '{action}' for tool '{tool_name}': expected one of list, get, history, files"
                     )));
                 }
             }
         }
         "biliup_record_manage" => {
             let action = req_str("action")?;
-            match action.as_str() {
-                "list" => vec!["record".into(), "list".into()],
-                "get" => vec!["record".into(), "get".into(), req_safe_str("id")?],
-                "add" => {
-                    let url = req_safe_str("url")?;
-                    let remark = req_str("remark")?;
-                    let mut v = vec!["record".into(), "add".into(), url];
-                    push_opt_flag_value(&mut v, "--remark", remark);
-                    if let Some(s) = opt_safe_str("template")? {
-                        v.extend(["--template".into(), s]);
-                    }
-                    v
-                }
-                "update" => {
-                    let id = req_safe_str("id")?;
-                    let mut v = vec!["record".into(), "update".into(), id];
-                    if let Some(url) = opt_safe_str("url")? {
-                        v.extend(["--url".into(), url]);
-                    }
-                    if let Some(remark) = opt_str("remark")? {
+            if let Some(res) =
+                map_record_read_action(&action, &opt_str, &req_safe_str, &opt_safe_str, &opt_u64)
+            {
+                res?
+            } else {
+                match action.as_str() {
+                    "add" => {
+                        let url = req_safe_str("url")?;
+                        let remark = req_str("remark")?;
+                        let mut v = vec!["record".into(), "add".into(), url];
                         push_opt_flag_value(&mut v, "--remark", remark);
+                        push_opt_safe(&mut v, "--template", opt_safe_str("template")?);
+                        v
                     }
-                    if let Some(s) = opt_safe_str("template")? {
-                        v.extend(["--template".into(), s]);
+                    "update" => {
+                        let mut v = vec!["record".into(), "update".into(), req_safe_str("id")?];
+                        push_opt_safe(&mut v, "--url", opt_safe_str("url")?);
+                        push_opt_val(&mut v, "--remark", opt_str("remark")?);
+                        push_opt_safe(&mut v, "--template", opt_safe_str("template")?);
+                        v
                     }
-                    v
-                }
-                "remove" => vec!["record".into(), "remove".into(), req_safe_str("id")?],
-                "pause" => vec!["record".into(), "pause".into(), req_safe_str("id")?],
-                "resume" => vec!["record".into(), "resume".into(), req_safe_str("id")?],
-                "history" => {
-                    let mut v = vec!["record".into(), "history".into()];
-                    if let Some(s) = opt_str("id")? {
-                        push_opt_flag_value(&mut v, "--streamer", s);
+                    "remove" | "pause" | "resume" => {
+                        vec!["record".into(), action, req_safe_str("id")?]
                     }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
+                    "cleanup" => {
+                        let mut v = vec!["record".into(), "cleanup".into()];
+                        push_opt_safe(&mut v, "--dir", opt_safe_str("dir")?);
+                        push_opt_safe(&mut v, "--older-than", opt_safe_str("older_than")?);
+                        v
                     }
-                    v
-                }
-                "files" => {
-                    let mut v = vec!["record".into(), "files".into()];
-                    if let Some(d) = opt_safe_str("dir")? {
-                        v.extend(["--dir".into(), d]);
+                    other => {
+                        return Err(AgentExtError::invalid_argument(format!(
+                            "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, add, update, remove, pause, resume, history, files, cleanup"
+                        )));
                     }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "cleanup" => {
-                    let mut v = vec!["record".into(), "cleanup".into()];
-                    if let Some(d) = opt_safe_str("dir")? {
-                        v.extend(["--dir".into(), d]);
-                    }
-                    if let Some(s) = opt_safe_str("older_than")? {
-                        v.extend(["--older-than".into(), s]);
-                    }
-                    v
-                }
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, add, update, remove, pause, resume, history, files, cleanup"
-                    )));
                 }
             }
         }
         "biliup_download" => {
             let mut v = vec!["download".into(), req_safe_str("url")?];
-            if let Some(s) = opt_safe_str("output")? {
-                v.extend(["--output".into(), s]);
-            }
-            if let Some(s) = opt_safe_str("quality")? {
-                v.extend(["--quality".into(), s]);
-            }
-            if let Some(n) = opt_u64("page") {
-                v.extend(["--page".into(), n.to_string()]);
-            }
-            if opt_bool("audio_only") {
-                v.push("--audio-only".into());
-            }
-            if opt_bool("all_pages") {
-                v.push("--all-pages".into());
-            }
-            if opt_bool("vod") {
-                v.push("--vod".into());
-            }
-            if opt_bool("live") {
-                v.push("--live".into());
-            }
+            push_opt_safe(&mut v, "--output", opt_safe_str("output")?);
+            push_opt_safe(&mut v, "--quality", opt_safe_str("quality")?);
+            push_opt_u64(&mut v, "--page", opt_u64("page"));
+            push_flag(&mut v, "--audio-only", opt_bool("audio_only"));
+            push_flag(&mut v, "--all-pages", opt_bool("all_pages"));
+            push_flag(&mut v, "--vod", opt_bool("vod"));
+            push_flag(&mut v, "--live", opt_bool("live"));
             v
         }
         "biliup_media_info" => vec!["media".into(), "info".into(), req_safe_str("file")?],
         "biliup_media_highlights" => {
             let mut v = vec!["media".into(), "highlights".into(), req_safe_str("target")?];
-            if let Some(s) = opt_safe_str("subtitle")? {
-                v.extend(["--subtitle".into(), s]);
-            }
-            if let Some(n) = opt_u64("top") {
-                v.extend(["--top".into(), n.to_string()]);
-            }
+            push_opt_safe(&mut v, "--subtitle", opt_safe_str("subtitle")?);
+            push_opt_u64(&mut v, "--top", opt_u64("top"));
             v
         }
         "biliup_task_get" => {
             let action = opt_str("action")?.unwrap_or_else(|| "list".to_string());
-            match action.as_str() {
-                "list" => {
-                    let mut v = vec!["task".into(), "list".into()];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    if let Some(s) = opt_safe_str("status")? {
-                        v.extend(["--status".into(), s]);
-                    }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "get" => {
-                    let mut v = vec!["task".into(), "get".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    v
-                }
-                "logs" => {
-                    let mut v = vec!["task".into(), "logs".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    if let Some(n) = opt_u64("lines") {
-                        v.extend(["--lines".into(), n.to_string()]);
-                    }
-                    v
-                }
-                other => {
+            match map_task_read_action(
+                &action,
+                tool_name,
+                &opt_str,
+                &req_safe_str,
+                &opt_safe_str,
+                &opt_u64,
+            ) {
+                Some(res) => res?,
+                None => {
                     return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, logs"
+                        "invalid 'action' '{action}' for tool '{tool_name}': expected one of list, get, logs"
                     )));
                 }
             }
         }
         "biliup_task_manage" => {
             let action = req_str("action")?;
-            match action.as_str() {
-                "list" => {
-                    let mut v = vec!["task".into(), "list".into()];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+            if let Some(res) = map_task_read_action(
+                &action,
+                tool_name,
+                &opt_str,
+                &req_safe_str,
+                &opt_safe_str,
+                &opt_u64,
+            ) {
+                res?
+            } else {
+                match action.as_str() {
+                    "cancel" | "retry" => {
+                        let mut v = vec!["task".into(), action, req_safe_str("task_id")?];
+                        if let Some(k) = opt_str("kind")? {
+                            v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
+                        }
+                        v
                     }
-                    if let Some(s) = opt_safe_str("status")? {
-                        v.extend(["--status".into(), s]);
+                    other => {
+                        return Err(AgentExtError::invalid_argument(format!(
+                            "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, cancel, retry, logs"
+                        )));
                     }
-                    if let Some(n) = opt_u64("limit") {
-                        v.extend(["--limit".into(), n.to_string()]);
-                    }
-                    v
-                }
-                "get" => {
-                    let mut v = vec!["task".into(), "get".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    v
-                }
-                "cancel" => {
-                    let mut v = vec!["task".into(), "cancel".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    v
-                }
-                "retry" => {
-                    let mut v = vec!["task".into(), "retry".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    v
-                }
-                "logs" => {
-                    let mut v = vec!["task".into(), "logs".into(), req_safe_str("task_id")?];
-                    if let Some(k) = opt_str("kind")? {
-                        v.extend(["--kind".into(), validate_task_kind(&k, tool_name)?.into()]);
-                    }
-                    if let Some(n) = opt_u64("lines") {
-                        v.extend(["--lines".into(), n.to_string()]);
-                    }
-                    v
-                }
-                other => {
-                    return Err(AgentExtError::invalid_argument(format!(
-                        "invalid 'action' '{other}' for tool '{tool_name}': expected one of list, get, cancel, retry, logs"
-                    )));
                 }
             }
         }
@@ -2445,7 +2224,7 @@ impl McpServer {
         while let Some(line) = lines
             .next_line()
             .await
-            .map_err(|e| AgentExtError::internal(format!("MCP stdio read error: {e}")))?
+            .map_err(|e| AgentExtError::internal_error(format!("MCP stdio read error: {e}")))?
         {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -2485,20 +2264,20 @@ async fn write_jsonrpc_line<W: AsyncWrite + Unpin>(
     payload: &Value,
 ) -> ExtResult<()> {
     let encoded = serde_json::to_string(payload)
-        .map_err(|e| AgentExtError::internal(format!("failed to encode JSON-RPC response: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("failed to encode JSON-RPC response: {e}")))?;
     let mut guard = writer.lock().await;
     guard
         .write_all(encoded.as_bytes())
         .await
-        .map_err(|e| AgentExtError::internal(format!("MCP stdio write error: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("MCP stdio write error: {e}")))?;
     guard
         .write_all(b"\n")
         .await
-        .map_err(|e| AgentExtError::internal(format!("MCP stdio write newline error: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("MCP stdio write newline error: {e}")))?;
     guard
         .flush()
         .await
-        .map_err(|e| AgentExtError::internal(format!("MCP stdio flush error: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("MCP stdio flush error: {e}")))?;
     Ok(())
 }
 
@@ -2551,14 +2330,6 @@ fn mcp_tool_result(id: Value, payload: Value, is_error: bool) -> Value {
 // ---------------------------------------------------------------------------
 // Command dispatcher
 // ---------------------------------------------------------------------------
-
-pub async fn run(args: McpArgs, ctx: &ExtRuntimeContext) -> ExtResult<CommandOutput> {
-    let executor: Arc<dyn McpCommandExecutor> = Arc::new(SubprocessMcpExecutor {
-        account: ctx.account.clone(),
-        user_cookie: ctx.explicit_cookie.clone(),
-    });
-    run_with_executor(args, ctx, executor).await
-}
 
 pub async fn run_with_executor(
     args: McpArgs,

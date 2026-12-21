@@ -3,8 +3,7 @@ import type { Op } from "@/app/lib/editor/core/timeline/types";
 import { componentHtml } from "@/app/lib/editor/core/visual/components";
 import { textHtml } from "@/app/lib/editor/core/visual/render";
 import { getPlayback } from "@/app/ui/editor/preview/playback";
-import { type ProjectModel, planAddText, type Item } from "@/app/lib/editor/state/project";
-import { TEXT_PRESETS } from "@/app/lib/editor/state/project";
+import { TEXT_PRESETS, planAddText, type Item, type ProjectModel } from "@/app/lib/editor/state/project";
 import { planAddComponent } from "@/app/ui/editor/preview/components";
 
 /**

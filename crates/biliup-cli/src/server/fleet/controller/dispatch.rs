@@ -445,12 +445,7 @@ impl Controller {
             return Err(DispatchError::Conflict("新地址已有直播间正在交接".into()));
         }
         if keep_hooks {
-            spec.override_cfg = current.spec.override_cfg.clone();
-            spec.preprocessor = current.spec.preprocessor.clone();
-            spec.segment_processor = current.spec.segment_processor.clone();
-            spec.downloaded_processor = current.spec.downloaded_processor.clone();
-            spec.postprocessor = current.spec.postprocessor.clone();
-            spec.opt_args = current.spec.opt_args.clone();
+            spec.copy_hooks_from(&current.spec);
         }
         check_room_spec(&spec)?;
         let required_labels = request

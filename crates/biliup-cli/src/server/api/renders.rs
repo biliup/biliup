@@ -40,6 +40,29 @@ pub(crate) fn sandbox_media_response(mut response: Response) -> Response {
     response
 }
 
+/// 构造 RFC 5987 `Content-Disposition` 响应头（ASCII 回退名 + UTF-8 编码显示名）。
+pub(crate) fn content_disposition(
+    inline: bool,
+    ascii_fallback: &str,
+    display_name: &str,
+) -> Option<HeaderValue> {
+    let kind = if inline { "inline" } else { "attachment" };
+    let value = format!(
+        "{kind}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{}",
+        urlencoding::encode(display_name)
+    );
+    HeaderValue::from_str(&value).ok()
+}
+
+/// 通过 `ServeFile` 发送本地文件并统一附加沙箱 CSP 与 `nosniff`。
+pub(crate) async fn serve_sandboxed_file(
+    path: impl AsRef<FilePath>,
+    request: Request,
+) -> Response {
+    let Ok(response) = ServeFile::new(path).oneshot(request).await;
+    sandbox_media_response(response.map(Body::new))
+}
+
 fn internal(error: impl std::fmt::Display) -> Response {
     tracing::warn!(%error, "录后合成接口失败");
     (
@@ -50,15 +73,15 @@ fn internal(error: impl std::fmt::Display) -> Response {
 }
 
 fn bad_request(error: impl Into<String>) -> Response {
-    (StatusCode::BAD_REQUEST, error.into()).into_response()
+    crate::server::errors::text_error(StatusCode::BAD_REQUEST, error)
 }
 
 fn conflict(error: impl Into<String>) -> Response {
-    (StatusCode::CONFLICT, error.into()).into_response()
+    crate::server::errors::text_error(StatusCode::CONFLICT, error)
 }
 
 fn not_found(message: &'static str) -> Response {
-    (StatusCode::NOT_FOUND, message).into_response()
+    crate::server::errors::text_error(StatusCode::NOT_FOUND, message)
 }
 
 async fn require_session(pool: &ConnectionPool, session_id: i64) -> Result<(), Response> {
@@ -201,10 +224,7 @@ pub async fn get_render_asset(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let mut response = match ServeFile::new(path).oneshot(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(error) => return internal(error),
-    };
+    let mut response = serve_sandboxed_file(path, request).await;
     if let Ok(value) = HeaderValue::from_str(&asset.mime) {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
@@ -212,7 +232,7 @@ pub async fn get_render_asset(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
-    sandbox_media_response(response)
+    response
 }
 
 pub async fn delete_render_asset(
@@ -442,33 +462,21 @@ pub async fn download_render(
         Ok(path) => path,
         Err(response) => return response,
     };
-    let mut response = match ServeFile::new(path).oneshot(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(error) => return internal(error),
-    };
+    let mut response = serve_sandboxed_file(path, request).await;
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
-    let disposition = format!(
-        "{}; filename=\"{}\"; filename*=UTF-8''{}",
-        if query.attachment {
-            "attachment"
-        } else {
-            "inline"
-        },
-        if file_name.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-            file_name.replace('\\', "\\\\").replace('"', "\\\"")
-        } else {
-            format!("render-{jid}.mp4")
-        },
-        urlencoding::encode(&file_name),
-    );
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
+    let ascii_name = if file_name.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+        file_name.replace('\\', "\\\\").replace('"', "\\\"")
+    } else {
+        format!("render-{jid}.mp4")
+    };
+    if let Some(value) = content_disposition(!query.attachment, &ascii_name, &file_name) {
         response
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
-    sandbox_media_response(response)
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -628,10 +636,8 @@ pub async fn get_render_font(Path(id): Path<usize>, request: Request) -> Respons
         return not_found("字体不存在");
     };
     // Files come exclusively from the configured/bundled font inventory.
-    let mut response = match ServeFile::new(path).oneshot(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(error) => return internal(error),
-    };
+    let Ok(response) = ServeFile::new(path).oneshot(request).await;
+    let mut response = response.map(Body::new);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),

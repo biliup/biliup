@@ -19,7 +19,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
-use tracing::{error, info};
+use tracing::info;
 
 /// 进程内同时允许的 DVR 回看连接数（所有场次合计），超出返回 429。
 pub const MAX_DVR_CONNECTIONS: usize = 8;
@@ -34,12 +34,11 @@ fn dvr_limit() -> &'static Arc<Semaphore> {
 }
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    error!(error = %error, "场次接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, "场次接口出错").into_response()
+    crate::server::errors::text_internal("场次接口出错", error)
 }
 
 fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "场次不存在").into_response()
+    crate::server::errors::text_error(StatusCode::NOT_FOUND, "场次不存在")
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -567,212 +566,25 @@ impl MediaQuery {
     }
 }
 
-fn valid_dvr_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
+use crate::server::api::live_preview::lease::{
+    SharedPermit as SharedDvrPermit, StreamLeaseGuard, StreamLeases, stream_client_key,
+    valid_id as valid_dvr_id,
+};
+
+type DvrLeases = StreamLeases<i64>;
+type DvrLeaseGuard = StreamLeaseGuard<i64>;
 
 fn dvr_client_key(
     headers: &axum::http::HeaderMap,
     peer: Option<std::net::SocketAddr>,
     query_session: Option<&str>,
 ) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
-    let session_tok = query_session.filter(|s| valid_dvr_id(s));
-    for header_val in headers.get_all(header::COOKIE) {
-        let Ok(raw) = header_val.to_str() else {
-            continue;
-        };
-        for part in raw.split(';') {
-            if let Some(sid) = part.trim().strip_prefix("biliup.sid=")
-                && !sid.is_empty()
-            {
-                let mut hasher = Sha256::new();
-                hasher.update(b"dvr-sid:");
-                hasher.update(sid.as_bytes());
-                if let Some(tok) = session_tok {
-                    hasher.update(b":");
-                    hasher.update(tok.as_bytes());
-                }
-                let digest = hasher.finalize();
-                let mut hex = String::with_capacity(36);
-                hex.push_str("sid:");
-                for b in &digest[..16] {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                return Some(hex);
-            }
-        }
-    }
-    match (peer, session_tok) {
-        (Some(addr), Some(tok)) => Some(format!("ip:{}:s:{tok}", addr.ip().to_canonical())),
-        (Some(addr), None) => Some(format!("ip:{}", addr.ip().to_canonical())),
-        (None, Some(tok)) => Some(format!("s:{tok}")),
-        (None, None) => None,
-    }
-}
-
-#[derive(Clone)]
-struct SharedDvrPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
-
-impl SharedDvrPermit {
-    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
-    }
-
-    fn release(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .is_some()
-    }
-
-    fn is_held(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-}
-
-struct DvrLeaseEntry {
-    id: u64,
-    client: String,
-    session_id: i64,
-    conn: Option<String>,
-    cancel: tokio_util::sync::CancellationToken,
-    permit: SharedDvrPermit,
-}
-
-impl DvrLeaseEntry {
-    fn evict(&self) {
-        self.permit.release();
-        self.cancel.cancel();
-    }
-}
-
-#[derive(Clone, Default)]
-struct DvrLeases {
-    inner: Arc<std::sync::Mutex<(u64, Vec<DvrLeaseEntry>)>>,
+    stream_client_key(b"dvr-sid:", headers, peer, query_session)
 }
 
 fn dvr_leases() -> &'static DvrLeases {
     static LEASES: OnceLock<DvrLeases> = OnceLock::new();
     LEASES.get_or_init(DvrLeases::default)
-}
-
-impl DvrLeases {
-    fn prepare_for_client(
-        &self,
-        client: &str,
-        session_id: i64,
-        conn: Option<&str>,
-        is_reconnect: bool,
-        enforce_per_client_cap: bool,
-    ) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.1.retain(|e| e.permit.is_held());
-
-        if let Some(conn_id) = conn {
-            let mut matched = Vec::new();
-            guard.1.retain(|e| {
-                if e.client == client && e.conn.as_deref() == Some(conn_id) {
-                    matched.push((e.permit.clone(), e.cancel.clone()));
-                    false
-                } else {
-                    true
-                }
-            });
-            for (permit, cancel) in &matched {
-                permit.release();
-                cancel.cancel();
-            }
-            if !matched.is_empty() {
-                return;
-            }
-        }
-
-        let client_count = guard.1.iter().filter(|e| e.client == client).count();
-        let should_evict_oldest =
-            is_reconnect || (enforce_per_client_cap && client_count >= PER_CLIENT_DVR_LIMIT);
-        if should_evict_oldest
-            && let Some(pos) = guard
-                .1
-                .iter()
-                .position(|e| e.client == client && e.session_id == session_id)
-                .or_else(|| guard.1.iter().position(|e| e.client == client))
-        {
-            let evicted = guard.1.remove(pos);
-            evicted.evict();
-        }
-    }
-
-    fn register(
-        &self,
-        client: Option<String>,
-        session_id: i64,
-        conn: Option<String>,
-        cancel: tokio_util::sync::CancellationToken,
-        permit: SharedDvrPermit,
-    ) -> DvrLeaseGuard {
-        let lease_id = client.map(|client| {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.0 += 1;
-            let id = guard.0;
-            guard.1.push(DvrLeaseEntry {
-                id,
-                client,
-                session_id,
-                conn,
-                cancel: cancel.clone(),
-                permit: permit.clone(),
-            });
-            id
-        });
-        DvrLeaseGuard {
-            leases: self.clone(),
-            lease_id,
-            cancel,
-            permit,
-        }
-    }
-
-    fn remove(&self, id: u64) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.1.retain(|e| e.id != id && e.permit.is_held());
-    }
-}
-
-struct DvrLeaseGuard {
-    leases: DvrLeases,
-    lease_id: Option<u64>,
-    cancel: tokio_util::sync::CancellationToken,
-    permit: SharedDvrPermit,
-}
-
-impl Drop for DvrLeaseGuard {
-    fn drop(&mut self) {
-        self.permit.release();
-        self.cancel.cancel();
-        if let Some(id) = self.lease_id {
-            self.leases.remove(id);
-        }
-    }
 }
 
 struct DvrBodyStream {
@@ -892,7 +704,7 @@ async fn media_response_with_options(
             id,
             conn_id.as_deref(),
             is_reconnect,
-            has_explicit_session,
+            has_explicit_session.then_some(PER_CLIENT_DVR_LIMIT),
         );
     }
 

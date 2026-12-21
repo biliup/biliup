@@ -299,18 +299,7 @@ fn mirror(
     rooms: &mut Vec<DesiredRoom>,
     templates: &mut Vec<DesiredTemplate>,
 ) -> HaAssignment {
-    let used: BTreeSet<i64> = kept.iter().filter_map(|room| room.template_id).collect();
-    for template in primary_templates {
-        if used.contains(&template.id) && !templates.iter().any(|t| t.id == template.id) {
-            templates.push(template);
-        }
-    }
-    let ids = kept.iter().map(|room| room.id).collect();
-    for room in kept {
-        if !rooms.iter().any(|r| r.id == room.id) {
-            rooms.push(room);
-        }
-    }
+    let ids = super::merge_desired_subset(kept, primary_templates, rooms, templates);
     HaAssignment::of(pair, ids)
 }
 
@@ -499,11 +488,6 @@ impl Pairing {
         (active.pair.standby_node_id == node).then(|| active.member.clone())
     }
 
-    /// 配对节点次版本 ≥ 5 时与控制面双向同步：给它的期望状态不带 F3 的配置，带 `pair`
-    pub fn syncs(&self, node: i64, proto: u32) -> bool {
-        proto >= PAIR_SINCE && self.member_for(node).is_some()
-    }
-
     /// 节点应答了期望状态 `version`（`Controller::ack`）。配对节点这时已经按带 `pair` 的期望状态建好了同步端，
     /// 控制面这边接上连接、发出排着的修改；控制面当备机时再上报手里的场次（节点这时已经起好了主机）。
     /// 交还中的节点：确认它落地了带着的那一步
@@ -679,12 +663,6 @@ impl Pairing {
         }
     }
 
-    /// 场次对齐的窗口：控制面自己的 `live_merge_minutes`
-    fn window(&self) -> i64 {
-        let minutes = self.services.config.read().unwrap().live_merge_minutes;
-        i64::try_from(minutes.saturating_mul(60_000)).unwrap_or(i64::MAX)
-    }
-
     /// 控制面启动时（「本机」节点恢复之后，`local` 是它的 id）。载入之后才给备机下发期望状态
     pub async fn resume(self: &Arc<Self>, controller: &Arc<Controller>, local: Option<i64>) {
         self.handback.load();
@@ -745,7 +723,7 @@ impl Pairing {
                     self.services.clone(),
                     pair.mode,
                     pair.params,
-                    self.window(),
+                    super::merge_window_ms(&self.services),
                 )
                 .await?;
                 primary.set_rooms(room_map(kept));
@@ -1058,17 +1036,18 @@ impl Pairing {
             }
         };
         let (primary_rooms, _) = self.local_rows(controller, Some(active)).await;
-        let (mut rooms, mut template_rows) = (inventory.rooms, inventory.templates);
-        adopt::evaluate(
-            &mut rooms,
+        let (room_ids, template_ids, view) = evaluate_selection(
             Side::Node,
+            Some(standby),
+            inventory.rooms,
+            inventory.templates,
             &self.config(),
             &fleet_urls(controller).await?,
             &adopt::urls(&primary_rooms),
             false,
+            streamers,
+            templates,
         );
-        let room_ids = adopt::select(&mut rooms, streamers);
-        let template_ids = adopt::select_templates(&mut template_rows, templates, &rooms);
         if !room_ids.is_empty() || !template_ids.is_empty() {
             info!(
                 standby,
@@ -1079,7 +1058,7 @@ impl Pairing {
             active.member.request(&room_ids, &template_ids).await;
             controller.push_many([Some(standby)]).await;
         }
-        Ok(rows_view(Some(standby), (rooms, template_rows)))
+        Ok(view)
     }
 
     /// `GET /v1/fleet/ha/candidates`：两台上还没纳入配对的本地主播与模板，逐条标出能不能加入、为什么，
@@ -1101,7 +1080,7 @@ impl Pairing {
         }
         let config = self.config();
         let urls = fleet_urls(controller).await?;
-        let (mut primary_rooms, mut primary_templates) =
+        let (primary_rooms, primary_templates) =
             self.local_rows(controller, active.as_ref()).await;
         let inventory = match standby {
             Some(node) => Some(self.inventory(controller, node).await),
@@ -1113,12 +1092,20 @@ impl Pairing {
         };
         let standby_view = match inventory {
             Some(Ok(inventory)) => {
-                let (mut rooms, mut templates) = (inventory.rooms, inventory.templates);
                 let other = adopt::urls(&primary_rooms);
-                adopt::evaluate(&mut rooms, Side::Node, &config, &urls, &other, false);
-                adopt::select(&mut rooms, None);
-                adopt::select_templates(&mut templates, None, &rooms);
-                rows_view(standby, (rooms, templates))
+                evaluate_selection(
+                    Side::Node,
+                    standby,
+                    inventory.rooms,
+                    inventory.templates,
+                    &config,
+                    &urls,
+                    &other,
+                    false,
+                    None,
+                    None,
+                )
+                .2
             }
             Some(Err(reason)) => rows_error(standby, reason),
             None => Value::Null,
@@ -1126,17 +1113,19 @@ impl Pairing {
         let primary_view = match local {
             Some(_) => {
                 let hooks = self.local_hooks(controller).await?;
-                adopt::evaluate(
-                    &mut primary_rooms,
+                evaluate_selection(
                     Side::Controller,
+                    local,
+                    primary_rooms,
+                    primary_templates,
                     &config,
                     &urls,
                     &standby_urls,
                     hooks,
-                );
-                adopt::select(&mut primary_rooms, None);
-                adopt::select_templates(&mut primary_templates, None, &primary_rooms);
-                rows_view(local, (primary_rooms, primary_templates))
+                    None,
+                    None,
+                )
+                .2
             }
             None => Value::Null,
         };
@@ -1191,17 +1180,19 @@ impl Pairing {
                 ))));
             }
         };
-        let (mut rooms, mut template_rows) = self.local_rows(controller, Some(&active)).await;
-        adopt::evaluate(
-            &mut rooms,
+        let (rooms, template_rows) = self.local_rows(controller, Some(&active)).await;
+        let (room_ids, template_ids, view) = evaluate_selection(
             Side::Controller,
+            controller.local_node_id(),
+            rooms,
+            template_rows,
             &self.config(),
             &fleet_urls(controller).await?,
             &other,
             self.local_hooks(controller).await?,
+            streamers,
+            templates,
         );
-        let room_ids = adopt::select(&mut rooms, streamers);
-        let template_ids = adopt::select_templates(&mut template_rows, templates, &rooms);
         if !room_ids.is_empty() || !template_ids.is_empty() {
             info!(
                 rooms = ?room_ids,
@@ -1211,10 +1202,7 @@ impl Pairing {
             active.member.queue(&room_ids, &template_ids).await;
             self.adopt_tick(controller).await;
         }
-        Ok(Ok(rows_view(
-            controller.local_node_id(),
-            (rooms, template_rows),
-        )))
+        Ok(Ok(view))
     }
 
     /// 主机「本机」上要加入配对的本地行往前走一步（每 [`ADOPT_TICK`]，与加入接口）；建好了就给两台重发期望状态
@@ -1314,7 +1302,7 @@ impl Pairing {
                 if let Err(e) = self.activate(controller, &pair).await {
                     match &previous {
                         Some(prev_pair) => {
-                            if let Err(re) = restore_pair_in_db(pool, prev_pair).await {
+                            if let Err(re) = store::restore_pair(pool, prev_pair).await {
                                 warn!(error = ?re, "HA：激活新备机失败后回写原配对设置失败");
                             }
                         }
@@ -1627,44 +1615,23 @@ async fn watch_config(pairing: Weak<Pairing>, controller: Weak<Controller>) {
     }
 }
 
-async fn restore_pair_in_db(
-    pool: &crate::server::infrastructure::connection_pool::ConnectionPool,
-    prev: &Pair,
-) -> AppResult<()> {
-    use error_stack::ResultExt as _;
-    let stored = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    sqlx::query(
-        "INSERT INTO ha_pair (id, primary_node_id, standby_node_id, mode, offline_grace, \
-         standby_upload_delay, upload_start_timeout, upload_stall_timeout, progress_interval, \
-         manual_timeout, delete_standby_copy, leader_node_id, created_at, updated_at) \
-         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (id) DO UPDATE SET primary_node_id = excluded.primary_node_id, \
-         standby_node_id = excluded.standby_node_id, mode = excluded.mode, \
-         offline_grace = excluded.offline_grace, standby_upload_delay = excluded.standby_upload_delay, \
-         upload_start_timeout = excluded.upload_start_timeout, \
-         upload_stall_timeout = excluded.upload_stall_timeout, \
-         progress_interval = excluded.progress_interval, manual_timeout = excluded.manual_timeout, \
-         delete_standby_copy = excluded.delete_standby_copy, \
-         leader_node_id = excluded.leader_node_id, \
-         created_at = excluded.created_at, updated_at = excluded.updated_at",
-    )
-    .bind(prev.primary_node_id)
-    .bind(prev.standby_node_id)
-    .bind(i64::from(u8::from(prev.mode)))
-    .bind(stored(prev.params.offline_grace))
-    .bind(stored(prev.params.standby_upload_delay))
-    .bind(stored(prev.params.upload_start_timeout))
-    .bind(stored(prev.params.upload_stall_timeout))
-    .bind(stored(prev.params.progress_interval))
-    .bind(stored(prev.params.manual_timeout))
-    .bind(prev.params.delete_standby_copy)
-    .bind(prev.leader_node_id)
-    .bind(prev.created_at)
-    .bind(prev.updated_at)
-    .execute(pool)
-    .await
-    .change_context(AppError::Custom("restore ha_pair".into()))?;
-    Ok(())
+#[allow(clippy::too_many_arguments)]
+fn evaluate_selection(
+    side: Side,
+    node: Option<i64>,
+    mut rooms: Vec<LocalRow>,
+    mut templates: Vec<LocalRow>,
+    config: &Config,
+    fleet_urls: &HashMap<String, i64>,
+    other_urls: &HashMap<String, i64>,
+    hooks: bool,
+    streamers: Option<&[i64]>,
+    template_ids: Option<&[i64]>,
+) -> (Vec<i64>, Vec<i64>, Value) {
+    adopt::evaluate(&mut rooms, side, config, fleet_urls, other_urls, hooks);
+    let room_ids = adopt::select(&mut rooms, streamers);
+    let selected_templates = adopt::select_templates(&mut templates, template_ids, &rooms);
+    (room_ids, selected_templates, rows_view(node, (rooms, templates)))
 }
 
 #[cfg(test)]
@@ -1880,37 +1847,15 @@ mod tests {
         use crate::server::fleet::node::{NodeAgent, NodeFile};
         use crate::server::fleet::relay::{EmbeddedRelay, FleetAccess};
         use crate::server::fleet::revoked::Revoked;
-        use crate::server::fleet::{FLEET_MIGRATOR, now_ms, store as fleet_store};
-        use crate::server::infrastructure::connection_pool::ConnectionManager;
-        use async_trait::async_trait;
-        use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
+        use crate::server::fleet::test_support::{StuckPlatform, fleet_pool_in};
+        use crate::server::fleet::{now_ms, store as fleet_store};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-        struct StuckPlatform;
-
-        #[async_trait]
-        impl LivePlugin for StuckPlatform {
-            fn name(&self) -> &'static str {
-                "stuck"
-            }
-
-            fn matches(&self, url: &str) -> bool {
-                url.starts_with("https://stuck.example/")
-            }
-
-            async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-                std::future::pending().await
-            }
-        }
 
         let _guard = crate::server::fleet::ha::test_guard().await;
         let dir = tempfile::tempdir().unwrap();
         let services = super::super::member::tests::services(dir.path()).await;
         services.managers.add_plugin(Arc::new(StuckPlatform)).await;
-        let fleet_db = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(fleet_db.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
+        let pool = fleet_pool_in(dir.path()).await;
         let secret = fleet_store::identity(&pool, now_ms()).await.unwrap();
         let relay = EmbeddedRelay::spawn(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

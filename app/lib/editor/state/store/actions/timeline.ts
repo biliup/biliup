@@ -10,7 +10,7 @@ import { planShader, planShaderValues } from "@/app/lib/editor/core/visual/shade
 import { planForAll } from "@/app/ui/editor/timeline/multi";
 import { type TextPreset, planAddText, planDropMedia, type ProjectModel, uniqueId } from "@/app/lib/editor/state/project";
 import { type BackgroundProps, planAddBackground } from "@/app/ui/editor/preview/text";
-import { planAddComponent, planAddGraphic } from "@/app/ui/editor/preview/components";
+import { planAddComponent } from "@/app/ui/editor/preview/components";
 import { planRemoveGainKey } from "@/app/ui/editor/audio/sound";
 import { planRemoveMedia } from "@/app/lib/editor/core/timeline/mediaPlan";
 import { currentEditorStore, set, state, projectOf } from "@/app/lib/editor/state/store/core";

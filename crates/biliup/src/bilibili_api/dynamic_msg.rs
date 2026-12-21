@@ -5,9 +5,7 @@ use super::library::{
     current_uid, http_status_error, now_unix_secs, read_response_bytes_bounded, require_csrf,
     resolve_aid,
 };
-use super::wbi::{
-    build_wbi_query_string, create_mixin_key, extract_wbi_key_from_url, sign_wbi_params,
-};
+use super::wbi::{build_wbi_query_string, extract_wbi_mixin_from_nav_value, sign_wbi_params};
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
 use reqwest::header::CONTENT_TYPE;
@@ -194,17 +192,10 @@ async fn fetch_wbi_mixin_key_raw(client: &reqwest::Client, api_base: &str) -> Re
         }
     };
     let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
-    if code == 0 || code == -101 {
-        if let Some(wbi_img) = value.pointer("/data/wbi_img")
-            && let Some(img_url) = wbi_img.get("img_url").and_then(Value::as_str)
-            && let Some(sub_url) = wbi_img.get("sub_url").and_then(Value::as_str)
-            && let (Some(img), Some(sub)) = (
-                extract_wbi_key_from_url(img_url),
-                extract_wbi_key_from_url(sub_url),
-            )
-        {
-            return Ok(create_mixin_key(&img, &sub));
-        }
+    if (code == 0 || code == -101)
+        && let Some(mixin) = extract_wbi_mixin_from_nav_value(&value)
+    {
+        return Ok(mixin);
     }
     if code != 0 {
         return super::library::check_bili_envelope(&mut value, "fetch wbi nav keys")
@@ -237,6 +228,31 @@ fn parse_vid_case_insensitive(raw: &str) -> Option<Vid> {
 pub struct DynamicApi<'a> {
     bili: &'a BiliBili,
     api: &'a str,
+}
+
+fn parse_dynamic_page(data: &Value, filter: Option<DynamicTypeFilter>) -> DynamicPage {
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(parse_dynamic_item)
+                .filter(|item| filter.is_none_or(|f| f.matches_item_type(&item.item_type)))
+                .collect()
+        })
+        .unwrap_or_default();
+    DynamicPage {
+        has_more: data
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        offset: data
+            .get("offset")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        items,
+    }
 }
 
 impl<'a> DynamicApi<'a> {
@@ -273,28 +289,7 @@ impl<'a> DynamicApi<'a> {
             "fetch dynamic feed",
         )
         .await?;
-        let items = data
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(parse_dynamic_item)
-                    .filter(|item| dtype.matches_item_type(&item.item_type))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(DynamicPage {
-            has_more: data
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            offset: data
-                .get("offset")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            items,
-        })
+        Ok(parse_dynamic_page(&data, Some(dtype)))
     }
 
     pub async fn space(&self, host_mid: u64, offset: Option<&str>) -> Result<DynamicPage> {
@@ -316,23 +311,7 @@ impl<'a> DynamicApi<'a> {
             "fetch space dynamics",
         )
         .await?;
-        let items = data
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(parse_dynamic_item).collect())
-            .unwrap_or_default();
-        Ok(DynamicPage {
-            has_more: data
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            offset: data
-                .get("offset")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            items,
-        })
+        Ok(parse_dynamic_page(&data, None))
     }
 
     pub async fn get(&self, dynamic_id: &str) -> Result<DynamicItem> {

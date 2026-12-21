@@ -2,7 +2,7 @@
 import type React from 'react'
 import type { Tag } from '@douyinfe/semi-ui'
 import useSWR from 'swr'
-import { API_BASE, fetcher, handleResponse } from './api-streamer'
+import { apiFetch, fetcher, handleResponse } from './api-streamer'
 
 /**
  * Fleet 控制面的告警与控制台汇总（只有控制面有这些接口，普通实例 404）。
@@ -85,12 +85,12 @@ export function useFleetAlerts(enabled: boolean) {
 }
 
 export async function clearAlert(id: number): Promise<void> {
-  await handleResponse(await fetch(`${API_BASE}${FLEET_ALERTS_KEY}/${id}`, { method: 'DELETE', credentials: 'include' }))
+  await handleResponse(await apiFetch(`${FLEET_ALERTS_KEY}/${id}`, { method: 'DELETE' }))
 }
 
 /** 返回清掉的条数 */
 export async function clearAlerts(): Promise<number> {
-  const res = await fetch(API_BASE + FLEET_ALERTS_KEY, { method: 'DELETE', credentials: 'include' })
+  const res = await apiFetch(FLEET_ALERTS_KEY, { method: 'DELETE' })
   await handleResponse(res)
   const body = (await res.json()) as { cleared: number }
   return body.cleared

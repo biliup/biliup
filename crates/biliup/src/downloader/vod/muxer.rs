@@ -124,21 +124,7 @@ pub(crate) fn mux_isobmff_tracks_with_segments(
         ));
     }
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| VodError::Mux(format!("无法创建输出目录 {}: {e}", parent.display())))?;
-    }
-
-    let tmp_path = sibling_temp_path(output_path);
-    let mut temp_guard = TempFileGuard::new(tmp_path.clone());
-
-    let result: VodResult<()> = {
-        let out_file = File::create(&tmp_path)
-            .map_err(|e| VodError::Mux(format!("无法创建临时输出文件: {e}")))?;
-        let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
-
+    write_atomic_mp4(output_path, cancel, |writer| {
         if video_is_frag {
             mux_fragmented(
                 &mut video_file,
@@ -151,9 +137,9 @@ pub(crate) fn mux_isobmff_tracks_with_segments(
                 &audio_scan.fragments,
                 video_seg_offsets,
                 audio_seg_offsets,
-                &mut writer,
+                writer,
                 cancel,
-            )?;
+            )
         } else {
             mux_progressive(
                 &mut video_file,
@@ -164,32 +150,11 @@ pub(crate) fn mux_isobmff_tracks_with_segments(
                 &audio_moov,
                 &video_scan.mdats,
                 &audio_scan.mdats,
-                &mut writer,
+                writer,
                 cancel,
-            )?;
+            )
         }
-
-        check_cancelled(cancel)?;
-        writer
-            .flush()
-            .map_err(|e| VodError::Mux(format!("写入临时文件失败: {e}")))?;
-        let out_file = writer
-            .into_inner()
-            .map_err(|e| VodError::Mux(format!("刷新缓冲区失败: {}", e.error())))?;
-        drop(out_file);
-        Ok(())
-    };
-
-    result?;
-
-    fs::rename(&tmp_path, output_path).map_err(|e| {
-        VodError::Mux(format!(
-            "重命名临时文件到 {} 失败: {e}",
-            output_path.display()
-        ))
-    })?;
-    temp_guard.defuse();
-    Ok(())
+    })
 }
 
 /// Normalizes a single-stream concatenated fMP4 file (e.g. single-variant HLS fMP4):
@@ -461,6 +426,35 @@ pub(crate) fn normalize_single_fmp4(
         .collect();
     let sidx_box = build_sidx_box(ref_track_id, ref_timescale, &sidx_items, ref_total_dur_in_ref_ts)?;
 
+    write_atomic_mp4(output_path, cancel, |writer| {
+        let mut current_offset =
+            write_fmp4_headers(writer, &ftyp_box, &moov_box, sidx_box.as_deref())?;
+        let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+        for (seq_idx, item) in frags_info.iter().enumerate() {
+            current_offset = emit_rewritten_fragment(
+                &mut in_file,
+                &item.loc,
+                item.seg_base,
+                seq_idx,
+                &track_id_map,
+                &trex_map,
+                "fMP4 moof",
+                "fMP4 moof 重写异常",
+                current_offset,
+                writer,
+                &mut copy_buf,
+                cancel,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+fn write_atomic_mp4<F>(output_path: &Path, cancel: &CancelToken, write_fn: F) -> VodResult<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> VodResult<()>,
+{
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -475,80 +469,7 @@ pub(crate) fn normalize_single_fmp4(
         let out_file = File::create(&tmp_path)
             .map_err(|e| VodError::Mux(format!("无法创建临时输出文件: {e}")))?;
         let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
-
-        writer
-            .write_all(&ftyp_box)
-            .map_err(|e| VodError::Mux(format!("写入 ftyp 失败: {e}")))?;
-        writer
-            .write_all(&moov_box)
-            .map_err(|e| VodError::Mux(format!("写入 moov 失败: {e}")))?;
-        if let Some(ref sidx) = sidx_box {
-            writer
-                .write_all(sidx)
-                .map_err(|e| VodError::Mux(format!("写入 sidx 失败: {e}")))?;
-        }
-
-        let mut current_offset = (ftyp_box.len() as u64)
-            .checked_add(moov_box.len() as u64)
-            .and_then(|o| o.checked_add(sidx_box.as_ref().map_or(0, |s| s.len() as u64)))
-            .ok_or_else(|| VodError::Mux("输出 fMP4 偏移溢出".into()))?;
-
-        let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
-        for (seq_idx, item) in frags_info.iter().enumerate() {
-            check_cancelled(cancel)?;
-            let seq_number = u32::try_from(seq_idx + 1)
-                .map_err(|_| VodError::Mux("fragment sequence_number 溢出".into()))?;
-            let moof_payload =
-                read_box_payload(&mut in_file, item.loc.moof, MAX_MOOF_BOX_BYTES, "fMP4 moof")?;
-            let pass1 = build_moof_pass1(
-                &moof_payload,
-                &item.loc,
-                item.seg_base,
-                seq_number,
-                &track_id_map,
-                &trex_map,
-            )?
-            .ok_or_else(|| VodError::Mux("fMP4 moof 重写异常".into()))?;
-
-            let mdat_payload_sum: u64 = item.loc.mdats.iter().map(|m| m.payload_size).sum();
-            let emit_mdat = !(pass1.total_samples == 0 && item.loc.mdats.is_empty());
-            let new_mdat_header_size = if emit_mdat {
-                box_header_size_for_payload(mdat_payload_sum)?
-            } else {
-                0
-            };
-            let new_moof_box = finalize_moof_pass2(
-                pass1,
-                &item.loc,
-                current_offset,
-                new_mdat_header_size,
-            )?;
-
-            writer
-                .write_all(&new_moof_box)
-                .map_err(|e| VodError::Mux(format!("写入 moof 失败: {e}")))?;
-
-            if emit_mdat {
-                write_box_header(&mut writer, *b"mdat", mdat_payload_sum)?;
-                for m in &item.loc.mdats {
-                    copy_range(
-                        &mut in_file,
-                        m.payload_offset,
-                        m.payload_size,
-                        &mut writer,
-                        &mut copy_buf,
-                        cancel,
-                    )?;
-                }
-            }
-
-            current_offset = current_offset
-                .checked_add(new_moof_box.len() as u64)
-                .and_then(|o| o.checked_add(new_mdat_header_size))
-                .and_then(|o| o.checked_add(mdat_payload_sum))
-                .ok_or_else(|| VodError::Mux("输出 fMP4 偏移溢出".into()))?;
-        }
-
+        write_fn(&mut writer)?;
         check_cancelled(cancel)?;
         writer
             .flush()
@@ -569,7 +490,85 @@ pub(crate) fn normalize_single_fmp4(
         ))
     })?;
     temp_guard.defuse();
-    Ok(true)
+    Ok(())
+}
+
+fn write_fmp4_headers(
+    writer: &mut impl Write,
+    ftyp_box: &[u8],
+    moov_box: &[u8],
+    sidx_box: Option<&[u8]>,
+) -> VodResult<u64> {
+    writer
+        .write_all(ftyp_box)
+        .map_err(|e| VodError::Mux(format!("写入 ftyp 失败: {e}")))?;
+    writer
+        .write_all(moov_box)
+        .map_err(|e| VodError::Mux(format!("写入 moov 失败: {e}")))?;
+    if let Some(sidx) = sidx_box {
+        writer
+            .write_all(sidx)
+            .map_err(|e| VodError::Mux(format!("写入 sidx 失败: {e}")))?;
+    }
+    (ftyp_box.len() as u64)
+        .checked_add(moov_box.len() as u64)
+        .and_then(|o| o.checked_add(sidx_box.map_or(0, |s| s.len() as u64)))
+        .ok_or_else(|| VodError::Mux("输出 fMP4 偏移溢出".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rewritten_fragment(
+    src_file: &mut File,
+    loc: &FragmentLoc,
+    seg_base: Option<u64>,
+    seq_idx: usize,
+    id_map: &HashMap<u32, u32>,
+    trex_map: &HashMap<u32, TrexDefaults>,
+    moof_label: &str,
+    missing_track_err: &str,
+    current_offset: u64,
+    writer: &mut impl Write,
+    copy_buf: &mut [u8],
+    cancel: &CancelToken,
+) -> VodResult<u64> {
+    check_cancelled(cancel)?;
+    let seq_number = u32::try_from(seq_idx + 1)
+        .map_err(|_| VodError::Mux("fragment sequence_number 溢出".into()))?;
+    let moof_payload = read_box_payload(src_file, loc.moof, MAX_MOOF_BOX_BYTES, moof_label)?;
+    let pass1 = build_moof_pass1(&moof_payload, loc, seg_base, seq_number, id_map, trex_map)?
+        .ok_or_else(|| VodError::Mux(missing_track_err.into()))?;
+
+    let mdat_payload_sum: u64 = loc.mdats.iter().map(|m| m.payload_size).sum();
+    let emit_mdat = !(pass1.total_samples == 0 && loc.mdats.is_empty());
+    let new_mdat_header_size = if emit_mdat {
+        box_header_size_for_payload(mdat_payload_sum)?
+    } else {
+        0
+    };
+    let new_moof_box = finalize_moof_pass2(pass1, loc, current_offset, new_mdat_header_size)?;
+
+    writer
+        .write_all(&new_moof_box)
+        .map_err(|e| VodError::Mux(format!("写入 moof 失败: {e}")))?;
+    if emit_mdat {
+        write_box_header(writer, *b"mdat", mdat_payload_sum)?;
+        for m in &loc.mdats {
+            copy_range(
+                src_file,
+                m.payload_offset,
+                m.payload_size,
+                writer,
+                copy_buf,
+                cancel,
+            )?;
+        }
+    }
+
+    current_offset
+        .checked_add(new_moof_box.len() as u64)
+        .and_then(|o| o.checked_add(new_mdat_header_size))
+        .and_then(|o| o.checked_add(mdat_payload_sum))
+        .ok_or_else(|| VodError::Mux("输出 fMP4 偏移溢出".into()))
 }
 
 fn check_cancelled(cancel: &CancelToken) -> VodResult<()> {
@@ -610,11 +609,7 @@ fn sibling_temp_path(output_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output.mp4");
-    let tmp_name = format!(".{file_name}.{pid}.{seq}.mux.tmp");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
+    super::types::sibling_path(output_path, format!(".{file_name}.{pid}.{seq}.mux.tmp"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2005,105 +2000,36 @@ fn mux_fragmented(
     // 2. Compute exact track & movie durations for mehd / mvhd / tkhd (P1 #6).
     // 3. Measure exact rewritten moof + mdat sizes for combined top-level sidx (P1 #6).
     let mut items = Vec::with_capacity(video_frags.len() + audio_frags.len());
-    let mut all_have_tfdt = true;
     let mut v_timing = TrackTimingAccum::default();
     let mut a_timing = TrackTimingAccum::default();
 
-    for (idx, loc) in video_frags.iter().enumerate() {
-        check_cancelled(cancel)?;
-        let seg_base = resolve_seg_base(loc, video_seg_offsets);
-        let moof_payload = read_box_payload(video_file, loc.moof, MAX_MOOF_BOX_BYTES, "视频 moof")?;
-        let Some(pass1) = build_moof_pass1(&moof_payload, loc, seg_base, 1, &v_id_map, &v_trex_map)?
-        else {
-            continue;
-        };
-
-        let first_info = &pass1.kept_traf_infos[0];
-        let frag_dur: u64 = pass1.kept_traf_infos.iter().map(|i| i.duration).sum();
-        v_timing.record(first_info.tfdt, frag_dur);
-
-        let dts = first_info.tfdt.and_then(|t| {
-            if v_timescale > 0 {
-                Some(t as f64 / v_timescale as f64)
-            } else {
-                None
-            }
-        });
-        if dts.is_none() {
-            all_have_tfdt = false;
-        }
-
-        let mdat_payload_sum: u64 = loc.mdats.iter().map(|m| m.payload_size).sum();
-        let mdat_total_size = if pass1.total_samples == 0 && loc.mdats.is_empty() {
-            0
-        } else {
-            box_header_size_for_payload(mdat_payload_sum)?
-                .checked_add(mdat_payload_sum)
-                .ok_or_else(|| VodError::Mux("视频 mdat 长度溢出".into()))?
-        };
-
-        items.push(FragmentItem {
-            is_audio: false,
-            orig_index: idx,
-            decode_time_secs: dts,
-            tfdt: first_info.tfdt,
-            first_cto: first_info.first_cto,
-            duration: frag_dur,
-            starts_with_sap: first_info.starts_with_sap,
-            rewritten_moof_size: pass1.new_moof_size,
-            mdat_total_size,
-            seg_base,
-            loc: loc.clone(),
-        });
-    }
-
-    for (idx, loc) in audio_frags.iter().enumerate() {
-        check_cancelled(cancel)?;
-        let seg_base = resolve_seg_base(loc, audio_seg_offsets);
-        let moof_payload = read_box_payload(audio_file, loc.moof, MAX_MOOF_BOX_BYTES, "音频 moof")?;
-        let Some(pass1) = build_moof_pass1(&moof_payload, loc, seg_base, 1, &a_id_map, &a_trex_map)?
-        else {
-            continue;
-        };
-
-        let first_info = &pass1.kept_traf_infos[0];
-        let frag_dur: u64 = pass1.kept_traf_infos.iter().map(|i| i.duration).sum();
-        a_timing.record(first_info.tfdt, frag_dur);
-
-        let dts = first_info.tfdt.and_then(|t| {
-            if a_timescale > 0 {
-                Some(t as f64 / a_timescale as f64)
-            } else {
-                None
-            }
-        });
-        if dts.is_none() {
-            all_have_tfdt = false;
-        }
-
-        let mdat_payload_sum: u64 = loc.mdats.iter().map(|m| m.payload_size).sum();
-        let mdat_total_size = if pass1.total_samples == 0 && loc.mdats.is_empty() {
-            0
-        } else {
-            box_header_size_for_payload(mdat_payload_sum)?
-                .checked_add(mdat_payload_sum)
-                .ok_or_else(|| VodError::Mux("音频 mdat 长度溢出".into()))?
-        };
-
-        items.push(FragmentItem {
-            is_audio: true,
-            orig_index: idx,
-            decode_time_secs: dts,
-            tfdt: first_info.tfdt,
-            first_cto: first_info.first_cto,
-            duration: frag_dur,
-            starts_with_sap: first_info.starts_with_sap,
-            rewritten_moof_size: pass1.new_moof_size,
-            mdat_total_size,
-            seg_base,
-            loc: loc.clone(),
-        });
-    }
+    let v_have_tfdt = prescan_track_fragments(
+        video_file,
+        video_frags,
+        video_seg_offsets,
+        v_timescale,
+        &v_id_map,
+        &v_trex_map,
+        false,
+        "视频",
+        &mut v_timing,
+        &mut items,
+        cancel,
+    )?;
+    let a_have_tfdt = prescan_track_fragments(
+        audio_file,
+        audio_frags,
+        audio_seg_offsets,
+        a_timescale,
+        &a_id_map,
+        &a_trex_map,
+        true,
+        "音频",
+        &mut a_timing,
+        &mut items,
+        cancel,
+    )?;
+    let all_have_tfdt = v_have_tfdt && a_have_tfdt;
 
     if !items.iter().any(|it| !it.is_audio) {
         return Err(VodError::Mux("视频文件中未找到匹配主轨道的有效 moof 片段".into()));
@@ -2224,84 +2150,99 @@ fn mux_fragmented(
         .collect();
     let sidx_box = build_sidx_box(1, sidx_timescale, &sidx_specs, known_total_in_sidx_ts)?;
 
-    writer
-        .write_all(&ftyp_box)
-        .map_err(|e| VodError::Mux(format!("写入 ftyp 失败: {e}")))?;
-    writer
-        .write_all(&moov_box)
-        .map_err(|e| VodError::Mux(format!("写入 moov 失败: {e}")))?;
-    if let Some(ref sidx) = sidx_box {
-        writer
-            .write_all(sidx)
-            .map_err(|e| VodError::Mux(format!("写入 sidx 失败: {e}")))?;
-    }
-
-    let mut current_offset = (ftyp_box.len() as u64)
-        .checked_add(moov_box.len() as u64)
-        .and_then(|o| o.checked_add(sidx_box.as_ref().map_or(0, |s| s.len() as u64)))
-        .ok_or_else(|| VodError::Mux("输出文件偏移溢出".into()))?;
+    let mut current_offset =
+        write_fmp4_headers(writer, &ftyp_box, &moov_box, sidx_box.as_deref())?;
 
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
     for (seq_idx, item) in ordered_items.into_iter().enumerate() {
-        check_cancelled(cancel)?;
-        let seq_number = u32::try_from(seq_idx + 1)
-            .map_err(|_| VodError::Mux("fragment sequence_number 溢出".into()))?;
         let (src_file, id_map, trex_map, label) = if item.is_audio {
             (&mut *audio_file, &a_id_map, &a_trex_map, "音频 moof")
         } else {
             (&mut *video_file, &v_id_map, &v_trex_map, "视频 moof")
         };
-
-        let moof_payload = read_box_payload(src_file, item.loc.moof, MAX_MOOF_BOX_BYTES, label)?;
-        let pass1 = build_moof_pass1(
-            &moof_payload,
+        current_offset = emit_rewritten_fragment(
+            src_file,
             &item.loc,
             item.seg_base,
-            seq_number,
+            seq_idx,
             id_map,
             trex_map,
-        )?
-        .ok_or_else(|| VodError::Mux("moof 重写时缺少匹配轨道".into()))?;
-
-        let mdat_payload_sum: u64 = item.loc.mdats.iter().map(|m| m.payload_size).sum();
-        let emit_mdat = !(pass1.total_samples == 0 && item.loc.mdats.is_empty());
-        let new_mdat_header_size = if emit_mdat {
-            box_header_size_for_payload(mdat_payload_sum)?
-        } else {
-            0
-        };
-        let new_moof_box = finalize_moof_pass2(
-            pass1,
-            &item.loc,
+            label,
+            "moof 重写时缺少匹配轨道",
             current_offset,
-            new_mdat_header_size,
+            writer,
+            &mut copy_buf,
+            cancel,
         )?;
-
-        writer
-            .write_all(&new_moof_box)
-            .map_err(|e| VodError::Mux(format!("写入 moof 失败: {e}")))?;
-        if emit_mdat {
-            write_box_header(writer, *b"mdat", mdat_payload_sum)?;
-            for m in &item.loc.mdats {
-                copy_range(
-                    src_file,
-                    m.payload_offset,
-                    m.payload_size,
-                    writer,
-                    &mut copy_buf,
-                    cancel,
-                )?;
-            }
-        }
-
-        current_offset = current_offset
-            .checked_add(new_moof_box.len() as u64)
-            .and_then(|o| o.checked_add(new_mdat_header_size))
-            .and_then(|o| o.checked_add(mdat_payload_sum))
-            .ok_or_else(|| VodError::Mux("输出 fMP4 偏移溢出".into()))?;
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prescan_track_fragments(
+    file: &mut File,
+    frags: &[FragmentLoc],
+    seg_offsets: &[u64],
+    timescale: u32,
+    id_map: &HashMap<u32, u32>,
+    trex_map: &HashMap<u32, TrexDefaults>,
+    is_audio: bool,
+    label: &str,
+    timing: &mut TrackTimingAccum,
+    items: &mut Vec<FragmentItem>,
+    cancel: &CancelToken,
+) -> VodResult<bool> {
+    let mut all_have_tfdt = true;
+    let moof_label = format!("{label} moof");
+    for (idx, loc) in frags.iter().enumerate() {
+        check_cancelled(cancel)?;
+        let seg_base = resolve_seg_base(loc, seg_offsets);
+        let moof_payload = read_box_payload(file, loc.moof, MAX_MOOF_BOX_BYTES, &moof_label)?;
+        let Some(pass1) = build_moof_pass1(&moof_payload, loc, seg_base, 1, id_map, trex_map)?
+        else {
+            continue;
+        };
+
+        let first_info = &pass1.kept_traf_infos[0];
+        let frag_dur: u64 = pass1.kept_traf_infos.iter().map(|i| i.duration).sum();
+        timing.record(first_info.tfdt, frag_dur);
+
+        let dts = first_info.tfdt.and_then(|t| {
+            if timescale > 0 {
+                Some(t as f64 / timescale as f64)
+            } else {
+                None
+            }
+        });
+        if dts.is_none() {
+            all_have_tfdt = false;
+        }
+
+        let mdat_payload_sum: u64 = loc.mdats.iter().map(|m| m.payload_size).sum();
+        let mdat_total_size = if pass1.total_samples == 0 && loc.mdats.is_empty() {
+            0
+        } else {
+            box_header_size_for_payload(mdat_payload_sum)?
+                .checked_add(mdat_payload_sum)
+                .ok_or_else(|| VodError::Mux(format!("{label} mdat 长度溢出")))?
+        };
+
+        items.push(FragmentItem {
+            is_audio,
+            orig_index: idx,
+            decode_time_secs: dts,
+            tfdt: first_info.tfdt,
+            first_cto: first_info.first_cto,
+            duration: frag_dur,
+            starts_with_sap: first_info.starts_with_sap,
+            rewritten_moof_size: pass1.new_moof_size,
+            mdat_total_size,
+            seg_base,
+            loc: loc.clone(),
+        });
+    }
+    Ok(all_have_tfdt)
 }
 
 struct ParsedTfhd {

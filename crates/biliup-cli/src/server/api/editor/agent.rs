@@ -132,8 +132,15 @@ pub async fn file(State(pool):State<ConnectionPool>,Path((project,id)):Path<(i64
     match result{
         Ok(Some((name,format,content)))=>{
             let mut response=([(header::CONTENT_TYPE,if format=="vtt"{"text/vtt; charset=utf-8"}else{"application/x-subrip; charset=utf-8"}),(header::CACHE_CONTROL,"private, no-store"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],content).into_response();
-            let disposition=format!("attachment; filename=\"subtitles.{format}\"; filename*=UTF-8''{}",urlencoding::encode(&name));
-            if let Ok(value)=disposition.parse(){response.headers_mut().insert(header::CONTENT_DISPOSITION,value);}
+            if let Some(value) = crate::server::api::renders::content_disposition(
+                false,
+                &format!("subtitles.{format}"),
+                &name,
+            ) {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, value);
+            }
             response
         },
         Ok(None)=>StatusCode::NOT_FOUND.into_response(),

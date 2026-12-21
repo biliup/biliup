@@ -1,6 +1,6 @@
 //! Uncut media/mediaIndex.ts (MIT), integrated with registered assets and recording retention.
 //! No arbitrary disk paths leave the server; the index identifies sources independently of timeline IDs.
-use super::{Document, Error, MediaSource, media};
+use super::{Document, Error, MediaSource, invalid, media};
 use crate::server::{
     infrastructure::connection_pool::ConnectionPool, workbench::retention::MEDIA_LIFECYCLE,
 };
@@ -15,9 +15,6 @@ pub struct Query {
     kind: Option<String>,
     limit: Option<usize>,
     before: Option<String>,
-}
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
 }
 fn source_id(source: &MediaSource) -> String {
     match source {

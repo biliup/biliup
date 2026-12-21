@@ -63,47 +63,7 @@ pub fn strip_html_tags(input: &str) -> String {
             _ => {}
         }
     }
-    decode_html_entities(&no_tags)
-}
-
-fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(semi) = after.find(';')
-            && semi <= 12
-        {
-            let entity = &after[1..semi];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = &after[1..];
-    }
-    out.push_str(rest);
-    out
+    crate::decode_html_entities(&no_tags)
 }
 
 /// Resolves a category name (English/Chinese alias) or numeric TID into a Bilibili `tid`/`rid`.

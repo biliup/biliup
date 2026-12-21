@@ -19,6 +19,7 @@ import Link from 'next/link'
 import Image from 'next/image'
 import { IconButton, WatchStage } from './WatchStage'
 import { fetcher } from '@/app/lib/api-streamer'
+import { usePolled } from '@/app/lib/clips'
 import { createMarkerAt, markersUrl, ReportedError, type Marker } from '@/app/lib/markers'
 import {
   formatPrecise,
@@ -59,11 +60,10 @@ export default function SessionPlayback({
   const { can } = useMe()
   const canPlay = can('preview.view') && can('file.view')
   const [waitingAfter, setWaitingAfter] = useState<number | null>(null)
-  const { data, error } = useSWR<SessionDetail>(
+  const { data, error } = usePolled<SessionDetail>(
     sessionUrl(session) + '?cached_only=true',
-    fetcher,
+    (current, err) => (!err && current?.recording ? 5000 : 0),
     {
-      refreshInterval: current => (current?.recording ? 5000 : 0),
       shouldRetryOnError: false,
       onSuccess(detail) {
         if (waitingAfter === null) return

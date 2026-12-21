@@ -5,7 +5,7 @@ use super::{Error, MediaSource, media};
 use crate::server::{
     common::processing::{engine, transcode},
     infrastructure::connection_pool::ConnectionPool,
-    workbench::retention::MEDIA_LIFECYCLE,
+    workbench::{lock, retention::MEDIA_LIFECYCLE},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
@@ -53,9 +53,8 @@ pub struct Jobs {
     slot: Semaphore,
     stopping: AtomicBool,
 }
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+static BITRATE_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"bitrate:\s*(\d+) kb/s").unwrap());
 fn invalid(e: impl ToString) -> Error {
     Error::Invalid(e.to_string())
 }
@@ -551,14 +550,14 @@ fn needs_proxy(text: &str) -> bool {
         .split([',', ' '])
         .next()
         .unwrap_or("");
-    let dimensions = regex::Regex::new(r",\s*(\d+)x(\d+)(?:\s|,|\[|$)").unwrap();
-    let large = dimensions.captures(video).is_some_and(|c| {
-        let w = c[1].parse::<u32>().unwrap_or(0);
-        let h = c[2].parse::<u32>().unwrap_or(0);
-        w.min(h) >= 1800 || w.max(h) >= 3200
-    });
-    let bitrate = regex::Regex::new(r"bitrate:\s*(\d+) kb/s")
-        .unwrap()
+    let large = super::imports::DIMENSIONS_RE
+        .captures(video)
+        .is_some_and(|c| {
+            let w = c[1].parse::<u32>().unwrap_or(0);
+            let h = c[2].parse::<u32>().unwrap_or(0);
+            w.min(h) >= 1800 || w.max(h) >= 3200
+        });
+    let bitrate = BITRATE_RE
         .captures(input)
         .and_then(|c| c[1].parse::<u64>().ok())
         .unwrap_or(0);

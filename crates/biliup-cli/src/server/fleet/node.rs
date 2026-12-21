@@ -121,32 +121,9 @@ impl NodeFile {
         Ok(file)
     }
 
-    /// 先写临时文件再改名；Unix 上创建时就是 0600，私钥不会有一刻对其他用户可读。
+    /// 先写临时文件再改名；Unix 上创建及写盘均收紧为 0600，私钥不会有一刻对其他用户可读。
     pub fn save(&self, path: &Path) -> AppResult<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let body = serde_json::to_vec_pretty(self).change_context(AppError::Unknown)?;
-        {
-            use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&tmp)
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("could not write {}", tmp.display()))?;
-            file.write_all(&body).change_context(AppError::Unknown)?;
-            file.sync_all().change_context(AppError::Unknown)?;
-        }
-        std::fs::rename(&tmp, path)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", path.display()))
+        super::persist::save_json_private(path, self)
     }
 
     pub fn secret(&self) -> AppResult<SecretKey> {
@@ -1044,30 +1021,21 @@ async fn session(
             }
         }
     };
-    let outcome = tokio::select! {
-        outcome = session_loop => outcome,
-        res = link_pump => match res {
-            Err(()) => {
-                warn!("fleet node outbox overflowed, disconnecting to resync");
-                close_with(&connection, CloseCode::Normal);
-                Outcome::Dropped
-            }
-            Ok(()) => {
-                let reason = connection.closed().await;
-                closed_outcome(close_code(&reason), true)
-            }
-        },
-        res = wire_writer => match res {
-            Err(NodeWriteExit::Overflow) => {
-                warn!("fleet node outbox overflowed, disconnecting to resync");
-                close_with(&connection, CloseCode::Normal);
-                Outcome::Dropped
-            }
-            _ => {
-                let reason = connection.closed().await;
-                closed_outcome(close_code(&reason), true)
-            }
-        },
+    let outcome = match tokio::select! {
+        outcome = session_loop => Ok(outcome),
+        res = link_pump => Err(res.is_err()),
+        res = wire_writer => Err(matches!(res, Err(NodeWriteExit::Overflow))),
+    } {
+        Ok(outcome) => outcome,
+        Err(true) => {
+            warn!("fleet node outbox overflowed, disconnecting to resync");
+            close_with(&connection, CloseCode::Normal);
+            Outcome::Dropped
+        }
+        Err(false) => {
+            let reason = connection.closed().await;
+            closed_outcome(close_code(&reason), true)
+        }
     };
     slot.close();
     ha.read().await.link_down();
@@ -1160,10 +1128,20 @@ enum NodeWriteExit {
 }
 
 struct NodeOutboxState {
-    entries: std::collections::VecDeque<NodeMessage>,
-    capacity: usize,
+    entries: super::outbox::CoalescingDeque<NodeMessage>,
     closed: bool,
     overflowed: bool,
+}
+
+fn coalesces_node_message(existing: &NodeMessage, incoming: &NodeMessage) -> bool {
+    match (existing, incoming) {
+        (NodeMessage::Heartbeat(_), NodeMessage::Heartbeat(_)) => true,
+        (
+            NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress { key: a, .. }),
+            NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress { key: b, .. }),
+        ) => a == b,
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -1174,11 +1152,9 @@ struct SharedNodeOutbox {
 
 impl SharedNodeOutbox {
     fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
         Self {
             state: Arc::new(std::sync::Mutex::new(NodeOutboxState {
-                entries: std::collections::VecDeque::with_capacity(cap.min(64)),
-                capacity: cap,
+                entries: super::outbox::CoalescingDeque::new(capacity),
                 closed: false,
                 overflowed: false,
             })),
@@ -1191,70 +1167,15 @@ impl SharedNodeOutbox {
         if guard.closed || guard.overflowed {
             return Err(());
         }
-        match message {
-            NodeMessage::Heartbeat(hb) => {
-                if let Some(slot) = guard.entries.iter_mut().find_map(|item| match item {
-                    NodeMessage::Heartbeat(existing) => Some(existing),
-                    _ => None,
-                }) {
-                    *slot = hb;
-                    return Ok(());
-                }
-                if guard.entries.len() >= guard.capacity {
-                    guard.overflowed = true;
-                    drop(guard);
-                    self.notify.notify_waiters();
-                    return Err(());
-                }
-                guard.entries.push_back(NodeMessage::Heartbeat(hb));
-            }
-            NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                key,
-                room,
-                bytes,
-                at,
-            }) => {
-                if let Some(slot) = guard.entries.iter_mut().find(|item| {
-                    matches!(
-                        item,
-                        NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                            key: existing_key,
-                            ..
-                        }) if *existing_key == key
-                    )
-                }) {
-                    *slot = NodeMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                        key,
-                        room,
-                        bytes,
-                        at,
-                    });
-                    return Ok(());
-                }
-                if guard.entries.len() >= guard.capacity {
-                    guard.overflowed = true;
-                    drop(guard);
-                    self.notify.notify_waiters();
-                    return Err(());
-                }
-                guard.entries.push_back(NodeMessage::Ha(
-                    super::ha::wire::HaMessage::UploadProgress {
-                        key,
-                        room,
-                        bytes,
-                        at,
-                    },
-                ));
-            }
-            other => {
-                if guard.entries.len() >= guard.capacity {
-                    guard.overflowed = true;
-                    drop(guard);
-                    self.notify.notify_waiters();
-                    return Err(());
-                }
-                guard.entries.push_back(other);
-            }
+        if guard
+            .entries
+            .push_coalescing(0, message, coalesces_node_message)
+            .is_err()
+        {
+            guard.overflowed = true;
+            drop(guard);
+            self.notify.notify_waiters();
+            return Err(());
         }
         drop(guard);
         self.notify.notify_one();

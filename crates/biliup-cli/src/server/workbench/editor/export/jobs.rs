@@ -2,14 +2,14 @@
 use super::{Options, Progress};
 use crate::server::{
     infrastructure::connection_pool::ConnectionPool,
-    workbench::{editor, recorder::now_ms, retention::MEDIA_LIFECYCLE},
+    workbench::{editor, lock, recorder::now_ms, retention::MEDIA_LIFECYCLE},
 };
 use serde_json::{Value, json};
 use sqlx::Row;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,9 +19,6 @@ pub struct Jobs {
     live: Mutex<HashMap<i64, (CancellationToken, Value)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     stop: CancellationToken,
-}
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Jobs {
     pub fn live_snapshot(&self, id: i64) -> Option<Value> {

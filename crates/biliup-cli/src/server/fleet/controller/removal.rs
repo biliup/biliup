@@ -176,14 +176,6 @@ impl Controller {
         Ok(target)
     }
 
-    /// 移除节点，并把分派给它的房间按负载改派到其他节点。
-    pub async fn revoke_and_reassign(
-        self: &Arc<Self>,
-        id: i64,
-    ) -> Result<Option<Removal>, DispatchError> {
-        self.remove_node(id, true).await
-    }
-
     /// 移除节点；`reassign` 为真时把分派给它的房间按负载改派到其他节点，否则取消分派。
     ///
     /// 节点在线时先迁移、等它确认释放再吊销，返回的 `state` 为 `removing`，结果随后出现在 [`Self::removals`]；
@@ -566,7 +558,7 @@ mod tests {
             .await
             .unwrap();
         assert!(waiting.auto_node && waiting.node_id.is_none());
-        let rejected = controller.revoke_and_reassign(a).await.unwrap_err();
+        let rejected = controller.remove_node(a, true).await.unwrap_err();
         assert!(
             matches!(rejected, DispatchError::Conflict(_)),
             "{rejected:?}"
@@ -575,7 +567,7 @@ mod tests {
 
         // 离线节点：当场吊销再改派，房间标「节点离线」
         controller.removals.lock().unwrap().clear();
-        let done = controller.revoke_and_reassign(a).await.unwrap().unwrap();
+        let done = controller.remove_node(a, true).await.unwrap().unwrap();
         assert_eq!(done.state, RemovalState::Done);
         assert_eq!(done.rooms.len(), 1);
         assert_eq!(done.rooms[0].room_id, room.id);
@@ -589,7 +581,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((orphan.node_id, orphan.releasing_node_id), (None, None));
-        assert!(controller.revoke_and_reassign(a).await.unwrap().is_none());
+        assert!(controller.remove_node(a, true).await.unwrap().is_none());
         controller.shutdown().await;
     }
 

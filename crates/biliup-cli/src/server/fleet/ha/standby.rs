@@ -29,6 +29,8 @@ use tracing::{info, warn};
 pub const REPORT_MS: i64 = 48 * 60 * 60 * 1000;
 /// 了结的场次在 `ha-state.json` 里留多久
 const PRUNE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const INVALID_APPEND_VID_MSG: &str =
+    "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段";
 
 /// 备机这一场属于哪种情形
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,11 +338,7 @@ impl StandbyCore {
                 State::Appending => {
                     let bvid = core.sessions[&id].bvid.clone().unwrap_or_default();
                     if super::upload::parse_append_vid(&bvid).is_none() {
-                        core.require_manual(
-                            now,
-                            &id,
-                            "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
-                        );
+                        core.require_manual(now, &id, INVALID_APPEND_VID_MSG.into());
                     } else {
                         info!(id, bvid, "HA：备机上次追加分 P 到一半退出了，重新追加");
                         core.outs.push(Out::Append { id, bvid });
@@ -616,14 +614,18 @@ impl StandbyCore {
         }
     }
 
+    fn offline_upload_due(&self, ended: i64, now: i64) -> bool {
+        self.primary_offline(now)
+            && now
+                >= (self.link_down_at + HaParams::ms(self.params.offline_grace)).max(ended)
+                    + HaParams::ms(self.params.standby_upload_delay)
+    }
+
     fn backup_verdict(&self, session: &Session, now: i64) -> Verdict {
         let set = self.matched(session, now);
         let ended = session.ended_at.unwrap_or(now);
         let offline = self.primary_offline(now);
-        let offline_due = offline
-            && now
-                >= (self.link_down_at + HaParams::ms(self.params.offline_grace)).max(ended)
-                    + HaParams::ms(self.params.standby_upload_delay);
+        let offline_due = self.offline_upload_due(ended, now);
         if set.is_empty() {
             if offline {
                 return if offline_due {
@@ -710,9 +712,7 @@ impl StandbyCore {
         }
         let raw_bvid = latest.bvid.as_deref().unwrap_or_default().trim();
         if super::upload::parse_append_vid(raw_bvid).is_none() {
-            return Verdict::Manual(
-                "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
-            );
+            return Verdict::Manual(INVALID_APPEND_VID_MSG.into());
         }
         Verdict::Append(raw_bvid.to_string())
     }
@@ -743,10 +743,7 @@ impl StandbyCore {
                     view.upload == PrimaryUpload::Skipped && view.skip == Some(SkipReason::Handover)
                 });
                 let ended = session.ended_at.unwrap_or(now);
-                let offline_due = self.primary_offline(now)
-                    && now
-                        >= (self.link_down_at + HaParams::ms(self.params.offline_grace)).max(ended)
-                            + HaParams::ms(self.params.standby_upload_delay);
+                let offline_due = self.offline_upload_due(ended, now);
                 let online_settled = self.linked
                     && self.heard_on_link
                     && self
@@ -771,28 +768,20 @@ impl StandbyCore {
             }
             Verdict::Upload(reason) => self.start_upload(now, id, reason),
             Verdict::Append(bvid) => {
-                if super::upload::parse_append_vid(&bvid).is_none() {
-                    self.require_manual(
-                        now,
-                        id,
-                        "主机已提交前半段但未返回有效稿件号，请人工确认后处理后半段".into(),
-                    );
-                } else {
-                    info!(
-                        id,
-                        bvid, "HA：主机投成了它那半，备机把自己这半追加为后续分 P"
-                    );
-                    if let Some(session) = self.touch(id, now) {
-                        session.state = State::Appending;
-                        session.since = now;
-                        session.bvid = Some(bvid.clone());
-                        session.reason = Some("主机投成了它那半".into());
-                    }
-                    self.outs.push(Out::Append {
-                        id: id.to_string(),
-                        bvid,
-                    });
+                info!(
+                    id,
+                    bvid, "HA：主机投成了它那半，备机把自己这半追加为后续分 P"
+                );
+                if let Some(session) = self.touch(id, now) {
+                    session.state = State::Appending;
+                    session.since = now;
+                    session.bvid = Some(bvid.clone());
+                    session.reason = Some("主机投成了它那半".into());
                 }
+                self.outs.push(Out::Append {
+                    id: id.to_string(),
+                    bvid,
+                });
             }
             Verdict::Manual(reason) => self.require_manual(now, id, reason),
         }
@@ -989,28 +978,25 @@ impl StandbyCore {
 
     /// 主机发来的场次消息
     pub(crate) fn primary_message(&mut self, now: i64, message: HaMessage) {
-        let room = match &message {
-            HaMessage::Manual { key, action } => {
-                self.heard_on_link = true;
-                if let Err(e) = self.manual(now, key, *action) {
-                    warn!(key, error = e, "HA：主机转来的人工处理没有执行");
-                }
-                return;
+        if let HaMessage::Manual { key, action } = &message {
+            self.heard_on_link = true;
+            if let Err(e) = self.manual(now, key, *action) {
+                warn!(key, error = e, "HA：主机转来的人工处理没有执行");
             }
+            return;
+        }
+        if matches!(
+            message,
             HaMessage::StandbyReport { .. }
-            | HaMessage::SessionState { .. }
-            | HaMessage::Adopted { .. } => return,
-            HaMessage::SessionStarted { room, .. }
-            | HaMessage::SessionEnded { room, .. }
-            | HaMessage::UploadStarted { room, .. }
-            | HaMessage::UploadProgress { room, .. }
-            | HaMessage::Uploaded { room, .. }
-            | HaMessage::UploadFailed { room, .. }
-            | HaMessage::UploadSkipped { room, .. } => {
-                self.heard_on_link = true;
-                *room
-            }
+                | HaMessage::SessionState { .. }
+                | HaMessage::Adopted { .. }
+        ) {
+            return;
+        }
+        let Some(room) = message.room() else {
+            return;
         };
+        self.heard_on_link = true;
         let key = message.key().unwrap_or_default().to_string();
         let started_at = match &message {
             HaMessage::SessionStarted { started_at, .. }

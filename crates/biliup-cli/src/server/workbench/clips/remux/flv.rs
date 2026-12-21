@@ -9,10 +9,8 @@ use super::{Cut, VideoClock};
 use crate::server::workbench::dvr::flv::{
     Header, TAG_AUDIO, TAG_HEADER_SIZE, TAG_SCRIPT, TAG_VIDEO, next_tag, put_tag,
 };
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use std::io;
-
-const FILE_HEADER_SIZE: usize = 9;
 
 #[derive(Debug, Default)]
 struct Codecs {
@@ -178,10 +176,7 @@ impl Cut for FlvCut {
     fn header(&mut self, region: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let header = Header::parse(region)?;
         let mut head = BytesMut::new();
-        head.put_slice(b"FLV\x01");
-        head.put_u8(header.flags);
-        head.put_u32(FILE_HEADER_SIZE as u32);
-        head.put_u32(0);
+        header.put_file_header(&mut head);
         put(out, &mut self.written, &head);
         self.codecs.has_video = header.flags & 0x01 != 0;
         self.codecs.has_audio = header.flags & 0x04 != 0;

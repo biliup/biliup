@@ -191,35 +191,6 @@ pub fn parse_page_spec(spec: &str, total_pages: usize) -> AppResult<Vec<usize>> 
     Ok(selected)
 }
 
-pub async fn download(
-    url: &str,
-    output: String,
-    split_size: Option<u64>,
-    split_time: Option<humantime::Duration>,
-) -> AppResult<()> {
-    download_with_options(url, output, split_size, split_time, None, None).await
-}
-
-pub async fn download_with_options(
-    url: &str,
-    output: String,
-    split_size: Option<u64>,
-    split_time: Option<humantime::Duration>,
-    user_cookie: Option<&Path>,
-    proxy: Option<&str>,
-) -> AppResult<()> {
-    download_with_cli_options(
-        url,
-        output,
-        split_size,
-        split_time,
-        user_cookie,
-        proxy,
-        DownloadCliOptions::default(),
-    )
-    .await
-}
-
 pub async fn download_with_cli_options(
     url: &str,
     output: String,
@@ -1829,39 +1800,10 @@ pub(crate) fn sanitize_download_title(title: &str) -> String {
     if trimmed.is_empty() || trimmed == "." {
         return "_".to_string();
     }
-    if trimmed.starts_with('-') || is_windows_reserved_device_name(trimmed) {
+    if trimmed.starts_with('-') || crate::tools::is_windows_reserved_device_name(trimmed) {
         return format!("_{trimmed}");
     }
     trimmed.to_string()
-}
-
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_matches(' ');
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
 
 fn expand_download_output(output: &str, title: &str) -> String {

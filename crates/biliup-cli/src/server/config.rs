@@ -648,18 +648,7 @@ fn default_file_size() -> Option<u64> {
     Some(2_621_440_000)
 }
 
-fn deserialize_option_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-/// 默认分段时间：不启用时长分段
-pub fn default_segment_time() -> Option<String> {
-    None
-}
+use crate::server::common::util::deserialize_present as deserialize_option_patch;
 
 /// 默认过滤阈值：20MB
 fn default_filtering_threshold() -> u64 {
@@ -842,50 +831,6 @@ impl Config {
             .validate_mosaic()
             .map_err(|msg| error_stack::Report::new(AppError::Custom(msg)))?;
         Ok(config)
-    }
-
-    /// 从指定路径加载配置文件，如果不存在则创建默认配置
-    pub fn load_or_create<P: AsRef<Path>>(path: P) -> AppResult<Self> {
-        let path = path.as_ref();
-        if path.exists() {
-            return Self::load(path);
-        }
-
-        let default_config = Self::default();
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase);
-        let serialized = match extension.as_deref() {
-            Some("toml") => {
-                let value = toml::Value::try_from(&default_config)
-                    .change_context(AppError::Unknown)
-                    .attach_with(|| format!("serialize default toml config {}", path.display()))?;
-                toml::to_string_pretty(&value)
-                    .change_context(AppError::Unknown)
-                    .attach_with(|| format!("format default toml config {}", path.display()))?
-            }
-            Some("yaml") | Some("yml") => serde_yaml::to_string(&default_config)
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("serialize default yaml config {}", path.display()))?,
-            _ => bail!(AppError::Custom(format!(
-                "unsupported config file extension: {}",
-                path.display()
-            ))),
-        };
-
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("create config directory {}", parent.display()))?;
-        }
-        fs::write(path, serialized)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("write default config {}", path.display()))?;
-        Ok(default_config)
     }
 }
 
@@ -1335,33 +1280,5 @@ streamers:
         )
         .unwrap();
         assert!(Config::load(&bad_mosaic).is_err());
-    }
-
-    #[test]
-    fn load_or_create_persists_default_toml_and_yaml_and_keeps_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let toml_path = dir.path().join("nested/config.toml");
-        let created_toml = Config::load_or_create(&toml_path).unwrap();
-        assert!(toml_path.is_file());
-        assert_eq!(created_toml, Config::default());
-        assert_eq!(Config::load(&toml_path).unwrap(), Config::default());
-
-        let yaml_path = dir.path().join("config.yaml");
-        let created_yaml = Config::load_or_create(&yaml_path).unwrap();
-        assert!(yaml_path.is_file());
-        assert_eq!(created_yaml, Config::default());
-        assert_eq!(Config::load(&yaml_path).unwrap(), Config::default());
-
-        // Existing valid config is loaded rather than overwritten.
-        fs::write(&toml_path, "pool1_size = 9\npool2_size = 4\n").unwrap();
-        let loaded_existing = Config::load_or_create(&toml_path).unwrap();
-        assert_eq!(loaded_existing.pool1_size, 9);
-        assert_eq!(loaded_existing.pool2_size, 4);
-
-        // Unsupported extension fails without creating a file.
-        let bad_ext = dir.path().join("config.txt");
-        assert!(Config::load_or_create(&bad_ext).is_err());
-        assert!(!bad_ext.exists());
     }
 }

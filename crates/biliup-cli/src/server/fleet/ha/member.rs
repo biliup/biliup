@@ -82,26 +82,21 @@ pub(crate) fn credential_freshness(info: &LoginInfo) -> CredentialFreshness {
     }
 }
 
+fn cmp_older<T: Ord>(incoming: Option<T>, local: Option<T>) -> Option<bool> {
+    match (incoming, local) {
+        (Some(i), Some(l)) if i != l => Some(i < l),
+        _ => None,
+    }
+}
+
 /// 判断对端发来的 `incoming` 是否在单调代次、Cookie 过期时间或签发时刻上严格旧于本机现存 `local`
 pub(crate) fn credential_is_older(incoming: &LoginInfo, local: &LoginInfo) -> bool {
     let inc = credential_freshness(incoming);
     let loc = credential_freshness(local);
-    if let (Some(i), Some(l)) = (inc.oauth_epoch, loc.oauth_epoch)
-        && i != l
-    {
-        return i < l;
-    }
-    if let (Some(i), Some(l)) = (inc.max_cookie_expires, loc.max_cookie_expires)
-        && i != l
-    {
-        return i < l;
-    }
-    if let (Some(i), Some(l)) = (inc.issued_at, loc.issued_at)
-        && i != l
-    {
-        return i < l;
-    }
-    false
+    cmp_older(inc.oauth_epoch, loc.oauth_epoch)
+        .or_else(|| cmp_older(inc.max_cookie_expires, loc.max_cookie_expires))
+        .or_else(|| cmp_older(inc.issued_at, loc.issued_at))
+        .unwrap_or(false)
 }
 
 /// 给新刷新的 `LoginInfo` 写入单调递增的代次号与签发毫秒时间戳（落在 `cookie_info` 扩展键上，兼容原有 JSON 结构）
@@ -258,21 +253,19 @@ fn apply_shared_cookie(config: &mut Config, value: Value) -> Result<(), String> 
     if same_account {
         // Move this machine's imported passport pair into explicit local fields
         // before the imported JSON is replaced by the peer's Web-only header.
-        if config
-            .douyu_ltp0
-            .as_deref()
-            .is_none_or(|ticket| ticket.trim().is_empty())
-        {
-            config.douyu_ltp0 = current.as_ref().and_then(|parsed| parsed.ltp0.clone());
-        }
-        if config
-            .douyu_refresh_device_id
-            .as_deref()
-            .is_none_or(|did| did.trim().is_empty())
-        {
-            config.douyu_refresh_device_id =
-                current.as_ref().and_then(|parsed| parsed.dy_did.clone());
-        }
+        let fill_if_blank = |slot: &mut Option<String>, fallback: Option<String>| {
+            if slot.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                *slot = fallback;
+            }
+        };
+        fill_if_blank(
+            &mut config.douyu_ltp0,
+            current.as_ref().and_then(|parsed| parsed.ltp0.clone()),
+        );
+        fill_if_blank(
+            &mut config.douyu_refresh_device_id,
+            current.as_ref().and_then(|parsed| parsed.dy_did.clone()),
+        );
     } else {
         config.douyu_ltp0 = None;
         config.douyu_refresh_device_id = None;
@@ -285,35 +278,14 @@ fn config_value(object: &Map<String, Value>, name: &str) -> Value {
     object.get(name).cloned().unwrap_or(Value::Null)
 }
 
-/// 本机登记的一个账号：mid、登记的配置行与凭据文件路径
-#[derive(Debug, Clone)]
-struct Registered {
-    id: i64,
+async fn find_account(
+    services: &ServiceRegister,
     mid: u64,
-    path: String,
-}
-
-async fn registered(services: &ServiceRegister) -> Vec<Registered> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, value FROM configuration WHERE key = 'bilibili-cookies' ORDER BY id",
-    )
-    .fetch_all(&services.pool)
-    .await
-    .unwrap_or_default();
-    let mut found: Vec<Registered> = Vec::new();
-    for (id, path) in rows {
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
-            continue;
-        };
-        let Some((mid, _)) = crate::server::fleet::accounts::parse_credential(&text) else {
-            continue;
-        };
-        if found.iter().any(|account| account.mid == mid) {
-            continue;
-        }
-        found.push(Registered { id, mid, path });
-    }
-    found
+) -> Option<crate::server::fleet::accounts::LocalAccount> {
+    crate::server::fleet::accounts::scan(&services.pool)
+        .await
+        .into_iter()
+        .find(|account| account.mid == mid)
 }
 
 /// 登记着的账号行；读不了库时为空（这一轮不认删除）
@@ -324,12 +296,6 @@ async fn account_rows(services: &ServiceRegister) -> Option<BTreeSet<i64>> {
             .await
             .ok()?;
     Some(rows.into_iter().collect())
-}
-
-fn modified_ms(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    i64::try_from(since.as_millis()).ok()
 }
 
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -783,7 +749,7 @@ impl Member {
     /// 登录与刷新按凭据文件的内容认出；删除按登记行认出：记下的那一行没了、也没有别的行登记着同一个 mid。
     /// 文件一时读不到（行还在）不算删除
     async fn scan_accounts(&self, state: &mut State) -> bool {
-        let accounts = registered(&self.services).await;
+        let accounts = crate::server::fleet::accounts::scan(&self.services.pool).await;
         let mut changed = Vec::new();
         for account in &accounts {
             let Ok(bytes) = tokio::fs::read(&account.path).await else {
@@ -796,7 +762,7 @@ impl Member {
                 let at = if already_tracked {
                     now_ms()
                 } else {
-                    modified_ms(Path::new(&account.path)).unwrap_or_else(now_ms)
+                    super::modified_ms(Path::new(&account.path)).unwrap_or_else(now_ms)
                 };
                 state.file.book.write(&key, self.side, at, Some(hash));
                 state.file.enqueue(&key);
@@ -882,10 +848,7 @@ impl Member {
             let content = if record.deleted() {
                 None
             } else {
-                let account = registered(&self.services)
-                    .await
-                    .into_iter()
-                    .find(|account| account.mid == mid)?;
+                let account = find_account(&self.services, mid).await?;
                 Some(tokio::fs::read_to_string(&account.path).await.ok()?)
             };
             return Some(PairMessage::Secret(PairSecret {
@@ -925,26 +888,26 @@ impl Member {
             other => other,
         };
         let _fleet = self.fleet.lock().await;
-        if let PairMessage::Edit(edit) = &message
-            && (edit.key.starts_with(ROOM) || edit.key.starts_with(TEMPLATE))
-        {
-            let PairMessage::Edit(edit) = message else {
-                unreachable!()
-            };
-            let seq = edit.seq;
-            let rejected = match arbiter {
-                Some(arbiter) => self.apply_row(arbiter, edit).await,
-                None => {
-                    debug!(key = edit.key, "配对同步：房间与模板只由控制面仲裁");
-                    None
-                }
-            };
-            let mut state = self.state.lock().await;
-            self.reply(seq, rejected);
-            self.persist(&state);
-            self.flush_locked(&mut state).await;
-            return arbiter.is_some();
-        }
+        let message = match message {
+            PairMessage::Edit(edit)
+                if edit.key.starts_with(ROOM) || edit.key.starts_with(TEMPLATE) =>
+            {
+                let seq = edit.seq;
+                let rejected = match arbiter {
+                    Some(arbiter) => self.apply_row(arbiter, edit).await,
+                    None => {
+                        debug!(key = edit.key, "配对同步：房间与模板只由控制面仲裁");
+                        None
+                    }
+                };
+                let mut state = self.state.lock().await;
+                self.reply(seq, rejected);
+                self.persist(&state);
+                self.flush_locked(&mut state).await;
+                return arbiter.is_some();
+            }
+            other => other,
+        };
         let mut repush = false;
         let mut state = self.state.lock().await;
         match message {
@@ -1228,10 +1191,7 @@ impl Member {
     }
 
     async fn current_secret_digest(&self, mid: u64) -> Option<String> {
-        let account = registered(&self.services)
-            .await
-            .into_iter()
-            .find(|account| account.mid == mid)?;
+        let account = find_account(&self.services, mid).await?;
         let bytes = tokio::fs::read(&account.path).await.ok()?;
         Some(digest_bytes(&bytes))
     }
@@ -1244,11 +1204,7 @@ impl Member {
         if info.token_info.mid != mid {
             return Err("凭据文件里的 mid 与消息不符".into());
         }
-        let path = match registered(&self.services)
-            .await
-            .into_iter()
-            .find(|account| account.mid == mid)
-        {
+        let path = match find_account(&self.services, mid).await {
             Some(account) => PathBuf::from(account.path),
             None => self.dir.join(format!("{mid}.json")),
         };
@@ -1274,11 +1230,7 @@ impl Member {
     }
 
     async fn remove_account(&self, mid: u64) -> Result<(), String> {
-        let Some(account) = registered(&self.services)
-            .await
-            .into_iter()
-            .find(|account| account.mid == mid)
-        else {
+        let Some(account) = find_account(&self.services, mid).await else {
             return Ok(());
         };
         let deleted = delete_bilibili_cookie(&self.services.pool, account.id)
@@ -1305,7 +1257,7 @@ impl Member {
         }
         let now_sec = now_ms() / 1_000;
         let mut refreshed = 0usize;
-        for account in registered(&self.services).await {
+        for account in crate::server::fleet::accounts::scan(&self.services.pool).await {
             let path = PathBuf::from(&account.path);
             let Ok(bytes) = tokio::fs::read(&path).await else {
                 continue;
@@ -2283,7 +2235,7 @@ pub(crate) mod tests {
         std::fs::rename(&aside, &received).unwrap();
 
         // 删除跟着删
-        let id = registered(&n.services).await[0].id;
+        let id = crate::server::fleet::accounts::scan(&n.services.pool).await[0].id;
         delete_bilibili_cookie(&n.services.pool, id).await.unwrap();
         nm.scan().await;
         assert!(nm.book().await.get(&account_key(4242)).unwrap().deleted());
@@ -2319,7 +2271,7 @@ pub(crate) mod tests {
     }
 
     async fn accounts_of(services: &ServiceRegister) -> Vec<u64> {
-        registered(services)
+        crate::server::fleet::accounts::scan(&services.pool)
             .await
             .into_iter()
             .map(|account| account.mid)

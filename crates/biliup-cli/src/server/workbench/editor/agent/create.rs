@@ -1,57 +1,31 @@
 //! Source creation and generation reuse the editor's storage, queue and atomic edit journal.
-use super::super::{self as editor, Error, text_model::conversation::Tool};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
 use super::{
-    plan, planner,
+    ToolSpec, begin_turn_tx, plan, planner,
     service::{Access, RunContext, Service},
     store,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-create-tools.json"
     )))
-    .expect("bundled creation tools")
 });
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| {
-            (
-                tool["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&tool["inputSchema"]).expect("valid creation schema"),
-            )
-        })
-        .collect()
+static RENDER_FN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\brender\s*(=|\(|:)|function\s+render\b").expect("render fn regex")
 });
 pub(super) fn validate(name: &str, args: &Value) -> Result<(), Error> {
     if serde_json::to_vec(args)?.len() > 2 * 1024 * 1024 {
         return Err(invalid("创建请求过大"));
     }
-    VALIDATORS
-        .get(name)
-        .ok_or_else(|| invalid("未知创建工具"))?
-        .validate(args)
-        .map_err(|e| invalid(format!("创建参数无效：{e}")))
+    SPEC.validate(name, args, "未知创建工具", "创建参数无效：")
 }
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 impl Service {
     pub(super) async fn create_tool(
@@ -63,14 +37,7 @@ impl Service {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, Error> {
-        if serde_json::to_vec(args)?.len() > 2 * 1024 * 1024 {
-            return Err(invalid("创建请求过大"));
-        }
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知创建工具"))?
-            .validate(args)
-            .map_err(|e| invalid(format!("创建参数无效：{e}")))?;
+        validate(name, args)?;
         if name == "generate_media" && args.as_object().is_some_and(|v| v.is_empty()) {
             return self.generation.catalog().await.map_err(invalid);
         }
@@ -353,24 +320,17 @@ impl Service {
         if cancel.is_cancelled() {
             return Err(invalid("助手已停止"));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let revision: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM editor_projects WHERE id=?")
-                .bind(project)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if revision != Some(saved.summary.revision) {
-            return Err(Error::Conflict);
-        }
-        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-        if !active || cancel.is_cancelled() {
-            return Err(invalid("助手已停止"));
-        }
+        let mut tx = begin_turn_tx(
+            &self.pool,
+            project,
+            turn,
+            Some(cancel),
+            Some(saved.summary.revision),
+        )
+        .await?;
         sqlx::query("INSERT OR IGNORE INTO editor_graphics(project_id,src,name,html,created_at) VALUES(?,?,?,?,?)").bind(project).bind(&prepared.src).bind(&prepared.name).bind(&prepared.html).bind(editor::now_ms()).execute(&mut *tx).await?;
         tx.commit().await?;
-        let has_render = regex::Regex::new(r"\brender\s*(=|\(|:)|function\s+render\b")
-            .unwrap()
-            .is_match(&prepared.html);
+        let has_render = RENDER_FN_RE.is_match(&prepared.html);
         Ok(
             json!({"saved":true,"src":prepared.src,"name":prepared.name,"revision":saved.summary.revision,"hasRender":has_render,"next":"使用返回的 src 添加 graphic 时间轴片段，再用 render_frames 检查实际画面。文件不可变，之前的工程版本不会受影响。", "note":if has_render{"源码已保存，尚未执行画面验证。"}else{"未发现 render 函数；静态图形可以不需要它，动画需要定义 render(t, info)。"}}),
         )

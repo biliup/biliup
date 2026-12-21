@@ -3,6 +3,8 @@ import React, { useEffect, useMemo, useRef } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { formatInUnit, rateUnit, readRateSeries, useLiveRates, type RateSeries } from '@/app/lib/use-live-rates'
+import { formatClock } from '@/app/lib/utils'
+import { mountResponsiveUPlot, positionCursorReadout, rollingXRange, seriesMax } from './uplot-utils'
 import styles from './rate-chart.module.scss'
 
 /**
@@ -84,33 +86,10 @@ function createThemeColors(host: HTMLElement) {
   return { lineColor, fillColor, gridColor, axisColor, axisFont }
 }
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n)
-}
-function hhmmss(sec: number): string {
-  const d = new Date(sec * 1000)
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-}
-
-function seriesMax(u: uPlot): number {
-  let max = 0
-  for (const v of u.data[1] ?? []) if (v !== null && v !== undefined && v > max) max = v
-  return max
-}
-
 /** Y 轴从 0 起，顶上留 15% 余量；全 0 时给 1 免得刻度退化 */
 function yRange(u: uPlot): uPlot.Range.MinMax {
   const max = seriesMax(u)
   return [0, max > 0 ? max * 1.15 : 1]
-}
-
-/** 横轴始终是「最新一点往前 windowSec 秒」：只有几个点时曲线从右端往左长，不会先铺满再压缩 */
-function xRange(windowSec: number) {
-  return (u: uPlot): uPlot.Range.MinMax => {
-    const xs = u.data[0]
-    const end = xs && xs.length > 0 ? xs[xs.length - 1] : Date.now() / 1000
-    return [end - windowSec, end]
-  }
 }
 
 function buildOptions(
@@ -137,7 +116,7 @@ function buildOptions(
     },
     select: { show: false, left: 0, top: 0, width: 0, height: 0 },
     scales: {
-      x: { time: true, range: xRange(windowMs / 1000) },
+      x: { time: true, range: rollingXRange(windowMs / 1000) },
       y: { range: yRange },
     },
     series: [
@@ -162,7 +141,7 @@ function buildOptions(
             font: axisFont,
             size: 22,
             gap: 4,
-            values: (_u, splits) => splits.map(hhmmss),
+            values: (_u, splits) => splits.map(formatClock),
           },
           {
             stroke: axisColor,
@@ -225,29 +204,17 @@ function Plot({
           const x = u.data[0][idx]
           const y = u.data[1][idx]
           const text = y === null || y === undefined ? '—' : formatInUnit(y, rateUnit(seriesMax(u)))
-          readout.textContent = `${hhmmss(x)} · ${text}`
-          readout.hidden = false
-          // 跟着光标左右走，不出图区
-          const plotLeft = u.bbox.left / (window.devicePixelRatio || 1)
-          const left = plotLeft + Math.min(Math.max(0, u.cursor.left ?? 0), Math.max(0, u.bbox.width / (window.devicePixelRatio || 1) - readout.offsetWidth))
-          readout.style.transform = `translateX(${Math.round(left)}px)`
+          positionCursorReadout(u, readout, `${formatClock(x)} · ${text}`, true)
         },
       ],
     }
     // 初始数据直接从共享历史读（import 异步、props 可能已经过时），随后的更新走下面那个 effect
     const initial = readRateSeries(id, windowMs, Date.now())
-    const plot = new uPlot(opts, [initial.xs, initial.ys], host)
-    plotRef.current = plot
-    const ro = new ResizeObserver(() => {
-      const w = Math.floor(host.clientWidth)
-      if (w > 0 && w !== plot.width) plot.setSize({ width: w, height })
-    })
-    ro.observe(host)
+    const mounted = mountResponsiveUPlot(host, readout, opts, [initial.xs, initial.ys], height)
+    plotRef.current = mounted.plot
     return () => {
-      ro.disconnect()
-      plot.destroy()
+      mounted.dispose()
       plotRef.current = null
-      if (readout) readout.hidden = true
     }
   }, [id, windowMs, variant, height])
 

@@ -156,22 +156,32 @@ pub fn resolve_config_dir_with(env_val: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".biliup"))
 }
 
-/// Creates a directory (and parents) and applies owner-only `0700` permissions on Unix.
-pub fn ensure_private_dir(dir: &Path) -> AgentResult<()> {
+/// Creates a directory (and parents); on Unix applies `0700` when `private` is `true`.
+pub fn ensure_dir(dir: &Path, private: bool) -> AgentResult<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = private;
     Ok(())
 }
 
-/// Atomically writes a sensitive configuration or credential file with owner-only `0600`
-/// permissions on Unix (and safe replace-existing semantics on Windows).
-pub fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> AgentResult<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(parent)?;
+/// Creates a directory (and parents) and applies owner-only `0700` permissions on Unix.
+pub fn ensure_private_dir(dir: &Path) -> AgentResult<()> {
+    ensure_dir(dir, true)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file + `sync_all` + rename,
+/// tightening Unix permissions to `0600` (and parent dir to `0700`) when `private` is `true`.
+pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> AgentResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_dir(parent, private)?;
 
     let file_name = path
         .file_name()
@@ -189,7 +199,7 @@ pub fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> AgentResult<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        if private {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -207,6 +217,11 @@ pub fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> AgentResult<()> {
         temp_file.write_all(bytes)?;
         temp_file.sync_all()?;
         drop(temp_file);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600));
+        }
         replace_file_atomically(&temp_path, path)
     })();
 
@@ -215,6 +230,58 @@ pub fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> AgentResult<()> {
     }
     write_res?;
     Ok(())
+}
+
+/// Atomically writes a sensitive configuration or credential file with owner-only `0600`
+/// permissions on Unix (and safe replace-existing semantics on Windows).
+pub fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> AgentResult<()> {
+    atomic_write_file(path, bytes, true)
+}
+
+/// Appends a single JSONL line to `path`, creating parent directories and applying `0600`
+/// permissions on Unix when `private` is `true`.
+pub fn append_jsonl_line(path: &Path, line: &str, private: bool) -> AgentResult<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir(parent, private)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    writeln!(file, "{line}")?;
+    file.flush()?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Opens a local SQLite database strictly read-only without ever creating missing files
+/// or running migrations. Returns `Ok(None)` if `db_path` does not exist.
+pub async fn open_sqlite_readonly(
+    db_path: &Path,
+    max_connections: u32,
+    timeout: Duration,
+) -> Result<Option<sqlx::SqlitePool>, sqlx::Error> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true)
+        .busy_timeout(timeout);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(timeout)
+        .connect_with(opts)
+        .await?;
+    Ok(Some(pool))
 }
 
 fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -262,6 +329,36 @@ pub fn validate_safe_name(name: &str, kind: &str) -> AgentResult<()> {
     {
         return Err(AgentError::invalid_argument(format!(
             "Invalid {kind} name '{name}': only ASCII letters, digits, '-', '_', '.' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a strict single-segment slug (plugin/skill/draft/workflow ID):
+/// 1..=64 chars, starts with ASCII alphanumeric, only ASCII letters/digits/`-`/`_`,
+/// and not a Windows reserved DOS device name.
+pub fn validate_safe_slug(name: &str, label: &str) -> AgentResult<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(AgentError::invalid_argument(format!(
+            "{label} must be between 1 and 64 characters, got '{name}'"
+        )));
+    }
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(AgentError::invalid_argument(format!(
+            "{label} must start with an ASCII letter or digit, got '{name}'"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(AgentError::invalid_argument(format!(
+            "{label} may only contain ASCII letters, digits, '-' or '_', got '{name}'"
+        )));
+    }
+    if crate::tools::is_windows_reserved_device_name(name) {
+        return Err(AgentError::invalid_argument(format!(
+            "{label} '{name}' must not be a Windows reserved device name"
         )));
     }
     Ok(())
@@ -411,10 +508,6 @@ impl ContextStore {
         Self {
             path: config_dir.as_ref().join(CONTEXTS_FILENAME),
         }
-    }
-
-    pub fn default_store() -> Self {
-        Self::new(resolve_config_dir())
     }
 
     pub fn path(&self) -> &Path {
@@ -848,6 +941,33 @@ impl RemoteClient {
         )
     }
 
+    /// Builds a `RemoteClient` from a base URL and a flexible raw auth string
+    /// (`cookie:...`, `Bearer ...`, `Basic ...`, raw `k=v` cookie, or raw bearer token).
+    pub fn from_auth_header(
+        base_url: &str,
+        raw_auth: Option<&str>,
+        proxy: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> AgentResult<Self> {
+        let mut auth_token = None;
+        let mut session_cookie = None;
+        if let Some(raw) = raw_auth.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(cookie_val) = raw
+                .strip_prefix("cookie:")
+                .or_else(|| raw.strip_prefix("Cookie:"))
+            {
+                session_cookie = Some(cookie_val.trim().to_string());
+            } else if raw.starts_with("Bearer ") || raw.starts_with("Basic ") {
+                auth_token = Some(raw.to_string());
+            } else if raw.contains('=') {
+                session_cookie = Some(raw.to_string());
+            } else {
+                auth_token = Some(format!("Bearer {raw}"));
+            }
+        }
+        Self::new(base_url, auth_token, session_cookie, proxy, timeout)
+    }
+
     /// Builds a `RemoteClient` from explicit base URL and optional credentials.
     pub fn new(
         base_url: &str,
@@ -915,8 +1035,12 @@ impl RemoteClient {
         req
     }
 
-    async fn send_json(&self, req: reqwest::RequestBuilder) -> AgentResult<Value> {
+    async fn send_bytes(&self, req: reqwest::RequestBuilder) -> AgentResult<bytes::Bytes> {
         let resp = self.apply_auth(req).send().await.map_err(AgentError::from)?;
+        Self::ensure_success_bytes(resp).await
+    }
+
+    async fn ensure_success_bytes(resp: reqwest::Response) -> AgentResult<bytes::Bytes> {
         let status = resp.status();
         let body = resp.bytes().await.map_err(AgentError::from)?;
         if !status.is_success() {
@@ -938,6 +1062,11 @@ impl RemoteClient {
                 _ => AgentError::upstream_error(msg).with_retryable(false),
             });
         }
+        Ok(body)
+    }
+
+    async fn send_json(&self, req: reqwest::RequestBuilder) -> AgentResult<Value> {
+        let body = self.send_bytes(req).await?;
         if body.is_empty() {
             return Ok(Value::Null);
         }
@@ -955,40 +1084,50 @@ impl RemoteClient {
         self.send_json(req).await
     }
 
-    pub async fn post_json<B: Serialize + ?Sized>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> AgentResult<Value> {
+    pub async fn get_typed<T: serde::de::DeserializeOwned>(&self, path: &str) -> AgentResult<T> {
         let url = self.endpoint_url(path)?;
-        let req = self.client.post(url).json(body);
-        self.send_json(req).await
+        let body = self.send_bytes(self.client.get(url)).await?;
+        serde_json::from_slice(&body).map_err(AgentError::from)
     }
 
-    pub async fn put_json<B: Serialize + ?Sized>(
+    pub async fn get_optional<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
-        body: &B,
-    ) -> AgentResult<Value> {
+    ) -> AgentResult<Option<T>> {
         let url = self.endpoint_url(path)?;
-        let req = self.client.put(url).json(body);
-        self.send_json(req).await
+        let resp = self
+            .apply_auth(self.client.get(url))
+            .send()
+            .await
+            .map_err(AgentError::from)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = Self::ensure_success_bytes(resp).await?;
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(AgentError::from)
     }
 
-    pub async fn patch_json<B: Serialize + ?Sized>(
+    pub async fn send_typed<B: Serialize, T: serde::de::DeserializeOwned>(
         &self,
+        method: reqwest::Method,
         path: &str,
-        body: &B,
-    ) -> AgentResult<Value> {
+        body: Option<&B>,
+    ) -> AgentResult<T> {
         let url = self.endpoint_url(path)?;
-        let req = self.client.patch(url).json(body);
-        self.send_json(req).await
+        let mut req = self.client.request(method, url);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let bytes = self.send_bytes(req).await?;
+        serde_json::from_slice(&bytes).map_err(AgentError::from)
     }
 
-    pub async fn delete_json(&self, path: &str) -> AgentResult<Value> {
+    pub async fn send_empty(&self, method: reqwest::Method, path: &str) -> AgentResult<()> {
         let url = self.endpoint_url(path)?;
-        let req = self.client.delete(url);
-        self.send_json(req).await
+        self.send_bytes(self.client.request(method, url)).await?;
+        Ok(())
     }
 
     /// Probes the remote `biliup server` health via `GET /v1/status`.

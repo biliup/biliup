@@ -7,6 +7,7 @@ import { effectInfo } from "@/app/lib/editor/core/visual/fx/defs";
 import { transitionName } from "@/app/lib/editor/core/visual/transitions";
 import { layout, visualsAt } from "@/app/lib/editor/core/timeline/timeline";
 import type { Item, Project } from "@/app/lib/editor/core/timeline/types";
+import { escapeRegex } from "@/app/lib/editor/core/util";
 
 export type MentionKind = "media" | "item" | "track" | "marker" | "moment" | "range" | "effect" | "transition" | "region";
 export interface Mention {
@@ -54,7 +55,6 @@ export function namesOf(project: Project): Map<string, string> {
   return names;
 }
 
-const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const MEDIA_ID = /(?<![\w-])m-[a-z0-9][a-z0-9-]*(?![\w-])/g;
 
 /**
@@ -70,15 +70,12 @@ export function friendlyText(project: Project | undefined, text: string): string
   if (project) {
     const items = project.tracks.flatMap((t) => t.items.map((i) => i.id)).filter((id) => /[-\d]/.test(id) && !id.startsWith("m-"));
     if (items.length) {
-      const re = new RegExp(`(?<![\\w-])(${items.sort((a, b) => b.length - a.length).map(escape).join("|")})(?![\\w-])`, "g");
+      const re = new RegExp(`(?<![\\w-])(${items.sort((a, b) => b.length - a.length).map(escapeRegex).join("|")})(?![\\w-])`, "g");
       out = out.replace(re, (id) => names.get(id) ?? id);
     }
   }
   return out;
 }
-
-/** A chip's label as it may go into the prompt's <context>: one line, no angle brackets, at most 120 characters. */
-export const mentionLabel = (label: string) => label.replace(/[\r\n<>]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) || "item";
 
 const secs = (frame: number, fps: number) => `${(frame / fps).toFixed(2)} s`;
 
@@ -86,86 +83,6 @@ const secs = (frame: number, fps: number) => `${(frame / fps).toFixed(2)} s`;
 // transition's is the id of the item it leads into (an item has one transitionIn).
 /** The mention id of an item's effect. */
 export const effectMentionId = (itemId: string, module: string) => `${itemId}/${module}`;
-const parseEffectId = (id: string) => {
-  const at = id.lastIndexOf("/");
-  return at > 0 ? { item: id.slice(0, at), module: id.slice(at + 1) } : undefined;
-};
-
-/**
- * The <context> block for the agent: each chip's label with the real id and what it is, so tools
- * get ids and the user's words keep names. Unknown ids (deleted since) say so.
- */
-export function contextBlock(project: Project, mentions: ReadonlyArray<Mention>): string {
-  if (!mentions.length) return "";
-  const fps = project.canvas.fps;
-  const seen = new Set<string>();
-  const lines: Array<string> = [];
-  for (const raw of mentions) {
-    const m = { ...raw, label: mentionLabel(raw.label) };
-    const key = `${m.kind}:${m.id}:${m.label}:${m.range?.start ?? ""}:${m.frame ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const at = m.kind === "moment" || m.kind === "range" || m.kind === "region" ? "" : `${m.range ? `, frames ${m.range.start}–${m.range.end} (${secs(m.range.start, fps)}–${secs(m.range.end, fps)})` : ""}${m.frame !== undefined && m.kind !== "marker" ? `, picked at frame ${m.frame} (${secs(m.frame, fps)})` : ""}`;
-    if (m.kind === "media") {
-      const media = project.media.find((x) => x.id === m.id);
-      if (!media) {
-        lines.push(`@${m.label} = media ${m.id} (no longer in the project)`);
-        continue;
-      }
-      const used = project.tracks.reduce((n, t) => n + t.items.filter((i) => i.media === media.id).length, 0);
-      const facts = [media.kind, media.probe?.frames ? secs(media.probe.frames, fps) : "", media.probe?.width ? `${media.probe.width}x${media.probe.height}` : "", used ? `used ${used}x on the timeline` : "not on the timeline"].filter(Boolean);
-      lines.push(`@${m.label} = media ${media.id} (${facts.join(", ")})${at}`);
-    } else if (m.kind === "item") {
-      const track = project.tracks.find((t) => t.items.some((i) => i.id === m.id));
-      const item = track?.items.find((i) => i.id === m.id);
-      if (!track || !item) {
-        lines.push(`@${m.label} = item ${m.id} (no longer on the timeline)`);
-        continue;
-      }
-      const media = item.media ? project.media.find((x) => x.id === item.media) : undefined;
-      const facts = [`${item.type} on track ${track.id}${track.name && track.name !== track.id ? ` "${track.name}"` : ""}`, media ? `media ${media.id}` : "", typeof item.text === "string" ? `text "${cut(oneLine(item.text), 60)}"` : ""].filter(Boolean);
-      lines.push(`@${m.label} = item ${item.id} (${facts.join(", ")})${at}`);
-    } else if (m.kind === "moment") {
-      const frame = m.frame ?? 0;
-      lines.push(`@${m.label} = the moment at frame ${frame} (${secs(frame, fps)}): ${describeAt(project, frame, frame + 1)}`);
-    } else if (m.kind === "range") {
-      const r = m.range ?? { start: 0, end: 0 };
-      lines.push(`@${m.label} = the stretch from frame ${r.start} to ${r.end} (${secs(r.start, fps)}–${secs(r.end, fps)}, end not included): ${describeAt(project, r.start, Math.max(r.start + 1, r.end))}`);
-    } else if (m.kind === "region") {
-      lines.push(`@${m.label} = ${regionLine(project, m)}`);
-    } else if (m.kind === "effect") {
-      const ref = parseEffectId(m.id);
-      const track = ref && project.tracks.find((t) => t.items.some((i) => i.id === ref.item));
-      const item = ref && track?.items.find((i) => i.id === ref.item);
-      const use = ref && item?.effects?.find((e) => e.module === ref.module);
-      if (!ref || !track || !item || !use) {
-        lines.push(`@${m.label} = effect ${ref?.module ?? m.id}${ref ? ` on item ${ref.item}` : ""} (no longer there)`);
-        continue;
-      }
-      const name = effectInfo(use.module)?.name;
-      lines.push(`@${m.label} = effect ${use.module}${name ? ` "${name}"` : ""} on item ${item.id} (${item.type} "${cut(itemName(project, item), 40)}" on track ${track.id}${use.bypass ? ", switched off" : ""})`);
-    } else if (m.kind === "transition") {
-      const track = project.tracks.find((t) => t.items.some((i) => i.id === m.id));
-      const index = track ? track.items.findIndex((i) => i.id === m.id) : -1;
-      const item = track?.items[index];
-      const tr = item?.transitionIn;
-      if (!track || !item || !tr) {
-        lines.push(`@${m.label} = the transition into item ${m.id} (no longer there)`);
-        continue;
-      }
-      const prev = track.items[index - 1];
-      const start = layout(project).starts.get(item.id) ?? 0;
-      lines.push(`@${m.label} = transition ${tr.module} "${transitionName(tr.module)}" (${tr.duration} frames) into item ${item.id}${prev ? ` from item ${prev.id}` : ""} on track ${track.id}, at frame ${start} (${secs(start, fps)}); change it with set_transition on item ${item.id}`);
-    } else if (m.kind === "track") {
-      const track = project.tracks.find((t) => t.id === m.id);
-      lines.push(track ? `@${m.label} = track ${track.id} (${track.kind}${track.role ? `, ${track.role}` : ""}, ${track.items.length} item${track.items.length === 1 ? "" : "s"})` : `@${m.label} = track ${m.id} (no longer in the project)`);
-    } else {
-      const frame = m.frame ?? Number(m.id.replace(/^frame:/, ""));
-      lines.push(Number.isFinite(frame) && frame >= 0 ? `@${m.label} = marker at frame ${frame} (${secs(frame, fps)})` : `@${m.label} = a marker (its frame is unknown)`);
-    }
-  }
-  return `<context>\nWhat the user's @labels point at (use the ids in tools; say the names to the user):\n${lines.join("\n")}\n</context>`;
-}
 
 const pct = (n: number, of: number) => Math.round((n / of) * 100);
 
@@ -204,26 +121,6 @@ export function regionLine(project: Project, m: Pick<Mention, "area" | "frame" |
   }
   const what = [inside.length ? `drawn in it: ${inside.slice(0, 8).join("; ")}` : "no clip's box is in it", shown.length ? `also on screen (texts and graphics, place not measured): ${shown.slice(0, 6).join("; ")}` : ""].filter(Boolean).join("; ");
   return `an area of the picture the user marked: ${where}, ${when}; ${what}. render_frames there shows it; change what's in that area (and only for that time) unless they say otherwise`;
-}
-
-/**
- * What's on the timeline in frames [from, to) (D183): every item that plays there, top track first,
- * with its id, type and track, and a text's words. For a moment's or a range's <context> line.
- */
-export function describeAt(project: Project, from: number, to: number): string {
-  const { starts } = layout(project);
-  const found: Array<string> = [];
-  for (const track of project.tracks) {
-    for (const item of track.items) {
-      const start = starts.get(item.id) ?? 0;
-      if (start >= to || start + item.duration <= from) continue;
-      const words = typeof item.text === "string" && item.text.trim() ? ` "${cut(oneLine(item.text), 60)}"` : "";
-      const name = itemName(project, item);
-      found.push(`${item.id} (${item.type}${words || name === item.id ? "" : ` "${cut(name, 40)}"`}${words}, track ${track.id}${track.hidden ? ", hidden" : ""}, frames ${start}–${start + item.duration})`);
-    }
-  }
-  if (!found.length) return "nothing on the timeline there";
-  return `on the timeline there: ${found.slice(0, 12).join("; ")}${found.length > 12 ? `; and ${found.length - 12} more` : ""}`;
 }
 
 /** A moment's label (D183): m:ss, with tenths when it isn't on a whole second ("0:12", "1:02.5"). */
@@ -273,28 +170,4 @@ export function mentionCandidates(project: Project): Array<Mention & { readonly 
   }
   for (const mk of project.markers ?? []) out.push({ kind: "marker", id: `frame:${mk.frame}`, label: mk.label ?? `Marker ${secs(mk.frame, fps)}`, frame: mk.frame, detail: "Marker" });
   return out;
-}
-
-// Camera-style file names (Fable QA round 2, F13, D150): "DJI_20261013182112_0042_D.MP4" is what
-// a drone writes, not what a person calls the clip. On import such a file gets a short display
-// name ("DJI 0042"); the file itself is untouched and any other name stays as it is.
-const CAMERA_PREFIX = /^(DJI|IMG|MVI|DSC|DSCF|MAH|VID|PXL|GOPR)[_-]?(?:(\d{8})[_-](\d{6,9})|(?:\d{8,14}[_-])?(\d{3,}))(?:[_-][A-Z0-9]{1,4})?$/i;
-const GOPRO = /^(G[XHL])\d{2}(\d{4})$/i;
-const SONY = /^(C\d{4})(?:M\d{2})?$/i;
-
-/** A short display name for a camera-style file name ("DJI 0042", "IMG 1234", "GX 0042", "C0001"), or undefined for other names. */
-export function cameraName(fileName: string): string | undefined {
-  const stem = fileName.replace(/\.[A-Za-z0-9]{2,4}$/, "");
-  const cam = CAMERA_PREFIX.exec(stem);
-  if (cam) {
-    const prefix = cam[1]!.toUpperCase();
-    // A date and a time (VID_20240101_123456): the time is the clip's number.
-    const digits = cam[3] ?? cam[4]!;
-    return `${prefix} ${digits.length > 6 ? digits.slice(-4) : digits}`;
-  }
-  const gopro = GOPRO.exec(stem);
-  if (gopro) return `${gopro[1]!.toUpperCase()} ${gopro[2]}`;
-  const sony = SONY.exec(stem);
-  if (sony) return sony[1]!.toUpperCase();
-  return undefined;
 }

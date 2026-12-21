@@ -13,10 +13,6 @@ export const isLibraryPanel = (panel: string): panel is LibraryPanel => (LIBRARY
 export const AGENT_UI_PANELS = [...LIBRARY_PANELS, "inspector", "agent", "history"] as const;
 export const ANALYZERS = ["loudness", "video", "transcript", "beats"] as const;
 export const takeUploadName = (kind: TakeKind, ext: "webm" | "mp4") => `biliup-take-${kind}-${Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("")}.${ext}`;
-export const TAKE_UPLOAD_NAME = /^biliup-take-(voiceover|camera|screen|system)-[0-9a-f]{12}(?: \d+)?\.(?:webm|mp4)$/;
-export const DEFAULT_LINK_QUALITY = "1080";
-export const FILMSTRIP_TILE_H = 64;
-export const AGENT_IMAGE_NAME = /^turn-[a-z0-9]+-[a-f0-9]{6}-(\d|s\d{1,2}-\d)\.(png|jpg|gif|webp)$/;
 export type Brief = { readonly film: string; readonly audience: string; readonly duration: string; readonly formats: ReadonlyArray<string>; readonly assets: ReadonlyArray<string>; readonly visual: string; readonly hardLines: ReadonlyArray<string>; readonly deliverables: ReadonlyArray<string>; readonly notes?: string; readonly updatedAt?: string; readonly by?: "agent" | "user"; readonly type?: string; readonly skills?: ReadonlyArray<string>; };
 export type StoryboardBeat = { readonly start: number; readonly end: number; readonly title: string; readonly entry: string; readonly exit: string; readonly purpose: string; readonly assets: ReadonlyArray<string>; readonly sound?: string; readonly still?: string; };
 export type Storyboard = { readonly summary: string; readonly beats: ReadonlyArray<StoryboardBeat>; readonly status: "proposed" | "approved" | "declined"; readonly approvedBy?: "user" | "setting" | "agent"; readonly note?: string; readonly updatedAt?: string; };

@@ -11,7 +11,6 @@ use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, warn};
 use url::Url;
 
@@ -264,23 +263,7 @@ impl BilibiliLive {
 
         let path = self.cookie_file.as_ref()?;
         let text = std::fs::read_to_string(path).ok()?;
-        let value: Value = serde_json::from_str(&text).ok()?;
-        let cookies = value
-            .get("cookie_info")
-            .and_then(|info| info.get("cookies"))
-            .and_then(|cookies| cookies.as_array())?;
-        let cookie = cookies
-            .iter()
-            .filter_map(|cookie| {
-                Some(format!(
-                    "{}={}",
-                    cookie.get("name")?.as_str()?,
-                    cookie.get("value")?.as_str()?
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        (!cookie.is_empty()).then_some(cookie)
+        crate::bilibili_api::wbi::parse_cookie_header_from_json(&text)
     }
 
     async fn get_room_info(
@@ -993,10 +976,7 @@ fn resolve_url(base: &str, value: &str) -> Option<String> {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
+    crate::now_unix_secs()
 }
 
 fn extract_cdn(extra: &str) -> String {

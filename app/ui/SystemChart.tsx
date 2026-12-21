@@ -3,6 +3,8 @@ import React, { useEffect, useRef } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { formatInUnit, rateUnit } from '@/app/lib/use-live-rates'
+import { formatClock } from '@/app/lib/utils'
+import { mountResponsiveUPlot, positionCursorReadout, rollingXRange, seriesMax } from './uplot-utils'
 import styles from './system-chart.module.scss'
 
 /**
@@ -42,24 +44,7 @@ const rxLine = () => `rgba(${themeRgb('--biliup-status-info-rgb', '0, 102, 204')
 const rxFill = () => `rgba(${themeRgb('--biliup-status-info-rgb', '0, 102, 204')}, 0.12)`
 const txLine = () => `rgba(${themeRgb('--biliup-status-ok-rgb', '30, 126, 52')}, 1)`
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n)
-}
-function hhmmss(sec: number): string {
-  const d = new Date(sec * 1000)
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-}
-
-function seriesMax(u: uPlot): number {
-  let max = 0
-  for (let i = 1; i < u.data.length; i++) {
-    for (const v of u.data[i] ?? []) if (v !== null && v !== undefined && v > max) max = v
-  }
-  return max
-}
-
 function buildOptions(kind: SystemChartKind, width: number, height: number, windowMs: number): uPlot.Options {
-  const windowSec = windowMs / 1000
   const series: uPlot.Series[] =
     kind === 'cpu'
       ? [{}, { label: 'CPU', stroke: cpuLine, fill: cpuFill, width: 1.5, spanGaps: false, points: { show: false } }]
@@ -79,14 +64,7 @@ function buildOptions(kind: SystemChartKind, width: number, height: number, wind
     },
     select: { show: false, left: 0, top: 0, width: 0, height: 0 },
     scales: {
-      x: {
-        time: true,
-        range: (u) => {
-          const xs = u.data[0]
-          const end = xs && xs.length > 0 ? xs[xs.length - 1] : Date.now() / 1000
-          return [end - windowSec, end]
-        },
-      },
+      x: { time: true, range: rollingXRange(windowMs / 1000) },
       y: {
         range: (u) => {
           const max = seriesMax(u)
@@ -138,27 +116,15 @@ export default function SystemChart({ kind, xs, ys, windowMs, height }: Props) {
             const fmt = (v: number | null | undefined) => (v === null || v === undefined ? '—' : formatInUnit(v, unit))
             text = kind === 'disk' ? `读 ${fmt(rx)}  写 ${fmt(tx)}` : `↓ ${fmt(rx)}  ↑ ${fmt(tx)}`
           }
-          readout.textContent = `${hhmmss(x)} · ${text}`
-          readout.hidden = false
-          const dpr = window.devicePixelRatio || 1
-          const maxLeft = Math.max(0, u.bbox.width / dpr - readout.offsetWidth)
-          const left = Math.min(Math.max(0, u.cursor.left ?? 0), maxLeft)
-          readout.style.transform = `translateX(${Math.round(left)}px)`
+          positionCursorReadout(u, readout, `${formatClock(x)} · ${text}`)
         },
       ],
     }
-    const plot = new uPlot(opts, dataRef.current, host)
-    plotRef.current = plot
-    const ro = new ResizeObserver(() => {
-      const w = Math.floor(host.clientWidth)
-      if (w > 0 && w !== plot.width) plot.setSize({ width: w, height })
-    })
-    ro.observe(host)
+    const mounted = mountResponsiveUPlot(host, readout, opts, dataRef.current, height)
+    plotRef.current = mounted.plot
     return () => {
-      ro.disconnect()
-      plot.destroy()
+      mounted.dispose()
       plotRef.current = null
-      if (readout) readout.hidden = true
     }
   }, [kind, windowMs, height])
 

@@ -2,19 +2,19 @@
 //! 或 PES 里第一个图像 NAL 是 IDR（H.264 类型 5 / H.265 类型 16–21），就是一个关键帧。
 
 use super::{KeyframeIndex, Source, read_at};
-use crate::server::workbench::dvr::ts::TsUnwrapper;
+use crate::server::workbench::dvr::ts::{
+    PACKET as TS_PACKET, PID_PAT, TsUnwrapper, WRAP as PTS_WRAP,
+};
 use ::ts::{PatRef, PesHeaderRef, PmtRef, StreamType, TsPacketRef};
 use bytes::Bytes;
 use std::io::{self, SeekFrom};
 
-const PACKET: u64 = 188;
-const PID_PAT: u16 = 0x0000;
+const PACKET: u64 = TS_PACKET as u64;
 const PID_NULL: u16 = 0x1FFF;
 const CODEC_H264: u8 = 0x1B;
 const CODEC_H265: u8 = 0x24;
 /// 判定一个 PES 是不是 IDR 最多看这么多字节的 ES 数据。
 const MAX_SNIFF: usize = 64 * 1024;
-const PTS_WRAP: i64 = 1 << 33;
 /// 单次失步最多向前扫描这么多连续损坏字节寻找重同步点。
 const MAX_RESYNC: u64 = 4 * 1024 * 1024;
 const SYNC_BUF: usize = 64 * 1024;

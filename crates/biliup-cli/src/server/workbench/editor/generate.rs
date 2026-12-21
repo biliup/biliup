@@ -672,7 +672,7 @@ fn without_nulls(mut value: Value) -> Value {
     }
     value
 }
-pub(super) fn random_id() -> Result<String, String> {
+pub(in crate::server::workbench) fn random_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)

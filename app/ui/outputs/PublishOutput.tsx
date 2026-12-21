@@ -5,6 +5,7 @@ import useSWR from 'swr'
 import {X} from 'lucide-react'
 import {fetcher,type StudioEntity,type BiliType} from '@/app/lib/api-streamer'
 import {useTypeTree} from '@/app/lib/use-streamers'
+import {usePolledKey} from '@/app/lib/clips'
 import {fetchUploadQueueTask,uploadTaskProgress,uploadStateLabel,type UploadQueueTask} from '@/app/lib/upload-queue'
 import {isUploadTaskActive} from '@/app/ui/upload-queue/UploadTaskList'
 import {previewOutput,submitOutput,captureOutputCover,uploadOutputCover,publicationLabels,type Publication,type PublishFields,type PublishPreview,type CoverSelection,type OutputCover as Cover} from '@/app/lib/output-publish'
@@ -120,10 +121,7 @@ export function PublishOutput({entry,onClose,onSubmitted}:{entry:OutputEntry;onC
  </section></GlobalDialog>
 }
 function PublicationResult({receipt}:{receipt:Publication}){
- const [pollMs,setPollMs]=useState(0)
- const {data,error}=useSWR(receipt.task_id?['output-upload',receipt.task_id]:null,()=>fetchUploadQueueTask(receipt.task_id!),{refreshInterval:pollMs,refreshWhenHidden:false})
- const wantedPollMs=publicationPollInterval(data,receipt,error)
- if(wantedPollMs!==pollMs)setPollMs(wantedPollMs)
+ const {data,error}=usePolledKey(receipt.task_id?['output-upload',receipt.task_id] as const:null,([,id])=>fetchUploadQueueTask(id),(latest,err)=>publicationPollInterval(latest,receipt,err),{refreshWhenHidden:false})
  return <div className={styles.publishResult}>
   <strong>{data?uploadStateLabel(data.state):t(publicationLabels[receipt.state])}</strong>
   {data&&<><p>{uploadTaskProgress(data)}</p>{data.error&&<p role="alert">{data.error}</p>}{data.bvid&&<a className="btn" href={'https://www.bilibili.com/video/'+encodeURIComponent(data.bvid)} target="_blank" rel="noreferrer">{t('View submission')}</a>}</>}

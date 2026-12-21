@@ -5,13 +5,15 @@
 //! 封面每场直播都可能换，按主播保存最近有效图片，离线和重启后仍可读取；
 //! 头像几乎不变，开播时下载一次存到 `data/avatar/`，地址变了才重新下载。
 
-use axum::http::{HeaderValue, header};
+#[cfg(test)]
+pub(crate) use super::public_http::{register_test_dns_records, register_test_public_origin};
+pub(crate) use super::public_http::validate_public_http_url;
+use super::util::write_file_atomically;
+use axum::http::header;
 use bytes::Bytes;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
-use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -20,8 +22,6 @@ use tracing::{info, warn};
 /// 单张图片上限；封面 / 头像通常几十到几百 KB，超出的不缓存、不落盘、不转发
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_REDIRECT_HOPS: usize = 5;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 /// 头像落盘目录，与 `use_live_cover` 的 `data/cover` 并列
 const AVATAR_DIR: &str = "data/avatar";
 const ROOM_COVER_DIR: &str = "data/room-cover";
@@ -70,235 +70,9 @@ pub fn upstream_url(url: &str, kind: LiveImage) -> String {
     }
 }
 
-/// 判定 IP 是否属于可直连的公网单播地址（拒绝环回、私网、链路本地 169.254.0.0/16、CGNAT、未指定、多播及保留网段）。
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            let [a, b, c, _] = v.octets();
-            !(v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || v.is_unspecified()
-                || v.is_broadcast()
-                || v.is_documentation()
-                || v.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (18..20).contains(&b)))
-        }
-        IpAddr::V6(v) => {
-            if let Some(v4) = v.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let s = v.segments();
-            (s[0] & 0xe000) == 0x2000
-                && s[0] != 0x2002
-                && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
-        }
-    }
-}
-
-pub(crate) fn is_disallowed_hostname(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower.is_empty()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower == "local"
-        || lower.ends_with(".local")
-        || lower == "invalid"
-        || lower.ends_with(".invalid")
-        || lower == "internal"
-        || lower.ends_with(".internal")
-}
-
-/// 校验 HTTP(S) URL 语法及字面量主机地址（拒绝非 http/https、内嵌凭据、本机域名与私网/保留 IP 字面量）。
-pub(crate) fn validate_public_http_url(raw: &str) -> Result<url::Url, String> {
-    let url = url::Url::parse(raw).map_err(|_| "请求地址格式无效".to_string())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("仅支持 http 或 https 协议地址".to_string());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("请求地址不允许包含用户凭据".to_string());
-    }
-    if url.port_or_known_default().is_none() {
-        return Err("请求地址端口无效".to_string());
-    }
-    match url.host() {
-        None => return Err("请求地址缺少主机名".to_string()),
-        Some(url::Host::Ipv4(v4)) => {
-            if !is_public_ip(IpAddr::V4(v4)) {
-                return Err("地址不能指向本机、内网或保留网络".to_string());
-            }
-        }
-        Some(url::Host::Ipv6(v6)) => {
-            if !is_public_ip(IpAddr::V6(v6)) {
-                return Err("地址不能指向本机、内网或保留网络".to_string());
-            }
-        }
-        Some(url::Host::Domain(domain)) => {
-            if let Ok(ip) = domain.parse::<IpAddr>()
-                && !is_public_ip(ip)
-            {
-                return Err("地址不能指向本机、内网或保留网络".to_string());
-            }
-            if is_disallowed_hostname(domain) {
-                return Err("地址不能指向本机、内网或保留网络".to_string());
-            }
-        }
-    }
-    Ok(url)
-}
-
-#[cfg(test)]
-type TestEndpointMap = std::collections::HashMap<(String, u16), SocketAddr>;
-#[cfg(test)]
-type TestDnsMap = std::collections::HashMap<(String, u16), Vec<IpAddr>>;
-
-#[cfg(test)]
-static TEST_PUBLIC_ENDPOINTS: LazyLock<std::sync::Mutex<TestEndpointMap>> =
-    LazyLock::new(Default::default);
-#[cfg(test)]
-static TEST_DNS_RECORDS: LazyLock<std::sync::Mutex<TestDnsMap>> = LazyLock::new(Default::default);
-#[cfg(test)]
-static NEXT_TEST_HOST_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-#[cfg(test)]
-pub(crate) fn register_test_public_origin(addr: SocketAddr) -> String {
-    let id = NEXT_TEST_HOST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let host = format!("public-mock-{id}.example");
-    TEST_PUBLIC_ENDPOINTS
-        .lock()
-        .unwrap()
-        .insert((host.clone(), addr.port()), addr);
-    format!("http://{host}:{}", addr.port())
-}
-
-#[cfg(test)]
-pub(crate) fn register_test_dns_records(host: &str, port: u16, ips: Vec<IpAddr>) {
-    TEST_DNS_RECORDS
-        .lock()
-        .unwrap()
-        .insert((host.to_ascii_lowercase(), port), ips);
-}
-
-async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
-            return Err("地址不能指向本机、内网或保留网络".to_string());
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    if is_disallowed_hostname(host) {
-        return Err("地址不能指向本机、内网或保留网络".to_string());
-    }
-
-    #[cfg(test)]
-    {
-        let key = (host.to_ascii_lowercase(), port);
-        if let Some(&addr) = TEST_PUBLIC_ENDPOINTS.lock().unwrap().get(&key) {
-            return Ok(vec![addr]);
-        }
-        if let Some(ips) = TEST_DNS_RECORDS.lock().unwrap().get(&key).cloned() {
-            if ips.is_empty() || ips.iter().any(|&ip| !is_public_ip(ip)) {
-                return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
-            }
-            return Ok(ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect());
-        }
-    }
-
-    let resolved: Vec<SocketAddr> =
-        tokio::time::timeout(FETCH_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| "DNS 解析超时".to_string())?
-            .map_err(|_| "无法解析上游主机地址".to_string())?
-            .collect();
-
-    if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
-        return Err("地址解析结果包含本机、内网或保留网络 IP".to_string());
-    }
-
-    Ok(resolved)
-}
-
 /// 发送防 DNS 重绑定与防内网重定向的公网 HTTP(S) GET 请求（最多手动校验 5 跳重定向）。
 pub(crate) async fn send_public_get(raw: &str, referer: &str) -> Result<reqwest::Response, String> {
-    let mut current = validate_public_http_url(raw)?;
-    let mut current_referer = HeaderValue::from_str(referer).ok();
-
-    for hop in 0..=MAX_REDIRECT_HOPS {
-        let host = current
-            .host_str()
-            .ok_or_else(|| "请求地址无效".to_string())?
-            .trim_matches(['[', ']'])
-            .to_owned();
-        let port = current
-            .port_or_known_default()
-            .ok_or_else(|| "请求地址端口无效".to_string())?;
-
-        let addresses = resolve_public_addrs(&host, port).await?;
-
-        let client = Client::builder()
-            .no_proxy()
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(&host, &addresses)
-            .connect_timeout(FETCH_TIMEOUT)
-            .timeout(FETCH_TIMEOUT)
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-
-        let mut request = client.get(current.clone());
-        if let Some(ref value) = current_referer {
-            request = request.header(header::REFERER, value.clone());
-        }
-
-        let response = tokio::time::timeout(FETCH_TIMEOUT, request.send())
-            .await
-            .map_err(|_| "请求上游超时".to_string())?
-            .map_err(|e| e.without_url().to_string())?;
-
-        if response.status().is_redirection() {
-            if hop >= MAX_REDIRECT_HOPS {
-                return Err("上游重定向次数过多".to_string());
-            }
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "上游重定向缺少有效 Location".to_string())?;
-            let next_url = current
-                .join(location)
-                .map_err(|_| "上游重定向地址无效".to_string())?;
-            let validated = validate_public_http_url(next_url.as_str())?;
-            if current.scheme() == "https" && validated.scheme() == "http" {
-                current_referer = None;
-            }
-            current = validated;
-            continue;
-        }
-
-        return Ok(response);
-    }
-
-    Err("上游重定向次数过多".to_string())
-}
-
-/// 图片抓取用的 HTTP 客户端：浏览器 UA、禁用自动重定向、15 秒总超时
-pub fn image_client() -> Client {
-    Client::builder()
-        .no_proxy()
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(FETCH_TIMEOUT)
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .expect("reqwest client for live images")
+    super::public_http::send_public_get(raw, referer, FETCH_TIMEOUT).await
 }
 
 #[derive(Debug, Clone)]
@@ -342,11 +116,7 @@ fn thumbnail(image: FetchedImage, kind: LiveImage) -> FetchedImage {
 }
 
 /// 带 Referer 拉一张图。拦截私网/环回/重定向 SSRF，非 2xx、超过大小上限、上游不是图片都算失败。
-pub async fn fetch_image(
-    _client: &Client,
-    url: &str,
-    referer: &str,
-) -> Result<FetchedImage, String> {
+pub async fn fetch_image(url: &str, referer: &str) -> Result<FetchedImage, String> {
     let mut response = send_public_get(url, referer).await?;
     let status = response.status();
     if !status.is_success() {
@@ -393,7 +163,7 @@ pub fn image_content_type(upstream: Option<&str>, body: &[u8]) -> Option<String>
     sniff_image_type(body).map(str::to_string)
 }
 
-fn sniff_image_type(body: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_image_type(body: &[u8]) -> Option<&'static str> {
     if body.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -435,7 +205,6 @@ pub struct StoredAvatar {
 /// 主播头像的本地存储：`<dir>/<主播 id>.<ext>` + `<dir>/<主播 id>.json`。
 pub struct AvatarStore {
     dir: PathBuf,
-    client: Client,
     /// Same-room writes stay serialized; unrelated rooms share four bounded download lanes.
     write_locks: [Mutex<()>; 4],
     kind: LiveImage,
@@ -462,7 +231,6 @@ impl AvatarStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            client: image_client(),
             write_locks: std::array::from_fn(|_| Mutex::new(())),
             kind: LiveImage::Avatar,
             thumbnail_locks: std::array::from_fn(|_| Mutex::new(())),
@@ -519,7 +287,7 @@ impl AvatarStore {
         {
             return Ok(stored);
         }
-        let image = fetch_image(&self.client, &upstream_url(url, self.kind), referer).await?;
+        let image = fetch_image(&upstream_url(url, self.kind), referer).await?;
         let stored = StoredAvatar {
             url: url.to_string(),
             content_type: image.content_type.clone(),
@@ -580,10 +348,10 @@ impl AvatarStore {
         })
         .await
         .map_err(|e| e.to_string())?;
-        write_atomically(&output, &image.body)
+        write_file_atomically(&output, &image.body)
             .await
             .map_err(|e| e.to_string())?;
-        write_atomically(
+        write_file_atomically(
             &metadata,
             &serde_json::to_vec(&(fingerprint, &image.content_type)).map_err(|e| e.to_string())?,
         )
@@ -595,8 +363,8 @@ impl AvatarStore {
     /// 先写临时文件再改名，避免页面读到半张图或半份 json
     async fn write(&self, id: i64, stored: &StoredAvatar, body: &[u8]) -> std::io::Result<()> {
         tokio::fs::create_dir_all(&self.dir).await?;
-        write_atomically(&self.image_path(stored), body).await?;
-        write_atomically(
+        write_file_atomically(&self.image_path(stored), body).await?;
+        write_file_atomically(
             &self.meta_path(id),
             serde_json::to_string_pretty(stored)
                 .map_err(std::io::Error::other)?
@@ -604,17 +372,6 @@ impl AvatarStore {
         )
         .await
     }
-}
-
-async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-    ));
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await
 }
 
 /// 开播 / 换流时在后台把头像存到本地。失败只记日志，不影响录制；页面请求时还会再试一次。
@@ -988,7 +745,6 @@ mod tests {
         let internal_addr = internal_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(internal_listener, internal_app).await.unwrap() });
 
-        let client = image_client();
         let referer = "https://live.bilibili.com/1";
 
         // 1. 直接访问环回 / 云元数据 / RFC1918 私网 / CGNAT / IPv6 映射地址均被阻断
@@ -1003,7 +759,7 @@ mod tests {
             "http://[::1]/secret.png".to_string(),
             "http://[::ffff:127.0.0.1]/secret.png".to_string(),
         ] {
-            let err = fetch_image(&client, &blocked, referer).await.unwrap_err();
+            let err = fetch_image(&blocked, referer).await.unwrap_err();
             assert!(
                 err.contains("本机") || err.contains("内网") || err.contains("保留"),
                 "expected SSRF block for {blocked}, got: {err}"
@@ -1035,7 +791,7 @@ mod tests {
             "http://rebind-imds.example/a.png",
             "http://rebind-lan.example/a.png",
         ] {
-            assert!(fetch_image(&client, host, referer).await.is_err());
+            assert!(fetch_image(host, referer).await.is_err());
         }
 
         // 3. 公网地址通过 302 重定向跳往 127.0.0.1 / 169.254.169.254 / 10.x 或超过 5 跳均被阻断
@@ -1068,7 +824,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(redirect_listener, redirect_app).await.unwrap() });
 
         for path in ["/to-loopback", "/to-imds", "/to-private"] {
-            let err = fetch_image(&client, &format!("{redirect_origin}{path}"), referer)
+            let err = fetch_image(&format!("{redirect_origin}{path}"), referer)
                 .await
                 .unwrap_err();
             assert!(
@@ -1076,7 +832,7 @@ mod tests {
                 "expected 302 SSRF block for {path}, got: {err}"
             );
         }
-        let loop_err = fetch_image(&client, &format!("{redirect_origin}/hop/0"), referer)
+        let loop_err = fetch_image(&format!("{redirect_origin}/hop/0"), referer)
             .await
             .unwrap_err();
         assert!(loop_err.contains("重定向次数过多"), "{loop_err}");
@@ -1120,7 +876,6 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let err = fetch_image(
-            &image_client(),
             &format!("{origin}/huge.jpg"),
             "https://live.bilibili.com/1",
         )

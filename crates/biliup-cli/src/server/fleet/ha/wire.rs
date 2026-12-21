@@ -254,6 +254,22 @@ impl HaMessage {
         }
     }
 
+    /// 消息针对的控制面房间 id；`StandbyReport` 与 `Manual` 没有
+    pub fn room(&self) -> Option<i64> {
+        match self {
+            HaMessage::SessionStarted { room, .. }
+            | HaMessage::SessionEnded { room, .. }
+            | HaMessage::UploadStarted { room, .. }
+            | HaMessage::UploadProgress { room, .. }
+            | HaMessage::Uploaded { room, .. }
+            | HaMessage::UploadFailed { room, .. }
+            | HaMessage::UploadSkipped { room, .. }
+            | HaMessage::Adopted { room, .. }
+            | HaMessage::SessionState { room, .. } => Some(*room),
+            HaMessage::StandbyReport { .. } | HaMessage::Manual { .. } => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             HaMessage::SessionStarted { .. } => "session_started",

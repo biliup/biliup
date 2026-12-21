@@ -82,12 +82,6 @@ fn decode_string(s: &str) -> String {
     out
 }
 
-/// Encode a string for STT format.
-#[allow(dead_code)]
-fn encode_string(s: &str) -> String {
-    s.replace('@', "@A").replace('/', "@S")
-}
-
 /// STT value types.
 #[derive(Debug, Clone)]
 pub enum SttValue {
@@ -153,6 +147,7 @@ mod tests {
 
     #[test]
     fn escaped_literal_escape_sequences_round_trip() {
+        let encode_string = |s: &str| s.replace('@', "@A").replace('/', "@S");
         for text in ["literal @S and @A / @", "@S", "@A", "/@", "@/", "@@S"] {
             let input = format!("txt@={}/", encode_string(text));
             assert_eq!(decode(&input).get_str("txt"), Some(text));

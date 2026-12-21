@@ -8,8 +8,8 @@
 
 use crate::agent_ext::{
     AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, append_jsonl_line,
-    build_safe_http_client_for_url, generate_id, now_rfc3339, redact_json, validate_outbound_url,
-    validate_safe_slug, write_file_atomic,
+    build_safe_http_client_for_url, generate_id, load_json_or_default, now_rfc3339, redact_json,
+    save_json_atomic, validate_outbound_url, validate_safe_slug,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -492,22 +492,22 @@ impl AgentProfileStore {
         }
         let mut profiles = Vec::new();
         let entries = std::fs::read_dir(&self.profiles_dir).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read profiles directory '{}': {e}",
                 self.profiles_dir.display()
             ))
         })?;
         for entry in entries {
-            let entry = entry.map_err(|e| AgentExtError::internal(e.to_string()))?;
+            let entry = entry.map_err(|e| AgentExtError::internal_error(e.to_string()))?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
             let raw = std::fs::read_to_string(&path).map_err(|e| {
-                AgentExtError::internal(format!("failed to read '{}': {e}", path.display()))
+                AgentExtError::internal_error(format!("failed to read '{}': {e}", path.display()))
             })?;
             let profile: AgentProfile = serde_json::from_str(&raw).map_err(|e| {
-                AgentExtError::internal(format!("invalid profile JSON '{}': {e}", path.display()))
+                AgentExtError::internal_error(format!("invalid profile JSON '{}': {e}", path.display()))
             })?;
             profiles.push(profile);
         }
@@ -521,10 +521,10 @@ impl AgentProfileStore {
             return Ok(None);
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| {
-            AgentExtError::internal(format!("failed to read profile '{}': {e}", path.display()))
+            AgentExtError::internal_error(format!("failed to read profile '{}': {e}", path.display()))
         })?;
         let profile = serde_json::from_str(&raw).map_err(|e| {
-            AgentExtError::internal(format!("corrupt profile '{}': {e}", path.display()))
+            AgentExtError::internal_error(format!("corrupt profile '{}': {e}", path.display()))
         })?;
         Ok(Some(profile))
     }
@@ -532,9 +532,7 @@ impl AgentProfileStore {
     pub fn save(&self, mut profile: AgentProfile) -> ExtResult<AgentProfile> {
         let path = self.profile_path(&profile.account)?;
         profile.updated_at = now_rfc3339();
-        let bytes = serde_json::to_vec_pretty(&profile)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize profile: {e}")))?;
-        write_file_atomic(&path, &bytes, true)?;
+        save_json_atomic(&path, &profile, "profile", true)?;
         Ok(profile)
     }
 
@@ -544,7 +542,7 @@ impl AgentProfileStore {
             return Ok(false);
         }
         std::fs::remove_file(&path).map_err(|e| {
-            AgentExtError::internal(format!("failed to delete profile '{}': {e}", path.display()))
+            AgentExtError::internal_error(format!("failed to delete profile '{}': {e}", path.display()))
         })?;
         Ok(true)
     }
@@ -562,30 +560,11 @@ impl KbStore {
     }
 
     fn load_all(&self) -> ExtResult<Vec<KbEntry>> {
-        if !self.store_path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&self.store_path).map_err(|e| {
-            AgentExtError::internal(format!(
-                "failed to read KB store '{}': {e}",
-                self.store_path.display()
-            ))
-        })?;
-        if raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&raw).map_err(|e| {
-            AgentExtError::internal(format!(
-                "invalid KB store JSON '{}': {e}",
-                self.store_path.display()
-            ))
-        })
+        load_json_or_default(&self.store_path, "KB store")
     }
 
     fn save_all(&self, entries: &[KbEntry]) -> ExtResult<()> {
-        let bytes = serde_json::to_vec_pretty(entries)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize KB entries: {e}")))?;
-        write_file_atomic(&self.store_path, &bytes, true)
+        save_json_atomic(&self.store_path, entries, "KB entries", true)
     }
 
     pub fn list(
@@ -762,35 +741,12 @@ impl ApprovalQueue {
         }
     }
 
-    pub fn audit_log_path(&self) -> &Path {
-        &self.audit_path
-    }
-
     fn load_all(&self) -> ExtResult<Vec<ApprovalItem>> {
-        if !self.queue_path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&self.queue_path).map_err(|e| {
-            AgentExtError::internal(format!(
-                "failed to read approval queue '{}': {e}",
-                self.queue_path.display()
-            ))
-        })?;
-        if raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&raw).map_err(|e| {
-            AgentExtError::internal(format!(
-                "corrupt approval queue '{}': {e}",
-                self.queue_path.display()
-            ))
-        })
+        load_json_or_default(&self.queue_path, "approval queue")
     }
 
     fn save_all(&self, items: &[ApprovalItem]) -> ExtResult<()> {
-        let bytes = serde_json::to_vec_pretty(items)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize approvals: {e}")))?;
-        write_file_atomic(&self.queue_path, &bytes, true)
+        save_json_atomic(&self.queue_path, items, "approvals", true)
     }
 
     fn write_audit(
@@ -812,7 +768,7 @@ impl ApprovalQueue {
             target: item.target.clone(),
         };
         let line = serde_json::to_string(&rec)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize audit record: {e}")))?;
+            .map_err(|e| AgentExtError::internal_error(format!("failed to serialize audit record: {e}")))?;
         append_jsonl_line(&self.audit_path, &line, true)
     }
 
@@ -919,12 +875,13 @@ impl ApprovalQueue {
         Ok(updated)
     }
 
+    #[cfg(test)]
     pub fn read_audit_log(&self) -> ExtResult<Vec<ApprovalAuditRecord>> {
         if !self.audit_path.exists() {
             return Ok(Vec::new());
         }
         let raw = std::fs::read_to_string(&self.audit_path).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read approval audit log '{}': {e}",
                 self.audit_path.display()
             ))
@@ -1493,7 +1450,7 @@ async fn run_context_pack(
     };
 
     let val = serde_json::to_value(&pack)
-        .map_err(|e| AgentExtError::internal(format!("failed to serialize context pack: {e}")))?;
+        .map_err(|e| AgentExtError::internal_error(format!("failed to serialize context pack: {e}")))?;
     let human = format!(
         "Generated '{}' context pack for account '{}' (profile: {}, kb_items: {}, draft: {}, approval_id: {}).",
         pack.pack_type,
@@ -1722,11 +1679,11 @@ pub async fn call_openai_compatible_draft(
     }
 
     let resp = req.send().await.map_err(|e| {
-        AgentExtError::network(format!("provider request failed: {}", e.without_url()))
+        AgentExtError::network_error(format!("provider request failed: {}", e.without_url()))
     })?;
     let status = resp.status();
     let body = resp.text().await.map_err(|e| {
-        AgentExtError::network(format!(
+        AgentExtError::network_error(format!(
             "failed to read provider response: {}",
             e.without_url()
         ))
@@ -1737,7 +1694,7 @@ pub async fn call_openai_compatible_draft(
             crate::agent_ext::error_codes::UPSTREAM_ERROR,
             format!("provider returned HTTP {}: {}", status.as_u16(), snippet),
         )
-        .retryable(status.as_u16() == 429 || status.is_server_error()));
+        .with_retryable(status.as_u16() == 429 || status.is_server_error()));
     }
     let parsed: Value = serde_json::from_str(&body).map_err(|e| {
         AgentExtError::new(

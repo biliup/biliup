@@ -64,6 +64,25 @@ impl ResolvedVideoId {
     }
 }
 
+fn parse_bv_or_av_token(token: &str, min_bv_rest_len: usize) -> Option<(Option<String>, Option<u64>)> {
+    let prefix = token.get(..2)?;
+    let rest = token.get(2..)?;
+    if prefix.eq_ignore_ascii_case("bv")
+        && rest.len() >= min_bv_rest_len
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Some((Some(format!("BV{rest}")), None));
+    }
+    if prefix.eq_ignore_ascii_case("av")
+        && let Ok(aid) = rest.parse::<u64>()
+        && aid > 0
+    {
+        return Some((None, Some(aid)));
+    }
+    None
+}
+
 /// Synchronously parses `BV...`, `av123`, numeric `aid`, `bilibili.com/video/...`, or `b23.tv/...`.
 pub fn parse_video_target_sync(input: &str) -> BiliApiResult<ParsedTarget> {
     let raw = input.trim();
@@ -71,32 +90,10 @@ pub fn parse_video_target_sync(input: &str) -> BiliApiResult<ParsedTarget> {
         return Err(BiliApiError::InvalidInput("视频标识不能为空".into()));
     }
 
-    // Bare BV id (case-insensitive prefix normalized to `BV`).
-    if let Some(prefix) = raw.get(..2)
-        && prefix.eq_ignore_ascii_case("bv")
-        && let Some(rest) = raw.get(2..)
-        && !rest.is_empty()
-        && rest.len() >= 6
-        && rest.chars().all(|c| c.is_ascii_alphanumeric())
-    {
+    if let Some((bvid, aid)) = parse_bv_or_av_token(raw, 6) {
         return Ok(ParsedTarget::Video {
-            bvid: Some(format!("BV{rest}")),
-            aid: None,
-            page: None,
-            resolved_url: None,
-        });
-    }
-
-    // Bare av id.
-    if let Some(prefix) = raw.get(..2)
-        && prefix.eq_ignore_ascii_case("av")
-        && let Some(digits) = raw.get(2..)
-        && let Ok(aid) = digits.parse::<u64>()
-        && aid > 0
-    {
-        return Ok(ParsedTarget::Video {
-            bvid: None,
-            aid: Some(aid),
+            bvid,
+            aid,
             page: None,
             resolved_url: None,
         });
@@ -193,30 +190,11 @@ fn parse_video_url(raw_url: &str) -> BiliApiResult<ParsedTarget> {
         .unwrap_or_default();
 
     if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("video") {
-        let id = segments[1];
         let url_page = extract_page_param(&parsed);
-        if let Some(prefix) = id.get(..2)
-            && prefix.eq_ignore_ascii_case("bv")
-            && let Some(rest) = id.get(2..)
-            && !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_alphanumeric())
-        {
+        if let Some((bvid, aid)) = parse_bv_or_av_token(segments[1], 1) {
             return Ok(ParsedTarget::Video {
-                bvid: Some(format!("BV{rest}")),
-                aid: None,
-                page: url_page,
-                resolved_url: Some(parsed.to_string()),
-            });
-        }
-        if let Some(prefix) = id.get(..2)
-            && prefix.eq_ignore_ascii_case("av")
-            && let Some(digits) = id.get(2..)
-            && let Ok(aid) = digits.parse::<u64>()
-            && aid > 0
-        {
-            return Ok(ParsedTarget::Video {
-                bvid: None,
-                aid: Some(aid),
+                bvid,
+                aid,
                 page: url_page,
                 resolved_url: Some(parsed.to_string()),
             });

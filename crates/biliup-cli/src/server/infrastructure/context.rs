@@ -48,10 +48,6 @@ impl Context {
         }
     }
 
-    pub fn worker_id(&self) -> i64 {
-        self.worker.id()
-    }
-
     pub fn id(&self) -> i64 {
         self.id
     }
@@ -318,10 +314,6 @@ impl Worker {
             }
         }
     }
-}
-
-pub fn find_worker(workers: &[Arc<Worker>], id: i64) -> Option<&Arc<Worker>> {
-    workers.iter().find(|worker| worker.live_streamer.id == id)
 }
 
 impl Drop for Worker {

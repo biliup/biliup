@@ -1,5 +1,5 @@
 //! Edits start with the existing archive, not `Studio`'s defaults for a new submission.
-use super::{BiliBili, MIN_SCHEDULE_AHEAD, Vid, format_timestamp, unix_timestamp};
+use super::{BiliBili, MIN_SCHEDULE_AHEAD, Vid, format_timestamp};
 use crate::error::{Kind, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -154,7 +154,7 @@ impl BiliBili {
         proxy: Option<&str>,
     ) -> Result<Value> {
         let view = self.video_data(vid, proxy).await?;
-        let payload = changes.payload(view, vid, unix_timestamp())?;
+        let payload = changes.payload(view, vid, crate::now_unix_secs())?;
         self.send_web_edit(&payload).await
     }
 }

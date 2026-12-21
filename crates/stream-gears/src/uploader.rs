@@ -97,6 +97,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCredit {
     }
 }
 
+impl From<PyCredit> for Credit {
+    fn from(credit: PyCredit) -> Self {
+        Credit {
+            type_id: credit.type_id,
+            raw_text: credit.raw_text,
+            biz_id: credit.biz_id,
+        }
+    }
+}
+
 #[derive(Builder)]
 pub struct StudioPre {
     video_path: Vec<PathBuf>,
@@ -156,10 +166,6 @@ pub async fn upload(
     submit: SubmitOption,
     proxy: Option<&str>,
 ) -> AppResult<ResponseData> {
-    // let file = std::fs::File::options()
-    //     .read(true)
-    //     .write(true)
-    //     .open(&cookie_file);
     let StudioPre {
         video_path,
         cookie_file,
@@ -218,14 +224,7 @@ pub async fn upload(
         );
     }
 
-    let mut desc_v2 = Vec::new();
-    for credit in desc_v2_credit {
-        desc_v2.push(Credit {
-            type_id: credit.type_id,
-            raw_text: credit.raw_text,
-            biz_id: credit.biz_id,
-        });
-    }
+    let desc_v2: Vec<Credit> = desc_v2_credit.into_iter().map(Into::into).collect();
 
     let mut studio: Studio = Studio::builder()
         .desc(desc)

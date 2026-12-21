@@ -12,39 +12,17 @@ import countdownJson from "@/resources/editor/modules/builtin/component.countdow
 import stickerJson from "@/resources/editor/modules/builtin/component.sticker.json" with { type: "json" };
 import imageFrameJson from "@/resources/editor/modules/builtin/component.image-frame.json" with { type: "json" };
 
-import { DEFAULT_THEME, DM_SANS, esc, num, resolveColor, type RenderTarget } from "@/app/lib/editor/core/visual/render";
-import type { Draw } from "@/app/lib/editor/core/visual/components";
+import { DM_SANS, esc, num, type RenderTarget } from "@/app/lib/editor/core/visual/render";
+import { accent, backOut, box, clamp, color, easeOut as out, fg, len, mediaSrc, numOr, px, safeSrc, str, type Draw } from "@/app/lib/editor/core/visual/components/shared";
 import { artSvg, stickerArt } from "@/app/lib/editor/core/visual/stickers";
 import { fitSize as fitText, inkOn, pointerAt } from "@/app/lib/editor/core/visual/elementsMore";
 
 export { shapeJson, progressBarJson, lowerThirdJson, calloutJson, subscribeJson, countdownJson, stickerJson, imageFrameJson };
 
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-const px = (n: number) => `${num(n)}px`;
-const numOr = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const color = (target: RenderTarget, v: unknown, fallback: string) => resolveColor(target, v, fallback);
-const accent = (target: RenderTarget) => color(target, "accent", DEFAULT_THEME.colors.accent);
-const fg = (target: RenderTarget) => color(target, "fg", DEFAULT_THEME.colors.fg);
-/** Ease out (cubic). */
-const out = (p: number) => 1 - (1 - clamp(p, 0, 1)) ** 3;
-/** Ease out with a little overshoot. */
-const backOut = (p: number) => {
-  const q = clamp(p, 0, 1);
-  const c1 = 1.70158;
-  return 1 + (c1 + 1) * (q - 1) ** 3 + c1 * (q - 1) ** 2;
-};
 /** The item's length in frames (at least 1). */
 const lengthOf = (d: Draw) => Math.max(1, d.item.duration);
 /** A media reference prop ({ media: id }) as a safe image URL in this target, or undefined. */
-const imageSrc = (target: RenderTarget, v: unknown) => {
-  const id = v && typeof v === "object" ? (v as { media?: unknown }).media : undefined;
-  const url = typeof id === "string" ? target.mediaUrl?.(id) : undefined;
-  return url && /^(data:image\/|https?:\/\/|biliup-media:)/.test(url) ? esc(url) : undefined;
-};
-/** Characters, not UTF-16 units. */
-const len = (s: string) => [...s].length;
-const box = (inner: string, extra = "") => `<div style="position:absolute;inset:0;${extra}">${inner}</div>`;
+const imageSrc = (target: RenderTarget, v: unknown) => safeSrc(mediaSrc(target, v));
 
 // ---- shape ----
 
@@ -344,24 +322,6 @@ const PICTURE = (s: number) =>
 /** An image frame's fit and crop (D165): cover (fill, cropped) or contain (the whole picture), a zoom 1–4 and its focus in % of the picture. */
 export function imageFrameCrop(props: { readonly [key: string]: unknown }): { fit: "cover" | "contain"; zoom: number; focusX: number; focusY: number } {
   return { fit: props.fit === "contain" ? "contain" : "cover", zoom: clamp(numOr(props.zoom, 1), 1, 4), focusX: clamp(numOr(props.focusX, 50), 0, 100), focusY: clamp(numOr(props.focusY, 50), 0, 100) };
-}
-
-/**
- * Where an image frame's picture lands in its w × h frame (D165), as CSS object-fit /
- * object-position / scale lay it out: the fitted picture (iw × ih) placed at its focus, then
- * scaled about that point. The frame clips what's outside.
- */
-export function imageFrameRect(props: { readonly [key: string]: unknown }, frame: { readonly w: number; readonly h: number }, image: { readonly width: number; readonly height: number }): { x: number; y: number; w: number; h: number } {
-  const c = imageFrameCrop(props);
-  const k = c.fit === "cover" ? Math.max(frame.w / image.width, frame.h / image.height) : Math.min(frame.w / image.width, frame.h / image.height);
-  const w = image.width * k;
-  const h = image.height * k;
-  const x = (frame.w - w) * (c.focusX / 100);
-  const y = (frame.h - h) * (c.focusY / 100);
-  // scale about the origin point (focus % of the frame box)
-  const ox = frame.w * (c.focusX / 100);
-  const oy = frame.h * (c.focusY / 100);
-  return { x: ox + (x - ox) * c.zoom, y: oy + (y - oy) * c.zoom, w: w * c.zoom, h: h * c.zoom };
 }
 
 export function drawImageFrame({ props, w, h, target }: Draw) {

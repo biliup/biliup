@@ -446,9 +446,10 @@ pub(crate) enum StaticPathError {
     NotFound,
 }
 
-fn resolve_static_path(
+fn resolve_confined_basename(
     root: &std::path::Path,
     requested: &str,
+    require_media_ext: bool,
 ) -> Result<std::path::PathBuf, StaticPathError> {
     use std::path::{Component, Path};
 
@@ -462,46 +463,18 @@ fn resolve_static_path(
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
         return Err(StaticPathError::Invalid);
     }
-
-    if !ALLOWED_LOG_FILES.contains(&requested) {
-        return resolve_media_path(root, requested);
-    }
-
-    let root = root.canonicalize().map_err(|_| StaticPathError::NotFound)?;
-    let candidate = root.join(requested);
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|_| StaticPathError::NotFound)?;
-    if !canonical.starts_with(&root) || !canonical.is_file() {
-        return Err(StaticPathError::Invalid);
-    }
-    Ok(canonical)
-}
-
-pub(crate) fn resolve_media_path(
-    root: &std::path::Path,
-    requested: &str,
-) -> Result<std::path::PathBuf, StaticPathError> {
-    use std::path::{Component, Path};
-
-    if requested.is_empty() || requested.contains('/') || requested.contains('\\') {
-        return Err(StaticPathError::Invalid);
-    }
-    let requested_path = Path::new(requested);
-    let mut components = requested_path.components();
-    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
-        return Err(StaticPathError::Invalid);
-    }
-    let allowed = requested_path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ALLOWED_MEDIA_EXTENSIONS
-                .iter()
-                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
-        });
-    if !allowed {
-        return Err(StaticPathError::Invalid);
+    if require_media_ext {
+        let allowed = requested_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ALLOWED_MEDIA_EXTENSIONS
+                    .iter()
+                    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+            });
+        if !allowed {
+            return Err(StaticPathError::Invalid);
+        }
     }
 
     let root = root.canonicalize().map_err(|_| StaticPathError::NotFound)?;
@@ -513,6 +486,20 @@ pub(crate) fn resolve_media_path(
         return Err(StaticPathError::Invalid);
     }
     Ok(canonical)
+}
+
+fn resolve_static_path(
+    root: &std::path::Path,
+    requested: &str,
+) -> Result<std::path::PathBuf, StaticPathError> {
+    resolve_confined_basename(root, requested, !ALLOWED_LOG_FILES.contains(&requested))
+}
+
+pub(crate) fn resolve_media_path(
+    root: &std::path::Path,
+    requested: &str,
+) -> Result<std::path::PathBuf, StaticPathError> {
+    resolve_confined_basename(root, requested, true)
 }
 
 #[cfg(test)]

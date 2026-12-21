@@ -87,37 +87,18 @@ async fn resolve_file(
     }
 }
 
-fn loopback(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
-}
+use crate::server::app::{
+    is_loopback_ip as loopback, origin_matches_authority, parse_strict_origin,
+    parse_valid_host_authority,
+};
 
 fn same_origin(origin_raw: &str, host_authority: &Authority) -> bool {
-    if origin_raw.is_empty() || origin_raw != origin_raw.trim() || origin_raw.ends_with('/') {
-        return false;
-    }
-    let Ok(origin) = url::Url::parse(origin_raw) else {
+    let Some(origin) = parse_strict_origin(origin_raw) else {
         return false;
     };
-    if !matches!(origin.scheme(), "http" | "https")
-        || origin.username() != ""
-        || origin.password().is_some()
-        || origin.path() != "/"
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-    {
-        return false;
-    }
-    let Some(origin_host) = origin.host_str() else {
-        return false;
-    };
-    if !origin_host.eq_ignore_ascii_case(host_authority.host()) {
-        return false;
-    }
-    match host_authority.port_u16() {
-        Some(host_port) => origin.port_or_known_default() == Some(host_port),
-        None => host_authority.port().is_none() && origin.port().is_none(),
-    }
+    matches!(origin.scheme(), "http" | "https")
+        && origin.path() == "/"
+        && origin_matches_authority(&origin, host_authority)
 }
 
 fn direct_local(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
@@ -141,15 +122,12 @@ fn direct_local(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     let Some(host) = hosts.next().and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    if hosts.next().is_some() || host.contains('@') || host.ends_with(':') {
+    if hosts.next().is_some() {
         return false;
     }
-    let Ok(authority) = host.parse::<Authority>() else {
+    let Some(authority) = parse_valid_host_authority(host) else {
         return false;
     };
-    if authority.port().is_some() && authority.port_u16().is_none() {
-        return false;
-    }
     let host = authority
         .host()
         .trim_start_matches('[')

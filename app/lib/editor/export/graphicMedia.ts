@@ -1,6 +1,7 @@
 // The sandbox only names registered project media. Rust answers via the renderer's private binding.
 import {graphicMediaAsk} from '@/app/ui/editor/preview/graphicMessage'
 import {parseGraphicMediaRequest} from '../core/visual/graphicMedia'
+import {base64ToBytes} from '../core/util'
 let frame:HTMLIFrameElement|undefined,sequence=0
 const waiting=new Map<number,{source:Window;seq:unknown;timer:ReturnType<typeof setTimeout>}>()
 export function graphicMediaFrame(current:HTMLIFrameElement){
@@ -13,7 +14,7 @@ export function graphicMediaReply(seq:number,result:{bytes?:string;type?:string;
   try{
     if(result.error)throw new Error(result.error)
     if(!result.bytes||!['image/png','image/bmp','image/svg+xml'].includes(result.type??''))throw new Error('素材帧格式无效')
-    const binary=atob(result.bytes),bytes=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i)
+    const bytes=base64ToBytes(result.bytes)
     pending.source.postMessage({biliup:'media-reply',seq:pending.seq,blob:new Blob([bytes],{type:result.type})},'*')
   }catch(error){pending.source.postMessage({biliup:'media-reply',seq:pending.seq,error:error instanceof Error?error.message:String(error)},'*')}
 }

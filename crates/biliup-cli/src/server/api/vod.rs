@@ -1,6 +1,6 @@
 use crate::UploadLine;
 use crate::server::api::access::Caller;
-use crate::server::api::renders::sandbox_media_response;
+use crate::server::api::renders::{content_disposition, serve_sandboxed_file};
 use crate::server::common::upload::{build_studio, submit_to_bilibili, upload};
 use crate::server::common::upload_observation::{NewTask, UploadObservations};
 use crate::server::common::util::Recorder;
@@ -13,7 +13,7 @@ use crate::server::infrastructure::permissions::Permission;
 use crate::server::vod::{CreateVodTaskRequest, VodDownloadManager, VodManagerError, VodTaskView};
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use biliup::bilibili::Video;
 use biliup::downloader::vod::{VodError, VodInfo, VodPlatformMeta, supported_vod_platforms};
@@ -24,8 +24,8 @@ use ormlite::Model;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, RwLock};
+#[cfg(test)]
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
 use tracing::info;
 
 #[derive(Default, Deserialize)]
@@ -249,22 +249,16 @@ pub async fn serve_task_file(
     } else {
         &ascii_ext
     };
-    let mut response = ServeFile::new(&canonical)
-        .oneshot(request)
-        .await
-        .into_response();
-    if parse_truthy(query.download.as_deref()) {
-        let disposition = format!(
-            "attachment; filename=\"vod-{id}.{ascii_ext}\"; filename*=UTF-8''{}",
-            urlencoding::encode(&file_name)
-        );
-        if let Ok(value) = HeaderValue::from_str(&disposition) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, value);
-        }
+    let mut response = serve_sandboxed_file(&canonical, request).await;
+    if parse_truthy(query.download.as_deref())
+        && let Some(value) =
+            content_disposition(false, &format!("vod-{id}.{ascii_ext}"), &file_name)
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
     }
-    sandbox_media_response(response)
+    response
 }
 
 pub async fn upload_task(

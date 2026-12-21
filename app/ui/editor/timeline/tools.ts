@@ -18,9 +18,6 @@ export const TOOLS: ReadonlyArray<{ readonly id: Tool; readonly action: ActionId
   { id: "hand", action: "toolHand", get label() { return editorText("Hand: drag to scroll the timeline"); } },
 ];
 
-/** The tool a single key (e.key, any case) picks under the current keymap, if any. */
-export const toolForKey = (key: string): Tool | undefined => TOOLS.find((t) => keysOf(t.action).includes(key.toUpperCase()))?.id;
-
 let tool: Tool = "select";
 const listeners = new Set<() => void>();
 export const getTool = (): Tool => tool;

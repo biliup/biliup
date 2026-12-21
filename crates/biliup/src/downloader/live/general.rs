@@ -1,6 +1,7 @@
 use super::{
     DownloaderHint, LiveError, LivePlugin, LiveRequest, LiveResult, LiveStatus, LiveStream,
-    RuntimeOptions, YtDlpBackend, YtDlpOptions, media_ext_from_url, validate_external_http_url,
+    RuntimeOptions, YtDlpBackend, YtDlpOptions, media_ext_from_url,
+    parse_ytdlp_stdout as parse_ytdlp_stdout_with_label, string_field, validate_external_http_url,
 };
 use crate::tools;
 use async_trait::async_trait;
@@ -286,24 +287,7 @@ fn build_streamlink_url_command(url: &str) -> LiveResult<Command> {
 }
 
 fn parse_ytdlp_stdout(stdout: &[u8]) -> LiveResult<Option<Value>> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stdout = stdout.trim();
-    if stdout.is_empty() || stdout == "null" {
-        return Ok(None);
-    }
-    serde_json::from_str(stdout)
-        .map(Some)
-        .map_err(|err| LiveError::custom(format!("解析通用下载信息失败: {err}")))
-}
-
-fn string_field(entry: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        entry
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+    parse_ytdlp_stdout_with_label(stdout, "解析通用下载信息失败")
 }
 
 #[cfg(test)]

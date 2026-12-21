@@ -94,6 +94,28 @@ export async function handleResponse(res: Response) {
 	return res;
 }
 
+/** 统一把未知异常转成可读文本 */
+export function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** 解析后端 JSON 错误体中的 `message`（可选 `error` 字段），非 JSON 原样返回 */
+export function extractErrorMessage(error: unknown, fallback = ''): string {
+	const raw = (error instanceof Error ? error.message : typeof error === 'string' ? error : error == null ? '' : String(error)).trim();
+	if (!raw) return fallback;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (parsed && typeof parsed === 'object') {
+			const record = parsed as { message?: unknown; error?: unknown };
+			if (typeof record.message === 'string' && record.message.trim()) return record.message.trim();
+			if (typeof record.error === 'string' && record.error.trim()) return record.error.trim();
+		}
+	} catch {
+		// 非 JSON 文本直接返回
+	}
+	return raw;
+}
+
 type Credit = {
 	username: string;
 	uid: number;

@@ -413,31 +413,11 @@ pub enum NodeAction {
 }
 
 fn human_size(s: &str) -> Result<u64, String> {
-    let ret = match s.as_bytes() {
-        [init @ .., b'K'] => parse_u8(init)? * 1000.0,
-        [init @ .., b'M'] => parse_u8(init)? * 1000.0 * 1000.0,
-        [init @ .., b'G'] => parse_u8(init)? * 1000.0 * 1000.0 * 1000.0,
-        init => parse_u8(init)?,
-    };
-    if !ret.is_finite() || ret < 1.0 || ret >= u64::MAX as f64 {
-        return Err(format!(
-            "{s} must be a positive size below {} bytes",
-            u64::MAX
-        ));
-    }
-    Ok(ret as u64)
+    crate::agent_domains_creator::parse_human_size(s)
 }
 
 fn human_size_usize(s: &str) -> Result<usize, String> {
-    let bytes = human_size(s)?;
-    usize::try_from(bytes).map_err(|_| format!("{s} exceeds the platform size limit"))
-}
-
-fn parse_u8(string: &[u8]) -> Result<f64, String> {
-    let string = String::from_utf8_lossy(string);
-    string
-        .parse()
-        .map_err(|e| format!("{string} is not ascii digit. {:?}", e))
+    crate::agent_domains_creator::parse_human_size_usize(s)
 }
 
 #[cfg(test)]

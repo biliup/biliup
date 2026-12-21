@@ -16,14 +16,12 @@ use crate::codec::tars::{TarsInputStream, TarsOutputStream};
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DEFAULT_COLOR, DanmakuEvent};
 use crate::protocols::{
-    ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext, RegistrationData,
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+    RegistrationData,
 };
 
 /// WebSocket URL for Huya danmaku.
 const WSS_URL: &str = "wss://cdnws.api.huya.com/";
-
-/// User agent for Huya requests.
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// WebSocket command types.
 #[allow(dead_code)]
@@ -62,7 +60,7 @@ impl Huya {
     /// Build default headers.
     fn default_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers
     }
 

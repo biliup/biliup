@@ -1,4 +1,5 @@
 import type { MosaicConfig, MosaicRegion } from './api-streamer'
+import { clamp } from './utils'
 
 export const EMPTY_MOSAIC_CONFIG: MosaicConfig = { enabled: false, regions: [] }
 export const MAX_MOSAIC_REGIONS = 32
@@ -73,11 +74,10 @@ export type NormalizedPoint = { x: number; y: number }
 /** Clamp pointer positions, retaining the original start point even when dragging backwards. */
 export function mosaicRectangle(start: NormalizedPoint, end: NormalizedPoint):
   Pick<MosaicRegion, 'x' | 'y' | 'width' | 'height'> {
-  const clamp = (number: number) => Math.max(0, Math.min(1, number))
-  const startX = clamp(start.x)
-  const startY = clamp(start.y)
-  const endX = clamp(end.x)
-  const endY = clamp(end.y)
+  const startX = clamp(start.x, 0, 1)
+  const startY = clamp(start.y, 0, 1)
+  const endX = clamp(end.x, 0, 1)
+  const endY = clamp(end.y, 0, 1)
   const x = Math.min(startX, endX)
   const y = Math.min(startY, endY)
   return {

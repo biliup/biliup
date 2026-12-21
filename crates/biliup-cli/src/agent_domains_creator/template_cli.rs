@@ -341,89 +341,51 @@ pub async fn run(args: TemplateArgs, ctx: &CreatorContext) -> AppResult<CommandO
 
 /// 将 SQLite/远端投稿模板应用到 `Studio` 元数据中（仅填充 `Studio` 尚未显式覆盖的字段）。
 pub fn apply_template_to_studio(template: &UploadStreamer, studio: &mut Studio) {
-    if studio.title.trim().is_empty()
-        && let Some(title) = template.title.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        studio.title = title.to_string();
+    fn fill_str(dst: &mut String, src: Option<&str>, require_non_blank: bool) {
+        if dst.trim().is_empty()
+            && let Some(val) = src
+            && (!require_non_blank || !val.trim().is_empty())
+        {
+            *dst = val.to_string();
+        }
     }
+    fn fill_u8(dst: &mut u8, src: Option<u8>) {
+        if *dst == 0
+            && let Some(val) = src
+        {
+            *dst = val;
+        }
+    }
+
+    fill_str(&mut studio.title, template.title.as_deref(), true);
     if studio.tid == 171
         && let Some(tid) = template.tid
         && tid > 0
     {
         studio.tid = tid;
     }
-    if studio.tid_v2.is_none() {
-        studio.tid_v2 = template.tid_v2;
-    }
+    studio.tid_v2 = studio.tid_v2.or(template.tid_v2);
     if studio.copyright == 1
         && let Some(c) = template.copyright
     {
         studio.copyright = c;
     }
-    if studio.source.trim().is_empty()
-        && let Some(src) = template
-            .copyright_source
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-    {
-        studio.source = src.to_string();
-    }
-    if studio.cover.trim().is_empty()
-        && let Some(cover) = template
-            .cover_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-    {
-        studio.cover = cover.to_string();
-    }
-    if studio.desc.trim().is_empty()
-        && let Some(desc) = template.description.as_deref()
-    {
-        studio.desc = desc.to_string();
-    }
-    if studio.dynamic.trim().is_empty()
-        && let Some(dyn_text) = template.dynamic.as_deref()
-    {
-        studio.dynamic = dyn_text.to_string();
-    }
+    fill_str(&mut studio.source, template.copyright_source.as_deref(), true);
+    fill_str(&mut studio.cover, template.cover_path.as_deref(), true);
+    fill_str(&mut studio.desc, template.description.as_deref(), false);
+    fill_str(&mut studio.dynamic, template.dynamic.as_deref(), false);
     if studio.tag.trim().is_empty() && !template.tags.is_empty() {
         studio.tag = template.tags.join(",");
     }
-    if studio.dtime.is_none() {
-        studio.dtime = template.dtime;
-    }
-    if studio.dolby == 0
-        && let Some(d) = template.dolby
-    {
-        studio.dolby = d;
-    }
-    if studio.lossless_music == 0
-        && let Some(h) = template.hires
-    {
-        studio.lossless_music = h;
-    }
-    if studio.charging_pay == 0
-        && let Some(c) = template.charging_pay
-    {
-        studio.charging_pay = c;
-    }
-    if studio.no_reprint == 0
-        && let Some(n) = template.no_reprint
-    {
-        studio.no_reprint = n;
-    }
-    if studio.is_only_self.is_none() {
-        studio.is_only_self = template.is_only_self;
-    }
-    if !studio.up_selection_reply && template.up_selection_reply == Some(true) {
-        studio.up_selection_reply = true;
-    }
-    if !studio.up_close_reply && template.up_close_reply == Some(true) {
-        studio.up_close_reply = true;
-    }
-    if !studio.up_close_danmu && template.up_close_danmu == Some(true) {
-        studio.up_close_danmu = true;
-    }
+    studio.dtime = studio.dtime.or(template.dtime);
+    fill_u8(&mut studio.dolby, template.dolby);
+    fill_u8(&mut studio.lossless_music, template.hires);
+    fill_u8(&mut studio.charging_pay, template.charging_pay);
+    fill_u8(&mut studio.no_reprint, template.no_reprint);
+    studio.is_only_self = studio.is_only_self.or(template.is_only_self);
+    studio.up_selection_reply |= template.up_selection_reply == Some(true);
+    studio.up_close_reply |= template.up_close_reply == Some(true);
+    studio.up_close_danmu |= template.up_close_danmu == Some(true);
     if studio.extra_fields.is_none()
         && let Some(raw) = template.extra_fields.as_deref()
         && let Ok(parsed) = serde_json::from_str(raw)

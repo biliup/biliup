@@ -5,7 +5,7 @@ use crate::server::infrastructure::models::live_streamer::{InsertLiveStreamer, L
 use crate::server::infrastructure::models::upload_streamer::{
     InsertUploadStreamer, UploadStreamer,
 };
-use crate::server::infrastructure::models::{Configuration, InsertConfiguration};
+use crate::server::infrastructure::models::Configuration;
 use biliup::uploader::credential::{LoginInfo, lock_credential_file, normalize_credential_path};
 use error_stack::{ResultExt, bail};
 use ormlite::{Insert, Model};
@@ -249,25 +249,6 @@ pub async fn upsert_live_streamer_by_url(
     } else {
         payload.insert(pool).await.change_context(AppError::Unknown)
     }
-}
-
-/// 插入全局配置到数据库
-///
-/// # 参数
-/// * `pool` - 数据库连接池
-/// * `config` - 要保存的配置
-pub async fn insert_config(pool: &ConnectionPool, config: &Config) -> AppResult<Configuration> {
-    let mut config = config.clone();
-    config.normalize_segment_limits();
-    config.validate_segment_limits()?;
-    let configuration = InsertConfiguration {
-        key: "config".to_string(),
-        value: serde_json::to_string(&config).unwrap(),
-    }
-    .insert(pool)
-    .await
-    .change_context(AppError::Unknown)?;
-    Ok(configuration)
 }
 
 /// 获取所有上传配置

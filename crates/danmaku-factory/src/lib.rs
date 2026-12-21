@@ -27,16 +27,6 @@ pub fn convert_xml_to_ass(
     convert(input, output, options, native::parse::Budget::RAW)
 }
 
-/// File entry for the business-normalized XML envelope.
-#[doc(hidden)]
-pub fn convert_normalized_xml_to_ass(
-    input: &Path,
-    output: &Path,
-    options: &ConvertOptions,
-) -> Result<ConvertStats, ConvertError> {
-    convert(input, output, options, native::parse::Budget::NORMALIZED)
-}
-
 /// Convert a normalized XML stream directly into an ASS writer. Only the
 /// comment pool needed for sorting and layout is retained; XML and ASS bytes
 /// are never collected here. Callers control publication and cancellation

@@ -1,20 +1,20 @@
 //! Port of Uncut's streamed mono peak meter. The timeline consumes the same 0..255 peaks.
 use super::MediaSource;
+use super::analysis::process::{Pcm16Carry, is_missing_stream_error};
+use crate::server::workbench::SingleFlight;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     path::Path,
     process::Stdio,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::LazyLock,
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 
 static DECODES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
-static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static IN_FLIGHT: LazyLock<SingleFlight<String>> = LazyLock::new(SingleFlight::new);
 const SAMPLE_RATE: usize = 8000;
 struct PeakMeter {
     peaks: Vec<u8>,
@@ -22,7 +22,7 @@ struct PeakMeter {
     count: usize,
     samples: usize,
     per_peak: usize,
-    carry: Option<u8>,
+    carry: Pcm16Carry,
 }
 impl PeakMeter {
     fn new(seconds: f64) -> Self {
@@ -36,7 +36,7 @@ impl PeakMeter {
             count: 0,
             samples: 0,
             per_peak,
-            carry: None,
+            carry: Pcm16Carry::default(),
         }
     }
     fn sample(&mut self, sample: i16) {
@@ -54,19 +54,9 @@ impl PeakMeter {
         self.count = 0;
     }
     fn push(&mut self, bytes: &[u8]) {
-        let mut at = 0;
-        if let (Some(lo), Some(hi)) = (self.carry, bytes.first()) {
-            self.carry = None;
-            self.sample(i16::from_le_bytes([lo, *hi]));
-            at = 1;
-        }
-        while at + 1 < bytes.len() {
-            self.sample(i16::from_le_bytes([bytes[at], bytes[at + 1]]));
-            at += 2;
-        }
-        if at < bytes.len() {
-            self.carry = Some(bytes[at]);
-        }
+        let mut carry = std::mem::take(&mut self.carry);
+        carry.feed(bytes, |s| self.sample(s));
+        self.carry = carry;
     }
     fn finish(mut self) -> Value {
         if self.count > 0 {
@@ -106,18 +96,7 @@ pub async fn generate(
         super::touch_cache_file(&cache);
         return Ok(Some(value));
     }
-    let shared = {
-        let mut jobs = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.retain(|_, weak| weak.strong_count() > 0);
-        match jobs.get(&key).and_then(Weak::upgrade) {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                jobs.insert(key.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        }
-    };
+    let shared = IN_FLIGHT.lock_for(key.clone());
     let _same = shared.lock().await;
     if let Ok(bytes) = tokio::fs::read(&cache).await
         && let Ok(value) = serde_json::from_slice(&bytes)
@@ -194,7 +173,7 @@ pub async fn generate(
         }
     };
     let status = child.wait().await.map_err(|e| e.to_string())?;
-    if errors.contains("matches no streams")
+    if is_missing_stream_error(&errors)
         || waveform["seconds"].as_f64() == Some(0.) && status.success()
     {
         return Ok(None);

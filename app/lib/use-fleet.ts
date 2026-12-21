@@ -1,5 +1,8 @@
 'use client'
-import { API_BASE, handleResponse } from './api-streamer'
+import { apiFetch, extractErrorMessage, handleResponse } from './api-streamer'
+import { copyText } from './utils'
+export { copyText }
+export { extractErrorMessage as errorMessage }
 import type { SystemCpu, SystemDisk, SystemMemory, SystemSample } from './use-system-stats'
 import type { NodeConfigState } from './fleet-config'
 
@@ -267,9 +270,8 @@ export const FLEET_REFRESH_MS = 5000
 
 /** `extraRelays`：额外写进票据的 relay 地址（候选地址）；`--relay-url` 仍排在它们前面 */
 export async function issueTicket(extraRelays: string[] = []): Promise<IssuedTicket> {
-  const res = await fetch(API_BASE + FLEET_TOKENS_KEY, {
+  const res = await apiFetch(FLEET_TOKENS_KEY, {
     method: 'POST',
-    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ extra_relays: extraRelays, trust_room_settings: true }),
   })
@@ -278,7 +280,7 @@ export async function issueTicket(extraRelays: string[] = []): Promise<IssuedTic
 }
 
 export async function revokeNode(id: number): Promise<void> {
-  await handleResponse(await fetch(`${API_BASE}${FLEET_NODES_KEY}/${id}`, { method: 'DELETE', credentials: 'include' }))
+  await handleResponse(await apiFetch(`${FLEET_NODES_KEY}/${id}`, { method: 'DELETE' }))
 }
 
 /** 与后端 `REMOVAL_WAIT` 一致：在线节点确认释放房间最多等这么久 */
@@ -295,7 +297,7 @@ export const EVENTS_SINCE = 3
  * 返回 `state: 'removing'`，结果随后出现在节点列表的 `removals` 里；离线节点当场移除，返回 `done`
  */
 export async function revokeAndReassign(id: number): Promise<Removal> {
-  const res = await fetch(`${API_BASE}${FLEET_NODES_KEY}/${id}?reassign=auto`, { method: 'DELETE', credentials: 'include' })
+  const res = await apiFetch(`${FLEET_NODES_KEY}/${id}?reassign=auto`, { method: 'DELETE' })
   await handleResponse(res)
   return res.json()
 }
@@ -304,9 +306,8 @@ export const FLEET_LOCAL_NODE_KEY = '/v1/fleet/local-node'
 
 /** 启用「本机」节点：控制面自己也接收 Fleet 房间。`allowHooks` 与 `biliup node join --allow-hooks` 相同 */
 export async function enableLocalNode(allowHooks: boolean): Promise<{ node_id: number }> {
-  const res = await fetch(API_BASE + FLEET_LOCAL_NODE_KEY, {
+  const res = await apiFetch(FLEET_LOCAL_NODE_KEY, {
     method: 'POST',
-    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ allow_hooks: allowHooks }),
   })
@@ -319,22 +320,18 @@ export async function enableLocalNode(allowHooks: boolean): Promise<{ node_id: n
  * 不会重复录制，也不留暂停的主播
  */
 export async function disableLocalNode(id: number, reassign: boolean): Promise<Removal> {
-  const res = await fetch(`${API_BASE}${FLEET_NODES_KEY}/${id}${reassign ? '?reassign=auto' : ''}`, {
-    method: 'DELETE',
-    credentials: 'include',
-  })
+  const res = await apiFetch(`${FLEET_NODES_KEY}/${id}${reassign ? '?reassign=auto' : ''}`, { method: 'DELETE' })
   await handleResponse(res)
   return res.json()
 }
 
 export async function voidToken(id: string): Promise<void> {
-  await handleResponse(await fetch(`${API_BASE}${FLEET_TOKENS_KEY}/${encodeURIComponent(id)}`, { method: 'DELETE', credentials: 'include' }))
+  await handleResponse(await apiFetch(`${FLEET_TOKENS_KEY}/${encodeURIComponent(id)}`, { method: 'DELETE' }))
 }
 
 export async function send<T>(method: string, path: string, body?: unknown): Promise<T | null> {
-  const res = await fetch(API_BASE + path, {
+  const res = await apiFetch(path, {
     method,
-    credentials: 'include',
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
@@ -446,45 +443,4 @@ export function placementIssue(
   const missing = missingLabels(node.labels, room.required_labels)
   if (missing.length) return `缺少标签${quoteLabels(missing)}`
   return null
-}
-
-/** 服务端错误是 `{"message": ...}` 的 JSON 文本，取出其中的 message */
-export function errorMessage(e: unknown): string {
-  const raw = (e as Error | undefined)?.message ?? String(e)
-  try {
-    const parsed = JSON.parse(raw)
-    return typeof parsed?.message === 'string' ? parsed.message : raw
-  } catch {
-    return raw
-  }
-}
-
-/**
- * 复制到剪贴板。通过局域网 IP 用 http 打开时不是安全上下文，`navigator.clipboard` 不存在，
- * 退回到选中隐藏文本框再 execCommand。
- */
-export async function copyText(text: string): Promise<boolean> {
-  if (typeof window !== 'undefined' && window.isSecureContext && navigator.clipboard) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // 权限被拒时走下面的退路
-    }
-  }
-  const area = document.createElement('textarea')
-  area.value = text
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.top = '-1000px'
-  document.body.appendChild(area)
-  area.select()
-  let ok = false
-  try {
-    ok = document.execCommand('copy')
-  } catch {
-    ok = false
-  }
-  document.body.removeChild(area)
-  return ok
 }

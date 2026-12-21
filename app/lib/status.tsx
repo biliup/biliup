@@ -1,5 +1,7 @@
 import React from 'react'
 import { Tag } from '@douyinfe/semi-ui'
+import { LIVE_STATUS, PAUSE_STATUS } from './use-dashboard'
+export { LIVE_STATUS, PAUSE_STATUS }
 
 /**
  * 状态视觉体系(全局唯一事实来源)。
@@ -7,8 +9,6 @@ import { Tag } from '@douyinfe/semi-ui'
  * 常见取值:Working / Pending / Idle / Pause / OutOfSchedule / TitleExcluded / ""(空)。
  */
 
-export const LIVE_STATUS = 'Working'
-export const PAUSE_STATUS = 'Pause'
 export const PENDING_STATUS = 'Pending'
 /** 录制策略排期外(recording_policy.rs::Rejection::OutOfTimeRange) */
 export const OUT_OF_SCHEDULE = 'OutOfSchedule'

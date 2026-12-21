@@ -1,6 +1,5 @@
 import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
-import { editorDialogOpen, editorEvents } from "@/app/lib/editor/environment";
-import { editorRoot } from "@/app/lib/editor/environment";
+import { editorDialogOpen, editorEvents, editorRoot } from "@/app/lib/editor/environment";
 import { isTextComposition, primaryModifier } from '@/app/lib/editor/keyboard';
 import {beginEditorGesture,editorGestureOrigin} from '../workspace/pointerGesture';
 import {useProjectEdit} from '../workspace/projectEdit';
@@ -22,9 +21,8 @@ import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore }
 
 import { findItem, lockOf, planLayer } from "@/app/ui/editor/timeline/edit";
 import { getPlayback, playback, usePlayback } from "@/app/ui/editor/preview/playback";
-import { type ProjectModel } from "@/app/lib/editor/state/project";
+import { TEXT_PRESETS, type ProjectModel } from "@/app/lib/editor/state/project";
 import { actions, getState, subscribeApp } from "@/app/lib/editor/state/store";
-import { TEXT_PRESETS } from "@/app/lib/editor/state/project";
 import { useProxiesOn } from "@/app/ui/editor/settings/proxies";
 import { useScrubCacheOn } from "@/app/ui/editor/settings/scrub";
 import { useGpuCompositorOn } from "@/app/ui/editor/settings/gpu";

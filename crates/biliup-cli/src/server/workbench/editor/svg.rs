@@ -1,5 +1,18 @@
 //! SVG metadata, adapted from Uncut's export/svg.ts (MIT). Images never execute as documents.
 use regex::Regex;
+use std::sync::LazyLock;
+
+static SVG_ROOT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg\b([^>]*)>").unwrap()
+});
+static SVG_END_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)</svg>\s*$").unwrap());
+static WIDTH_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\swidth\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+static HEIGHT_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\sheight\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+static VIEWBOX_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\sviewBox\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 pub fn size(text: &str) -> Result<(u32, u32), String> {
     if text.len() > MAX_BYTES
@@ -8,16 +21,11 @@ pub fn size(text: &str) -> Result<(u32, u32), String> {
     {
         return Err("SVG 超过大小限制或包含不支持的文档声明".into());
     }
-    let root = Regex::new(r"(?is)^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg\b([^>]*)>")
-        .unwrap()
-        .captures(text)
-        .ok_or("SVG 根元素无效")?;
-    if !Regex::new(r"(?is)</svg>\s*$").unwrap().is_match(text) {
+    let root = SVG_ROOT_RE.captures(text).ok_or("SVG 根元素无效")?;
+    if !SVG_END_RE.is_match(text) {
         return Err("SVG 文档不完整".into());
     }
-    let attr = |name: &str| -> Option<String> {
-        let pattern = format!(r#"(?i)\s{name}\s*=\s*(?:"([^"]*)"|'([^']*)')"#);
-        let re = Regex::new(&pattern).ok()?;
+    let attr = |re: &Regex| -> Option<String> {
         let c = re.captures(&root[1])?;
         Some(c.get(1).or_else(|| c.get(2))?.as_str().to_string())
     };
@@ -26,9 +34,9 @@ pub fn size(text: &str) -> Result<(u32, u32), String> {
         let value = v.trim().trim_end_matches("px").trim().parse::<f64>().ok()?;
         (value.is_finite() && value > 0.).then_some(value)
     };
-    let width = number(attr("width"));
-    let height = number(attr("height"));
-    let view = attr("viewBox")
+    let width = number(attr(&WIDTH_ATTR_RE));
+    let height = number(attr(&HEIGHT_ATTR_RE));
+    let view = attr(&VIEWBOX_ATTR_RE)
         .map(|v| {
             v.split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|s| !s.is_empty())

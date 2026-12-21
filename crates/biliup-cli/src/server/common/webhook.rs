@@ -6,19 +6,22 @@ use error_stack::ResultExt;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+fn merge_non_null_fields(dst: &mut serde_json::Map<String, Value>, src: &Value) {
+    dst.extend(
+        src.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, value)| key.as_str() != "id" && !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+}
+
 fn payload(ctx: &Context, caught_error: Option<&str>) -> AppResult<Value> {
     let mut info = serde_json::to_value(ctx.streamer_info()).change_context(AppError::Unknown)?;
     let fields = info.as_object_mut().expect("StreamerInfo is an object");
     if let Some(template) = ctx.upload_config() {
         let template_fields = serde_json::to_value(template).change_context(AppError::Unknown)?;
-        fields.extend(
-            template_fields
-                .as_object()
-                .unwrap()
-                .iter()
-                .filter(|(key, value)| key.as_str() != "id" && !value.is_null())
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        merge_non_null_fields(fields, &template_fields);
         let mut recorder = ctx.recorder(ctx.streamer_info().clone());
         recorder.filename_prefix = template.title.clone();
         fields.insert("format_title".into(), json!(recorder.format_title()));
@@ -28,13 +31,7 @@ fn payload(ctx: &Context, caught_error: Option<&str>) -> AppResult<Value> {
         );
     }
     let room = serde_json::to_value(ctx.live_streamer()).change_context(AppError::Unknown)?;
-    fields.extend(
-        room.as_object()
-            .unwrap()
-            .iter()
-            .filter(|(key, value)| key.as_str() != "id" && !value.is_null())
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
+    merge_non_null_fields(fields, &room);
     // Python keyed streamers by remark, not the broadcaster's platform nickname.
     fields.insert("name".into(), json!(ctx.live_streamer().remark));
     Ok(json!({ "stream_info": info, "caught_error": caught_error.unwrap_or("") }))

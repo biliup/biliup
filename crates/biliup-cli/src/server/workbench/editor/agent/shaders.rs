@@ -1,7 +1,7 @@
 //! TypeGPU resolves a WGSL body, then the existing preview/export runner checks it on a sample.
-use super::super::{self as editor, Error, text_model::conversation::Image};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Image};
 use super::{
-    create,
+    begin_turn_tx, create,
     service::{Access, RunContext, Service},
     views,
 };
@@ -9,9 +9,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 impl Service {
     pub(super) async fn shader_read(&self, project: i64, args: &Value) -> Result<Value, Error> {
         create::validate("shader_read", args)?;
@@ -86,19 +83,14 @@ impl Service {
         if cancel.is_cancelled() {
             return Err(invalid("助手已停止"));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let revision: Option<i64> =
-            sqlx::query_scalar("SELECT revision FROM editor_projects WHERE id=?")
-                .bind(project)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if revision != Some(saved.summary.revision) {
-            return Err(Error::Conflict);
-        }
-        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-        if !active || cancel.is_cancelled() {
-            return Err(invalid("助手已停止"));
-        }
+        let mut tx = begin_turn_tx(
+            &self.pool,
+            project,
+            turn,
+            Some(cancel),
+            Some(saved.summary.revision),
+        )
+        .await?;
         let current: Option<i64> =
             sqlx::query_scalar("SELECT revision FROM editor_shaders WHERE project_id=? AND id=?")
                 .bind(project)

@@ -19,6 +19,14 @@ use tokio_util::sync::CancellationToken;
 const MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 // No playlist/container may resolve external files or URLs during probing/decoding.
 pub(super) const FORMATS: &str = "mov,matroska,webm,avi,flv,mpegts,mpeg,mp3,wav,flac,ogg,aac,ac3,aiff,gif,avif,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe";
+pub(super) static DURATION_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)").unwrap());
+pub(super) static DIMENSIONS_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r",\s*(\d+)x(\d+)(?:\s|,|\[|$)").unwrap());
+static ROTATION_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"rotation of (-?[\d.]+) degrees").unwrap());
+static FPS_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"([\d.]+) fps").unwrap());
 
 /// Timeline IDs survive file replacement; reuse files by their immutable registered path.
 pub(crate) fn prepare_media(project: &Value, incoming: &Value) -> Result<(Value, bool), Error> {
@@ -119,11 +127,10 @@ fn metadata_with_image(text:&str,avif:bool)->Result<(String,Option<i64>,Value,&'
     } else {
         "audio"
     };
-    let duration = regex::Regex::new(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)").unwrap();
     let duration_ms = if image {
         None
     } else {
-        let c = duration.captures(input).ok_or("无法读取素材时长")?;
+        let c = DURATION_RE.captures(input).ok_or("无法读取素材时长")?;
         let ms = ((c[1].parse::<f64>().unwrap_or(0.) * 3600.
             + c[2].parse::<f64>().unwrap_or(0.) * 60.
             + c[3].parse::<f64>().unwrap_or(0.))
@@ -136,15 +143,13 @@ fn metadata_with_image(text:&str,avif:bool)->Result<(String,Option<i64>,Value,&'
     };
     let mut probe = json!({"hasAudio": audio});
     if let Some(video) = video {
-        let dimensions = regex::Regex::new(r",\s*(\d+)x(\d+)(?:\s|,|\[|$)").unwrap();
-        let c = dimensions.captures(video).ok_or("无法读取素材尺寸")?;
+        let c = DIMENSIONS_RE.captures(video).ok_or("无法读取素材尺寸")?;
         let mut width: u32 = c[1].parse().map_err(|_| "素材尺寸无效")?;
         let mut height: u32 = c[2].parse().map_err(|_| "素材尺寸无效")?;
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err("素材尺寸超出处理范围".into());
         }
-        let rotation = regex::Regex::new(r"rotation of (-?[\d.]+) degrees")
-            .unwrap()
+        let rotation = ROTATION_RE
             .captures(input)
             .and_then(|c| c[1].parse::<f64>().ok())
             .unwrap_or(0.);
@@ -154,8 +159,7 @@ fn metadata_with_image(text:&str,avif:bool)->Result<(String,Option<i64>,Value,&'
         probe["width"] = json!(width);
         probe["height"] = json!(height);
         if !image {
-            let fps = regex::Regex::new(r"([\d.]+) fps")
-                .unwrap()
+            let fps = FPS_RE
                 .captures(video)
                 .and_then(|c| c[1].parse::<f64>().ok())
                 .filter(|fps| *fps > 0. && *fps <= 240.)

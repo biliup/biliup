@@ -1,5 +1,5 @@
 import React, { useCallback, useRef, useState } from 'react'
-import { requestDelete, sendRequest } from '../lib/api-streamer'
+import { extractErrorMessage as errorText, requestDelete, sendRequest } from '../lib/api-streamer'
 import { Button, Empty, Form, List, Notification, Radio, RadioGroup, Spin, Toast, Typography } from '@douyinfe/semi-ui'
 import AvatarCard from './AvatarCard'
 import { IconPlusCircle } from '@douyinfe/semi-icons'
@@ -16,15 +16,6 @@ type UserListProps = {
 }
 
 type Method = 'cookie' | 'qrcode'
-
-function errorText(e: any): string {
-  const raw = e?.message ?? String(e)
-  try {
-    return JSON.parse(raw).error ?? JSON.parse(raw).message ?? raw
-  } catch {
-    return raw
-  }
-}
 
 /**
  * 添加 B 站账号：内容少，用居中小弹窗（从账号抽屉里打开，最多叠这一层）。

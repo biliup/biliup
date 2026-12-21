@@ -98,23 +98,29 @@ impl Clock {
 }
 
 /// 视频轨最后的输出时间与帧间隔，接段时保证时间戳严格递增。
-#[derive(Debug, Default)]
-pub(crate) struct Tracker {
-    last: Option<i64>,
-    frame_ms: Option<i64>,
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::server::workbench) struct VideoClock {
+    pub(in crate::server::workbench) last: Option<i64>,
+    pub(in crate::server::workbench) frame: Option<i64>,
 }
 
-impl Tracker {
-    fn observe(&mut self, ms: i64) {
+impl VideoClock {
+    pub(in crate::server::workbench) fn observe(&mut self, ms: i64) {
         if let Some(last) = self.last {
             let step = ms - last;
             if (1..=100).contains(&step) {
-                self.frame_ms = Some(step);
+                self.frame = Some(step);
             }
             self.last = Some(last.max(ms));
         } else {
             self.last = Some(ms);
         }
+    }
+
+    /// 视频轨结束的时刻：最后一帧的时间 + 一帧。
+    pub(in crate::server::workbench) fn end(&self) -> Option<i64> {
+        self.last
+            .map(|last| last + self.frame.unwrap_or(DEFAULT_FRAME_MS))
     }
 }
 
@@ -130,7 +136,7 @@ impl Remux {
         out: &mut BytesMut,
         map: &TimeMap,
         clock: &mut Clock,
-        video: &mut Tracker,
+        video: &mut VideoClock,
         at_eof: bool,
     ) -> io::Result<usize> {
         match self {
@@ -205,7 +211,7 @@ pub struct Dvr {
     /// 上次读文件前写盘计数器的值；读到末尾后等它变化。
     seen: u64,
     clock: Clock,
-    video: Tracker,
+    video: VideoClock,
     shift_ms: i64,
     started: Instant,
     /// 被唤醒之后还没读到新数据。
@@ -338,7 +344,7 @@ pub async fn open(
         group_changes: session_groups::updates(pool, session_id),
         seen: 0,
         clock: Clock::default(),
-        video: Tracker::default(),
+        video: VideoClock::default(),
         shift_ms: 0,
         started: Instant::now(),
         woke: false,
@@ -626,11 +632,10 @@ impl Dvr {
             return Ok(Step::End("编码参数变化"));
         }
         let origin = next.start_ms + TIMESTAMP_ORIGIN_MS;
-        if let Some(last) = self.video.last {
-            let frame = self.video.frame_ms.unwrap_or(DEFAULT_FRAME_MS);
+        if let Some(end) = self.video.end() {
             let first_out = origin + self.shift_ms;
-            if last + frame > first_out {
-                self.shift_ms += last + frame - first_out;
+            if end > first_out {
+                self.shift_ms += end - first_out;
             }
         }
         file.seek(SeekFrom::Start(index.header_len)).await?;

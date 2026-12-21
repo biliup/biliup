@@ -1,7 +1,6 @@
 use super::types::*;
 use async_trait::async_trait;
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -247,66 +246,18 @@ async fn fetch_tiktok_page(
     url: &str,
     cookie: Option<&str>,
 ) -> VodResult<(String, String)> {
-    validate_vod_url(url)?;
-    let mut current = url.to_string();
-    for _ in 0..MAX_SHORT_LINK_HOPS {
-        let parsed = Url::parse(&current)?;
-        if !can_send_tiktok_cookie(&parsed) {
-            return Err(VodError::UnsupportedUrl(current));
-        }
-        let initial_host = parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-        let mut req = client
-            .get(&current)
-            .header(USER_AGENT, DEFAULT_USER_AGENT)
-            .header(REFERER, TIKTOK_REFERER)
-            .header(
-                ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-        if let Some(c) = cookie {
-            req = req.header(COOKIE, c);
-        }
-        let resp = req.send().await?;
-        if resp.status().is_redirection()
-            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
-        {
-            let loc = loc.trim();
-            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(VodError::UnsupportedUrl(loc.to_string()));
-            }
-            let next = parsed.join(loc)?;
-            let next_str = next.to_string();
-            validate_vod_url(&next_str)?;
-            if !can_send_tiktok_cookie(&next) {
-                return Err(VodError::UnsupportedUrl(next_str));
-            }
-            current = next_str;
-            continue;
-        }
-        let final_parsed = resp.url().clone();
-        let final_url = final_parsed.to_string();
-        validate_vod_url(&final_url)?;
-        if !can_send_tiktok_cookie(&final_parsed) {
-            return Err(VodError::UnsupportedUrl(final_url));
-        }
-        let final_host = final_parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-        if cookie.is_some() && initial_host != final_host && current != final_url {
-            current = final_url;
-            continue;
-        }
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(VodError::custom(format!("TikTok 页面请求失败: HTTP {status}")));
-        }
-        let html = read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await?;
-        return Ok((final_url, html));
-    }
-    Err(VodError::custom("TikTok 页面重定向次数过多"))
+    fetch_vod_page_with_cookie(
+        client,
+        url,
+        cookie,
+        DEFAULT_USER_AGENT,
+        TIKTOK_REFERER,
+        "en-US,en;q=0.9",
+        "TikTok 页面请求失败",
+        "TikTok 页面重定向次数过多",
+        can_send_tiktok_cookie,
+    )
+    .await
 }
 
 fn extract_tiktok_video_id(raw: &str) -> Option<String> {

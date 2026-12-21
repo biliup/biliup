@@ -3,14 +3,11 @@
 
 use super::params::{HaMode, HaParams};
 use super::sync::Side;
-use crate::server::errors::{AppError, AppResult};
+use crate::server::errors::AppResult;
+use crate::server::fleet::store::db_error;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use error_stack::ResultExt;
 use serde::{Deserialize, Serialize};
-
-fn db_error(what: &'static str) -> AppError {
-    AppError::Custom(format!("fleet database: {what}"))
-}
 
 fn seconds(value: i64) -> u64 {
     u64::try_from(value).unwrap_or_default()
@@ -105,6 +102,26 @@ pub async fn pair(pool: &ConnectionPool) -> AppResult<Option<Pair>> {
     row.map(PairRow::decode).transpose()
 }
 
+fn bind_pair_fields<'q>(
+    query: sqlx::query::QueryAs<'q, sqlx::Sqlite, PairRow, sqlx::sqlite::SqliteArguments<'q>>,
+    primary: i64,
+    standby: i64,
+    mode: HaMode,
+    params: &'q HaParams,
+) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, PairRow, sqlx::sqlite::SqliteArguments<'q>> {
+    query
+        .bind(primary)
+        .bind(standby)
+        .bind(i64::from(u8::from(mode)))
+        .bind(stored(params.offline_grace))
+        .bind(stored(params.standby_upload_delay))
+        .bind(stored(params.upload_start_timeout))
+        .bind(stored(params.upload_stall_timeout))
+        .bind(stored(params.progress_interval))
+        .bind(stored(params.manual_timeout))
+        .bind(params.delete_standby_copy)
+}
+
 /// 指定或改掉主副配对；已有配对时保留 `created_at`，备机不变时也保留此刻的上传主机，换了备机就回到「本机」
 pub async fn save_pair(
     pool: &ConnectionPool,
@@ -114,7 +131,7 @@ pub async fn save_pair(
     params: &HaParams,
     now: i64,
 ) -> AppResult<Pair> {
-    let row: PairRow = sqlx::query_as(
+    let query = sqlx::query_as(
         "INSERT INTO ha_pair (id, primary_node_id, standby_node_id, mode, offline_grace, \
          standby_upload_delay, upload_start_timeout, upload_stall_timeout, progress_interval, \
          manual_timeout, delete_standby_copy, created_at, updated_at) \
@@ -129,23 +146,48 @@ pub async fn save_pair(
          leader_node_id = CASE WHEN ha_pair.standby_node_id = excluded.standby_node_id \
          THEN ha_pair.leader_node_id ELSE NULL END \
          RETURNING *",
+    );
+    let row = bind_pair_fields(query, primary, standby, mode, params)
+        .bind(now)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+        .change_context(db_error("save ha_pair"))?;
+    row.decode()
+}
+
+/// 回滚配对时把先前的 `ha_pair` 行按原字段（含 `leader_node_id` 与时间戳）写回。
+pub async fn restore_pair(pool: &ConnectionPool, prev: &Pair) -> AppResult<()> {
+    let query = sqlx::query_as(
+        "INSERT INTO ha_pair (id, primary_node_id, standby_node_id, mode, offline_grace, \
+         standby_upload_delay, upload_start_timeout, upload_stall_timeout, progress_interval, \
+         manual_timeout, delete_standby_copy, leader_node_id, created_at, updated_at) \
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (id) DO UPDATE SET primary_node_id = excluded.primary_node_id, \
+         standby_node_id = excluded.standby_node_id, mode = excluded.mode, \
+         offline_grace = excluded.offline_grace, standby_upload_delay = excluded.standby_upload_delay, \
+         upload_start_timeout = excluded.upload_start_timeout, \
+         upload_stall_timeout = excluded.upload_stall_timeout, \
+         progress_interval = excluded.progress_interval, manual_timeout = excluded.manual_timeout, \
+         delete_standby_copy = excluded.delete_standby_copy, \
+         leader_node_id = excluded.leader_node_id, \
+         created_at = excluded.created_at, updated_at = excluded.updated_at \
+         RETURNING *",
+    );
+    let _row: PairRow = bind_pair_fields(
+        query,
+        prev.primary_node_id,
+        prev.standby_node_id,
+        prev.mode,
+        &prev.params,
     )
-    .bind(primary)
-    .bind(standby)
-    .bind(i64::from(u8::from(mode)))
-    .bind(stored(params.offline_grace))
-    .bind(stored(params.standby_upload_delay))
-    .bind(stored(params.upload_start_timeout))
-    .bind(stored(params.upload_stall_timeout))
-    .bind(stored(params.progress_interval))
-    .bind(stored(params.manual_timeout))
-    .bind(params.delete_standby_copy)
-    .bind(now)
-    .bind(now)
+    .bind(prev.leader_node_id)
+    .bind(prev.created_at)
+    .bind(prev.updated_at)
     .fetch_one(pool)
     .await
-    .change_context(db_error("save ha_pair"))?;
-    row.decode()
+    .change_context(db_error("restore ha_pair"))?;
+    Ok(())
 }
 
 /// 换上传主机：`leader` 为 [`Side::Node`] 时由备机那台上传。没有配对时返回 `None`
@@ -380,34 +422,6 @@ pub async fn updated_since(pool: &ConnectionPool, since: i64) -> AppResult<Vec<S
     Ok(rows.into_iter().map(SessionRecord::from).collect())
 }
 
-/// `since` 之后更新过、已经有 bvid 的场次（主机重启、备机重连后重发 `Uploaded` 用）
-pub async fn uploaded_since(pool: &ConnectionPool, since: i64) -> AppResult<Vec<SessionRecord>> {
-    let rows: Vec<SessionRow> = sqlx::query_as(
-        "SELECT * FROM ha_sessions WHERE bvid IS NOT NULL AND updated_at >= ? ORDER BY started_at",
-    )
-    .bind(since)
-    .fetch_all(pool)
-    .await
-    .change_context(db_error("read ha_sessions"))?;
-    Ok(rows.into_iter().map(SessionRecord::from).collect())
-}
-
-/// 主机自己那份处在这些状态的场次
-pub async fn sessions_in_state(
-    pool: &ConnectionPool,
-    states: &[PrimaryState],
-) -> AppResult<Vec<SessionRecord>> {
-    let rows: Vec<SessionRow> = sqlx::query_as("SELECT * FROM ha_sessions ORDER BY started_at")
-        .fetch_all(pool)
-        .await
-        .change_context(db_error("read ha_sessions"))?;
-    Ok(rows
-        .into_iter()
-        .map(SessionRecord::from)
-        .filter(|record| states.contains(&record.primary_state))
-        .collect())
-}
-
 /// 删掉 `before` 之前就不再更新的记录
 pub async fn prune_sessions(pool: &ConnectionPool, before: i64) -> AppResult<u64> {
     let done = sqlx::query("DELETE FROM ha_sessions WHERE updated_at < ?")
@@ -421,16 +435,9 @@ pub async fn prune_sessions(pool: &ConnectionPool, before: i64) -> AppResult<u64
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::server::fleet::FLEET_MIGRATOR;
-    use crate::server::infrastructure::connection_pool::ConnectionManager;
 
     pub(crate) async fn pool() -> (tempfile::TempDir, ConnectionPool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
-        (dir, pool)
+        crate::server::fleet::test_support::fleet_pool().await
     }
 
     pub(crate) async fn node(pool: &ConnectionPool, name: &str) -> i64 {
@@ -541,15 +548,11 @@ pub(crate) mod tests {
             ..SessionRecord::default()
         };
         save_session(&pool, &uploaded).await.unwrap();
-        let interrupted = sessions_in_state(&pool, &[PrimaryState::Recording])
-            .await
-            .unwrap();
-        assert_eq!(interrupted, std::slice::from_ref(&recording));
         assert_eq!(
-            uploaded_since(&pool, 4000).await.unwrap(),
+            updated_since(&pool, 4000).await.unwrap(),
             std::slice::from_ref(&uploaded)
         );
-        assert!(uploaded_since(&pool, 6000).await.unwrap().is_empty());
+        assert!(updated_since(&pool, 6000).await.unwrap().is_empty());
         let recent = recent_sessions(&pool, 10).await.unwrap();
         assert_eq!(recent[0].session_key, "4:2000");
         assert_eq!(prune_sessions(&pool, 2000).await.unwrap(), 1);

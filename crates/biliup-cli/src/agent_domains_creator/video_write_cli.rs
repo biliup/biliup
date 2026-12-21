@@ -12,7 +12,7 @@ use super::{CommandOutput, CreatorContext, parse_human_size_usize, write_atomic_
 use crate::UploadLine;
 use crate::cli::expand_path;
 use crate::server::errors::{AppError, AppResult};
-use crate::uploader::{cover_up, login_by_cookies, upload};
+use crate::uploader::{cover_up, default_title_from_path, login_by_cookies, upload};
 use biliup::uploader::bilibili::{
     ArchiveEdit, BiliBili, MIN_SCHEDULE_AHEAD, Studio, Vid, Video,
 };
@@ -545,19 +545,17 @@ async fn run_inner(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comm
             }
 
             let bili = login_by_cookies(ctx.user_cookie.clone(), ctx.proxy.as_deref()).await?;
-            let mid = bili.login_info.token_info.mid;
-            if !force
-                && let Some(dup) = ledger.find_duplicate(mid, &[], &filenames)
-            {
-                bail!(AppError::Custom(format!(
-                    "[DUPLICATE_SUBMISSION] 检测到重复投稿：原稿件 bvid={}。使用 --force 覆盖",
-                    dup.bvid.as_deref().unwrap_or("-")
-                )));
-            }
-            upload_local_cover_if_needed(&mut merged, &bili).await?;
-            let resp = submit_studio(&bili, &merged, &submit_opt, ctx.proxy.as_deref()).await?;
-            record_ledger_entry(&ctx.config_dir, mid, &merged.title, &resp, Vec::new(), filenames);
-            Ok(format_submit_output(&merged.title, &resp, merged.videos.len()))
+            finalize_and_submit_studio(
+                ctx,
+                &bili,
+                &mut merged,
+                &submit_opt,
+                &ledger,
+                Vec::new(),
+                &filenames,
+                force,
+            )
+            .await
         }
         VideoWriteAction::Upload {
             submit,
@@ -576,18 +574,7 @@ async fn run_inner(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comm
                 && let Some(cfg_path) = config.as_ref()
             {
                 let cfg_path = expand_path(cfg_path.clone());
-                let meta = std::fs::metadata(&cfg_path).map_err(|e| {
-                    AppError::Custom(format!(
-                        "[NOT_FOUND] 投稿配置文件不存在或无法读取 {}: {e}",
-                        cfg_path.display()
-                    ))
-                })?;
-                if !meta.is_file() {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 投稿配置路径不是普通文件: {}",
-                        cfg_path.display()
-                    )));
-                }
+                validate_regular_file(&cfg_path, "投稿配置文件", true, None)?;
                 let parsed_cfg = biliup::uploader::load_config(&cfg_path).map_err(|e| {
                     AppError::Custom(format!(
                         "[INVALID_ARGUMENT] 解析投稿配置文件 {} 失败: {e}",
@@ -689,22 +676,21 @@ async fn run_inner(args: VideoWriteArgs, ctx: &CreatorContext) -> AppResult<Comm
             }
 
             let bili = login_by_cookies(ctx.user_cookie.clone(), ctx.proxy.as_deref()).await?;
-            let mid = bili.login_info.token_info.mid;
-            if !force
-                && let Some(dup) = ledger.find_duplicate(mid, &fingerprints, &[])
-            {
-                bail!(AppError::Custom(format!(
-                    "[DUPLICATE_SUBMISSION] 检测到重复投稿：原稿件 bvid={}；使用 --force 覆盖",
-                    dup.bvid.as_deref().unwrap_or("-")
-                )));
-            }
-            upload_local_cover_if_needed(&mut merged, &bili).await?;
+            check_ledger_duplicate(&ledger, bili.login_info.token_info.mid, &fingerprints, &[], force)?;
             merged.videos =
                 upload(&expanded, &bili, line, limit, chunk_size, ctx.proxy.as_deref()).await?;
             let filenames: Vec<String> = merged.videos.iter().map(|v| v.filename.clone()).collect();
-            let resp = submit_studio(&bili, &merged, &submit_opt, ctx.proxy.as_deref()).await?;
-            record_ledger_entry(&ctx.config_dir, mid, &merged.title, &resp, fingerprints, filenames);
-            Ok(format_submit_output(&merged.title, &resp, merged.videos.len()))
+            finalize_and_submit_studio(
+                ctx,
+                &bili,
+                &mut merged,
+                &submit_opt,
+                &ledger,
+                fingerprints,
+                &filenames,
+                true,
+            )
+            .await
         }
         VideoWriteAction::Draft(draft_args) => Box::pin(run_draft(draft_args, ctx)).await,
         VideoWriteAction::List {
@@ -1329,7 +1315,6 @@ async fn run_draft(args: DraftArgs, ctx: &CreatorContext) -> AppResult<CommandOu
             }
 
             let bili = login_by_cookies(ctx.user_cookie.clone(), ctx.proxy.as_deref()).await?;
-            let mid = bili.login_info.token_info.mid;
             let fingerprints = if !draft.video_paths.is_empty() {
                 compute_file_fingerprints(&draft.video_paths)?
             } else {
@@ -1342,16 +1327,13 @@ async fn run_draft(args: DraftArgs, ctx: &CreatorContext) -> AppResult<CommandOu
                 .iter()
                 .map(|v| v.filename.clone())
                 .collect();
-            if !force
-                && let Some(dup) = ledger.find_duplicate(mid, &fingerprints, &existing_names)
-            {
-                bail!(AppError::Custom(format!(
-                    "[DUPLICATE_SUBMISSION] 草稿 `{name}` 命中重复投稿记录（bvid={}）；使用 --force 覆盖",
-                    dup.bvid.as_deref().unwrap_or("-")
-                )));
-            }
-
-            upload_local_cover_if_needed(&mut draft.studio, &bili).await?;
+            check_ledger_duplicate(
+                &ledger,
+                bili.login_info.token_info.mid,
+                &fingerprints,
+                &existing_names,
+                force,
+            )?;
             if draft.studio.videos.is_empty() {
                 draft.studio.videos = upload(
                     &draft.video_paths,
@@ -1369,21 +1351,17 @@ async fn run_draft(args: DraftArgs, ctx: &CreatorContext) -> AppResult<CommandOu
                 .iter()
                 .map(|v| v.filename.clone())
                 .collect();
-            let resp =
-                submit_studio(&bili, &draft.studio, &submit_opt, ctx.proxy.as_deref()).await?;
-            record_ledger_entry(
-                &ctx.config_dir,
-                mid,
-                &draft.studio.title,
-                &resp,
+            finalize_and_submit_studio(
+                ctx,
+                &bili,
+                &mut draft.studio,
+                &submit_opt,
+                &ledger,
                 fingerprints,
-                filenames,
-            );
-            Ok(format_submit_output(
-                &draft.studio.title,
-                &resp,
-                draft.studio.videos.len(),
-            ))
+                &filenames,
+                true,
+            )
+            .await
         }
     }
 }
@@ -1998,26 +1976,96 @@ fn format_submit_output(title: &str, resp: &Value, videos_count: usize) -> Comma
     (data, human)
 }
 
+fn check_ledger_duplicate(
+    ledger: &UploadLedger,
+    mid: u64,
+    fingerprints: &[FileFingerprint],
+    filenames: &[String],
+    force: bool,
+) -> AppResult<()> {
+    if !force
+        && let Some(dup) = ledger.find_duplicate(mid, fingerprints, filenames)
+    {
+        bail!(AppError::Custom(format!(
+            "[DUPLICATE_SUBMISSION] 检测到重复投稿：原稿件 bvid={}；使用 --force 覆盖",
+            dup.bvid.as_deref().unwrap_or("-")
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_and_submit_studio(
+    ctx: &CreatorContext,
+    bili: &BiliBili,
+    studio: &mut Studio,
+    submit_opt: &SubmitOption,
+    ledger: &UploadLedger,
+    fingerprints: Vec<FileFingerprint>,
+    filenames: &[String],
+    skip_dup_check: bool,
+) -> AppResult<CommandOutput> {
+    let mid = bili.login_info.token_info.mid;
+    if !skip_dup_check {
+        check_ledger_duplicate(ledger, mid, &fingerprints, filenames, false)?;
+    }
+    upload_local_cover_if_needed(studio, bili).await?;
+    let resp = submit_studio(bili, studio, submit_opt, ctx.proxy.as_deref()).await?;
+    record_ledger_entry(
+        &ctx.config_dir,
+        mid,
+        &studio.title,
+        &resp,
+        fingerprints,
+        filenames.to_vec(),
+    );
+    Ok(format_submit_output(
+        &studio.title,
+        &resp,
+        studio.videos.len(),
+    ))
+}
+
+fn validate_regular_file(
+    path: &Path,
+    label: &str,
+    allow_empty: bool,
+    max_bytes: Option<u64>,
+) -> AppResult<u64> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        AppError::Custom(format!("[NOT_FOUND] {label}不存在或无法读取 {}: {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] {label}路径不是普通文件: {}",
+            path.display()
+        )));
+    }
+    if !allow_empty && meta.len() == 0 {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] {label}为空 (0 B): {}",
+            path.display()
+        )));
+    }
+    if let Some(limit) = max_bytes
+        && meta.len() > limit
+    {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] {label}过大 ({} bytes > {} bytes): {}",
+            meta.len(),
+            limit,
+            path.display()
+        )));
+    }
+    Ok(meta.len())
+}
+
 fn validate_video_paths(paths: &[PathBuf]) -> AppResult<()> {
     if paths.is_empty() {
         bail!(AppError::Custom("[INVALID_ARGUMENT] 请至少提供一个视频文件路径".into()));
     }
     for p in paths {
-        let meta = std::fs::metadata(p).map_err(|e| {
-            AppError::Custom(format!("[NOT_FOUND] 视频文件不存在或无法读取 {}: {e}", p.display()))
-        })?;
-        if !meta.is_file() {
-            bail!(AppError::Custom(format!(
-                "[INVALID_ARGUMENT] 路径不是普通文件: {}",
-                p.display()
-            )));
-        }
-        if meta.len() == 0 {
-            bail!(AppError::Custom(format!(
-                "[INVALID_ARGUMENT] 视频文件为空 (0 B): {}",
-                p.display()
-            )));
-        }
+        validate_regular_file(p, "视频文件", false, None)?;
         std::fs::File::open(p).map_err(|e| {
             AppError::Custom(format!("[PERMISSION_DENIED] 无法打开视频文件 {}: {e}", p.display()))
         })?;
@@ -2026,49 +2074,12 @@ fn validate_video_paths(paths: &[PathBuf]) -> AppResult<()> {
 }
 
 fn validate_cover_file(path: &Path) -> AppResult<()> {
-    let meta = std::fs::metadata(path).map_err(|e| {
-        AppError::Custom(format!("[NOT_FOUND] 封面文件不存在 {}: {e}", path.display()))
-    })?;
-    if !meta.is_file() {
-        bail!(AppError::Custom(format!(
-            "[INVALID_ARGUMENT] 封面路径不是普通文件: {}",
-            path.display()
-        )));
-    }
-    if meta.len() == 0 {
-        bail!(AppError::Custom(format!(
-            "[INVALID_ARGUMENT] 封面文件为空: {}",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_COVER_BYTES {
-        bail!(AppError::Custom(format!(
-            "[INVALID_ARGUMENT] 封面文件过大 ({} bytes > 20 MiB): {}",
-            meta.len(),
-            path.display()
-        )));
-    }
+    validate_regular_file(path, "封面文件", false, Some(MAX_COVER_BYTES))?;
     Ok(())
 }
 
-fn default_title_from_path(path: &Path) -> AppResult<String> {
-    path.file_stem()
-        .filter(|s| !s.is_empty())
-        .or_else(|| path.file_name())
-        .map(|s| s.to_string_lossy().trim().to_string())
-        .filter(|s| !s.is_empty() && s != "." && s != "..")
-        .ok_or_else(|| {
-            Report::new(AppError::Custom(format!(
-                "无法从文件名推导标题，请显式传入 --title: {}",
-                path.display()
-            )))
-        })
-}
-
 fn read_cookie_mid(cookie_path: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(cookie_path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    val.pointer("/token_info/mid").and_then(Value::as_u64)
+    crate::agent::auth_ctx::inspect_login_info_file(cookie_path).uid
 }
 
 fn extract_csrf_from_bili(bili: &BiliBili) -> AppResult<String> {

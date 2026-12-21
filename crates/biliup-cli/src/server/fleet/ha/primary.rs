@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -103,6 +105,14 @@ fn standby_owns(row: &SessionRecord) -> bool {
     row.primary_state == PrimaryState::HandedOver
         || row.uploader == Some(Uploader::Standby)
         || matches!(row.standby_state.as_deref(), Some("uploading" | "uploaded"))
+}
+
+fn apply_standby_state(row: &mut SessionRecord, state: &str, bvid: Option<String>) {
+    row.standby_state = Some(state.to_string());
+    if bvid.is_some() && row.bvid.is_none() {
+        row.bvid = bvid;
+        row.uploader = Some(Uploader::Standby);
+    }
 }
 
 /// 主机的决策部分。时刻一律由调用方传入（主机时钟，Unix 毫秒）
@@ -513,6 +523,7 @@ impl PrimaryCore {
     }
 
     /// 提交前最后确认一次：备机已接手，或与已激活的配对备机处于失联/未完成 `StandbyReport` 对账状态时不能盲目提交
+    #[cfg(test)]
     pub(crate) fn may_submit(&self, key: &str) -> bool {
         let Some(row) = self.rows.get(key) else {
             return true;
@@ -786,11 +797,7 @@ impl PrimaryCore {
         if row.primary_state == PrimaryState::None && ended_at.is_some() {
             row.ended_at = ended_at;
         }
-        row.standby_state = Some(state.to_string());
-        if bvid.is_some() && row.bvid.is_none() {
-            row.bvid = bvid;
-            row.uploader = Some(Uploader::Standby);
-        }
+        apply_standby_state(row, state, bvid);
         row.updated_at = now;
         self.dirty.insert(key.to_string());
     }
@@ -810,11 +817,7 @@ impl PrimaryCore {
 
     fn mark_standby(&mut self, now: i64, key: &str, state: &str, bvid: Option<String>) {
         if let Some(row) = self.touch(key, now) {
-            row.standby_state = Some(state.to_string());
-            if bvid.is_some() && row.bvid.is_none() {
-                row.bvid = bvid;
-                row.uploader = Some(Uploader::Standby);
-            }
+            apply_standby_state(row, state, bvid);
         }
     }
 
@@ -1022,77 +1025,22 @@ impl PrimaryCore {
                                 self.hand_over(now, &session.key, session.room, &matches)
                             }
                             (HaMode::Takeover, Some(takeover_of)) => {
-                                if matches.is_empty() {
-                                    self.send(HaMessage::UploadSkipped {
-                                        key: takeover_of.clone(),
-                                        room: session.room,
-                                        reason: SkipReason::NoFiles,
-                                        detail: Some("主机没有这一场的录像".into()),
-                                    });
-                                }
-                                for key in &matches {
-                                    if !self.resume(now, key, Some(takeover_of)) {
-                                        self.answer(key, now);
-                                    }
-                                }
+                                self.resume_or_answer(now, &session, Some(takeover_of), &matches);
                             }
                             // 主机离线期间新开播的一场：若主机其实也录了就回复现状对账，否则由备机自己投
                             (HaMode::Takeover, None) => {
-                                let live = matches.iter().any(|key| {
-                                    self.rows.get(key).is_some_and(|row| {
-                                        !matches!(
-                                            row.primary_state,
-                                            PrimaryState::Interrupted | PrimaryState::HandedOver
-                                        )
-                                    })
-                                });
-                                if live {
-                                    for key in &matches {
-                                        self.answer(key, now);
-                                    }
-                                } else {
-                                    self.hand_over(now, &session.key, session.room, &matches);
-                                }
+                                self.answer_or_hand_over(now, &session, &matches);
                             }
                         }
                     }
                     answered.extend(matches);
                 }
                 ReportedState::Holding => {
-                    let live = matches.iter().any(|key| {
-                        self.rows.get(key).is_some_and(|row| {
-                            !matches!(
-                                row.primary_state,
-                                PrimaryState::Interrupted | PrimaryState::HandedOver
-                            )
-                        })
-                    });
-                    if live {
-                        for key in &matches {
-                            self.answer(key, now);
-                        }
-                    } else {
-                        self.hand_over(now, &session.key, session.room, &matches);
-                    }
+                    self.answer_or_hand_over(now, &session, &matches);
                     answered.extend(matches);
                 }
                 ReportedState::AwaitingPrimary => {
-                    if matches.is_empty() {
-                        self.send(HaMessage::UploadSkipped {
-                            key: session
-                                .takeover_of
-                                .clone()
-                                .unwrap_or_else(|| session.key.clone()),
-                            room: session.room,
-                            reason: SkipReason::NoFiles,
-                            detail: Some("主机没有这一场的录像".into()),
-                        });
-                    }
-                    for key in &matches {
-                        if !self.resume(now, key, session.takeover_of.as_deref()) {
-                            self.answer(key, now);
-                        }
-                    }
+                    self.resume_or_answer(now, &session, session.takeover_of.as_deref(), &matches);
                     answered.extend(matches);
                 }
                 ReportedState::Manual
@@ -1125,6 +1073,48 @@ impl PrimaryCore {
             self.answer(key, now);
         }
     }
+
+    /// 备机在等主机结论或离线新开播一场：主机自己还在管就回复现状对账，否则交给备机
+    fn answer_or_hand_over(&mut self, now: i64, session: &ReportedSession, matches: &[String]) {
+        let live = matches.iter().any(|key| {
+            self.rows.get(key).is_some_and(|row| {
+                !matches!(
+                    row.primary_state,
+                    PrimaryState::Interrupted | PrimaryState::HandedOver
+                )
+            })
+        });
+        if live {
+            for key in matches {
+                self.answer(key, now);
+            }
+        } else {
+            self.hand_over(now, &session.key, session.room, matches);
+        }
+    }
+
+    /// 模式 2 备机接手了一场或正等主机补投：没有匹配场次时回复 `NoFiles`，否则逐场补投或回复现状
+    fn resume_or_answer(
+        &mut self,
+        now: i64,
+        session: &ReportedSession,
+        takeover_of: Option<&str>,
+        matches: &[String],
+    ) {
+        if matches.is_empty() {
+            self.send(HaMessage::UploadSkipped {
+                key: takeover_of.unwrap_or(&session.key).to_string(),
+                room: session.room,
+                reason: SkipReason::NoFiles,
+                detail: Some("主机没有这一场的录像".into()),
+            });
+        }
+        for key in matches {
+            if !self.resume(now, key, takeover_of) {
+                self.answer(key, now);
+            }
+        }
+    }
 }
 
 const MAX_WRITE_QUEUE_CAP: usize = 512;
@@ -1138,8 +1128,18 @@ enum Write {
     Shutdown,
 }
 
+impl Write {
+    fn session_key(&self) -> Option<&str> {
+        match self {
+            Write::Save(record) => Some(&record.session_key),
+            Write::Delete(key) => Some(key),
+            Write::Flush(_) | Write::Shutdown => None,
+        }
+    }
+}
+
 struct WriteQueueState {
-    entries: std::collections::VecDeque<Write>,
+    entries: crate::server::fleet::outbox::CoalescingDeque<Write>,
     closed: bool,
 }
 
@@ -1161,76 +1161,46 @@ impl Drop for WriteQueue {
 impl WriteQueue {
     fn new(capacity: usize) -> (Self, WriteQueueRx) {
         let state = Arc::new(Mutex::new(WriteQueueState {
-            entries: std::collections::VecDeque::with_capacity(capacity.min(64)),
+            entries: crate::server::fleet::outbox::CoalescingDeque::new(capacity),
             closed: false,
         }));
         let notify = Arc::new(tokio::sync::Notify::new());
         let rx = WriteQueueRx {
             state: state.clone(),
             notify: notify.clone(),
-            capacity: capacity.max(1),
         };
         (Self { state, notify }, rx)
     }
 
-    fn send(&self, item: Write, capacity: usize) -> bool {
+    fn send(&self, item: Write) -> bool {
         let mut guard = self.state.lock().unwrap();
         if guard.closed {
             return false;
         }
         let batch_start = guard
             .entries
-            .iter()
             .rposition(|w| matches!(w, Write::Flush(_) | Write::Shutdown))
             .map_or(0, |idx| idx + 1);
         match item {
-            Write::Save(record) => {
-                if let Some(slot) = guard.entries.range_mut(batch_start..).find(|w| match w {
-                    Write::Save(r) => r.session_key == record.session_key,
-                    Write::Delete(k) => *k == record.session_key,
-                    _ => false,
-                }) {
-                    *slot = Write::Save(record);
-                } else {
-                    if guard.entries.len() >= capacity
-                        && let Some(drop_idx) = guard
-                            .entries
-                            .iter()
-                            .position(|w| matches!(w, Write::Save(_)))
-                    {
-                        guard.entries.remove(drop_idx);
-                        warn!("HA：ha_sessions 写队列已满，淘汰最早一条待写快照以限制内存");
-                    }
-                    if guard.entries.len() < capacity {
-                        guard.entries.push_back(Write::Save(record));
-                    }
+            Write::Save(_) | Write::Delete(_) => {
+                let is_save = matches!(item, Write::Save(_));
+                let evicted = guard.entries.push_or_evict(
+                    batch_start,
+                    item,
+                    |existing, incoming| {
+                        existing.session_key().is_some()
+                            && existing.session_key() == incoming.session_key()
+                    },
+                    |existing| matches!(existing, Write::Save(_)),
+                );
+                if is_save && evicted {
+                    warn!("HA：ha_sessions 写队列已满，淘汰最早一条待写快照以限制内存");
                 }
             }
-            Write::Delete(key) => {
-                if let Some(slot) = guard.entries.range_mut(batch_start..).find(|w| match w {
-                    Write::Save(r) => r.session_key == key,
-                    Write::Delete(k) => *k == key,
-                    _ => false,
-                }) {
-                    *slot = Write::Delete(key);
-                } else {
-                    if guard.entries.len() >= capacity
-                        && let Some(drop_idx) = guard
-                            .entries
-                            .iter()
-                            .position(|w| matches!(w, Write::Save(_)))
-                    {
-                        guard.entries.remove(drop_idx);
-                    }
-                    if guard.entries.len() < capacity {
-                        guard.entries.push_back(Write::Delete(key));
-                    }
-                }
-            }
-            Write::Flush(done) => guard.entries.push_back(Write::Flush(done)),
+            Write::Flush(done) => guard.entries.push_back_unbounded(Write::Flush(done)),
             Write::Shutdown => {
                 guard.closed = true;
-                guard.entries.push_back(Write::Shutdown);
+                guard.entries.push_back_unbounded(Write::Shutdown);
             }
         }
         drop(guard);
@@ -1242,7 +1212,6 @@ impl WriteQueue {
 struct WriteQueueRx {
     state: Arc<Mutex<WriteQueueState>>,
     notify: Arc<tokio::sync::Notify>,
-    capacity: usize,
 }
 
 impl WriteQueueRx {
@@ -1285,7 +1254,7 @@ mod write_queue_tests {
     async fn write_queue_coalesces_same_session_saves_and_caps_memory() {
         let (writer, mut rx) = WriteQueue::new(4);
         for i in 1..=50 {
-            assert!(writer.send(Write::Save(dummy_record("s1", i)), 4));
+            assert!(writer.send(Write::Save(dummy_record("s1", i))));
         }
         assert_eq!(writer.state.lock().unwrap().entries.len(), 1);
         let Some(Write::Save(saved)) = rx.recv().await else {
@@ -1294,7 +1263,7 @@ mod write_queue_tests {
         assert_eq!(saved.upload_bytes, 50);
 
         for idx in 0..10 {
-            assert!(writer.send(Write::Save(dummy_record(&format!("k{idx}"), idx)), 4));
+            assert!(writer.send(Write::Save(dummy_record(&format!("k{idx}"), idx))));
         }
         assert!(writer.state.lock().unwrap().entries.len() <= 4);
         drop(writer);
@@ -1344,7 +1313,6 @@ impl Primary {
         let rows = store::updated_since(&pool, now - KEEP_MS).await?;
         let core = PrimaryCore::new(mode, params, window, rows, now);
         let (writer, mut queue) = WriteQueue::new(MAX_WRITE_QUEUE_CAP);
-        let _ = queue.capacity;
         let primary = Arc::new_cyclic(|me| Primary {
             core: Mutex::new(core),
             rooms: RwLock::default(),
@@ -1392,11 +1360,17 @@ impl Primary {
         Ok(primary)
     }
 
-    /// 显式解除配对：停掉周期任务与连接，放行已在途挂起的主机投稿继续完成提交
-    pub(crate) fn retire(&self) {
-        for task in self.tasks.lock().unwrap().drain(..) {
+    fn abort_tasks(&self) -> Vec<JoinHandle<()>> {
+        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
             task.abort();
         }
+        tasks
+    }
+
+    /// 显式解除配对：停掉周期任务与连接，放行已在途挂起的主机投稿继续完成提交
+    pub(crate) fn retire(&self) {
+        let _ = self.abort_tasks();
         *self.link.lock().unwrap() = None;
         self.update(|core, _| core.unpair());
     }
@@ -1404,9 +1378,7 @@ impl Primary {
     /// 控制面退出或切换角色停止
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        for task in self.tasks.lock().unwrap().drain(..) {
-            task.abort();
-        }
+        let _ = self.abort_tasks();
         *self.link.lock().unwrap() = None;
         self.gate.send_replace(true);
         self.notify();
@@ -1424,14 +1396,12 @@ impl Primary {
         self.stopped.store(true, Ordering::Release);
         self.gate.send_replace(true);
         self.notify();
-        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
-        for task in tasks {
-            task.abort();
+        for task in self.abort_tasks() {
             let _ = task.await;
         }
         *self.link.lock().unwrap() = None;
         self.flush().await;
-        let _ = self.writer.send(Write::Shutdown, MAX_WRITE_QUEUE_CAP);
+        let _ = self.writer.send(Write::Shutdown);
         let writer = self.writer_task.lock().unwrap().take();
         if let Some(task) = writer {
             let _ = task.await;
@@ -1453,10 +1423,10 @@ impl Primary {
                     }
                 }
                 Out::Save(record) => {
-                    let _ = self.writer.send(Write::Save(record), MAX_WRITE_QUEUE_CAP);
+                    let _ = self.writer.send(Write::Save(record));
                 }
                 Out::Delete(key) => {
-                    let _ = self.writer.send(Write::Delete(key), MAX_WRITE_QUEUE_CAP);
+                    let _ = self.writer.send(Write::Delete(key));
                 }
                 Out::Stop(key) => {
                     self.stop.send_if_modified(|keys| keys.insert(key));
@@ -1494,7 +1464,7 @@ impl Primary {
     /// 等之前的 `ha_sessions` 写入都落盘
     pub(crate) async fn flush(&self) {
         let (done, wait) = tokio::sync::oneshot::channel();
-        if self.writer.send(Write::Flush(done), MAX_WRITE_QUEUE_CAP) {
+        if self.writer.send(Write::Flush(done)) {
             let _ = wait.await;
         }
     }
@@ -1653,22 +1623,37 @@ impl Primary {
         let _ = gate.wait_for(|open| *open).await;
     }
 
-    pub(crate) async fn wait_begin(&self, key: &str) -> Begin {
+    async fn wait_decision<T: Copy + PartialEq>(
+        &self,
+        hold: T,
+        stopped: T,
+        notify_on_ready: bool,
+        mut decide: impl FnMut(&mut PrimaryCore, i64) -> T,
+    ) -> T {
         let mut wake = self.wake.subscribe();
         loop {
             let _ = wake.borrow_and_update();
             if self.stopped.load(Ordering::Acquire) {
-                return Begin::Skip;
+                return stopped;
             }
-            let decision = self.apply(false, |core, now| core.upload_begin(now, key));
-            if decision != Begin::Hold {
-                self.notify();
+            let decision = self.apply(false, |core, now| decide(core, now));
+            if decision != hold {
+                if notify_on_ready {
+                    self.notify();
+                }
                 return decision;
             }
             if wake.changed().await.is_err() {
-                return Begin::Skip;
+                return stopped;
             }
         }
+    }
+
+    pub(crate) async fn wait_begin(&self, key: &str) -> Begin {
+        self.wait_decision(Begin::Hold, Begin::Skip, true, |core, now| {
+            core.upload_begin(now, key)
+        })
+        .await
     }
 
     pub(crate) fn progress(&self, key: &str, bytes: u64) {
@@ -1676,20 +1661,10 @@ impl Primary {
     }
 
     pub(crate) async fn wait_submit(&self, key: &str) -> Submit {
-        let mut wake = self.wake.subscribe();
-        loop {
-            let _ = wake.borrow_and_update();
-            if self.stopped.load(Ordering::Acquire) {
-                return Submit::Stopped;
-            }
-            let decision = self.apply(false, |core, now| core.submit(now, key));
-            if decision != Submit::Hold {
-                return decision;
-            }
-            if wake.changed().await.is_err() {
-                return Submit::Stopped;
-            }
-        }
+        self.wait_decision(Submit::Hold, Submit::Stopped, false, |core, now| {
+            core.submit(now, key)
+        })
+        .await
     }
 
     pub(crate) fn uploaded(&self, key: &str, bvid: &str) {

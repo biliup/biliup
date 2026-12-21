@@ -73,12 +73,7 @@ async fn reported(recv: &mut RecvStream, seq: i64) {
 async fn a_controller_frame_split_around_another_ready_branch_is_read_whole() {
     let _guard = events::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let pool = ConnectionManager::new_pool_with(
-        dir.path().join("fleet.sqlite3").to_str().unwrap(),
-        &FLEET_MIGRATOR,
-    )
-    .await
-    .unwrap();
+    let pool = crate::server::fleet::test_support::fleet_pool_in(dir.path()).await;
     let secret = store::identity(&pool, now_ms()).await.unwrap();
     let relay = EmbeddedRelay::spawn(
         "127.0.0.1:0".parse().unwrap(),

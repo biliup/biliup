@@ -4,36 +4,44 @@ use crate::server::common::processing::{engine, transcode};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+static FENCED_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)```(?:svg|html|xml)?\s*\n(.*?)```").unwrap());
+static HTML_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)(?:<!doctype html[^>]*>\s*)?<html\b.*</html>").unwrap());
+static SVG_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)<svg\b.*</svg>").unwrap());
+static MARKUP_START_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?is)^\s*<(?:!doctype html|html|head|body|div|canvas|svg|style|script|main|section)\b",
+    )
+    .unwrap()
+});
+static SVG_SIZE_ATTR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:viewBox|width)\s*=").unwrap());
 pub const MAX_MARKUP: usize = 512 * 1024;
 pub const SIZES: &[&str] = &["canvas", "1920x1080", "1080x1920", "1080x1350", "1024x1024"];
 pub const SYSTEM: &str = "Write exactly one self-contained SVG or HTML graphic, with markup only, no explanation or code fences. No external links, fonts, images, scripts or other network resources. Images may use data URLs. Use system fonts. A still is an SVG with xmlns=\"http://www.w3.org/2000/svg\" and a viewBox of the requested size, or a self-contained HTML page. An animation is an SVG using CSS/SMIL or an HTML page defining window.render=(t,info)=>{...}. Compute each frame from t alone, in seconds, including out-of-order seeks. Do not use timers or transitions. Fill the animation frame with a background colour. Do not use external tools or ask the user questions.";
 pub fn extract(answer: &str) -> Result<String, String> {
-    let fenced = regex::Regex::new(r"(?is)```(?:svg|html|xml)?\s*\n(.*?)```").unwrap();
-    let content = fenced
+    let content = FENCED_RE
         .captures(answer)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
         .unwrap_or(answer)
         .trim();
-    let html = regex::Regex::new(r"(?is)(?:<!doctype html[^>]*>\s*)?<html\b.*</html>").unwrap();
-    let svg = regex::Regex::new(r"(?is)<svg\b.*</svg>").unwrap();
-    let content = html
+    let content = HTML_RE
         .find(content)
-        .or_else(|| svg.find(content))
+        .or_else(|| SVG_RE.find(content))
         .map(|m| m.as_str())
         .unwrap_or(content);
     if content.len() > MAX_MARKUP {
         return Err("图形内容不能超过 512 KiB".into());
     }
-    if !regex::Regex::new(
-        r"(?is)^\s*<(?:!doctype html|html|head|body|div|canvas|svg|style|script|main|section)\b",
-    )
-    .unwrap()
-    .is_match(content)
-    {
+    if !MARKUP_START_RE.is_match(content) {
         return Err("模型没有返回有效的 SVG 或 HTML".into());
     }
     Ok(content.to_string())
@@ -76,10 +84,7 @@ pub async fn render(
     if !video && markup.trim_start().starts_with("<svg") {
         let mut markup = markup.to_string();
         let opening = markup.split('>').next().unwrap_or("");
-        if !regex::Regex::new(r"(?i)\b(?:viewBox|width)\s*=")
-            .unwrap()
-            .is_match(opening)
-        {
+        if !SVG_SIZE_ATTR_RE.is_match(opening) {
             markup = markup.replacen(
                 "<svg",
                 &format!("<svg width=\"{width}\" height=\"{height}\""),

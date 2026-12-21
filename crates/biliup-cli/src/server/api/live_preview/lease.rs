@@ -331,6 +331,220 @@ impl Drop for LeaseBinding {
     }
 }
 
+/// 从 `biliup.sid` Cookie、对端 IP 与 `?session=` 构造流连接客户端标识（同一标签页/客户端归并限额）。
+pub(crate) fn stream_client_key(
+    domain: &[u8],
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    query_session: Option<&str>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let session_tok = query_session.filter(|s| valid_id(s));
+    for header_val in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some(sid) = part.trim().strip_prefix("biliup.sid=")
+                && !sid.is_empty()
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(domain);
+                hasher.update(sid.as_bytes());
+                if let Some(tok) = session_tok {
+                    hasher.update(b":");
+                    hasher.update(tok.as_bytes());
+                }
+                let digest = hasher.finalize();
+                let mut hex = String::with_capacity(36);
+                hex.push_str("sid:");
+                for b in &digest[..16] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                return Some(hex);
+            }
+        }
+    }
+    match (peer, session_tok) {
+        (Some(addr), Some(tok)) => Some(format!("ip:{}:s:{tok}", addr.ip().to_canonical())),
+        (Some(addr), None) => Some(format!("ip:{}", addr.ip().to_canonical())),
+        (None, Some(tok)) => Some(format!("s:{tok}")),
+        (None, None) => None,
+    }
+}
+
+/// 跨推流任务与响应体 Drop 共享的一次性信号量许可。
+#[derive(Clone)]
+pub(crate) struct SharedPermit(Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl SharedPermit {
+    pub(crate) fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    pub(crate) fn release(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+struct StreamLeaseEntry<K> {
+    id: u64,
+    client: String,
+    affinity: K,
+    conn: Option<String>,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: SharedPermit,
+}
+
+impl<K> StreamLeaseEntry<K> {
+    fn evict(&self) {
+        self.permit.release();
+        self.cancel.cancel();
+    }
+}
+
+/// 长连接（弹幕 SSE / DVR 回看流）的按客户端租约表：负责同 `conn` 替换与每客限额驱逐。
+pub(crate) struct StreamLeases<K = ()> {
+    inner: Arc<Mutex<(u64, Vec<StreamLeaseEntry<K>>)>>,
+}
+
+impl<K> Clone for StreamLeases<K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<K> Default for StreamLeases<K> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((0, Vec::new()))),
+        }
+    }
+}
+
+impl<K> StreamLeases<K> {
+    fn remove(&self, id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.1.retain(|e| e.id != id && e.permit.is_held());
+    }
+}
+
+impl<K: PartialEq> StreamLeases<K> {
+    pub(crate) fn prepare_for_client(
+        &self,
+        client: &str,
+        affinity: K,
+        conn: Option<&str>,
+        is_reconnect: bool,
+        per_client_cap: Option<usize>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.1.retain(|e| e.permit.is_held());
+
+        if let Some(conn_id) = conn {
+            let mut matched = Vec::new();
+            guard.1.retain(|e| {
+                if e.client == client && e.conn.as_deref() == Some(conn_id) {
+                    matched.push((e.permit.clone(), e.cancel.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (permit, cancel) in &matched {
+                permit.release();
+                cancel.cancel();
+            }
+            if !matched.is_empty() {
+                return;
+            }
+        }
+
+        let client_count = guard.1.iter().filter(|e| e.client == client).count();
+        let should_evict_oldest =
+            is_reconnect || per_client_cap.is_some_and(|cap| client_count >= cap);
+        if should_evict_oldest
+            && let Some(pos) = guard
+                .1
+                .iter()
+                .position(|e| e.client == client && e.affinity == affinity)
+                .or_else(|| guard.1.iter().position(|e| e.client == client))
+        {
+            guard.1.remove(pos).evict();
+        }
+    }
+
+    pub(crate) fn evict_oldest_for_client(&self, client: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.1.retain(|e| e.permit.is_held());
+        if let Some(pos) = guard.1.iter().position(|e| e.client == client) {
+            guard.1.remove(pos).evict();
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        client: Option<String>,
+        affinity: K,
+        conn: Option<String>,
+        cancel: tokio_util::sync::CancellationToken,
+        permit: SharedPermit,
+    ) -> StreamLeaseGuard<K> {
+        let lease_id = client.map(|client| {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.0 += 1;
+            let id = guard.0;
+            guard.1.push(StreamLeaseEntry {
+                id,
+                client,
+                affinity,
+                conn,
+                cancel: cancel.clone(),
+                permit: permit.clone(),
+            });
+            id
+        });
+        StreamLeaseGuard {
+            leases: self.clone(),
+            lease_id,
+            cancel,
+            permit,
+        }
+    }
+}
+
+pub(crate) struct StreamLeaseGuard<K = ()> {
+    leases: StreamLeases<K>,
+    lease_id: Option<u64>,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+    permit: SharedPermit,
+}
+
+impl<K> Drop for StreamLeaseGuard<K> {
+    fn drop(&mut self) {
+        self.permit.release();
+        self.cancel.cancel();
+        if let Some(id) = self.lease_id {
+            self.leases.remove(id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

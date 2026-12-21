@@ -39,6 +39,18 @@ export const manifestOf = (json: unknown) => json as ModuleManifest & { readonly
 
 export const str = (v: unknown) => (typeof v === "string" ? v : "");
 export const px = (n: number) => `${num(n)}px`;
+export const numOr = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+export const len = (s: string) => [...s].length;
+export const box = (inner: string, extra = "") => `<div style="position:absolute;inset:0;${extra}">${inner}</div>`;
+/** Ease out (cubic). */
+export const easeOut = (p: number) => 1 - (1 - clamp(p, 0, 1)) ** 3;
+/** Ease out with a little overshoot. */
+export const backOut = (p: number) => {
+  const q = clamp(p, 0, 1);
+  const c1 = 1.70158;
+  return 1 + (c1 + 1) * (q - 1) ** 3 + c1 * (q - 1) ** 2;
+};
 export const color = (target: RenderTarget, v: unknown, fallback: string) => resolveColor(target, v, fallback);
 export const fg = (target: RenderTarget) => color(target, "fg", DEFAULT_THEME.colors.fg);
 export const mute = (target: RenderTarget) => color(target, "mute", DEFAULT_THEME.colors.mute);

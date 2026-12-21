@@ -14,18 +14,6 @@ use std::path::Path;
 
 const DATABASE: &str = "data/data.sqlite3";
 
-pub async fn run(action: UserAction) -> AppResult<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let flags = GlobalAgentFlags::default();
-    let (_, human) = run_structured(action, &cwd, &flags)
-        .await
-        .map_err(AgentError::into_app_report)?;
-    if !human.is_empty() {
-        println!("{human}");
-    }
-    Ok(())
-}
-
 /// Unified structured WebUI admin handler returning `(json_data, human_text)`.
 pub async fn run_structured(
     action: UserAction,

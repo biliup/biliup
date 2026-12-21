@@ -1,25 +1,19 @@
 //! `PATCH /v1/sessions/{id}`：「保留这场」，改场次的 `retain_until`。
 
-use crate::server::errors::ApiError;
+use crate::server::errors::{ApiRejection as Rejection, api_error as reject};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::workbench::retention;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::server::common::util::deserialize_present as present;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 pub struct SessionPatch {
     /// Unix 毫秒；`null` 取消保留。不带这个键是请求错误（不能和「取消保留」混为一谈）。
     #[serde(default, deserialize_with = "present")]
     retain_until: Option<Option<i64>>,
-}
-
-fn present<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -54,12 +48,6 @@ pub async fn patch_session(
         return Err(reject(StatusCode::NOT_FOUND, "场次不存在"));
     }
     Ok(Json(SessionRetention { id, retain_until }))
-}
-
-type Rejection = (StatusCode, Json<ApiError>);
-
-fn reject(status: StatusCode, message: &str) -> Rejection {
-    (status, Json(ApiError::new(message.to_string())))
 }
 
 #[cfg(test)]

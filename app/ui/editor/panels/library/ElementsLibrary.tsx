@@ -4,7 +4,7 @@ import {searchStickers} from '@/app/lib/editor/sticker-library';
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 import { SOLID } from "@/app/lib/editor/core/visual/render";
 import { type ComponentInfo, componentDefaults, naturalSize, componentHtml, screenRect, COMPONENTS, ELEMENT_CATEGORIES, elementCategory, type ElementCategory } from "@/app/lib/editor/core/visual/components";
-import { Eye, EyeOff, Plus, Blocks, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { Eye, EyeOff, Plus, ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import React, { useRef, useState, useLayoutEffect } from "react";
 import { type Project, useApp, actions } from "@/app/lib/editor/state/store";
 import {beginEditorDrag,endEditorDrag} from '@/app/ui/editor/timeline/dnd';

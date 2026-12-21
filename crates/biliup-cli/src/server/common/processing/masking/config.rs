@@ -128,41 +128,6 @@ impl MosaicRegion {
 
         Ok(())
     }
-
-    /// 转换为像素坐标
-    pub fn to_pixel(&self, video_width: u32, video_height: u32) -> PixelRegion {
-        // Round outward so subpixel edges are covered rather than silently exposing
-        // the right/bottom edge. Use f64 to avoid rounding errors at frame boundaries.
-        let x = (f64::from(self.x) * f64::from(video_width)).floor() as u32;
-        let y = (f64::from(self.y) * f64::from(video_height)).floor() as u32;
-        let right = ((f64::from(self.x) + f64::from(self.width)) * f64::from(video_width))
-            .ceil()
-            .min(f64::from(video_width)) as u32;
-        let bottom = ((f64::from(self.y) + f64::from(self.height)) * f64::from(video_height))
-            .ceil()
-            .min(f64::from(video_height)) as u32;
-        PixelRegion {
-            x,
-            y,
-            width: right.saturating_sub(x).max(1),
-            height: bottom.saturating_sub(y).max(1),
-            effect_type: self.effect_type,
-            strength: self.strength,
-            color: self.color.clone(),
-        }
-    }
-}
-
-/// 像素坐标的区域（用于 FFmpeg 滤镜生成）
-#[derive(Debug, Clone)]
-pub struct PixelRegion {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub effect_type: EffectType,
-    pub strength: u32,
-    pub color: Option<String>,
 }
 
 /// 马赛克完整配置
@@ -252,26 +217,6 @@ mod tests {
     }
 
     #[test]
-    fn test_to_pixel() {
-        let region = MosaicRegion {
-            id: "test".to_string(),
-            x: 0.5,
-            y: 0.5,
-            width: 0.2,
-            height: 0.1,
-            effect_type: EffectType::Blur,
-            strength: 20,
-            color: None,
-        };
-
-        let pixel = region.to_pixel(1920, 1080);
-        assert_eq!(pixel.x, 960);
-        assert_eq!(pixel.y, 540);
-        assert!(pixel.width >= 384 && pixel.width <= 385);
-        assert!(pixel.height >= 108 && pixel.height <= 109);
-    }
-
-    #[test]
     fn test_config_serialization() {
         let config = MosaicConfig {
             enabled: true,
@@ -334,10 +279,5 @@ mod tests {
             color: None,
         };
         assert!(region.validate().is_ok());
-        let pixel = region.to_pixel(64, 64);
-        assert_eq!(
-            (pixel.x, pixel.y, pixel.width, pixel.height),
-            (63, 63, 1, 1)
-        );
     }
 }

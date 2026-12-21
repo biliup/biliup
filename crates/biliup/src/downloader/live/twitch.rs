@@ -1,7 +1,9 @@
+use super::archive;
 use super::{
     BatchCheckRequest, DanmakuSource, DownloaderHint, LiveError, LivePlugin, LiveRequest,
     LiveResult, LiveStatus, LiveStream, RuntimeOptions, StreamlinkOptions, StreamlinkPlatform,
-    YtDlpOptions, media_ext_from_url, validate_external_http_url,
+    YtDlpOptions, media_ext_from_url, parse_ytdlp_stdout as parse_ytdlp_stdout_with_label,
+    string_field, validate_external_http_url,
 };
 use crate::tools;
 use async_trait::async_trait;
@@ -30,8 +32,6 @@ const GQL_URL: &str = "https://gql.twitch.tv/gql";
 /// 单次 GQL 批量请求的最大操作数（对齐 twitch.py TwitchUtils.post_gql limit=30）
 const GQL_BATCH_LIMIT: usize = 30;
 const MAX_INVALID_AUTH_TOKENS: usize = 256;
-const ENV_DOWNLOAD_ARCHIVE: &str = "BILIUP_DOWNLOAD_ARCHIVE";
-const ENV_ARCHIVE_DIR: &str = "BILIUP_ARCHIVE_DIR";
 
 struct InvalidAuthTokenSet {
     order: VecDeque<[u8; 32]>,
@@ -143,6 +143,12 @@ impl LivePlugin for TwitchVideos {
     }
 
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus> {
+        if !self.matches(&request.url) {
+            return Err(LiveError::custom(format!(
+                "无效的 Twitch 视频链接: {}",
+                request.url
+            )));
+        }
         TwitchVideosLive::new(request).check_stream().await
     }
 }
@@ -543,30 +549,11 @@ impl TwitchVideosLive {
     }
 
     async fn archive_ids(&self) -> HashSet<String> {
-        let explicit_file = env_non_empty_path(ENV_DOWNLOAD_ARCHIVE);
-        let archive_dir = env_non_empty_path(ENV_ARCHIVE_DIR);
-        let paths = archive_read_paths(
-            "twitch",
-            &self.url,
-            &self.name,
-            explicit_file.as_deref(),
-            archive_dir.as_deref(),
-            Some(Path::new("archive.txt")),
-        );
-        read_archive_ids_from_paths(&paths).await
+        archive::load_archive_ids("twitch", &self.url, &self.name).await
     }
 
     async fn prepare_download_archive_path(&self) -> PathBuf {
-        let explicit_file = env_non_empty_path(ENV_DOWNLOAD_ARCHIVE);
-        let archive_dir = env_non_empty_path(ENV_ARCHIVE_DIR);
-        let preferred = resolve_scoped_archive_path(
-            "twitch",
-            &self.url,
-            &self.name,
-            explicit_file.as_deref(),
-            archive_dir.as_deref(),
-        );
-        ensure_archive_path_writable(preferred, "twitch", &self.url, &self.name).await
+        archive::prepare_download_archive_path("twitch", &self.url, &self.name).await
     }
 
     fn select_entry<'a>(
@@ -726,24 +713,7 @@ async fn post_gql_batch(
 }
 
 fn parse_ytdlp_stdout(stdout: &[u8]) -> LiveResult<Option<Value>> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stdout = stdout.trim();
-    if stdout.is_empty() || stdout == "null" {
-        return Ok(None);
-    }
-    serde_json::from_str(stdout)
-        .map(Some)
-        .map_err(|err| LiveError::custom(format!("解析 Twitch 视频信息失败: {err}")))
-}
-
-fn string_field(entry: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        entry
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+    parse_ytdlp_stdout_with_label(stdout, "解析 Twitch 视频信息失败")
 }
 
 /// 判断条目 id 是否已归档。yt-dlp 新版对 Twitch VOD 记录的归档 id 为 `v<数字>`
@@ -846,163 +816,12 @@ async fn write_cookie_file(auth_token: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn env_non_empty_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
-}
-
-fn canonical_archive_key(platform: &str, raw_url: &str) -> String {
-    let trimmed = raw_url.trim();
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        parsed.set_fragment(None);
-        let normalized_path = parsed.path().trim_end_matches('/').to_string();
-        parsed.set_path(if normalized_path.is_empty() {
-            "/"
-        } else {
-            &normalized_path
-        });
-        format!("{platform}:{parsed}")
-    } else {
-        format!("{platform}:{}", trimmed.trim_end_matches('/'))
-    }
-}
-
-fn archive_slug(raw_url: &str, streamer_name: &str) -> String {
-    let source = if !streamer_name.trim().is_empty() {
-        streamer_name.trim()
-    } else {
-        raw_url.trim()
-    };
-    source
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .take(24)
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn hex16_sm3(input: &str) -> String {
-    let digest = sm3_digest(input.as_bytes());
-    let mut out = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn scoped_archive_filename(platform: &str, raw_url: &str, streamer_name: &str) -> String {
-    let hash = hex16_sm3(&canonical_archive_key(platform, raw_url));
-    let slug = archive_slug(raw_url, streamer_name);
-    if slug.is_empty() {
-        format!("{platform}-{hash}.txt")
-    } else {
-        format!("{platform}-{slug}-{hash}.txt")
-    }
-}
-
-fn resolve_scoped_archive_path(
-    platform: &str,
-    raw_url: &str,
-    streamer_name: &str,
-    explicit_file: Option<&Path>,
-    archive_dir: Option<&Path>,
-) -> PathBuf {
-    if let Some(file) = explicit_file {
-        return file.to_path_buf();
-    }
-    let base_dir = archive_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("data").join("archives"));
-    base_dir.join(scoped_archive_filename(platform, raw_url, streamer_name))
-}
-
-fn fallback_temp_archive_path(platform: &str, raw_url: &str, streamer_name: &str) -> PathBuf {
-    let cwd_key = std::env::current_dir()
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dir_hash = hex16_sm3(&cwd_key);
-    std::env::temp_dir()
-        .join(format!("biliup-archives-{dir_hash}"))
-        .join(scoped_archive_filename(platform, raw_url, streamer_name))
-}
-
-fn archive_read_paths(
-    platform: &str,
-    raw_url: &str,
-    streamer_name: &str,
-    explicit_file: Option<&Path>,
-    archive_dir: Option<&Path>,
-    legacy_cwd_archive: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let primary =
-        resolve_scoped_archive_path(platform, raw_url, streamer_name, explicit_file, archive_dir);
-    paths.push(primary);
-    let temp_fallback = fallback_temp_archive_path(platform, raw_url, streamer_name);
-    if !paths.contains(&temp_fallback) {
-        paths.push(temp_fallback);
-    }
-    if let Some(dir) = archive_dir {
-        let dir_legacy = dir.join("archive.txt");
-        if !paths.contains(&dir_legacy) {
-            paths.push(dir_legacy);
-        }
-    }
-    if let Some(legacy) = legacy_cwd_archive
-        && !paths.iter().any(|existing| existing == legacy)
-    {
-        paths.push(legacy.to_path_buf());
-    }
-    paths
-}
-
-async fn ensure_archive_path_writable(
-    preferred: PathBuf,
-    platform: &str,
-    raw_url: &str,
-    streamer_name: &str,
-) -> PathBuf {
-    let parent_ok = match preferred.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => fs::create_dir_all(parent).await.is_ok(),
-        _ => true,
-    };
-    if parent_ok {
-        return preferred;
-    }
-    let fallback = fallback_temp_archive_path(platform, raw_url, streamer_name);
-    if let Some(parent) = fallback.parent() {
-        let _ = fs::create_dir_all(parent).await;
-    }
-    warn!(
-        preferred = %preferred.display(),
-        fallback = %fallback.display(),
-        "无法创建归档目录，回退至临时归档目录"
-    );
-    fallback
-}
-
-async fn read_archive_ids_from_paths(paths: &[PathBuf]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for path in paths {
-        if let Ok(content) = fs::read_to_string(path).await {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if let Some(id) = trimmed.split_whitespace().last() {
-                    ids.insert(id.to_string());
-                }
-            }
-        }
-    }
-    ids
-}
-
 #[cfg(test)]
 mod tests {
+    use super::archive::{
+        archive_read_paths, ensure_archive_path_writable, read_archive_ids_from_paths,
+        resolve_scoped_archive_path,
+    };
     use super::*;
 
     #[test]

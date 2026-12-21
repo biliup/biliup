@@ -1,11 +1,12 @@
 //! Openverse/Freesound audio, ported from Uncut's library sources and request limits.
 use super::{ConnectionPool, keys, public_http};
+use crate::server::workbench::lock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::Mutex,
 };
 
 const PAGE: usize = 20;
@@ -66,9 +67,6 @@ pub struct Library {
     pool: ConnectionPool,
     root: PathBuf,
     state: Mutex<State>,
-}
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 fn clean(value: &Value, max: usize) -> String {
     value

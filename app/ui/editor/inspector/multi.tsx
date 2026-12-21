@@ -6,8 +6,7 @@ import { editorText, useEditorLanguage } from '@/app/lib/editor/i18n';
 // speed, volume and opacity. A value shows when all of them have it, else the first one's.
 import { SPEED_PRESETS, SPEED_RANGE, speedLabel } from "@/app/lib/editor/core/timeline/arrange";
 import { MAX_DB, SILENCE_DB } from "@/app/lib/editor/core/audio/audio";
-import { fxSkips } from "@/app/lib/editor/core/visual/fx";
-import { ADJUST, ADJUST_INFO, adjustOf, effectInfo, effectParams, LOOK, lookInfo, planAdjust, planEffect, planRemoveEffect, planSetLook, type AdjustKey, type LookDef } from "@/app/lib/editor/core/visual/fx";
+import { ADJUST, ADJUST_INFO, adjustOf, effectInfo, effectParams, fxSkips, LOOK, lookInfo, planAdjust, planEffect, planRemoveEffect, planSetLook, type AdjustKey, type LookDef } from "@/app/lib/editor/core/visual/fx";
 import type { Item } from "@/app/lib/editor/core/timeline/types";
 import { AtSign, Layers, RotateCcw, X } from "lucide-react";
 

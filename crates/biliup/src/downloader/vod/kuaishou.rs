@@ -1,6 +1,7 @@
 use super::types::*;
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, USER_AGENT};
+#[cfg(test)]
+use reqwest::header::COOKIE;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -148,16 +149,6 @@ fn can_send_kuaishou_cookie(parsed: &Url) -> bool {
     }
 }
 
-fn extract_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    let rest = path.strip_prefix(prefix)?;
-    let seg = rest.split('/').next()?.trim();
-    if seg.is_empty() {
-        None
-    } else {
-        Some(seg)
-    }
-}
-
 fn extract_photo_id(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
     let path = parsed.path();
@@ -197,69 +188,19 @@ async fn fetch_kuaishou_page(
     url: &str,
     cookie: Option<&str>,
 ) -> VodResult<String> {
-    validate_vod_url(url)?;
-    let mut current = url.to_string();
-    for _ in 0..MAX_SHORT_LINK_HOPS {
-        let parsed = Url::parse(&current)?;
-        if !can_send_kuaishou_cookie(&parsed) {
-            return Err(VodError::UnsupportedUrl(current));
-        }
-        let initial_host = parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-        let mut req = client
-            .get(&current)
-            .header(USER_AGENT, KUAISHOU_DESKTOP_UA)
-            .header(REFERER, KUAISHOU_REFERER)
-            .header(
-                ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9");
-        if let Some(c) = cookie {
-            req = req.header(COOKIE, c);
-        }
-        let resp = req.send().await?;
-        if resp.status().is_redirection()
-            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
-        {
-            let loc = loc.trim();
-            if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(VodError::UnsupportedUrl(loc.to_string()));
-            }
-            let next = parsed.join(loc)?;
-            let next_str = next.to_string();
-            validate_vod_url(&next_str)?;
-            if !can_send_kuaishou_cookie(&next) {
-                return Err(VodError::UnsupportedUrl(next_str));
-            }
-            current = next_str;
-            continue;
-        }
-        let final_parsed = resp.url().clone();
-        let final_url = final_parsed.to_string();
-        validate_vod_url(&final_url)?;
-        if !can_send_kuaishou_cookie(&final_parsed) {
-            return Err(VodError::UnsupportedUrl(final_url));
-        }
-        let final_host = final_parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-        // If auto-redirect crossed domains (e.g. m.chenzhongtech.com -> www.kuaishou.com),
-        // reqwest stripped COOKIE; re-fetch once directly against the verified target host.
-        if cookie.is_some() && initial_host != final_host && current != final_url {
-            current = final_url;
-            continue;
-        }
-        if !resp.status().is_success() {
-            return Err(VodError::custom(format!(
-                "获取快手页面失败: HTTP {}",
-                resp.status()
-            )));
-        }
-        return read_text_bounded(resp, MAX_VOD_RESPONSE_BYTES).await;
-    }
-    Err(VodError::custom("快手页面重定向次数过多"))
+    fetch_vod_page_with_cookie(
+        client,
+        url,
+        cookie,
+        KUAISHOU_DESKTOP_UA,
+        KUAISHOU_REFERER,
+        "zh-CN,zh;q=0.9",
+        "获取快手页面失败",
+        "快手页面重定向次数过多",
+        can_send_kuaishou_cookie,
+    )
+    .await
+    .map(|(_, html)| html)
 }
 
 fn default_kuaishou_headers() -> HashMap<String, String> {
@@ -773,62 +714,6 @@ fn normalize_url(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn extract_js_assigned_json<'a>(html: &'a str, var_name: &str) -> Option<&'a str> {
-    let mut from = 0usize;
-    while let Some(rel) = html[from..].find(var_name) {
-        let after_var = from + rel + var_name.len();
-        let rest = html[after_var..].trim_start();
-        if let Some(after_eq) = rest.strip_prefix('=') {
-            let trimmed = after_eq.trim_start();
-            if trimmed.starts_with('{') {
-                return extract_balanced_json(trimmed, '{', '}');
-            }
-        }
-        from = after_var;
-    }
-    None
-}
-
-fn extract_balanced_json(input: &str, open: char, close: char) -> Option<&str> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut started = false;
-
-    for (idx, ch) in input.char_indices() {
-        if !started {
-            if ch == open {
-                started = true;
-                depth = 1;
-            } else {
-                return None;
-            }
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-        } else if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&input[..idx + ch.len_utf8()]);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

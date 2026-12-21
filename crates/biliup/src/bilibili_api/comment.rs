@@ -2,7 +2,7 @@
 
 use super::library::{
     DEFAULT_API_HOST, DEFAULT_TIMEOUT, WriteGate, WriteOutcome, call_bili, now_unix_secs,
-    require_csrf, resolve_aid, to_csv, write_private_file,
+    format_records_export, require_csrf, resolve_aid, write_private_file,
 };
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
@@ -135,19 +135,7 @@ impl<'a> CommentApi<'a> {
             "list comments",
         )
         .await?;
-        let page = data.get("page").unwrap_or(&Value::Null);
-        let replies = data
-            .get("replies")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(parse_comment).collect())
-            .unwrap_or_default();
-        Ok(CommentPage {
-            oid,
-            page: page.get("num").and_then(Value::as_u64).unwrap_or(u64::from(pn)) as u32,
-            page_size: page.get("size").and_then(Value::as_u64).unwrap_or(u64::from(ps)) as u32,
-            total: page.get("count").and_then(Value::as_u64).unwrap_or(0),
-            replies,
-        })
+        Ok(parse_comment_page(oid, pn, ps, &data))
     }
 
     pub async fn replies(&self, vid: &Vid, root_rpid: u64, pn: u32, ps: u32) -> Result<CommentPage> {
@@ -167,19 +155,7 @@ impl<'a> CommentApi<'a> {
             "list comment replies",
         )
         .await?;
-        let page = data.get("page").unwrap_or(&Value::Null);
-        let replies = data
-            .get("replies")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(parse_comment).collect())
-            .unwrap_or_default();
-        Ok(CommentPage {
-            oid,
-            page: page.get("num").and_then(Value::as_u64).unwrap_or(u64::from(pn)) as u32,
-            page_size: page.get("size").and_then(Value::as_u64).unwrap_or(u64::from(ps)) as u32,
-            total: page.get("count").and_then(Value::as_u64).unwrap_or(0),
-            replies,
-        })
+        Ok(parse_comment_page(oid, pn, ps, &data))
     }
 
     pub async fn add(
@@ -424,42 +400,46 @@ impl<'a> CommentApi<'a> {
     }
 }
 
+fn parse_comment_page(oid: u64, pn: u32, ps: u32, data: &Value) -> CommentPage {
+    let page = data.get("page").unwrap_or(&Value::Null);
+    let replies = data
+        .get("replies")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(parse_comment).collect())
+        .unwrap_or_default();
+    CommentPage {
+        oid,
+        page: page.get("num").and_then(Value::as_u64).unwrap_or(u64::from(pn)) as u32,
+        page_size: page.get("size").and_then(Value::as_u64).unwrap_or(u64::from(ps)) as u32,
+        total: page.get("count").and_then(Value::as_u64).unwrap_or(0),
+        replies,
+    }
+}
+
 /// 格式化导出评论为 JSON / JSONL / CSV。
 pub fn format_comments_export(items: &[CommentItem], format: &str) -> Result<String> {
-    match format.to_ascii_lowercase().as_str() {
-        "json" => Ok(serde_json::to_string_pretty(items)?),
-        "jsonl" => {
-            let mut out = String::new();
-            for item in items {
-                out.push_str(&serde_json::to_string(item)?);
-                out.push('\n');
-            }
-            Ok(out)
-        }
-        "csv" => {
-            let headers = ["rpid", "root", "parent", "mid", "uname", "message", "like", "rcount", "ctime"];
-            let rows: Vec<Vec<String>> = items
-                .iter()
-                .map(|c| {
-                    vec![
-                        c.rpid.to_string(),
-                        c.root.to_string(),
-                        c.parent.to_string(),
-                        c.mid.to_string(),
-                        c.uname.clone(),
-                        c.message.clone(),
-                        c.like.to_string(),
-                        c.rcount.to_string(),
-                        c.ctime.to_string(),
-                    ]
-                })
-                .collect();
-            Ok(to_csv(&headers, &rows))
-        }
-        other => Err(Kind::Custom(format!(
-            "unsupported comment export format '{other}' (expected json, jsonl, or csv)"
-        ))),
-    }
+    const HEADERS: &[&str] = &[
+        "rpid", "root", "parent", "mid", "uname", "message", "like", "rcount", "ctime",
+    ];
+    format_records_export(
+        items,
+        format,
+        HEADERS,
+        |c| {
+            vec![
+                c.rpid.to_string(),
+                c.root.to_string(),
+                c.parent.to_string(),
+                c.mid.to_string(),
+                c.uname.clone(),
+                c.message.clone(),
+                c.like.to_string(),
+                c.rcount.to_string(),
+                c.ctime.to_string(),
+            ]
+        },
+        "comment",
+    )
 }
 
 // ============================================================================

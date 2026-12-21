@@ -23,7 +23,7 @@ use crate::server::auto_clip::model::{
 };
 use crate::server::auto_clip::settings::{API_KEY_ENV, ASR_API_KEY_ENV};
 use crate::server::errors::{AppError, AppResult};
-use crate::tools::{command, ffmpeg_command, ffmpeg_status, locate_ffmpeg, render_fonts_dir};
+use crate::tools::{command, ffmpeg_command, ffmpeg_status, locate_ffprobe, render_fonts_dir};
 use biliup::downloader::vod::muxer::{is_isobmff_file, mux_isobmff_tracks};
 use bytes::Bytes;
 use clap::{Args, Subcommand, ValueEnum};
@@ -45,11 +45,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use url::{Host, Url};
+use url::Url;
 
 const MAX_BOX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const HYPE_KEYWORDS: &[&str] = &[
@@ -773,34 +772,14 @@ async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOu
                 match pure_res {
                     Ok(()) => "pure-rust-isobmff",
                     Err(e) if ffmpeg_status().await.available => {
-                        let args = vec![
-                            "-y".into(),
-                            "-i".into(),
-                            safe_ffmpeg_path_arg(&video).to_string_lossy().into_owned(),
-                            "-i".into(),
-                            safe_ffmpeg_path_arg(&audio).to_string_lossy().into_owned(),
-                            "-c".into(),
-                            "copy".into(),
-                            safe_ffmpeg_path_arg(&output).to_string_lossy().into_owned(),
-                        ];
-                        run_ffmpeg_args(&args).await?;
+                        run_ffmpeg_mux(&video, &audio, &output).await?;
                         tracing::warn!(error = %e, "纯 Rust 混流回退至 FFmpeg");
                         "ffmpeg-fallback"
                     }
                     Err(e) => bail!(AppError::Custom(format!("纯 Rust ISO-BMFF 混流失败: {e}"))),
                 }
             } else {
-                let args = vec![
-                    "-y".into(),
-                    "-i".into(),
-                    safe_ffmpeg_path_arg(&video).to_string_lossy().into_owned(),
-                    "-i".into(),
-                    safe_ffmpeg_path_arg(&audio).to_string_lossy().into_owned(),
-                    "-c".into(),
-                    "copy".into(),
-                    safe_ffmpeg_path_arg(&output).to_string_lossy().into_owned(),
-                ];
-                run_ffmpeg_args(&args).await?;
+                run_ffmpeg_mux(&video, &audio, &output).await?;
                 "ffmpeg"
             };
             let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
@@ -2855,19 +2834,18 @@ pub fn format_transcript(
     }
 }
 
-fn locate_ffprobe() -> PathBuf {
-    let (ffmpeg_path, _) = locate_ffmpeg();
-    if let Some(parent) = ffmpeg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let candidate = parent.join(if cfg!(windows) {
-            "ffprobe.exe"
-        } else {
-            "ffprobe"
-        });
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from("ffprobe")
+async fn run_ffmpeg_mux(video: &Path, audio: &Path, output: &Path) -> AppResult<()> {
+    let args = vec![
+        "-y".into(),
+        "-i".into(),
+        safe_ffmpeg_path_arg(video).to_string_lossy().into_owned(),
+        "-i".into(),
+        safe_ffmpeg_path_arg(audio).to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        safe_ffmpeg_path_arg(output).to_string_lossy().into_owned(),
+    ];
+    run_ffmpeg_args(&args).await
 }
 
 async fn run_ffmpeg_args(args: &[String]) -> AppResult<()> {
@@ -3042,129 +3020,27 @@ fn same_endpoint_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64.0.0/10 & Alibaba metadata 100.100.100.200
-        || (a == 192 && b == 0 && c == 0) // IETF Protocol Assignments
-        || (a == 192 && b == 0 && c == 2) // TEST-NET-1
-        || (a == 198 && (b == 18 || b == 19)) // Benchmarking
-        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
-        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
-        || a >= 240 // Reserved
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let segs = ip.segments();
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(v4);
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
-        || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-        || (segs[0] & 0xffc0) == 0xfec0 // Site-local deprecated fec0::/10
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]) // NAT64 64:ff9b::/96
-        || segs[0] == 0x2002 // 6to4
-        || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    }
-}
-
 async fn validate_asr_endpoint_url(raw: &str, allow_private_endpoint: bool) -> AppResult<Url> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| {
         AppError::Custom(format!(
             "[INVALID_ARGUMENT] 无效的语音转写接口地址 `{raw}`: {e}"
         ))
     })?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!(AppError::Custom(format!(
             "[INVALID_ARGUMENT] 语音转写接口地址必须是不含内嵌凭据的 http/https URL: `{raw}`"
         )));
     }
-    let Some(host) = parsed.host() else {
-        bail!(AppError::Custom(format!(
-            "[INVALID_ARGUMENT] 语音转写接口地址缺少主机名: `{raw}`"
-        )));
-    };
-    if allow_private_endpoint {
-        return Ok(parsed);
-    }
-    match host {
-        Host::Ipv4(v4) => {
-            if is_blocked_ipv4(v4) {
-                bail!(AppError::Custom(format!(
-                    "[INVALID_ARGUMENT] 拒绝向回环/私网/链路本地或云元数据 IP `{v4}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
-                )));
-            }
-        }
-        Host::Ipv6(v6) => {
-            if is_blocked_ipv6(v6) {
-                bail!(AppError::Custom(format!(
-                    "[INVALID_ARGUMENT] 拒绝向回环/私网/链路本地 IPv6 地址 `{v6}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
-                )));
-            }
-        }
-        Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
-                bail!(AppError::Custom(format!(
-                    "[INVALID_ARGUMENT] 拒绝向本机/内网域名 `{domain}` 发送转写请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）"
-                )));
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<_> = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|e| {
-                    AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 无法解析转写接口主机 `{domain}`: {e}"
-                    ))
-                })?
-                .collect();
-            if addrs.is_empty() {
-                bail!(AppError::Custom(format!(
-                    "[INVALID_ARGUMENT] 转写接口主机 `{domain}` 未解析到任何 IP 地址"
-                )));
-            }
-            for addr in addrs {
-                if is_blocked_ip(addr.ip()) {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 转写接口主机 `{domain}` 解析到受限内网/回环/元数据 IP `{}`（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）",
-                        addr.ip()
-                    )));
-                }
-            }
-        }
-    }
-    Ok(parsed)
+    let (validated, _) = crate::agent::net::validate_outbound_url(trimmed, allow_private_endpoint)
+        .await
+        .map_err(|e| {
+            AppError::Custom(format!(
+                "[INVALID_ARGUMENT] 拒绝向受限转写接口 `{raw}` 发送请求（如确需调用本机 Whisper 请显式传入 `--allow-private-endpoint`）: {}",
+                e.message
+            ))
+        })?;
+    Ok(validated)
 }
 
 fn parse_ratio_f64(s: &str) -> Option<f64> {

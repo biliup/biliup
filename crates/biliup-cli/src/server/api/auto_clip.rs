@@ -192,15 +192,10 @@ impl Default for StartAutoClip {
     }
 }
 
-type Rejection = (StatusCode, Json<ApiError>);
-
-fn reject(status: StatusCode, message: impl Into<String>) -> Rejection {
-    (status, Json(ApiError::new(message.into())))
-}
+use crate::server::errors::{ApiRejection as Rejection, api_error as reject, api_internal};
 
 fn internal(error: sqlx::Error) -> Rejection {
-    tracing::error!(error = %error, "读写自动切片任务失败");
-    reject(StatusCode::INTERNAL_SERVER_ERROR, "读写自动切片任务失败")
+    api_internal("读写自动切片任务失败", error)
 }
 
 async fn require_session(pool: &ConnectionPool, id: i64) -> Result<store::SessionRow, Rejection> {

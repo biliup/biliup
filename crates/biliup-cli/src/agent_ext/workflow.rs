@@ -816,7 +816,7 @@ impl WorkflowEngine {
         }
         let mut results = Vec::new();
         let entries = std::fs::read_dir(&self.workflows_dir).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read workflows dir '{}': {e}",
                 self.workflows_dir.display()
             ))
@@ -843,7 +843,7 @@ impl WorkflowEngine {
     pub fn save_run_state(&self, state: &WorkflowRunState) -> ExtResult<()> {
         let path = self.run_state_path(&state.run_id)?;
         let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize run state: {e}")))?;
+            .map_err(|e| AgentExtError::internal_error(format!("failed to serialize run state: {e}")))?;
         write_file_atomic(&path, &bytes, true)
     }
 
@@ -855,10 +855,10 @@ impl WorkflowEngine {
             )));
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| {
-            AgentExtError::internal(format!("failed to read run state '{}': {e}", path.display()))
+            AgentExtError::internal_error(format!("failed to read run state '{}': {e}", path.display()))
         })?;
         serde_json::from_str(&raw).map_err(|e| {
-            AgentExtError::internal(format!("corrupt run state '{}': {e}", path.display()))
+            AgentExtError::internal_error(format!("corrupt run state '{}': {e}", path.display()))
         })
     }
 
@@ -1007,14 +1007,15 @@ impl WorkflowEngine {
                     );
                 }
                 ApprovalStatus::Pending => {
-                    return Err(AgentExtError::confirmation_required(
+                    return Err(AgentExtError::new(
+                        crate::agent_ext::error_codes::CONFIRMATION_REQUIRED,
                         format!(
                             "workflow run '{run_id}' is still awaiting human approval '{apr_id}'"
                         ),
-                        format!(
-                            "Approve it first with: biliup agent approvals approve {apr_id}"
-                        ),
-                    ));
+                    )
+                    .with_hint(format!(
+                        "Approve it first with: biliup agent approvals approve {apr_id}"
+                    )));
                 }
                 ApprovalStatus::Rejected => {
                     state.status = WorkflowRunStatus::Rejected;
@@ -1227,9 +1228,9 @@ pub fn render_sample_workflow(name: &str, format: WorkflowFormat) -> ExtResult<S
 
     match format {
         WorkflowFormat::Yaml => serde_yaml::to_string(&def)
-            .map_err(|e| AgentExtError::internal(format!("failed to render YAML workflow: {e}"))),
+            .map_err(|e| AgentExtError::internal_error(format!("failed to render YAML workflow: {e}"))),
         WorkflowFormat::Toml => toml::to_string_pretty(&def)
-            .map_err(|e| AgentExtError::internal(format!("failed to render TOML workflow: {e}"))),
+            .map_err(|e| AgentExtError::internal_error(format!("failed to render TOML workflow: {e}"))),
     }
 }
 
@@ -1309,8 +1310,6 @@ pub async fn run_with_executor(
             event_json,
         } => {
             ctx.check_write_allowed("workflow run")?;
-            let effective_dry_run = ctx.dry_run;
-            let effective_yes = ctx.yes;
             let path = engine.resolve_workflow_path(&target)?;
             let def = WorkflowDef::load_from_path(&path)?;
             let overrides = parse_key_value_pairs(&inputs)?;
@@ -1321,7 +1320,7 @@ pub async fn run_with_executor(
                 None => Value::Null,
             };
 
-            if effective_dry_run {
+            if ctx.dry_run {
                 let resolved_inputs = WorkflowEngine::resolve_inputs(&def, &overrides)?;
                 let plan = engine.build_dry_run_plan(&def, &resolved_inputs, &event_val, 0, &[])?;
                 return Ok((
@@ -1335,7 +1334,7 @@ pub async fn run_with_executor(
                     def,
                     &overrides,
                     event_val,
-                    effective_yes,
+                    ctx.yes,
                     ctx.account.clone(),
                     executor,
                 )
@@ -1365,9 +1364,7 @@ pub async fn run_with_executor(
         }
         WorkflowSubcommand::Resume { run_id } => {
             ctx.check_write_allowed("workflow resume")?;
-            let effective_dry_run = ctx.dry_run;
-            let effective_yes = ctx.yes;
-            if effective_dry_run {
+            if ctx.dry_run {
                 let state = engine.load_run_state(&run_id)?;
                 let plan = engine.build_dry_run_plan(
                     &state.workflow_def,
@@ -1382,7 +1379,7 @@ pub async fn run_with_executor(
                 ));
             }
             let state = engine
-                .resume(&run_id, effective_yes, ctx.account.clone(), executor)
+                .resume(&run_id, ctx.yes, ctx.account.clone(), executor)
                 .await?;
             if state.status == WorkflowRunStatus::Failed {
                 return Err(workflow_failed_error(&state));

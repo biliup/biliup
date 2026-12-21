@@ -7,14 +7,19 @@
 //! 每次改分派 `epoch` +1，节点重连时按它对账。
 
 use super::model::{Account, DesiredRoom, DesiredTemplate, RoomSpec, TemplateSpec};
-use crate::server::errors::{AppError, AppResult};
+use super::store::db_error;
+use crate::server::errors::AppResult;
 use crate::server::infrastructure::connection_pool::ConnectionPool;
 use error_stack::ResultExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-fn db_error(what: &'static str) -> AppError {
-    AppError::Custom(format!("fleet database: {what}"))
+fn set_clause(columns: &str) -> String {
+    columns
+        .split(',')
+        .map(|column| format!("{} = ?", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn to_json<T: Serialize>(value: &Option<T>) -> Option<String> {
@@ -193,11 +198,7 @@ pub async fn update_template(
     spec: &TemplateSpec,
     now: i64,
 ) -> AppResult<Option<Template>> {
-    let assignments = TEMPLATE_COLUMNS
-        .split(',')
-        .map(|column| format!("{} = ?", column.trim()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let assignments = set_clause(TEMPLATE_COLUMNS);
     let sql = format!(
         "UPDATE fleet_templates SET {assignments}, updated_at = ? WHERE id = ? RETURNING *"
     );
@@ -410,6 +411,7 @@ pub async fn room(pool: &ConnectionPool, id: i64) -> AppResult<Option<Room>> {
 }
 
 /// 新建房间。`node_id` 非空时直接分派给它（新房间没有上一台，不用等释放）。
+#[cfg(test)]
 pub async fn insert_room(
     pool: &ConnectionPool,
     spec: &RoomSpec,
@@ -421,7 +423,7 @@ pub async fn insert_room(
     insert_room_with(pool, spec, template_id, node_id, paused, &[], now).await
 }
 
-/// [`insert_room`]，同时写上房间要求的标签（调用方先 [`super::labels::normalize`]）
+/// 新建房间，同时写上房间要求的标签（调用方先 [`super::labels::normalize`]）
 pub async fn insert_room_with(
     pool: &ConnectionPool,
     spec: &RoomSpec,
@@ -531,6 +533,7 @@ pub(super) async fn import_recording(
 }
 
 /// 改录制设置与模板，不动分派。已删除（等释放）的房间不能改。
+#[cfg(test)]
 pub async fn update_room(
     pool: &ConnectionPool,
     id: i64,
@@ -541,7 +544,7 @@ pub async fn update_room(
     update_room_with(pool, id, spec, template_id, None, now).await
 }
 
-/// [`update_room`]；`required_labels` 为 `Some` 时一并改房间要求的标签，`None` 保留原值
+/// 改录制设置与模板；`required_labels` 为 `Some` 时一并改房间要求的标签，`None` 保留原值
 pub async fn update_room_with(
     pool: &ConnectionPool,
     id: i64,
@@ -550,11 +553,7 @@ pub async fn update_room_with(
     required_labels: Option<&[String]>,
     now: i64,
 ) -> AppResult<Result<Option<Room>, UrlTaken>> {
-    let assignments = ROOM_SPEC_COLUMNS
-        .split(',')
-        .map(|column| format!("{} = ?", column.trim()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let assignments = set_clause(ROOM_SPEC_COLUMNS);
     let sql = format!(
         "UPDATE fleet_rooms SET {assignments}, template_id = ?, \
          required_labels = COALESCE(?, required_labels), updated_at = ? \
@@ -647,6 +646,7 @@ async fn write_assignment(
 
 /// 改派房间。`version` 是控制面此刻的期望状态版本号：上一台发来的版本号大于它的 Ack 才能确认释放。
 /// 房间不存在或已删除时返回 `None`；已经分派给 `target` 时原样返回。
+#[cfg(test)]
 pub async fn assign_room(
     pool: &ConnectionPool,
     id: i64,
@@ -1040,18 +1040,8 @@ pub async fn node_has_account(pool: &ConnectionPool, node: i64, mid: u64) -> App
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::fleet::FLEET_MIGRATOR;
     use crate::server::fleet::store;
-    use crate::server::infrastructure::connection_pool::ConnectionManager;
-
-    async fn pool() -> (tempfile::TempDir, ConnectionPool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
-        (dir, pool)
-    }
+    use crate::server::fleet::test_support::fleet_pool as pool;
 
     async fn node(pool: &ConnectionPool, key: &str) -> i64 {
         let (token, secret) = store::create_token(pool, None, 1, 10_000).await.unwrap();

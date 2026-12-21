@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 mod acfun;
 mod afreecatv;
+mod archive;
 mod bigo;
 mod bilibili;
 mod cc;
@@ -606,6 +607,30 @@ pub fn media_ext_from_url(input: &str) -> Option<String> {
     }
 
     None
+}
+
+pub(super) fn parse_ytdlp_stdout(
+    stdout: &[u8],
+    error_prefix: &str,
+) -> LiveResult<Option<serde_json::Value>> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stdout = stdout.trim();
+    if stdout.is_empty() || stdout == "null" {
+        return Ok(None);
+    }
+    serde_json::from_str(stdout)
+        .map(Some)
+        .map_err(|err| LiveError::custom(format!("{error_prefix}: {err}")))
+}
+
+pub(super) fn string_field(entry: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        entry
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
 }
 
 #[cfg(test)]

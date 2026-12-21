@@ -4,9 +4,10 @@
 //! `sort_season_episodes` 的实现。响应结构体只声明用得到的字段，其余字段收进
 //! `extra`，B 站新增字段不会导致解析失败。
 
+use crate::deserialize_null_default as null_as_default;
 use crate::error::{Kind, Result};
 use crate::uploader::bilibili::{BiliBili, Vid};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -14,14 +15,6 @@ const MEMBER_HOST: &str = "https://member.bilibili.com";
 const API_HOST: &str = "https://api.bilibili.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SORT_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 /// `list_seasons` 的返回：一页合集。
 #[derive(Debug, Clone, Serialize, Deserialize)]

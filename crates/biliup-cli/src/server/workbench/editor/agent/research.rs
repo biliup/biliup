@@ -1,46 +1,21 @@
 //! Provider-neutral page reading and the current renderer's own documentation.
-use super::super::{self as editor, Error, text_model::conversation::Tool};
-use super::{service::Service, views};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
+use super::{ToolSpec, all_tools, begin_turn_tx, service::Service, views};
 use serde_json::{Value, json};
 use sqlx::Row;
 use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-research-tools.json"
     )))
-    .expect("research tools")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("research schema"),
-            )
-        })
-        .collect()
 });
 static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_PAGE: usize = 2 * 1024 * 1024;
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 fn page(text: &str, args: &Value) -> Result<Value, Error> {
     let from = args["from"].as_u64().unwrap_or(0) as usize;
@@ -68,11 +43,7 @@ impl Service {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, Error> {
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知资料工具"))?
-            .validate(args)
-            .map_err(|e| invalid(format!("资料读取参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知资料工具", "资料读取参数无效：")?;
         if cancel.is_cancelled() {
             return Err(invalid("助手已停止"));
         }
@@ -256,19 +227,7 @@ impl Service {
                 ))
             ),
             Some(value) if value == "tools" || value.starts_with("tools/") => {
-                let mut tools = super::planner::tools();
-                tools.extend(super::plan::tools());
-                tools.extend(super::views::tools());
-                tools.extend(super::analysis::tools());
-                tools.extend(super::speech::tools());
-                tools.extend(super::create::tools());
-                tools.extend(super::downloads::tools());
-                tools.extend(super::exports::tools());
-                tools.extend(super::library::tools());
-                tools.extend(super::capture::tools());
-                tools.extend(super::brand::tools());
-                tools.extend(self::tools());
-                tools.push(super::review::tool());
+                let mut tools = all_tools();
                 if let Some(name) = value.strip_prefix("tools/") {
                     tools.retain(|tool| tool.name == name);
                     if tools.is_empty() {
@@ -347,11 +306,7 @@ pub(super) async fn save_source(
     }
     let id = editor::generate::random_id().map_err(invalid)?;
     let now = editor::now_ms();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let running:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_agent_turns WHERE id=? AND project_id=? AND status='running')").bind(turn).bind(project).fetch_one(&mut *tx).await?;
-    if !running || cancel.is_cancelled() {
-        return Err(invalid("助手已停止"));
-    }
+    let mut tx = begin_turn_tx(pool, project, turn, Some(cancel), None).await?;
     sqlx::query("INSERT INTO editor_web_sources(id,project_id,turn_id,requested_url,final_url,content_type,data_json,created_at) VALUES(?,?,?,?,?,?,?,?)").bind(&id).bind(project).bind(turn).bind(url).bind(final_url).bind(mime).bind(data.to_string()).bind(now).execute(&mut *tx).await?;
     // Keep at most forty snapshots and sixteen MiB per project, evicting the oldest first.
     let rows=sqlx::query("SELECT id,length(CAST(data_json AS BLOB)) AS bytes FROM editor_web_sources WHERE project_id=? ORDER BY created_at DESC,id DESC").bind(project).fetch_all(&mut *tx).await?;

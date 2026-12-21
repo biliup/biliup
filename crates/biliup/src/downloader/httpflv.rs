@@ -47,7 +47,6 @@ pub async fn parse_flv(
     mut segment: Segmentable,
     mut preview: Option<PreviewSink>,
 ) -> crate::downloader::error::Result<()> {
-    // println!("parse_flv Segment: {:?}", segment);
     let previous_tag_size = connection.read_frame(4).await?;
     if truncated(&previous_tag_size, 4) {
         return Err(crate::downloader::error::Error::NomIncomplete(
@@ -106,10 +105,12 @@ fn track_index(tag_type: TagType) -> Option<usize> {
     }
 }
 
+type CachedTag = (u64, TagHeader, Bytes, Bytes);
+
 /// 写盘循环的 GOP 缓存：tag 先攒着，遇到下一个关键帧或连接结束时整组落盘。
 #[derive(Default)]
 struct GopCache {
-    tags: Vec<(u64, TagHeader, Bytes, Bytes)>,
+    tags: Vec<CachedTag>,
     /// 当前分段内此前写出的最大单调时间戳（`None` 表示当前分段尚未写出过任何 tag）。
     prev_timestamp: Option<u64>,
     /// 当前分段内音频、视频各自上一个写出的单调时间戳，见 [`track_index`]。
@@ -123,11 +124,41 @@ impl GopCache {
             .any(|(_, h, _, _)| matches!(h.tag_type, TagType::Audio | TagType::Video))
     }
 
+    fn push_rebased(&mut self, cached: &CachedTag, segment_ts_base: u64) {
+        let (pts, hdr, body, prev_size) = cached;
+        self.tags
+            .push(((*pts).max(segment_ts_base), *hdr, body.clone(), prev_size.clone()));
+    }
+
+    fn upsert_header(&mut self, tag_type: TagType, entry: CachedTag) {
+        if let Some(slot) = self.tags.iter_mut().find(|(_, h, _, _)| h.tag_type == tag_type) {
+            *slot = entry;
+        } else {
+            self.tags.push(entry);
+        }
+    }
+
     /// 切出新分段文件时重置输出时间戳状态，避免新分段开头补写的 `timestamp = 0` 头部标签
     /// 与上一分段末尾时间戳比较而误报 `Non-monotonous DTS in output stream`。
     fn reset_timestamps(&mut self) {
         self.prev_timestamp = None;
         self.prev_track_timestamp = [None, None];
+    }
+
+    fn begin_segment_rotation(
+        &mut self,
+        segment: &mut Segmentable,
+        segment_ts_base: &mut u64,
+        pts_ms: u64,
+        has_written_nonzero_pts: &mut bool,
+    ) {
+        segment.set_start_time(Duration::from_millis(pts_ms));
+        *has_written_nonzero_pts = pts_ms != 0;
+        segment.set_size_position(9 + 4);
+        if pts_ms.saturating_sub(*segment_ts_base) >= SEGMENT_REBASE_THRESHOLD {
+            *segment_ts_base = pts_ms.saturating_sub(HIGH_ORIGIN_BASE_MS);
+        }
+        self.reset_timestamps();
     }
 
     fn write_to(
@@ -615,25 +646,15 @@ async fn read_tags(
                 create_new = true;
             } else {
                 // 当前分段尚未写入任何媒体帧（例如刚由 AAC 序列头切段）：原地替换缓存中的视频序列头，不重复切段
-                if let Some(slot) = gop
-                    .tags
-                    .iter_mut()
-                    .find(|(_, h, _, _)| h.tag_type == TagType::Video)
-                {
-                    *slot = (
+                gop.upsert_header(
+                    TagType::Video,
+                    (
                         pts_ms.max(*segment_ts_base),
                         tag_header,
                         bytes.clone(),
                         previous_tag_size.clone(),
-                    );
-                } else {
-                    gop.tags.push((
-                        pts_ms.max(*segment_ts_base),
-                        tag_header,
-                        bytes.clone(),
-                        previous_tag_size.clone(),
-                    ));
-                }
+                    ),
+                );
                 continue;
             }
         }
@@ -641,25 +662,15 @@ async fn read_tags(
         if aac_sequence_changed {
             if !segment_has_media {
                 // 刚因视频序列头变化切出新分段、尚未收到任何媒体帧：直接替换新分段开头的 AAC 序列头
-                if let Some(slot) = gop
-                    .tags
-                    .iter_mut()
-                    .find(|(_, h, _, _)| h.tag_type == TagType::Audio)
-                {
-                    *slot = (
+                gop.upsert_header(
+                    TagType::Audio,
+                    (
                         pts_ms.max(*segment_ts_base),
                         tag_header,
                         bytes.clone(),
                         previous_tag_size.clone(),
-                    );
-                } else {
-                    gop.tags.push((
-                        pts_ms.max(*segment_ts_base),
-                        tag_header,
-                        bytes.clone(),
-                        previous_tag_size.clone(),
-                    ));
-                }
+                    ),
+                );
                 continue;
             }
             if video_sequence_header.is_none() {
@@ -669,32 +680,17 @@ async fn read_tags(
                 }
                 segment.set_time_position(Duration::from_millis(pts_ms));
                 gop.write_to(out, segment, *segment_ts_base)?;
-                segment.set_start_time(Duration::from_millis(pts_ms));
-                has_written_nonzero_pts = pts_ms != 0;
-                segment.set_size_position(9 + 4);
-                if pts_ms.saturating_sub(*segment_ts_base) >= SEGMENT_REBASE_THRESHOLD {
-                    *segment_ts_base = pts_ms.saturating_sub(HIGH_ORIGIN_BASE_MS);
+                gop.begin_segment_rotation(
+                    segment,
+                    segment_ts_base,
+                    pts_ms,
+                    &mut has_written_nonzero_pts,
+                );
+                if let Some(meta) = on_meta_data.as_ref() {
+                    gop.push_rebased(meta, *segment_ts_base);
                 }
-                gop.reset_timestamps();
-                if let Some((meta_pts, meta_header, meta_bytes, previous_meta_tag_size)) =
-                    on_meta_data.as_ref()
-                {
-                    gop.tags.push((
-                        (*meta_pts).max(*segment_ts_base),
-                        *meta_header,
-                        meta_bytes.clone(),
-                        previous_meta_tag_size.clone(),
-                    ));
-                }
-                if let Some((aac_pts, aac_header, aac_bytes, aac_prev_tag_size)) =
-                    aac_sequence_header.as_ref()
-                {
-                    gop.tags.push((
-                        (*aac_pts).max(*segment_ts_base),
-                        *aac_header,
-                        aac_bytes.clone(),
-                        aac_prev_tag_size.clone(),
-                    ));
+                if let Some(aac) = aac_sequence_header.as_ref() {
+                    gop.push_rebased(aac, *segment_ts_base);
                 }
                 info!("{} splitting.{segment:?}", out.file.file_name);
                 out.create_new()?;
@@ -729,52 +725,30 @@ async fn read_tags(
 
                 let mut split_injected_video_header = false;
                 if segment.needed() || create_new {
-                    segment.set_start_time(Duration::from_millis(pts_ms));
-                    has_written_nonzero_pts = pts_ms != 0;
-                    segment.set_size_position(9 + 4);
-                    if pts_ms.saturating_sub(*segment_ts_base) >= SEGMENT_REBASE_THRESHOLD {
-                        *segment_ts_base = pts_ms.saturating_sub(HIGH_ORIGIN_BASE_MS);
-                    }
-                    gop.reset_timestamps();
+                    gop.begin_segment_rotation(
+                        segment,
+                        segment_ts_base,
+                        pts_ms,
+                        &mut has_written_nonzero_pts,
+                    );
                     pending_new_aac_header = false;
 
                     // 开启新分段时补齐已捕获的头部标签。这些头部并非所有直播流都具备
                     // （例如纯视频流没有 AAC 序列头，部分流缺少 onMetaData 脚本标签），
                     // 缺失时跳过并告警，而不是像原先那样直接 expect/panic 中断录制。
                     // onMetaData
-                    if let Some((meta_pts, meta_header, meta_bytes, previous_meta_tag_size)) =
-                        on_meta_data.as_ref()
-                    {
-                        gop.tags.push((
-                            (*meta_pts).max(*segment_ts_base),
-                            *meta_header,
-                            meta_bytes.clone(),
-                            previous_meta_tag_size.clone(),
-                        ));
+                    if let Some(meta) = on_meta_data.as_ref() {
+                        gop.push_rebased(meta, *segment_ts_base);
                     } else {
                         warn!("onMetaData not found before segmenting; new segment will omit it.");
                     }
                     // AACSequenceHeader
-                    if let Some((aac_pts, aac_header, aac_bytes, aac_prev_tag_size)) =
-                        aac_sequence_header.as_ref()
-                    {
-                        gop.tags.push((
-                            (*aac_pts).max(*segment_ts_base),
-                            *aac_header,
-                            aac_bytes.clone(),
-                            aac_prev_tag_size.clone(),
-                        ));
+                    if let Some(aac) = aac_sequence_header.as_ref() {
+                        gop.push_rebased(aac, *segment_ts_base);
                     }
                     // 新分段带上当前的视频序列头（H.264 / HEVC / AV1 的编码配置记录）。
-                    if let Some((video_pts, video_header, video_bytes, video_prev_tag_size)) =
-                        video_sequence_header.as_ref()
-                    {
-                        gop.tags.push((
-                            (*video_pts).max(*segment_ts_base),
-                            *video_header,
-                            video_bytes.clone(),
-                            video_prev_tag_size.clone(),
-                        ));
+                    if let Some(video) = video_sequence_header.as_ref() {
+                        gop.push_rebased(video, *segment_ts_base);
                         split_injected_video_header = true;
                     } else {
                         warn!(
@@ -800,15 +774,8 @@ async fn read_tags(
                     && tag_header.tag_type == TagType::Audio
                     && !is_aac_sequence_header
                 {
-                    if let Some((aac_pts, aac_header, aac_bytes, aac_prev_tag_size)) =
-                        aac_sequence_header.as_ref()
-                    {
-                        gop.tags.push((
-                            (*aac_pts).max(*segment_ts_base),
-                            *aac_header,
-                            aac_bytes.clone(),
-                            aac_prev_tag_size.clone(),
-                        ));
+                    if let Some(aac) = aac_sequence_header.as_ref() {
+                        gop.push_rebased(aac, *segment_ts_base);
                     }
                     pending_new_aac_header = false;
                 }
@@ -862,14 +829,10 @@ impl Connection {
         &mut self,
         chunk_size: usize,
     ) -> crate::downloader::error::Result<Bytes> {
-        // let mut buf = [0u8; 8 * 1024];
         loop {
             if chunk_size <= self.buffer.len() {
                 return Ok(self.buffer.split_to(chunk_size).freeze());
             }
-            // BytesMut::with_capacity(0).deref_mut()
-            // tokio::fs::File::open("").read()
-            // self.resp.chunk()
             match timeout(Duration::from_secs(30), self.resp.chunk()).await? {
                 Ok(Some(chunk)) => {
                     self.buffer.put(chunk);
@@ -881,16 +844,6 @@ impl Connection {
                     return Err(err.into());
                 }
             }
-            // let n = match self.resp.read(&mut buf).await {
-            //     Ok(n) => n,
-            //     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            //     Err(e) => return Err(e),
-            // };
-
-            // if n == 0 {
-            //     return Ok(self.buffer.split().freeze());
-            // }
-            // self.buffer.put_slice(&buf[..n]);
         }
     }
 }

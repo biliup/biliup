@@ -2,7 +2,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Button, Input, Toast, Tooltip, Typography } from '@douyinfe/semi-ui'
 import { IconDownload, IconFlag, IconHistory, IconScissors, IconSend } from '@douyinfe/semi-icons'
-import type { LiveStreamerEntity } from '@/app/lib/api-streamer'
+import { errorText, type LiveStreamerEntity } from '@/app/lib/api-streamer'
 import { useMe } from '@/app/lib/use-me'
 import { formatSize } from '@/app/lib/use-dashboard'
 import { savedSelectionEditorHref } from '@/app/lib/workbench'
@@ -23,10 +23,6 @@ import styles from './markers.module.scss'
 const TOAST_MS = 6000
 const TOAST_DONE_MS = 1800
 const MAX_LABEL_CHARS = 100
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 /** 本场标记数（主播卡片、监视器小窗）；0 个不显示 */
 export function MarkerCount({

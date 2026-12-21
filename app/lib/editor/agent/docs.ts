@@ -3,7 +3,7 @@
 // edit model, hard rules, how to find more); the details of each area come from docs_read {topic}
 // when the agent first needs them. Tool descriptions say how to call each tool; these docs say how
 // the pieces fit (fields, examples, limits). Model-facing: no decision ids here.
-import { COMPONENTS, WORD_STYLES, TEXT_STYLES, UNDRAWN_COMPONENTS, SPRING_DOC, GRAPHIC_LIBS_DOC } from "../core";
+import { COMPONENTS, WORD_STYLES, TEXT_STYLES, UNDRAWN_COMPONENTS, GRAPHIC_LIBS_DOC } from "../core";
 import { EFFECTS, LOOKS } from "../core/visual/fx";
 const EDITS_DOC = "Read docs_read topic edits for the exact current JSON schema. Times are project frames; use the project revision last read.";
 
@@ -165,8 +165,6 @@ export function docsRead(topic: unknown, libs?: Readonly<Record<string, string>>
   return { text: `topic must be one of: ${DOC_TOPICS.map((t) => `${t} (${DOCS[t].summary})`).join("; ")}.`, isError: true };
 }
 
-/** Every doc's text, for tests that check what the agent can learn. */
-export const ALL_DOCS = DOC_TOPICS.map((t) => DOCS[t].body).join("\n");
 
 export function agentDocs(topic?:string,libs?:Readonly<Record<string,string>>){
  if(!topic)return {topics:DOC_TOPICS.map(id=>({id,title:DOCS[id].title,summary:DOCS[id].summary}))};

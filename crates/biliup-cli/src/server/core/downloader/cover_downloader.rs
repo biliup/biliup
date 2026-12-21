@@ -1,3 +1,4 @@
+use crate::server::common::util::write_file_atomically;
 use crate::server::errors::{AppError, AppResult};
 use axum::http::HeaderValue;
 use axum::http::header::{CONTENT_TYPE, USER_AGENT};
@@ -6,7 +7,6 @@ use error_stack::ResultExt;
 use reqwest::header::HeaderMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{error, info, instrument};
 use url::Url;
 
@@ -14,8 +14,6 @@ const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COVER_DIMENSION: u32 = 8192;
 const MAX_COVER_PIXELS: u64 = 33_554_432;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
-
-static COVER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 支持的图片格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,20 +258,10 @@ async fn write_atomically(
     ext: &str,
     bytes: &[u8],
 ) -> AppResult<PathBuf> {
-    let seq = COVER_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = dir.join(format!(
-        ".{filename}.{}.{seq}.{ext}.part",
-        std::process::id()
-    ));
     let final_path = dir.join(format!("{filename}.{ext}"));
-    if let Err(e) = tokio::fs::write(&temp_path, bytes).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(e).change_context_lazy(|| AppError::Custom(String::from("写入文件失败")));
-    }
-    if let Err(e) = tokio::fs::rename(&temp_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(e).change_context_lazy(|| AppError::Custom(String::from("保存封面文件失败")));
-    }
+    write_file_atomically(&final_path, bytes)
+        .await
+        .change_context_lazy(|| AppError::Custom(String::from("保存封面文件失败")))?;
     Ok(final_path)
 }
 

@@ -980,54 +980,14 @@ fn dispatch_discovery_video_read<'a>(
                     "Writes extracted video subtitle to {}",
                     path.display()
                 ));
-            match check_write_gate(flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &Ok(pair.clone()),
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {
-                    let res = async {
-                        let client = load_api_client(Some(&rt.user_cookie), proxy, true)
-                            .map_err(AgentError::from)?;
-                        Box::pin(execute_video(&client, VideoArgs { action: read_action }))
-                            .await
-                            .map_err(AgentError::from)
-                    }
-                    .await;
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        false,
-                    );
-                    let (data, human) = res?;
-                    return Ok(CommandDispatchOutcome::Structured { data, human });
-                }
-                Err(err) => {
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &Err(err.clone()),
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
+            return run_gated_write(rt, flags, spec, move |_gate| async move {
+                let client = load_api_client(Some(&rt.user_cookie), proxy, true)
+                    .map_err(AgentError::from)?;
+                Box::pin(execute_video(&client, VideoArgs { action: read_action }))
+                    .await
+                    .map_err(AgentError::from)
+            })
+            .await;
         }
         let client =
             load_api_client(Some(&rt.user_cookie), proxy, true).map_err(AgentError::from)?;
@@ -1043,22 +1003,18 @@ fn dispatch_discovery_video_write<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = video_write_audit_meta(&write_action);
-        let res = Box::pin(video_write_cli::run(
+    let audit_meta = video_write_audit_meta(&write_action);
+    run_audited(
+        rt,
+        flags,
+        audit_meta,
+        Box::pin(video_write_cli::run(
             VideoWriteArgs {
                 action: write_action,
             },
             &rt.creator_ctx,
-        ))
-        .await
-        .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+        )),
+    )
 }
 
 fn dispatch_discovery_user<'a>(
@@ -1066,31 +1022,28 @@ fn dispatch_discovery_user<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if is_web_admin_action(&action) {
-            let audit_meta = match &action {
-                UserAction::ResetPassword { username } => {
-                    Some(("user.reset-password", username.clone()))
-                }
-                _ => None,
-            };
-            let res =
-                Box::pin(crate::web_user_cli::run_structured(action, &rt.work_dir, flags)).await;
-            if let Some((act, target)) = audit_meta {
-                rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+    if is_web_admin_action(&action) {
+        let audit_meta = match &action {
+            UserAction::ResetPassword { username } => {
+                Some(("user.reset-password", username.clone()))
             }
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        } else {
-            let allow_guest = user_bili_allows_guest(&action);
-            let client = load_api_client(Some(&rt.user_cookie), proxy, allow_guest)
-                .map_err(AgentError::from)?;
-            let (data, human) = Box::pin(execute_user_bili(&client, action))
-                .await
-                .map_err(AgentError::from)?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
+            _ => None,
+        };
+        return run_audited(
+            rt,
+            flags,
+            audit_meta,
+            Box::pin(crate::web_user_cli::run_structured(action, &rt.work_dir, flags)),
+        );
+    }
+    Box::pin(async move {
+        let allow_guest = user_bili_allows_guest(&action);
+        let client = load_api_client(Some(&rt.user_cookie), rt.proxy.as_deref(), allow_guest)
+            .map_err(AgentError::from)?;
+        let (data, human) = Box::pin(execute_user_bili(&client, action))
+            .await
+            .map_err(AgentError::from)?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
     })
 }
 
@@ -1099,16 +1052,71 @@ fn dispatch_community<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
+    let proxy = rt.proxy.as_deref();
     match cmd {
         Commands::History(args) => dispatch_community_history(args, rt, flags),
-        Commands::Watchlater(args) => dispatch_community_watchlater(args, rt, flags),
-        Commands::Favorite(args) => dispatch_community_favorite(args, rt, flags),
+        Commands::Watchlater(args) => {
+            let spec = watchlater_write_spec(&args.action);
+            let user_cookie = rt.user_cookie.clone();
+            dispatch_community_simple(spec, rt, flags, move |gate| {
+                watchlater_cli::run(args, user_cookie, proxy, gate)
+            })
+        }
+        Commands::Favorite(args) => {
+            let spec = favorite_write_spec(&args.action);
+            let user_cookie = rt.user_cookie.clone();
+            dispatch_community_simple(spec, rt, flags, move |gate| {
+                favorite_cli::run(args, user_cookie, proxy, gate)
+            })
+        }
         Commands::Comment(args) => dispatch_community_comment(args, rt, flags),
-        Commands::Danmaku(args) => dispatch_community_danmaku(args, rt, flags),
-        Commands::Dynamic(args) => dispatch_community_dynamic(args, rt, flags),
-        Commands::Message(args) => dispatch_community_message(args, rt, flags),
+        Commands::Danmaku(args) => {
+            let spec = danmaku_write_spec(&args.action);
+            let user_cookie = rt.user_cookie.clone();
+            dispatch_community_simple(spec, rt, flags, move |gate| {
+                danmaku_cli::run(args, user_cookie, proxy, gate)
+            })
+        }
+        Commands::Dynamic(args) => {
+            let spec = dynamic_write_spec(&args.action);
+            let user_cookie = rt.user_cookie.clone();
+            dispatch_community_simple(spec, rt, flags, move |gate| {
+                dynamic_cli::run(args, user_cookie, proxy, gate)
+            })
+        }
+        Commands::Message(args) => {
+            let spec = message_write_spec(&args.action);
+            let user_cookie = rt.user_cookie.clone();
+            dispatch_community_simple(spec, rt, flags, move |gate| {
+                message_cli::run(args, user_cookie, proxy, gate)
+            })
+        }
         Commands::Analytics(args) => dispatch_community_analytics(args, rt, flags),
         _ => unreachable!("non-community command routed to dispatch_community"),
+    }
+}
+
+fn dispatch_community_simple<'a, F, Fut>(
+    spec: Option<WriteActionSpec>,
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+    run: F,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>>
+where
+    F: FnOnce(WriteGate) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = AppResult<(Value, String)>> + Send + 'a,
+{
+    if let Some(spec) = spec {
+        run_gated_write(rt, flags, spec, move |gate| async move {
+            Box::pin(run(gate)).await.map_err(AgentError::from)
+        })
+    } else {
+        Box::pin(async move {
+            let (data, human) = Box::pin(run(WriteGate::default()))
+                .await
+                .map_err(AgentError::from)?;
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        })
     }
 }
 
@@ -1120,57 +1128,20 @@ fn dispatch_community_history<'a>(
     Box::pin(async move {
         let proxy = rt.proxy.as_deref();
         if let Some(spec) = history_write_spec(&args.action) {
-            match check_write_gate(flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    let res = Ok(pair.clone());
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {
-                    let res = Box::pin(history_cli::run_with_config_dir(
-                        args,
-                        rt.user_cookie.clone(),
-                        proxy,
-                        WriteGate::confirmed(),
-                        &rt.config_dir,
-                    ))
-                    .await
-                    .map_err(AgentError::from);
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        false,
-                    );
-                    let (data, human) = res?;
-                    return Ok(CommandDispatchOutcome::Structured { data, human });
-                }
-                Err(err) => {
-                    let res: AgentResult<(Value, String)> = Err(err.clone());
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
+            let config_dir = rt.config_dir.clone();
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_write(rt, flags, spec, move |gate| async move {
+                Box::pin(history_cli::run_with_config_dir(
+                    args,
+                    user_cookie,
+                    proxy,
+                    gate,
+                    &config_dir,
+                ))
+                .await
+                .map_err(AgentError::from)
+            })
+            .await;
         }
         let (data, human) = if matches!(args.action, HistoryAction::SearchLocal { .. }) {
             history_cli::execute_local(&args, &rt.config_dir).map_err(AgentError::from)?
@@ -1185,62 +1156,6 @@ fn dispatch_community_history<'a>(
             .await
             .map_err(AgentError::from)?
         };
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
-}
-
-fn dispatch_community_watchlater<'a>(
-    args: crate::agent_domains_community::WatchlaterArgs,
-    rt: &'a ResolvedRuntime,
-    flags: &'a GlobalAgentFlags,
-) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if let Some(spec) = watchlater_write_spec(&args.action) {
-            let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
-                Box::pin(watchlater_cli::run(args, user_cookie, proxy, gate))
-                    .await
-                    .map_err(AgentError::from)
-            })
-            .await;
-        }
-        let (data, human) = Box::pin(watchlater_cli::run(
-            args,
-            rt.user_cookie.clone(),
-            proxy,
-            WriteGate::default(),
-        ))
-        .await
-        .map_err(AgentError::from)?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
-}
-
-fn dispatch_community_favorite<'a>(
-    args: crate::agent_domains_community::FavoriteArgs,
-    rt: &'a ResolvedRuntime,
-    flags: &'a GlobalAgentFlags,
-) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if let Some(spec) = favorite_write_spec(&args.action) {
-            let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
-                Box::pin(favorite_cli::run(args, user_cookie, proxy, gate))
-                    .await
-                    .map_err(AgentError::from)
-            })
-            .await;
-        }
-        let (data, human) = Box::pin(favorite_cli::run(
-            args,
-            rt.user_cookie.clone(),
-            proxy,
-            WriteGate::default(),
-        ))
-        .await
-        .map_err(AgentError::from)?;
         Ok(CommandDispatchOutcome::Structured { data, human })
     })
 }
@@ -1261,7 +1176,7 @@ fn dispatch_community_comment<'a>(
             );
             let config_dir = rt.config_dir.clone();
             let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
+            return run_gated_write(rt, flags, spec, move |gate| async move {
                 if is_local_draft {
                     comment_cli::execute_draft_local(&args, &config_dir).map_err(AgentError::from)
                 } else {
@@ -1300,90 +1215,6 @@ fn dispatch_community_comment<'a>(
     })
 }
 
-fn dispatch_community_danmaku<'a>(
-    args: crate::agent_domains_community::DanmakuArgs,
-    rt: &'a ResolvedRuntime,
-    flags: &'a GlobalAgentFlags,
-) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if let Some(spec) = danmaku_write_spec(&args.action) {
-            let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
-                Box::pin(danmaku_cli::run(args, user_cookie, proxy, gate))
-                    .await
-                    .map_err(AgentError::from)
-            })
-            .await;
-        }
-        let (data, human) = Box::pin(danmaku_cli::run(
-            args,
-            rt.user_cookie.clone(),
-            proxy,
-            WriteGate::default(),
-        ))
-        .await
-        .map_err(AgentError::from)?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
-}
-
-fn dispatch_community_dynamic<'a>(
-    args: crate::agent_domains_community::DynamicArgs,
-    rt: &'a ResolvedRuntime,
-    flags: &'a GlobalAgentFlags,
-) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if let Some(spec) = dynamic_write_spec(&args.action) {
-            let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
-                Box::pin(dynamic_cli::run(args, user_cookie, proxy, gate))
-                    .await
-                    .map_err(AgentError::from)
-            })
-            .await;
-        }
-        let (data, human) = Box::pin(dynamic_cli::run(
-            args,
-            rt.user_cookie.clone(),
-            proxy,
-            WriteGate::default(),
-        ))
-        .await
-        .map_err(AgentError::from)?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
-}
-
-fn dispatch_community_message<'a>(
-    args: crate::agent_domains_community::MessageArgs,
-    rt: &'a ResolvedRuntime,
-    flags: &'a GlobalAgentFlags,
-) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if let Some(spec) = message_write_spec(&args.action) {
-            let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |gate| async move {
-                Box::pin(message_cli::run(args, user_cookie, proxy, gate))
-                    .await
-                    .map_err(AgentError::from)
-            })
-            .await;
-        }
-        let (data, human) = Box::pin(message_cli::run(
-            args,
-            rt.user_cookie.clone(),
-            proxy,
-            WriteGate::default(),
-        ))
-        .await
-        .map_err(AgentError::from)?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
-}
-
 fn dispatch_community_analytics<'a>(
     args: crate::agent_domains_community::AnalyticsArgs,
     rt: &'a ResolvedRuntime,
@@ -1394,7 +1225,7 @@ fn dispatch_community_analytics<'a>(
         if let Some(spec) = analytics_write_spec(&args.action) {
             let config_dir = rt.config_dir.clone();
             let user_cookie = rt.user_cookie.clone();
-            return run_gated_community_write(rt, flags, spec, |_gate| async move {
+            return run_gated_write(rt, flags, spec, move |_gate| async move {
                 Box::pin(analytics_cli::run_with_config_dir(
                     args,
                     user_cookie,
@@ -1448,31 +1279,20 @@ fn dispatch_creator_template<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            TemplateAction::Create { template_name, .. } => {
-                Some(("template.create", template_name.clone()))
-            }
-            TemplateAction::Update { id_or_name, .. } => {
-                Some(("template.update", id_or_name.clone()))
-            }
-            TemplateAction::Delete { id_or_name } => Some(("template.delete", id_or_name.clone())),
-            TemplateAction::Export {
-                id_or_name,
-                output: Some(_),
-                ..
-            } => Some(("template.export", id_or_name.clone())),
-            _ => None,
-        };
-        let res = Box::pin(template_cli::run(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+    let audit_meta = match &args.action {
+        TemplateAction::Create { template_name, .. } => {
+            Some(("template.create", template_name.clone()))
         }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+        TemplateAction::Update { id_or_name, .. } => Some(("template.update", id_or_name.clone())),
+        TemplateAction::Delete { id_or_name } => Some(("template.delete", id_or_name.clone())),
+        TemplateAction::Export {
+            id_or_name,
+            output: Some(_),
+            ..
+        } => Some(("template.export", id_or_name.clone())),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(template_cli::run(args, &rt.creator_ctx)))
 }
 
 fn dispatch_creator_live<'a>(
@@ -1480,31 +1300,16 @@ fn dispatch_creator_live<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            LiveAction::UpdateRoom { room_id, .. } => Some((
-                "live.update-room",
-                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-            )),
-            LiveAction::Start { room_id, .. } => Some((
-                "live.start",
-                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-            )),
-            LiveAction::Stop { room_id, .. } => Some((
-                "live.stop",
-                room_id.map_or_else(|| "my-room".into(), |r| r.to_string()),
-            )),
-            _ => None,
-        };
-        let res = Box::pin(live_cli::run(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let room_target = |room_id: &Option<u64>| {
+        room_id.map_or_else(|| "my-room".into(), |r| r.to_string())
+    };
+    let audit_meta = match &args.action {
+        LiveAction::UpdateRoom { room_id, .. } => Some(("live.update-room", room_target(room_id))),
+        LiveAction::Start { room_id, .. } => Some(("live.start", room_target(room_id))),
+        LiveAction::Stop { room_id, .. } => Some(("live.stop", room_target(room_id))),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(live_cli::run(args, &rt.creator_ctx)))
 }
 
 fn dispatch_creator_record<'a>(
@@ -1512,28 +1317,17 @@ fn dispatch_creator_record<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            RecordAction::Add { url, .. } => Some(("record.add", url.clone())),
-            RecordAction::Update { id_or_url, .. } => Some(("record.update", id_or_url.clone())),
-            RecordAction::Remove { id_or_url } => Some(("record.remove", id_or_url.clone())),
-            RecordAction::Pause { id_or_url } => Some(("record.pause", id_or_url.clone())),
-            RecordAction::Resume { id_or_url } => Some(("record.resume", id_or_url.clone())),
-            RecordAction::StartOnce { url, .. } => Some(("record.start-once", url.clone())),
-            RecordAction::Cleanup { older_than, .. } => {
-                Some(("record.cleanup", older_than.clone()))
-            }
-            _ => None,
-        };
-        let res = Box::pin(record_cli::run(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        RecordAction::Add { url, .. } => Some(("record.add", url.clone())),
+        RecordAction::Update { id_or_url, .. } => Some(("record.update", id_or_url.clone())),
+        RecordAction::Remove { id_or_url } => Some(("record.remove", id_or_url.clone())),
+        RecordAction::Pause { id_or_url } => Some(("record.pause", id_or_url.clone())),
+        RecordAction::Resume { id_or_url } => Some(("record.resume", id_or_url.clone())),
+        RecordAction::StartOnce { url, .. } => Some(("record.start-once", url.clone())),
+        RecordAction::Cleanup { older_than, .. } => Some(("record.cleanup", older_than.clone())),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(record_cli::run(args, &rt.creator_ctx)))
 }
 
 fn dispatch_creator_media<'a>(
@@ -1541,17 +1335,8 @@ fn dispatch_creator_media<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = media_audit_meta(&args.action);
-        let res = Box::pin(media_cli::run(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = media_audit_meta(&args.action);
+    run_audited(rt, flags, audit_meta, Box::pin(media_cli::run(args, &rt.creator_ctx)))
 }
 
 fn dispatch_creator_task<'a>(
@@ -1559,21 +1344,12 @@ fn dispatch_creator_task<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            TaskAction::Cancel { id, .. } => Some(("task.cancel", id.clone())),
-            TaskAction::Retry { id, .. } => Some(("task.retry", id.clone())),
-            _ => None,
-        };
-        let res = Box::pin(task_cli::run(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        TaskAction::Cancel { id, .. } => Some(("task.cancel", id.clone())),
+        TaskAction::Retry { id, .. } => Some(("task.retry", id.clone())),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(task_cli::run(args, &rt.creator_ctx)))
 }
 
 fn dispatch_creator_config<'a>(
@@ -1581,26 +1357,17 @@ fn dispatch_creator_config<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            ConfigAction::Set { key, .. } => Some(("config.set", key.clone())),
-            ConfigAction::Init { output, .. } => Some((
-                "config.init",
-                output
-                    .as_ref()
-                    .map_or_else(|| "config.toml".into(), |p| p.display().to_string()),
-            )),
-            _ => None,
-        };
-        let res = Box::pin(config_cli::run_config(args, &rt.creator_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        ConfigAction::Set { key, .. } => Some(("config.set", key.clone())),
+        ConfigAction::Init { output, .. } => Some((
+            "config.init",
+            output
+                .as_ref()
+                .map_or_else(|| "config.toml".into(), |p| p.display().to_string()),
+        )),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(config_cli::run_config(args, &rt.creator_ctx)))
 }
 
 fn dispatch_ext<'a>(
@@ -1654,22 +1421,13 @@ fn dispatch_ext_workflow<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            WorkflowSubcommand::Run { target, .. } => Some(("workflow.run", target.clone())),
-            WorkflowSubcommand::Resume { run_id } => Some(("workflow.resume", run_id.clone())),
-            WorkflowSubcommand::Init { target, .. } => Some(("workflow.init", target.clone())),
-            _ => None,
-        };
-        let res = Box::pin(workflow::run(args, &rt.ext_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        WorkflowSubcommand::Run { target, .. } => Some(("workflow.run", target.clone())),
+        WorkflowSubcommand::Resume { run_id } => Some(("workflow.resume", run_id.clone())),
+        WorkflowSubcommand::Init { target, .. } => Some(("workflow.init", target.clone())),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(workflow::run(args, &rt.ext_ctx)))
 }
 
 fn dispatch_ext_assistant<'a>(
@@ -1677,42 +1435,29 @@ fn dispatch_ext_assistant<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            AgentSubcommand::Profile { action } => match action {
-                ProfileSubcommand::Set { account, .. } => {
-                    Some(("agent.profile.set", account.clone()))
-                }
-                ProfileSubcommand::Delete { account } => {
-                    Some(("agent.profile.delete", account.clone()))
-                }
-                _ => None,
-            },
-            AgentSubcommand::Kb { action } => match action {
-                KbSubcommand::Add { title, .. } => Some(("agent.kb.add", title.clone())),
-                KbSubcommand::Remove { id } => Some(("agent.kb.remove", id.clone())),
-                _ => None,
-            },
-            AgentSubcommand::Approvals { action } => match action {
-                ApprovalsSubcommand::Approve { id, .. } => {
-                    Some(("agent.approvals.approve", id.clone()))
-                }
-                ApprovalsSubcommand::Reject { id, .. } => {
-                    Some(("agent.approvals.reject", id.clone()))
-                }
-                _ => None,
-            },
-            AgentSubcommand::ContextPack { .. } => None,
-        };
-        let res = Box::pin(assistant::run(args, &rt.ext_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        AgentSubcommand::Profile { action } => match action {
+            ProfileSubcommand::Set { account, .. } => Some(("agent.profile.set", account.clone())),
+            ProfileSubcommand::Delete { account } => {
+                Some(("agent.profile.delete", account.clone()))
+            }
+            _ => None,
+        },
+        AgentSubcommand::Kb { action } => match action {
+            KbSubcommand::Add { title, .. } => Some(("agent.kb.add", title.clone())),
+            KbSubcommand::Remove { id } => Some(("agent.kb.remove", id.clone())),
+            _ => None,
+        },
+        AgentSubcommand::Approvals { action } => match action {
+            ApprovalsSubcommand::Approve { id, .. } => {
+                Some(("agent.approvals.approve", id.clone()))
+            }
+            ApprovalsSubcommand::Reject { id, .. } => Some(("agent.approvals.reject", id.clone())),
+            _ => None,
+        },
+        AgentSubcommand::ContextPack { .. } => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(assistant::run(args, &rt.ext_ctx)))
 }
 
 fn dispatch_ext_plugin<'a>(
@@ -1720,26 +1465,17 @@ fn dispatch_ext_plugin<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &args.action {
-            PluginSubcommand::Install { source, .. } => Some(("plugin.install", source.clone())),
-            PluginSubcommand::Upgrade { name, .. } => Some(("plugin.upgrade", name.clone())),
-            PluginSubcommand::Remove { name } => Some(("plugin.remove", name.clone())),
-            PluginSubcommand::Enable { name } => Some(("plugin.enable", name.clone())),
-            PluginSubcommand::Disable { name } => Some(("plugin.disable", name.clone())),
-            PluginSubcommand::Run { name, .. } => Some(("plugin.run", name.clone())),
-            PluginSubcommand::Init { dir, .. } => Some(("plugin.init", dir.display().to_string())),
-            _ => None,
-        };
-        let res = Box::pin(plugin::run(args, &rt.ext_ctx))
-            .await
-            .map_err(AgentError::from);
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &args.action {
+        PluginSubcommand::Install { source, .. } => Some(("plugin.install", source.clone())),
+        PluginSubcommand::Upgrade { name, .. } => Some(("plugin.upgrade", name.clone())),
+        PluginSubcommand::Remove { name } => Some(("plugin.remove", name.clone())),
+        PluginSubcommand::Enable { name } => Some(("plugin.enable", name.clone())),
+        PluginSubcommand::Disable { name } => Some(("plugin.disable", name.clone())),
+        PluginSubcommand::Run { name, .. } => Some(("plugin.run", name.clone())),
+        PluginSubcommand::Init { dir, .. } => Some(("plugin.init", dir.display().to_string())),
+        _ => None,
+    };
+    run_audited(rt, flags, audit_meta, Box::pin(plugin::run(args, &rt.ext_ctx)))
 }
 
 fn dispatch_ext_skill<'a>(
@@ -1986,19 +1722,17 @@ fn dispatch_infra_node<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let audit_meta = match &action {
-            NodeAction::Join { .. } => Some(("node.join", "data/node.json".to_string())),
-            NodeAction::Leave => Some(("node.leave", "data/node.json".to_string())),
-            NodeAction::Status => None,
-        };
-        let res = Box::pin(crate::node_cli::run_structured(action, &rt.work_dir, flags)).await;
-        if let Some((act, target)) = audit_meta {
-            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
-        }
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
-    })
+    let audit_meta = match &action {
+        NodeAction::Join { .. } => Some(("node.join", "data/node.json".to_string())),
+        NodeAction::Leave => Some(("node.leave", "data/node.json".to_string())),
+        NodeAction::Status => None,
+    };
+    run_audited(
+        rt,
+        flags,
+        audit_meta,
+        Box::pin(crate::node_cli::run_structured(action, &rt.work_dir, flags)),
+    )
 }
 
 fn dispatch_infra_season<'a>(
@@ -2009,55 +1743,13 @@ fn dispatch_infra_season<'a>(
     Box::pin(async move {
         let proxy = rt.proxy.as_deref();
         if let Some(spec) = season_write_spec(&args.action) {
-            match check_write_gate(flags, &spec) {
-                Ok(WriteGateOutcome::DryRun(preview)) => {
-                    let pair = (preview.to_value(), preview.render_human());
-                    let res = Ok(pair.clone());
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        true,
-                    );
-                    return Ok(CommandDispatchOutcome::Structured {
-                        data: pair.0,
-                        human: pair.1,
-                    });
-                }
-                Ok(WriteGateOutcome::Proceed) => {
-                    let res = Box::pin(season_cli::run_structured(
-                        args,
-                        rt.user_cookie.clone(),
-                        proxy,
-                    ))
+            let user_cookie = rt.user_cookie.clone();
+            return run_gated_write(rt, flags, spec, move |_gate| async move {
+                Box::pin(season_cli::run_structured(args, user_cookie, proxy))
                     .await
-                    .map_err(AgentError::from);
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        false,
-                    );
-                    let (data, human) = res?;
-                    return Ok(CommandDispatchOutcome::Structured { data, human });
-                }
-                Err(err) => {
-                    let res: AgentResult<(Value, String)> = Err(err.clone());
-                    rt.log_audit(
-                        flags,
-                        &spec.action,
-                        &spec.target,
-                        Some(spec.params),
-                        &res,
-                        false,
-                    );
-                    return Err(err);
-                }
-            }
+                    .map_err(AgentError::from)
+            })
+            .await;
         }
         let (data, human) = Box::pin(season_cli::run_structured(
             args,
@@ -2162,28 +1854,16 @@ fn dispatch_legacy_login<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        let target = redact_credential_path(&rt.user_cookie);
-        let spec = WriteActionSpec::new("login", target.clone())
-            .with_effect(format!("Authenticates interactively and writes {target}"));
-        match check_write_gate(flags, &spec)? {
-            WriteGateOutcome::DryRun(preview) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(flags, "login", &target, None, &Ok(pair.clone()), true);
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            WriteGateOutcome::Proceed => {}
-        }
+    let target = redact_credential_path(&rt.user_cookie);
+    let spec = WriteActionSpec::new("login", target.clone())
+        .with_effect(format!("Authenticates interactively and writes {target}"));
+    run_gated_write(rt, flags, spec, move |_gate| async move {
         if flags.is_non_interactive() {
             return Err(AgentError::interaction_required(
                 "Interactive `biliup login` requires a terminal; use `biliup auth import` in non-interactive mode",
             ));
         }
-        let res = Box::pin(login(rt.user_cookie.clone(), proxy))
+        Box::pin(login(rt.user_cookie.clone(), rt.proxy.as_deref()))
             .await
             .map(|()| {
                 (
@@ -2191,10 +1871,7 @@ fn dispatch_legacy_login<'a>(
                     format!("登录成功，凭据已保存到 {target}"),
                 )
             })
-            .map_err(AgentError::from);
-        rt.log_audit(flags, "login", &target, None, &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+            .map_err(AgentError::from)
     })
 }
 
@@ -2202,46 +1879,25 @@ fn dispatch_legacy_renew<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
+    let target = redact_credential_path(&rt.user_cookie);
+    let spec = WriteActionSpec::new("renew", target.clone())
+        .with_effect(format!("Refreshes Bilibili login credentials in {target}"));
+    run_gated_write(rt, flags, spec, move |_gate| async move {
         let proxy = rt.proxy.as_deref();
-        let target = redact_credential_path(&rt.user_cookie);
-        let spec = WriteActionSpec::new("renew", target.clone())
-            .with_effect(format!("Refreshes Bilibili login credentials in {target}"));
-        match check_write_gate(flags, &spec)? {
-            WriteGateOutcome::DryRun(preview) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(flags, "renew", &target, None, &Ok(pair.clone()), true);
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            WriteGateOutcome::Proceed => {}
-        }
-        let res = if flags.is_machine_output() {
+        if flags.is_machine_output() {
             Box::pin(credential::renew_login_info_file(&rt.user_cookie, proxy))
                 .await
-                .map(|_| {
-                    (
-                        json!({ "refreshed": true, "credential_file": target }),
-                        "登录凭据刷新成功".to_string(),
-                    )
-                })
-                .map_err(AgentError::from)
+                .map(|_| ())
+                .map_err(AgentError::from)?;
         } else {
             Box::pin(renew(rt.user_cookie.clone(), proxy))
                 .await
-                .map(|()| {
-                    (
-                        json!({ "refreshed": true, "credential_file": target }),
-                        "登录凭据刷新成功".to_string(),
-                    )
-                })
-                .map_err(AgentError::from)
-        };
-        rt.log_audit(flags, "renew", &target, None, &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+                .map_err(AgentError::from)?;
+        }
+        Ok((
+            json!({ "refreshed": true, "credential_file": target }),
+            "登录凭据刷新成功".to_string(),
+        ))
     })
 }
 
@@ -2257,57 +1913,28 @@ fn dispatch_legacy_upload<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
+    let target = config
+        .as_ref()
+        .map(|c| c.display().to_string())
+        .unwrap_or_else(|| {
+            video_path
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    let spec = WriteActionSpec::new("upload", target.clone())
+        .with_params(json!({
+            "title": studio.title,
+            "tid": studio.tid,
+            "config": config.as_ref().map(|p| p.display().to_string()),
+            "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        }))
+        .with_effect("Uploads video files and submits a new Bilibili archive")
+        .high_risk(true);
+    run_gated_write(rt, flags, spec, move |_gate| async move {
         let proxy = rt.proxy.as_deref();
-        let target = config
-            .as_ref()
-            .map(|c| c.display().to_string())
-            .unwrap_or_else(|| {
-                video_path
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
-        let spec = WriteActionSpec::new("upload", target.clone())
-            .with_params(json!({
-                "title": studio.title,
-                "tid": studio.tid,
-                "config": config.as_ref().map(|p| p.display().to_string()),
-                "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            }))
-            .with_effect("Uploads video files and submits a new Bilibili archive")
-            .high_risk(true);
-        match check_write_gate(flags, &spec) {
-            Ok(WriteGateOutcome::DryRun(preview)) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(
-                    flags,
-                    "upload",
-                    &target,
-                    Some(spec.params),
-                    &Ok(pair.clone()),
-                    true,
-                );
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            Ok(WriteGateOutcome::Proceed) => {}
-            Err(err) => {
-                rt.log_audit(
-                    flags,
-                    "upload",
-                    &target,
-                    Some(spec.params),
-                    &Err(err.clone()),
-                    false,
-                );
-                return Err(err);
-            }
-        }
-        let res = match config {
+        match config {
             None => {
                 let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
                 Box::pin(upload_by_command(
@@ -2321,8 +1948,6 @@ fn dispatch_legacy_upload<'a>(
                     proxy,
                 ))
                 .await
-                .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
-                .map_err(AgentError::from)
             }
             Some(cfg) => Box::pin(upload_by_config(
                 expand_path(cfg),
@@ -2331,13 +1956,10 @@ fn dispatch_legacy_upload<'a>(
                 submit,
                 proxy,
             ))
-            .await
-            .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
-            .map_err(AgentError::from),
-        };
-        rt.log_audit(flags, "upload", &target, Some(spec.params), &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+            .await,
+        }
+        .map(|()| (json!({ "uploaded": true, "target": target }), String::new()))
+        .map_err(AgentError::from)
     })
 }
 
@@ -2352,47 +1974,17 @@ fn dispatch_legacy_append<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        let target = vid.to_string();
-        let spec = WriteActionSpec::new("append", target.clone())
-            .with_params(json!({
-                "vid": target,
-                "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            }))
-            .with_effect(format!("Uploads and appends video parts to archive {vid}"))
-            .high_risk(true);
-        match check_write_gate(flags, &spec) {
-            Ok(WriteGateOutcome::DryRun(preview)) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(
-                    flags,
-                    "append",
-                    &target,
-                    Some(spec.params),
-                    &Ok(pair.clone()),
-                    true,
-                );
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            Ok(WriteGateOutcome::Proceed) => {}
-            Err(err) => {
-                rt.log_audit(
-                    flags,
-                    "append",
-                    &target,
-                    Some(spec.params),
-                    &Err(err.clone()),
-                    false,
-                );
-                return Err(err);
-            }
-        }
+    let target = vid.to_string();
+    let spec = WriteActionSpec::new("append", target.clone())
+        .with_params(json!({
+            "vid": target,
+            "files": video_path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        }))
+        .with_effect(format!("Uploads and appends video parts to archive {vid}"))
+        .high_risk(true);
+    run_gated_write(rt, flags, spec, move |_gate| async move {
         let video_path: Vec<_> = video_path.into_iter().map(expand_path).collect();
-        let res = Box::pin(append(
+        Box::pin(append(
             rt.user_cookie.clone(),
             vid,
             video_path,
@@ -2400,14 +1992,11 @@ fn dispatch_legacy_append<'a>(
             limit,
             chunk_size,
             submit.unwrap_or(SubmitOption::App),
-            proxy,
+            rt.proxy.as_deref(),
         ))
         .await
         .map(|()| (json!({ "appended": true, "vid": target }), String::new()))
-        .map_err(AgentError::from);
-        rt.log_audit(flags, "append", &target, Some(spec.params), &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+        .map_err(AgentError::from)
     })
 }
 
@@ -2444,42 +2033,12 @@ fn dispatch_legacy_edit<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        let target = vid.to_string();
-        let spec = WriteActionSpec::new("edit", target.clone())
-            .with_params(json!({ "vid": target, "to_end": to_end }))
-            .with_effect(format!("Updates metadata of Bilibili archive {vid}"));
-        match check_write_gate(flags, &spec) {
-            Ok(WriteGateOutcome::DryRun(preview)) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(
-                    flags,
-                    "edit",
-                    &target,
-                    Some(spec.params),
-                    &Ok(pair.clone()),
-                    true,
-                );
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            Ok(WriteGateOutcome::Proceed) => {}
-            Err(err) => {
-                rt.log_audit(
-                    flags,
-                    "edit",
-                    &target,
-                    Some(spec.params),
-                    &Err(err.clone()),
-                    false,
-                );
-                return Err(err);
-            }
-        }
-        let res = Box::pin(edit(rt.user_cookie.clone(), vid, changes, to_end, proxy))
+    let target = vid.to_string();
+    let spec = WriteActionSpec::new("edit", target.clone())
+        .with_params(json!({ "vid": target, "to_end": to_end }))
+        .with_effect(format!("Updates metadata of Bilibili archive {vid}"));
+    run_gated_write(rt, flags, spec, move |_gate| async move {
+        Box::pin(edit(rt.user_cookie.clone(), vid, changes, to_end, rt.proxy.as_deref()))
             .await
             .map(|()| {
                 (
@@ -2487,10 +2046,7 @@ fn dispatch_legacy_edit<'a>(
                     format!("已更新稿件 {target}"),
                 )
             })
-            .map_err(AgentError::from);
-        rt.log_audit(flags, "edit", &target, Some(spec.params), &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+            .map_err(AgentError::from)
     })
 }
 
@@ -2634,23 +2190,12 @@ fn dispatch_legacy_dump_flv<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let expanded = expand_path(file_name);
-        let target = expanded.display().to_string();
-        let spec = WriteActionSpec::new("dump-flv", target.clone())
-            .with_effect(format!("Writes FLV metadata JSON next to {target}"));
-        match check_write_gate(flags, &spec)? {
-            WriteGateOutcome::DryRun(preview) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(flags, "dump-flv", &target, None, &Ok(pair.clone()), true);
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            WriteGateOutcome::Proceed => {}
-        }
-        let res = generate_json(expanded.clone())
+    let expanded = expand_path(file_name);
+    let target = expanded.display().to_string();
+    let spec = WriteActionSpec::new("dump-flv", target.clone())
+        .with_effect(format!("Writes FLV metadata JSON next to {target}"));
+    run_gated_write(rt, flags, spec, move |_gate| async move {
+        generate_json(expanded.clone())
             .map(|()| {
                 let out_path = expanded.with_extension("json");
                 (
@@ -2661,10 +2206,7 @@ fn dispatch_legacy_dump_flv<'a>(
                     format!("FLV metadata written to {}", out_path.display()),
                 )
             })
-            .map_err(AgentError::from);
-        rt.log_audit(flags, "dump-flv", &target, None, &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+            .map_err(AgentError::from)
     })
 }
 
@@ -2683,67 +2225,38 @@ fn dispatch_legacy_download<'a>(
     rt: &'a ResolvedRuntime,
     flags: &'a GlobalAgentFlags,
 ) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>> {
-    Box::pin(async move {
-        let proxy = rt.proxy.as_deref();
-        if list_formats {
+    if list_formats {
+        return Box::pin(async move {
             let (data, human) = Box::pin(probe_vod_formats_structured(
                 &url,
                 Some(rt.user_cookie.as_path()),
-                proxy,
+                rt.proxy.as_deref(),
                 page,
             ))
             .await
             .map_err(AgentError::from)?;
-            return Ok(CommandDispatchOutcome::Structured { data, human });
-        }
+            Ok(CommandDispatchOutcome::Structured { data, human })
+        });
+    }
 
-        let spec = WriteActionSpec::new("download", url.clone())
-            .with_params(json!({
-                "url": url,
-                "output": output,
-                "quality": quality,
-                "page": page,
-                "vod": vod,
-                "live": live,
-                "audio_only": extra.audio_only,
-                "cover_only": extra.cover_only,
-                "subtitle_only": extra.subtitle_only,
-                "all_pages": extra.all_pages,
-                "pages": extra.pages,
-                "subtitle_lang": extra.subtitle_lang,
-            }))
-            .with_effect(format!("Downloads media from {url} to '{output}'"));
+    let spec = WriteActionSpec::new("download", url.clone())
+        .with_params(json!({
+            "url": url,
+            "output": output,
+            "quality": quality,
+            "page": page,
+            "vod": vod,
+            "live": live,
+            "audio_only": extra.audio_only,
+            "cover_only": extra.cover_only,
+            "subtitle_only": extra.subtitle_only,
+            "all_pages": extra.all_pages,
+            "pages": extra.pages,
+            "subtitle_lang": extra.subtitle_lang,
+        }))
+        .with_effect(format!("Downloads media from {url} to '{output}'"));
 
-        match check_write_gate(flags, &spec) {
-            Ok(WriteGateOutcome::DryRun(preview)) => {
-                let pair = (preview.to_value(), preview.render_human());
-                rt.log_audit(
-                    flags,
-                    "download",
-                    &url,
-                    Some(spec.params),
-                    &Ok(pair.clone()),
-                    true,
-                );
-                return Ok(CommandDispatchOutcome::Structured {
-                    data: pair.0,
-                    human: pair.1,
-                });
-            }
-            Ok(WriteGateOutcome::Proceed) => {}
-            Err(err) => {
-                rt.log_audit(
-                    flags,
-                    "download",
-                    &url,
-                    Some(spec.params),
-                    &Err(err.clone()),
-                    false,
-                );
-                return Err(err);
-            }
-        }
-
+    run_gated_write(rt, flags, spec, move |_gate| async move {
         let opts = DownloadCliOptions {
             quality,
             list_formats: false,
@@ -2752,13 +2265,13 @@ fn dispatch_legacy_download<'a>(
             force_live: live,
         }
         .with_extra(extra);
-        let res = Box::pin(download_with_extended_options(
+        Box::pin(download_with_extended_options(
             &url,
             output.clone(),
             split_size,
             split_time,
             Some(rt.user_cookie.as_path()),
-            proxy,
+            rt.proxy.as_deref(),
             opts,
         ))
         .await
@@ -2768,10 +2281,7 @@ fn dispatch_legacy_download<'a>(
                 String::new(),
             )
         })
-        .map_err(AgentError::from);
-        rt.log_audit(flags, "download", &url, Some(spec.params), &res, false);
-        let (data, human) = res?;
-        Ok(CommandDispatchOutcome::Structured { data, human })
+        .map_err(AgentError::from)
     })
 }
 
@@ -2842,6 +2352,17 @@ fn dispatch_legacy_list<'a>(
 /// Applies validated `--stdin-json` object fields to matching CLI command parameters.
 fn apply_stdin_json_overrides(command: &mut Commands, overrides: &Map<String, Value>) {
     let get_str = |k: &str| overrides.get(k).and_then(Value::as_str).map(str::to_string);
+    let apply_edit = |changes: &mut biliup::uploader::bilibili::ArchiveEdit| {
+        if let Some(t) = get_str("title") {
+            changes.title = Some(t);
+        }
+        if let Some(d) = get_str("desc") {
+            changes.desc = Some(d);
+        }
+        if let Some(tag) = get_str("tag") {
+            changes.tag = Some(tag);
+        }
+    };
     match command {
         Commands::Config(cfg) => {
             if let ConfigAction::Set { key, value, .. } = &mut cfg.action {
@@ -2884,30 +2405,12 @@ fn apply_stdin_json_overrides(command: &mut Commands, overrides: &Map<String, Va
                 *message = m;
             }
         }
-        Commands::Edit { changes, .. } => {
-            if let Some(t) = get_str("title") {
-                changes.title = Some(t);
-            }
-            if let Some(d) = get_str("desc") {
-                changes.desc = Some(d);
-            }
-            if let Some(tag) = get_str("tag") {
-                changes.tag = Some(tag);
-            }
-        }
+        Commands::Edit { changes, .. } => apply_edit(changes),
         Commands::Video(v) => {
             if let UnifiedVideoSubcommand::Write(VideoWriteAction::Edit { changes, .. }) =
                 &mut v.action
             {
-                if let Some(t) = get_str("title") {
-                    changes.title = Some(t);
-                }
-                if let Some(d) = get_str("desc") {
-                    changes.desc = Some(d);
-                }
-                if let Some(tag) = get_str("tag") {
-                    changes.tag = Some(tag);
-                }
+                apply_edit(changes);
             }
         }
         Commands::Workflow(w) => {
@@ -2927,57 +2430,74 @@ fn apply_stdin_json_overrides(command: &mut Commands, overrides: &Map<String, Va
     }
 }
 
-async fn run_gated_community_write<F, Fut>(
-    rt: &ResolvedRuntime,
-    flags: &GlobalAgentFlags,
+fn run_audited<'a, E, Fut>(
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
+    audit_meta: Option<(&'static str, String)>,
+    fut: Fut,
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>>
+where
+    E: Into<AgentError>,
+    Fut: std::future::Future<Output = Result<(Value, String), E>> + Send + 'a,
+{
+    Box::pin(async move {
+        let res = fut.await.map_err(Into::into);
+        if let Some((act, target)) = audit_meta {
+            rt.log_audit(flags, act, &target, None, &res, flags.dry_run);
+        }
+        let (data, human) = res?;
+        Ok(CommandDispatchOutcome::Structured { data, human })
+    })
+}
+
+fn run_gated_write<'a, F, Fut>(
+    rt: &'a ResolvedRuntime,
+    flags: &'a GlobalAgentFlags,
     spec: WriteActionSpec,
     exec: F,
-) -> AgentResult<CommandDispatchOutcome>
+) -> BoxFuture<'a, AgentResult<CommandDispatchOutcome>>
 where
-    F: FnOnce(WriteGate) -> Fut,
-    Fut: std::future::Future<Output = AgentResult<(Value, String)>>,
+    F: FnOnce(WriteGate) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = AgentResult<(Value, String)>> + Send + 'a,
 {
-    match check_write_gate(flags, &spec) {
-        Ok(WriteGateOutcome::DryRun(preview)) => {
-            let pair = (preview.to_value(), preview.render_human());
-            rt.log_audit(
-                flags,
-                &spec.action,
-                &spec.target,
-                Some(spec.params),
-                &Ok(pair.clone()),
-                true,
-            );
-            Ok(CommandDispatchOutcome::Structured {
-                data: pair.0,
-                human: pair.1,
-            })
+    Box::pin(async move {
+        let params = (!spec.params.as_object().is_some_and(Map::is_empty))
+            .then_some(spec.params.clone());
+        match check_write_gate(flags, &spec) {
+            Ok(WriteGateOutcome::DryRun(preview)) => {
+                let pair = (preview.to_value(), preview.render_human());
+                rt.log_audit(
+                    flags,
+                    &spec.action,
+                    &spec.target,
+                    params,
+                    &Ok(pair.clone()),
+                    true,
+                );
+                Ok(CommandDispatchOutcome::Structured {
+                    data: pair.0,
+                    human: pair.1,
+                })
+            }
+            Ok(WriteGateOutcome::Proceed) => {
+                let res = exec(WriteGate::confirmed()).await;
+                rt.log_audit(flags, &spec.action, &spec.target, params, &res, false);
+                let (data, human) = res?;
+                Ok(CommandDispatchOutcome::Structured { data, human })
+            }
+            Err(err) => {
+                rt.log_audit(
+                    flags,
+                    &spec.action,
+                    &spec.target,
+                    params,
+                    &Err(err.clone()),
+                    false,
+                );
+                Err(err)
+            }
         }
-        Ok(WriteGateOutcome::Proceed) => {
-            let res = exec(WriteGate::confirmed()).await;
-            rt.log_audit(
-                flags,
-                &spec.action,
-                &spec.target,
-                Some(spec.params),
-                &res,
-                false,
-            );
-            let (data, human) = res?;
-            Ok(CommandDispatchOutcome::Structured { data, human })
-        }
-        Err(err) => {
-            rt.log_audit(
-                flags,
-                &spec.action,
-                &spec.target,
-                Some(spec.params),
-                &Err(err.clone()),
-                false,
-            );
-            Err(err)
-        }
-    }
+    })
 }
 
 fn user_bili_allows_guest(action: &UserSubcommand) -> bool {

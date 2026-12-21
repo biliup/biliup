@@ -143,13 +143,14 @@ async fn evict_revoked_sessions(
                     Err(_) => true,
                 };
                 if !keep {
-                    sessions.lock().unwrap().remove(&conn_id);
-                    if let Some(svc) = service
-                        && svc.clients().disconnect(endpoint, Some(conn_id))
-                    {
-                        info!(endpoint = %endpoint.fmt_short(), %conn_id, "evicted revoked node from embedded relay");
-                        evicted += 1;
-                    }
+                    evicted += evict_one(
+                        sessions,
+                        service,
+                        conn_id,
+                        endpoint,
+                        None,
+                        "evicted revoked node from embedded relay",
+                    );
                 }
             }
             AdmittedSession::Token { endpoint, token_id } => {
@@ -162,13 +163,14 @@ async fn evict_revoked_sessions(
                         continue;
                     }
                     Ok(Some(_)) => {
-                        sessions.lock().unwrap().remove(&conn_id);
-                        if let Some(svc) = service
-                            && svc.clients().disconnect(endpoint, Some(conn_id))
-                        {
-                            info!(endpoint = %endpoint.fmt_short(), %conn_id, "evicted revoked endpoint from embedded relay");
-                            evicted += 1;
-                        }
+                        evicted += evict_one(
+                            sessions,
+                            service,
+                            conn_id,
+                            endpoint,
+                            None,
+                            "evicted revoked endpoint from embedded relay",
+                        );
                         continue;
                     }
                     Ok(None) => {}
@@ -179,23 +181,42 @@ async fn evict_revoked_sessions(
                     Err(_) => true,
                 };
                 if !open {
-                    sessions.lock().unwrap().remove(&conn_id);
-                    if let Some(svc) = service
-                        && svc.clients().disconnect(endpoint, Some(conn_id))
-                    {
-                        info!(
-                            endpoint = %endpoint.fmt_short(),
-                            %conn_id,
-                            token = %token_id,
-                            "evicted stale join-token session from embedded relay"
-                        );
-                        evicted += 1;
-                    }
+                    evicted += evict_one(
+                        sessions,
+                        service,
+                        conn_id,
+                        endpoint,
+                        Some(&token_id),
+                        "evicted stale join-token session from embedded relay",
+                    );
                 }
             }
         }
     }
     evicted
+}
+
+fn evict_one(
+    sessions: &Mutex<HashMap<ConnectionId, AdmittedSession>>,
+    service: Option<&RelayService>,
+    conn_id: ConnectionId,
+    endpoint: EndpointId,
+    token: Option<&str>,
+    reason: &str,
+) -> usize {
+    sessions.lock().unwrap().remove(&conn_id);
+    if let Some(svc) = service
+        && svc.clients().disconnect(endpoint, Some(conn_id))
+    {
+        if let Some(token) = token {
+            info!(endpoint = %endpoint.fmt_short(), %conn_id, token, "{reason}");
+        } else {
+            info!(endpoint = %endpoint.fmt_short(), %conn_id, "{reason}");
+        }
+        1
+    } else {
+        0
+    }
 }
 
 pub struct EmbeddedRelay {
@@ -262,6 +283,7 @@ impl EmbeddedRelay {
     }
 
     /// 主动踢出某个公钥已建立的所有中继连接（节点被吊销、主动退出或 join 被拒时立刻调用）。
+    #[cfg(test)]
     pub fn disconnect_endpoint(&self, endpoint: EndpointId) -> bool {
         self.sessions
             .lock()
@@ -308,6 +330,7 @@ impl EmbeddedRelay {
     }
 
     /// 立即复核当前存量中继连接并驱逐已吊销节点或已失效票据。
+    #[cfg(test)]
     pub async fn evict_revoked(&self) -> usize {
         evict_revoked_sessions(&self.pool, &self.sessions, self.relay_service()).await
     }
@@ -341,17 +364,12 @@ impl EmbeddedRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::fleet::FLEET_MIGRATOR;
-    use crate::server::infrastructure::connection_pool::ConnectionManager;
+    use crate::server::fleet::test_support::fleet_pool;
     use iroh::SecretKey;
 
     #[tokio::test]
     async fn admits_only_the_controller_nodes_and_open_tokens() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
+        let (_dir, pool) = fleet_pool().await;
         let controller = SecretKey::generate().public();
         let access = FleetAccess::new(controller, pool.clone());
 
@@ -419,11 +437,7 @@ mod tests {
         use iroh_relay::tls::{CaTlsConfig, default_provider};
         use std::net::Ipv4Addr;
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fleet.sqlite3");
-        let pool = ConnectionManager::new_pool_with(path.to_str().unwrap(), &FLEET_MIGRATOR)
-            .await
-            .unwrap();
+        let (_dir, pool) = fleet_pool().await;
         let controller_key = SecretKey::generate();
         let relay = EmbeddedRelay::spawn(
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),

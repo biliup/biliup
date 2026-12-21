@@ -9,7 +9,7 @@ use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::time::Duration;
 
@@ -113,36 +113,23 @@ impl<T: Serialize> WriteOutcome<T> {
 
 /// Reads a reqwest response body up to `max_bytes`, stripping URLs from any network error.
 pub(crate) async fn read_response_bytes_bounded(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(Kind::Custom(format!(
-            "response body too large ({len} bytes > {max_bytes} bytes)"
-        )));
-    }
-    let cap = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(0)
-        .min(256 * 1024)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = resp
-        .chunk()
+    crate::read_response_bytes_bounded(resp, max_bytes)
         .await
-        .map_err(|e| Kind::Reqwest(e.without_url()))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(Kind::Custom(format!(
+        .map_err(|err| match err {
+            crate::BoundedReadError::Reqwest(e) => Kind::Reqwest(e),
+            crate::BoundedReadError::ContentLengthTooLarge {
+                content_length,
+                max_bytes,
+            } => Kind::Custom(format!(
+                "response body too large ({content_length} bytes > {max_bytes} bytes)"
+            )),
+            crate::BoundedReadError::ExceededLimit { max_bytes } => Kind::Custom(format!(
                 "response body exceeded maximum size ({max_bytes} bytes)"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+            )),
+        })
 }
 
 /// Maps a non-2xx HTTP status into a semantic `[CODE]` error without leaking the request URL.
@@ -262,14 +249,7 @@ pub(crate) async fn resolve_aid(bili: &BiliBili, api_base: &str, vid: &Vid) -> R
     match vid {
         Vid::Aid(aid) => Ok(*aid),
         Vid::Bvid(bvid) => {
-            let data = call_bili(
-                bili.client
-                    .get(format!("{}/x/web-interface/view", api_base.trim_end_matches('/')))
-                    .query(&[("bvid", bvid.as_str())]),
-                DEFAULT_TIMEOUT,
-                "resolve bvid to aid",
-            )
-            .await?;
+            let data = fetch_view_with_action(bili, api_base, vid, "resolve bvid to aid").await?;
             data.get("aid")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| Kind::Custom(format!("view response for {bvid} missing aid")))
@@ -279,6 +259,15 @@ pub(crate) async fn resolve_aid(bili: &BiliBili, api_base: &str, vid: &Vid) -> R
 
 /// 获取稿件详情 `/x/web-interface/view`。
 pub(crate) async fn fetch_view(bili: &BiliBili, api_base: &str, vid: &Vid) -> Result<Value> {
+    fetch_view_with_action(bili, api_base, vid, "get archive view").await
+}
+
+async fn fetch_view_with_action(
+    bili: &BiliBili,
+    api_base: &str,
+    vid: &Vid,
+    action: &str,
+) -> Result<Value> {
     let query = match vid {
         Vid::Aid(aid) => ("aid", aid.to_string()),
         Vid::Bvid(bvid) => ("bvid", bvid.clone()),
@@ -288,79 +277,15 @@ pub(crate) async fn fetch_view(bili: &BiliBili, api_base: &str, vid: &Vid) -> Re
             .get(format!("{}/x/web-interface/view", api_base.trim_end_matches('/')))
             .query(&[query]),
         DEFAULT_TIMEOUT,
-        "get archive view",
+        action,
     )
     .await
 }
 
-fn resolve_write_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 /// 原子写入文本文件（Unix 下设为 `0600`）。
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = resolve_write_parent(path);
-    std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".tmp-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    replace_file(&tmp, path)
-}
-
-fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = std::fs::rename(tmp, dst) {
-            let _ = std::fs::remove_file(tmp);
-            return Err(err);
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        if !dst.exists() {
-            if let Err(err) = std::fs::rename(tmp, dst) {
-                let _ = std::fs::remove_file(tmp);
-                return Err(err);
-            }
-            return Ok(());
-        }
-        let parent = resolve_write_parent(dst);
-        let backup = parent.join(format!(
-            ".bak-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::rename(dst, &backup)?;
-        if let Err(err) = std::fs::rename(tmp, dst) {
-            let _ = std::fs::rename(&backup, dst);
-            let _ = std::fs::remove_file(tmp);
-            return Err(err);
-        }
-        let _ = std::fs::remove_file(backup);
-        Ok(())
-    }
+    std::fs::create_dir_all(crate::resolve_write_parent(path))?;
+    crate::write_private_file_atomic(path, bytes)
 }
 
 /// 标准 RFC 4180 CSV 字段转义。
@@ -381,35 +306,55 @@ pub fn csv_escape(field: &str) -> String {
     }
 }
 
-/// 将表头与行数据序列化为 RFC 4180 CSV（`\r\n` 行结束符）。
-pub fn to_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut out = String::new();
-    for (i, h) in headers.iter().enumerate() {
+fn push_csv_row<S: AsRef<str>>(out: &mut String, cells: &[S]) {
+    for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&csv_escape(h));
+        out.push_str(&csv_escape(cell.as_ref()));
     }
     out.push_str("\r\n");
+}
+
+/// 将表头与行数据序列化为 RFC 4180 CSV（`\r\n` 行结束符）。
+pub fn to_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    push_csv_row(&mut out, headers);
     for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&csv_escape(cell));
-        }
-        out.push_str("\r\n");
+        push_csv_row(&mut out, row);
     }
     out
 }
 
-/// 当前 Unix 秒时间戳。
-pub(crate) fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+pub(crate) fn format_records_export<T: Serialize>(
+    items: &[T],
+    format: &str,
+    headers: &[&str],
+    to_row: impl Fn(&T) -> Vec<String>,
+    kind: &str,
+) -> Result<String> {
+    match format.to_ascii_lowercase().as_str() {
+        "json" => Ok(serde_json::to_string_pretty(items)?),
+        "jsonl" => {
+            let mut out = String::new();
+            for item in items {
+                out.push_str(&serde_json::to_string(item)?);
+                out.push('\n');
+            }
+            Ok(out)
+        }
+        "csv" => {
+            let rows: Vec<Vec<String>> = items.iter().map(to_row).collect();
+            Ok(to_csv(headers, &rows))
+        }
+        other => Err(Kind::Custom(format!(
+            "unsupported {kind} export format '{other}' (expected json, jsonl, or csv)"
+        ))),
+    }
 }
+
+/// 当前 Unix 秒时间戳。
+pub(crate) use crate::now_unix_secs;
 
 // ============================================================================
 // 历史记录（History）
@@ -659,52 +604,38 @@ impl<'a> HistoryApi<'a> {
 
 /// 导出历史记录为 JSON / JSONL / CSV。
 pub fn format_history_export(items: &[HistoryItem], format: &str) -> Result<String> {
-    match format.to_ascii_lowercase().as_str() {
-        "json" => Ok(serde_json::to_string_pretty(items)?),
-        "jsonl" => {
-            let mut out = String::new();
-            for item in items {
-                out.push_str(&serde_json::to_string(item)?);
-                out.push('\n');
-            }
-            Ok(out)
-        }
-        "csv" => {
-            let headers = [
-                "title",
-                "business",
-                "oid",
-                "bvid",
-                "author_name",
-                "author_mid",
-                "view_at",
-                "progress",
-                "duration",
-                "uri",
-            ];
-            let rows: Vec<Vec<String>> = items
-                .iter()
-                .map(|i| {
-                    vec![
-                        i.title.clone(),
-                        i.business.clone(),
-                        i.oid.to_string(),
-                        i.bvid.clone(),
-                        i.author_name.clone(),
-                        i.author_mid.to_string(),
-                        i.view_at.to_string(),
-                        i.progress.to_string(),
-                        i.duration.to_string(),
-                        i.uri.clone(),
-                    ]
-                })
-                .collect();
-            Ok(to_csv(&headers, &rows))
-        }
-        other => Err(Kind::Custom(format!(
-            "unsupported history export format '{other}' (expected json, jsonl, or csv)"
-        ))),
-    }
+    const HEADERS: &[&str] = &[
+        "title",
+        "business",
+        "oid",
+        "bvid",
+        "author_name",
+        "author_mid",
+        "view_at",
+        "progress",
+        "duration",
+        "uri",
+    ];
+    format_records_export(
+        items,
+        format,
+        HEADERS,
+        |i| {
+            vec![
+                i.title.clone(),
+                i.business.clone(),
+                i.oid.to_string(),
+                i.bvid.clone(),
+                i.author_name.clone(),
+                i.author_mid.to_string(),
+                i.view_at.to_string(),
+                i.progress.to_string(),
+                i.duration.to_string(),
+                i.uri.clone(),
+            ]
+        },
+        "history",
+    )
 }
 
 fn history_dedup_key(item: &HistoryItem) -> String {
@@ -1352,6 +1283,7 @@ fn join_ids(ids: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolve_write_parent;
     use axum::Router;
     use axum::body::Bytes;
     use axum::extract::State;

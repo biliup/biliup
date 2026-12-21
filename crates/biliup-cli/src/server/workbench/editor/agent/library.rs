@@ -1,43 +1,22 @@
 //! Uncut tools/library.ts and generate.ts, using the editor's existing libraries and import journal.
 use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
 use super::{
+    ToolSpec,
     service::{Access, RunContext, Service},
     views,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-library-tools.json"
     )))
-    .expect("library schemas")
-});
-static VALIDATORS: LazyLock<BTreeMap<String, jsonschema::Validator>> = LazyLock::new(|| {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().into(),
-                jsonschema::validator_for(&t["inputSchema"]).expect("library schema"),
-            )
-        })
-        .collect()
 });
 pub fn tools() -> Vec<Tool> {
-    SPEC["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tool {
-            name: t["name"].as_str().unwrap().into(),
-            description: t["description"].as_str().unwrap().into(),
-            input_schema: t["inputSchema"].clone(),
-        })
-        .collect()
+    SPEC.tools()
 }
 impl Service {
     pub(super) async fn library_tool(
@@ -53,11 +32,7 @@ impl Service {
             id: turn,
             cancel,
         } = scope;
-        VALIDATORS
-            .get(name)
-            .ok_or_else(|| invalid("未知素材库工具"))?
-            .validate(args)
-            .map_err(|e| Error::Invalid(format!("素材库参数无效：{e}")))?;
+        SPEC.validate(name, args, "未知素材库工具", "素材库参数无效：")?;
         match name {
             "library_add" => {
                 if context.access == Access::Look {

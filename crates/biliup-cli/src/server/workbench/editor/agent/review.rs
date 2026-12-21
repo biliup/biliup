@@ -1,11 +1,11 @@
 //! Independent critic: fresh provider conversation, service-rendered evidence and revision checks.
 //! Review policy is adapted from Uncut; no desktop CLI or builder reasoning is used.
 use super::super::{
-    self as editor, ConnectionPool, Error,
+    self as editor, ConnectionPool, Error, invalid,
     text_model::conversation::{Conversation, Image, Tool},
 };
 use super::{
-    cards, plan,
+    ToolSpec, cards, plan,
     service::{RunContext, Service},
     store, views,
 };
@@ -14,26 +14,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::LazyLock};
 use tokio_util::sync::CancellationToken;
-fn invalid(value: impl Into<String>) -> Error {
-    Error::Invalid(value.into())
-}
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-review-tools.json"
     )))
-    .expect("bundled review tool")
-});
-static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-    jsonschema::validator_for(&SPEC["tools"][0]["inputSchema"]).expect("review schema")
 });
 pub fn tool() -> Tool {
-    let t = &SPEC["tools"][0];
-    Tool {
-        name: "review_submit".into(),
-        description: t["description"].as_str().unwrap().into(),
-        input_schema: t["inputSchema"].clone(),
-    }
+    SPEC.first_tool()
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -140,9 +129,7 @@ impl Service {
         if serde_json::to_vec(args)?.len() > 32 * 1024 {
             return Err(invalid("审阅参数过大"));
         }
-        VALIDATOR
-            .validate(args)
-            .map_err(|e| invalid(format!("审阅参数无效：{e}")))?;
+        SPEC.validate("review_submit", args, "未知审阅工具", "审阅参数无效：")?;
         if context.review.attempts >= 8 {
             return Err(invalid("本轮审阅请求已达到上限，请报告尚未解决的问题"));
         }

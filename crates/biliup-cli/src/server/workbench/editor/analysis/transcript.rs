@@ -1,7 +1,9 @@
 //! Portable transcription; adapted from Uncut plugins/whisper-transcribe/whisper.ts (MIT).
+use super::process::{
+    drain_stderr_lines, ffmpeg_input, is_missing_stream_error, kill_child, race_cancel_timeout,
+};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 fn rounded(v: f64) -> f64 {
     (v * 1000.).round() / 1000.
@@ -209,26 +211,15 @@ async fn run(
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动转写工具：{e}"))?;
-    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let stderr = child.stderr.take().unwrap();
     let work = async {
-        let mut tail = std::collections::VecDeque::new();
-        while let Some(text) = stderr.next_line().await.map_err(|e| e.to_string())? {
-            line(&text);
-            tail.push_back(text);
-            if tail.len() > 20 {
-                tail.pop_front();
-            }
-        }
+        let tail = drain_stderr_lines(stderr, 20, |text| line(text)).await?;
         let status = child.wait().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>((
-            status.success(),
-            tail.into_iter().collect::<Vec<_>>().join("\n"),
-        ))
+        Ok::<_, String>((status.success(), tail))
     };
-    let result = tokio::select! {biased;_=cancel.cancelled()=>Err("转写已取消".into()),value=tokio::time::timeout(timeout,work)=>value.map_err(|_|"转写超时".to_string()).and_then(|v|v)};
+    let result = race_cancel_timeout(cancel, timeout, "转写已取消", "转写超时", work).await;
     if result.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        kill_child(&mut child).await;
     }
     result
 }
@@ -245,17 +236,8 @@ pub async fn analyze(
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let wav = temp.path().join("audio.wav");
     let timeout = Duration::from_secs_f64((seconds * 4.).max(3600.));
-    let mut extract = crate::tools::ffmpeg_command();
+    let mut extract = ffmpeg_input(path);
     extract
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-nostats",
-            "-progress",
-            "pipe:2",
-            "-i",
-        ])
-        .arg(path)
         .args([
             "-t",
             &format!("{seconds:.3}"),
@@ -285,7 +267,7 @@ pub async fn analyze(
     })
     .await?;
     if !ok {
-        if error.contains("matches no streams") || error.contains("does not contain any stream") {
+        if is_missing_stream_error(&error) {
             return Ok(json!({"hasAudio":false}));
         }
         tracing::warn!(stderr=%error,"转写音频解码失败");

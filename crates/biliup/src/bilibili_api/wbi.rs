@@ -4,7 +4,6 @@
 use crate::client::StatelessClient;
 use crate::uploader::bilibili::BiliBili;
 use crate::uploader::credential::LoginInfo;
-use md5::{Digest, Md5};
 use reqwest::header::{ACCEPT_LANGUAGE, COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -14,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
@@ -38,13 +37,7 @@ pub const MIXIN_KEY_ENC_TAB: [usize; 64] = [
 pub type BiliApiResult<T> = Result<T, BiliApiError>;
 
 /// Deserializes explicit JSON `null` or missing fields as `T::default()`.
-pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
+pub(crate) use crate::deserialize_null_default;
 
 fn strip_url_query(raw: &str) -> &str {
     raw.split(['?', '#']).next().unwrap_or(raw)
@@ -262,12 +255,18 @@ pub fn sign_wbi_params(
     signed.insert("wts".to_string(), wts.to_string());
 
     let query = build_wbi_query_string(&signed);
-    let mut hasher = Md5::new();
-    hasher.update(query.as_bytes());
-    hasher.update(mixin_key.as_bytes());
-    let w_rid = format!("{:x}", hasher.finalize());
+    let w_rid = crate::md5_hex(format!("{query}{mixin_key}").as_bytes());
     signed.insert("w_rid".to_string(), w_rid);
     signed
+}
+
+pub(crate) fn extract_wbi_mixin_from_nav_value(value: &Value) -> Option<String> {
+    let wbi_img = value.pointer("/data/wbi_img")?;
+    let img_url = wbi_img.get("img_url").and_then(Value::as_str)?;
+    let sub_url = wbi_img.get("sub_url").and_then(Value::as_str)?;
+    let img = extract_wbi_key_from_url(img_url)?;
+    let sub = extract_wbi_key_from_url(sub_url)?;
+    Some(create_mixin_key(&img, &sub))
 }
 
 #[derive(Default)]
@@ -404,12 +403,7 @@ impl WbiSigner {
         params: BTreeMap<String, String>,
     ) -> BiliApiResult<BTreeMap<String, String>> {
         let mixin_key = self.get_mixin_key(client).await?;
-        let wts = self.fixed_ts.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
+        let wts = self.fixed_ts.unwrap_or_else(crate::now_unix_secs);
         Ok(sign_wbi_params(&params, &mixin_key, wts))
     }
 }
@@ -533,30 +527,21 @@ fn build_short_link_client(proxy: Option<&str>) -> BiliApiResult<Client> {
         .map_err(BiliApiError::from)
 }
 
-async fn read_bytes_bounded(mut resp: reqwest::Response, max_bytes: usize) -> BiliApiResult<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(BiliApiError::Custom(format!(
-            "响应体过大 ({len} bytes > {max_bytes} bytes)"
-        )));
-    }
-    let cap = resp
-        .content_length()
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(0)
-        .min(256 * 1024)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(BiliApiError::Custom(format!(
-                "响应体超过最大允许大小 ({max_bytes} bytes)"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+async fn read_bytes_bounded(resp: reqwest::Response, max_bytes: usize) -> BiliApiResult<Vec<u8>> {
+    crate::read_response_bytes_bounded(resp, max_bytes)
+        .await
+        .map_err(|err| match err {
+            crate::BoundedReadError::Reqwest(e) => BiliApiError::from(e),
+            crate::BoundedReadError::ContentLengthTooLarge {
+                content_length,
+                max_bytes,
+            } => BiliApiError::Custom(format!(
+                "响应体过大 ({content_length} bytes > {max_bytes} bytes)"
+            )),
+            crate::BoundedReadError::ExceededLimit { max_bytes } => {
+                BiliApiError::Custom(format!("响应体超过最大允许大小 ({max_bytes} bytes)"))
+            }
+        })
 }
 
 /// Reusable Bilibili Web API client supporting both guest and cookie-authenticated modes.

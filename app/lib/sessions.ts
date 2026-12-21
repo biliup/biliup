@@ -203,8 +203,6 @@ export async function deleteSession(id: number): Promise<void> {
   }
 }
 
-export const keyframesUrl = (id: number, from: number, to: number) =>
-  `/v1/sessions/${id}/keyframes?from=${Math.max(0, Math.floor(from))}&to=${Math.max(0, Math.ceil(to))}`
 export const mediaUrl = (id: number, from: number) =>
   `${API_BASE}/v1/sessions/${id}/media?from=${Math.max(0, Math.round(from))}`
 
@@ -224,35 +222,6 @@ export function isPlayableSegment(s: SegmentView): boolean {
   return isReadable(s) && segmentEnd(s) > s.start_ms
 }
 
-/** B 站 hls_fmp4 这类分片 MP4 录像：DVR 回看接口返回 415 */
-export function isFragmentedMp4(segment: SegmentView): boolean {
-  return segment.container === 'mp4'
-}
-
-/** 场次里有没有能播的内容（至少一个可读分段有长度） */
-export function hasPlayableMedia(detail: SessionDetail): boolean {
-  return detail.segments.some(isPlayableSegment)
-}
-
-/** `t` 落在哪个分段里（含首尾）；落在缺口里返回 null */
-export function segmentAt(segments: SegmentView[], t: number): SegmentView | null {
-  for (const s of segments) {
-    if (t >= s.start_ms && t <= segmentEnd(s)) return s
-  }
-  return null
-}
-
-/**
- * 从 `from` 回看时响应的封装：服务端从 `from` 所在的可读分段起播，落在缺口或不可读分段里就从下一个可读分段起播。
- * mpegts.js 要在建播放器前知道是 FLV 还是 TS。
- */
-export function dvrContainer(segments: SegmentView[], from: number): 'flv' | 'mpegts' {
-  const seg =
-    segments.find((s) => isReadable(s) && from >= s.start_ms && from <= segmentEnd(s)) ??
-    segments.filter((s) => isReadable(s) && s.start_ms > from).sort((a, b) => a.start_ms - b.start_ms)[0]
-  return seg?.container === 'ts' ? 'mpegts' : 'flv'
-}
-
 /** `[from, to]` 碰到的不可用（已删除 / 丢失 / 待删除）分段 */
 export function unavailableIn(segments: SegmentView[], from: number, to: number): SegmentView[] {
   return segments.filter((s) => !isReadable(s) && s.start_ms < to && segmentEnd(s) > from)
@@ -261,63 +230,6 @@ export function unavailableIn(segments: SegmentView[], from: number, to: number)
 /** `[from, to]` 跨过的断流缺口数 */
 export function gapsIn(gaps: Gap[], from: number, to: number): number {
   return gaps.filter((g) => g.from_ms < to && g.to_ms > from).length
-}
-
-/**
- * 可以落刀的位置：关键帧（只来自可读分段，后端已过滤），另加每个可读分段的末尾——
- * 出点落在分段末尾就是剪到这一段结束。按时间升序、去重。
- */
-export function cutPoints(keyframes: Keyframe[], segments: SegmentView[], from: number, to: number): number[] {
-  const points = keyframes.map((k) => k.t_ms)
-  for (const s of segments) {
-    const end = segmentEnd(s)
-    if (isReadable(s) && end > s.start_ms && end >= from && end <= to) points.push(end)
-  }
-  points.sort((a, b) => a - b)
-  return points.filter((t, i) => i === 0 || t !== points[i - 1])
-}
-
-/** 最后一个 ≤ t 的落刀点（入点规则：从 t 之前最近的关键帧开始） */
-export function floorPoint(points: number[], t: number): number | null {
-  let lo = 0
-  let hi = points.length - 1
-  let found: number | null = null
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    if (points[mid] <= t) {
-      found = points[mid]
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-  return found
-}
-
-/** 第一个 ≥ t 的落刀点（出点规则：剪到 t 之后最近的关键帧为止） */
-export function ceilPoint(points: number[], t: number): number | null {
-  let lo = 0
-  let hi = points.length - 1
-  let found: number | null = null
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    if (points[mid] >= t) {
-      found = points[mid]
-      hi = mid - 1
-    } else {
-      lo = mid + 1
-    }
-  }
-  return found
-}
-
-/** 离 t 最近的落刀点（拖动手柄时吸附） */
-export function nearestPoint(points: number[], t: number): number | null {
-  const a = floorPoint(points, t)
-  const b = ceilPoint(points, t)
-  if (a === null) return b
-  if (b === null) return a
-  return t - a <= b - t ? a : b
 }
 
 /** 场次时间 → `1:02:03.4`（细节条、入出点用，带十分之一秒） */

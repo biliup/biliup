@@ -1,7 +1,7 @@
 //! `biliup comment …`：评论查询、楼中楼、增删置顶、收件箱、导出与本地草稿箱。
 
 use super::{
-    community_config_dir, load_bili_readonly, load_bili_readonly_or_guest, outcome_to_pair,
+    load_bili_readonly, load_bili_readonly_or_guest, outcome_to_pair,
     parse_vid, to_app_err, write_output,
 };
 use crate::server::errors::{AppError, AppResult};
@@ -153,16 +153,6 @@ impl CommentExportFormat {
 
 pub fn drafts_path(config_dir: &Path) -> PathBuf {
     config_dir.join("comment_drafts.json")
-}
-
-pub async fn run(
-    args: CommentArgs,
-    user_cookie: PathBuf,
-    proxy: Option<&str>,
-    gate: WriteGate,
-) -> AppResult<(Value, String)> {
-    let config_dir = community_config_dir();
-    run_with_config_dir(args, user_cookie, proxy, gate, &config_dir).await
 }
 
 pub async fn run_with_config_dir(

@@ -1220,6 +1220,7 @@ fn resolve_render_output_root(input: &Path) -> PathBuf {
     }
 }
 
+#[cfg(test)]
 fn automatic_output_path(input: &Path, session_id: i64) -> PathBuf {
     let root = resolve_render_output_root(input);
     automatic_output_path_with_root(&root, input, session_id)

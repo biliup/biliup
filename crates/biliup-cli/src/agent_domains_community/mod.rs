@@ -37,19 +37,6 @@ pub use history_cli::HistoryArgs;
 pub use message_cli::MessageArgs;
 pub use watchlater_cli::WatchlaterArgs;
 
-/// 解析配置目录（优先 `BILIUP_CONFIG_DIR`，支持 `trim` 与 `~` 展开，否则 `dirs::config_dir()/biliup`）。
-pub fn community_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("BILIUP_CONFIG_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(shellexpand::tilde(trimmed).into_owned());
-        }
-    }
-    dirs::config_dir()
-        .map(|d| d.join("biliup"))
-        .unwrap_or_else(|| PathBuf::from(".biliup"))
-}
-
 /// 只读加载本地 Cookie 凭据（绝不刷新或覆写磁盘 `cookies.json`）。
 pub(crate) fn load_bili_readonly(user_cookie: PathBuf, proxy: Option<&str>) -> AppResult<BiliBili> {
     if !user_cookie.is_file() {

@@ -3,11 +3,15 @@ mod envelope;
 mod tempo;
 #[cfg(test)]
 mod tests;
+use super::process::{
+    drain_stderr_lines, ffmpeg_input, is_missing_stream_error, kill_child, race_cancel_timeout,
+    run_blocking_cancellable, spawn_piped,
+};
 use envelope::{Envelope, SAMPLE_RATE};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, time::Duration};
 use tempo::{RATE, check, quantile, vertex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 fn rounded(v: f64) -> f64 {
     (v * 1000.).round() / 1000.
@@ -173,42 +177,24 @@ pub async fn analyze(
     progress: impl Fn(f64) + Sync,
 ) -> Result<Value, String> {
     check(cancel)?;
-    let mut command = crate::tools::ffmpeg_command();
-    command
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-nostats",
-            "-progress",
-            "pipe:2",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-t",
-            &format!("{seconds:.3}"),
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            "11025",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("无法启动节拍分析：{e}"))?;
-    let mut stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let mut command = ffmpeg_input(path);
+    command.args([
+        "-t",
+        &format!("{seconds:.3}"),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        "11025",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]);
+    let (mut child, mut stdout, stderr) = spawn_piped(&mut command, "无法启动节拍分析")?;
     // A bounded channel keeps DSP off Tokio's executor without collecting whole decoded audio.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let worker_cancel = cancel.clone();
@@ -239,23 +225,14 @@ pub async fn analyze(
         }
         Ok::<_, String>(())
     };
-    let drain = async {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut tail = std::collections::VecDeque::new();
-        while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-            if let Some(value) = line
-                .strip_prefix("out_time_us=")
-                .and_then(|v| v.parse::<f64>().ok())
-            {
-                progress((value / 1e6 / seconds * 0.85).clamp(0., 0.85));
-            }
-            tail.push_back(line);
-            if tail.len() > 30 {
-                tail.pop_front();
-            }
+    let drain = drain_stderr_lines(stderr, 30, |line| {
+        if let Some(value) = line
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            progress((value / 1e6 / seconds * 0.85).clamp(0., 0.85));
         }
-        Ok::<_, String>(tail.into_iter().collect::<Vec<_>>().join("\n"))
-    };
+    });
     let work = async {
         let (_, tail) = tokio::try_join!(scan, drain)?;
         let status = child.wait().await.map_err(|e| e.to_string())?;
@@ -263,22 +240,19 @@ pub async fn analyze(
     };
     let started = std::time::Instant::now();
     let timeout = Duration::from_secs_f64((seconds * 4.).max(1800.));
-    let decoded = tokio::select! {biased;_=cancel.cancelled()=>Err("分析已取消".into()),value=tokio::time::timeout(timeout,work)=>value.map_err(|_|"节拍分析超时".to_string()).and_then(|v|v)};
+    let decoded = race_cancel_timeout(cancel, timeout, "分析已取消", "节拍分析超时", work).await;
     drop(tx);
     let decoded = match decoded {
         Ok(value) => value,
         Err(error) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child(&mut child).await;
             let _ = worker.await;
             return Err(error);
         }
     };
     let (env, power, duration) = worker.await.map_err(|e| e.to_string())??;
     if !decoded.0.success() {
-        if decoded.1.contains("matches no streams")
-            || decoded.1.contains("does not contain any stream")
-        {
+        if is_missing_stream_error(&decoded.1) {
             return Ok(json!({"hasAudio":false}));
         }
         tracing::warn!(stderr=%decoded.1,"节拍解码失败");
@@ -286,14 +260,12 @@ pub async fn analyze(
     }
     progress(0.9);
     check(cancel)?;
-    let calculation_cancel = cancel.child_token();
-    let calculation_guard = calculation_cancel.clone().drop_guard();
-    let mut calculation =
-        tokio::task::spawn_blocking(move || result(&env, &power, duration, &calculation_cancel));
-    let output = tokio::select! {biased;_=cancel.cancelled()=>Err("分析已取消".into()),value=tokio::time::timeout(timeout.saturating_sub(started.elapsed()),&mut calculation)=>value.map_err(|_|"节拍分析超时".to_string()).and_then(|v|v.map_err(|e|e.to_string())).and_then(|v|v)};
-    drop(calculation_guard);
-    if !calculation.is_finished() {
-        let _ = calculation.await;
-    }
-    output
+    run_blocking_cancellable(
+        cancel,
+        timeout.saturating_sub(started.elapsed()),
+        "分析已取消",
+        "节拍分析超时",
+        move |calculation_cancel| result(&env, &power, duration, calculation_cancel),
+    )
+    .await
 }

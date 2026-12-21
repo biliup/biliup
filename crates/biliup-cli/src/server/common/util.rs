@@ -115,11 +115,6 @@ impl Recorder {
             .format(&self.template_with(template))
             .to_string()
     }
-
-    /// 直接生成带扩展名的完整路径（当前目录下）
-    pub fn generate_path(&self, suffix: &str) -> PathBuf {
-        path_with_suffix(&self.generate_filename(suffix), suffix)
-    }
 }
 
 /// 拼接基名与后缀。不能用 `Path::with_extension`：基名含 `.` 时会截断。
@@ -140,7 +135,7 @@ fn escape_strftime(text: &str) -> String {
 /// 非法字符清洗（最小可用实现）
 /// - 替换常见非法字符为 '_'；去掉末尾空格与点（Windows 兼容）
 /// - 保留 '%'，以便 strftime 能正常工作
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
@@ -151,6 +146,56 @@ fn sanitize_filename(name: &str) -> String {
     }
     let out = out.trim_end_matches([' ', '.']).to_string();
     if out.is_empty() { "_".to_string() } else { out }
+}
+
+/// Serde 辅助：区分 JSON 中「未提供字段」（`None`）与「显式提供（含 `null`）」（`Some(...)`）。
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// 先写入同目录唯一临时文件再原子改名（含错误清理及 Windows 文件占用短重试）。
+pub(crate) async fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let part = path.with_file_name(format!(".{file_name}.{}.{seq}.part", std::process::id()));
+    if let Err(err) = tokio::fs::write(&part, bytes).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(err);
+    }
+    for attempt in 0..5u8 {
+        match tokio::fs::rename(&part, path).await {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 4
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32))) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)))
+                    .await;
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(err);
+            }
+        }
+    }
+    if let Err(err) = tokio::fs::rename(&part, path).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 从 `Command` 的 Debug 输出里抠掉 Cookie / OAuth / 密码，避免写进 ds_update.log。

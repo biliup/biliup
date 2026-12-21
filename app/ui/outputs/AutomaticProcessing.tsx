@@ -1,8 +1,7 @@
 'use client'
 import {useState} from 'react'
 import Link from 'next/link'
-import useSWR from 'swr'
-import {fetcher} from '@/app/lib/api-streamer'
+import {usePolled} from '@/app/lib/clips'
 import type {AutomaticProcessingPage} from '@/app/lib/outputs'
 import {formatSpan} from '@/app/lib/sessions'
 import {recordingEditorHref} from '@/app/lib/workbench'
@@ -24,16 +23,14 @@ export function automaticProcessingPollInterval(
 
 export function AutomaticProcessing({state,taskId}:{state:string;taskId?:string|null}){
  useEditorLanguage()
- const {can}=useMe(),[page,setPage]=useState(0),[pollMs,setPollMs]=useState(0)
+ const {can}=useMe(),[page,setPage]=useState(0)
  const filterKey=`${state}\0${taskId??''}`,[prevFilterKey,setPrevFilterKey]=useState(filterKey)
  if(prevFilterKey!==filterKey){setPrevFilterKey(filterKey);if(page!==0)setPage(0)}
  const activePage=prevFilterKey!==filterKey?0:page
  const query=new URLSearchParams({limit:String(pageSize),offset:String(activePage*pageSize)})
  if(state)query.set('state',state)
  if(taskId)query.set('task',taskId)
- const {data,error,mutate,isValidating}=useSWR<AutomaticProcessingPage>(can('file.view')&&!['queued','cancelled'].includes(state)?`/v1/outputs/processing?${query}`:null,fetcher,{refreshInterval:pollMs,refreshWhenHidden:false})
- const wantedPollMs=automaticProcessingPollInterval(data,error)
- if(wantedPollMs!==pollMs)setPollMs(wantedPollMs)
+ const {data,error,mutate,isValidating}=usePolled<AutomaticProcessingPage>(can('file.view')&&!['queued','cancelled'].includes(state)?`/v1/outputs/processing?${query}`:null,automaticProcessingPollInterval,{refreshWhenHidden:false})
  const maxPage=data?Math.max(0,Math.ceil(data.total/pageSize)-1):activePage
  if(data&&activePage>maxPage)setPage(maxPage)
  if(['queued','cancelled'].includes(state))return null

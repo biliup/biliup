@@ -836,65 +836,18 @@ const Players: React.FC<PlayerConfig> = ({
       try {
         if (sessionDvr) {
           playerRef.current = new Artplayer({ ...base, type: 'dvr', hotkey: false, customType: { dvr: () => {} } })
-        } else if (mediaType === 'hls') {
-          const options: HlsOptions = {
-            autoplay,
-            isLive,
-            credentialed,
-            transport,
-            onEnded: onEndedCb,
-            onError: onErrorCb,
-          }
-          playerRef.current = new Artplayer({
-            ...base,
-            type: 'hls',
-            customType: {
-              hls: (video: HTMLVideoElement, src: string, art: Artplayer) => {
-                playWithHls(video, src, art, options).catch((e: unknown) =>
-                  onErrorCb(`加载 hls.js 失败：${e instanceof Error ? e.message : String(e)}`)
-                )
-              },
-            },
-          })
-        } else if (mediaType === 'fmp4') {
-          const options: Fmp4Options = {
-            codecs,
-            autoplay,
-            buffer: bufferPolicy,
-            credentialed,
-            transport,
-            onEnded: onEndedCb,
-            onError: onErrorCb,
-            onStall: onStallCb,
-          }
-          playerRef.current = new Artplayer({
-            ...base,
-            type: 'fmp4',
-            customType: {
-              fmp4: (video: HTMLVideoElement, src: string, art: Artplayer) =>
-                playWithMediaSource(video, src, art, options),
-            },
-          })
         } else if (mediaType) {
-          const options: MpegtsOptions = {
-            credentialed,
-            type: mediaType,
-            isLive,
-            transport,
-            buffer: bufferPolicy,
-            autoplay,
-            onEnded: onEndedCb,
-            onError: onErrorCb,
-            onStall: onStallCb,
-          }
-          playerRef.current = new Artplayer({
-            ...base,
-            type: mediaType,
-            customType: {
-              [mediaType]: (video: HTMLVideoElement, src: string, art: Artplayer) =>
-                playWithMpegts(video, src, art, options),
-            },
-          })
+          const handler = mediaType === 'hls'
+            ? (video: HTMLVideoElement, src: string, art: Artplayer) => {
+                playWithHls(video, src, art, { autoplay, isLive, credentialed, transport, onEnded: onEndedCb, onError: onErrorCb })
+                  .catch((e: unknown) => onErrorCb(`加载 hls.js 失败：${e instanceof Error ? e.message : String(e)}`))
+              }
+            : mediaType === 'fmp4'
+              ? (video: HTMLVideoElement, src: string, art: Artplayer) =>
+                  playWithMediaSource(video, src, art, { codecs, autoplay, buffer: bufferPolicy, credentialed, transport, onEnded: onEndedCb, onError: onErrorCb, onStall: onStallCb })
+              : (video: HTMLVideoElement, src: string, art: Artplayer) =>
+                  playWithMpegts(video, src, art, { credentialed, type: mediaType, isLive, transport, buffer: bufferPolicy, autoplay, onEnded: onEndedCb, onError: onErrorCb, onStall: onStallCb })
+          playerRef.current = new Artplayer({ ...base, type: mediaType, customType: { [mediaType]: handler } })
         } else {
           playerRef.current = new Artplayer(base)
         }

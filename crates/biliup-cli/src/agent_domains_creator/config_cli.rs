@@ -616,40 +616,18 @@ fn validate_and_normalize_config_key(dotted: &str) -> AppResult<String> {
     }
     if parts.len() > 1 {
         match top {
-            "auto_clip" => {
-                if parts.len() != 2 {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`auto_clip` 仅支持一级子字段"
-                    )));
-                }
-                let schema = serde_json::to_value(AutoClipConfig::default()).unwrap_or_default();
-                if !schema
-                    .as_object()
-                    .is_some_and(|m| m.contains_key(parts[1]))
-                {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`auto_clip` 下不存在字段 `{}`",
-                        parts[1]
-                    )));
-                }
-            }
-            "user" => {
-                if parts.len() != 2 {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`user` 仅支持一级子字段"
-                    )));
-                }
-                let schema = serde_json::to_value(UserConfig::default()).unwrap_or_default();
-                if !schema
-                    .as_object()
-                    .is_some_and(|m| m.contains_key(parts[1]))
-                {
-                    bail!(AppError::Custom(format!(
-                        "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`user` 下不存在字段 `{}`",
-                        parts[1]
-                    )));
-                }
-            }
+            "auto_clip" => validate_nested_struct_key(
+                dotted,
+                "auto_clip",
+                &parts,
+                &serde_json::to_value(AutoClipConfig::default()).unwrap_or_default(),
+            )?,
+            "user" => validate_nested_struct_key(
+                dotted,
+                "user",
+                &parts,
+                &serde_json::to_value(UserConfig::default()).unwrap_or_default(),
+            )?,
             "streamers" | "mosaic_config" => {}
             _ => {
                 bail!(AppError::Custom(format!(
@@ -663,6 +641,29 @@ fn validate_and_normalize_config_key(dotted: &str) -> AppResult<String> {
         normalized_parts[0] = "douyu_deviceId";
     }
     Ok(normalized_parts.join("."))
+}
+
+fn validate_nested_struct_key(
+    dotted: &str,
+    top: &str,
+    parts: &[&str],
+    schema: &Value,
+) -> AppResult<()> {
+    if parts.len() != 2 {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`{top}` 仅支持一级子字段"
+        )));
+    }
+    if !schema
+        .as_object()
+        .is_some_and(|m| m.contains_key(parts[1]))
+    {
+        bail!(AppError::Custom(format!(
+            "[INVALID_ARGUMENT] 未知的配置项 `{dotted}`：`{top}` 下不存在字段 `{}`",
+            parts[1]
+        )));
+    }
+    Ok(())
 }
 
 fn parse_config_value(raw: &str) -> Value {

@@ -35,7 +35,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use biliup::client::StatelessClient;
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::server::common::live_image::sniff_image_type;
+use crate::server::errors::{text_error, text_internal};
+#[cfg(test)]
+use crate::server::common::public_http::is_public_ip as is_public_cover_ip;
+use crate::server::common::public_http::{
+    self, HttpsDowngrade, PublicGetOptions, resolve_public_addrs, send_public_get_with,
+};
+use crate::server::common::util::deserialize_present as present;
+pub(super) use crate::server::common::util::write_file_atomically as write_cover;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -43,16 +52,15 @@ use tracing::warn;
 pub const MAX_BATCH: usize = 50;
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    tracing::error!(error = %error, "切片发布接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, "切片发布接口出错").into_response()
+    text_internal("切片发布接口出错", error)
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
-    (StatusCode::BAD_REQUEST, message.into()).into_response()
+    text_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn conflict(message: impl Into<String>) -> Response {
-    (StatusCode::CONFLICT, message.into()).into_response()
+    text_error(StatusCode::CONFLICT, message)
 }
 
 /// 辅助函数里的拒绝：状态码和一句给人看的话。
@@ -65,11 +73,6 @@ fn failed(error: impl std::fmt::Display) -> Rejection {
 
 fn clip_not_found() -> Response {
     (StatusCode::NOT_FOUND, "切片不存在，可能已经被删掉了").into_response()
-}
-
-/// 区分「没给」和「给了 null」。
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
 }
 
 /// 发布设置：给了就用给的（`template_id: null` = 用主播绑定的模板），没给就用切片存着的。
@@ -552,17 +555,10 @@ pub async fn get_session_thumb(
     }
 }
 
-/// 图片类型（按文件头认），不是图片时为 `None`。
+/// 图片类型（按文件头认），不是支持的图片格式时为 `None`。
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
+    sniff_image_type(bytes)
+        .filter(|kind| matches!(*kind, "image/jpeg" | "image/png" | "image/webp"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -576,211 +572,75 @@ pub struct CoverRequest {
     pub live: bool,
 }
 
-pub(super) async fn write_cover(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT_COVER_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let seq = NEXT_COVER_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let part = path.with_extension(format!("{}.{seq}.jpg.part", std::process::id()));
-    if let Err(err) = tokio::fs::write(&part, bytes).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(err);
-    }
-    for attempt in 0..5u8 {
-        match tokio::fs::rename(&part, path).await {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if cfg!(windows)
-                    && attempt < 4
-                    && (err.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(err.raw_os_error(), Some(5 | 32))) =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)))
-                    .await;
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(err);
-            }
-        }
-    }
-    tokio::fs::rename(&part, path).await
-}
-
 const MAX_COVER_REDIRECTS: usize = 5;
 const LIVE_COVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const LIVE_COVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-
-pub(crate) fn is_public_cover_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v) => {
-            let [a, b, c, _] = v.octets();
-            !(v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || v.is_unspecified()
-                || v.is_broadcast()
-                || v.is_documentation()
-                || v.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (18..20).contains(&b)))
-        }
-        std::net::IpAddr::V6(v) => {
-            if let Some(v4) = v.to_ipv4_mapped() {
-                return is_public_cover_ip(std::net::IpAddr::V4(v4));
-            }
-            let s = v.segments();
-            (s[0] & 0xe000) == 0x2000
-                && s[0] != 0x2002
-                && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
-        }
-    }
-}
-
-fn parse_cover_url(raw: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "封面地址无效".to_string())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.host_str().is_none()
-        || url.port_or_known_default().is_none()
-    {
-        return Err("封面地址必须是合法的 HTTP(S) 地址".into());
-    }
-    Ok(url)
-}
 
 async fn resolve_public_cover_host(
     host: &str,
     port: u16,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !is_public_cover_ip(ip) {
-            return Err("封面地址不能指向本机、内网或保留网络".into());
-        }
-        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
-    }
-    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "无法解析封面域名".to_string())?
-        .collect();
-    if addresses.is_empty() || addresses.iter().any(|addr| !is_public_cover_ip(addr.ip())) {
-        return Err("封面地址不能指向本机、内网或保留网络".into());
-    }
-    Ok(addresses)
+    resolve_public_addrs(host, port, LIVE_COVER_TIMEOUT).await
 }
 
 async fn fetch_live_cover_with<F, Fut>(
     raw_url: &str,
     referer: &str,
-    mut resolve: F,
+    resolve: F,
 ) -> Result<Vec<u8>, String>
 where
     F: FnMut(String, u16) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>,
 {
     let deadline = tokio::time::Instant::now() + LIVE_COVER_TIMEOUT;
-    let mut url = parse_cover_url(raw_url)?;
-    for hop in 0..=MAX_COVER_REDIRECTS {
-        let host = url
-            .host_str()
-            .ok_or_else(|| "封面地址无效".to_string())?
-            .trim_matches(['[', ']'])
-            .to_owned();
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| "封面端口无效".to_string())?;
-        let addresses = tokio::time::timeout_at(deadline, resolve(host.clone(), port))
-            .await
-            .map_err(|_| "封面 DNS 解析超时".to_string())??;
-        if addresses.is_empty() {
-            return Err("无法解析封面地址".into());
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("下载超时".into());
-        }
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(remaining)
-            .timeout(remaining)
-            .user_agent(LIVE_COVER_UA);
-        if host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(&host, &addresses);
-        }
-        let http = builder
-            .build()
-            .map_err(|_| "初始化封面请求失败".to_string())?;
-        let mut request = http.get(url.clone());
-        if let Ok(value) = HeaderValue::from_str(referer) {
-            request = request.header(header::REFERER, value);
-        }
-        let mut response = tokio::time::timeout_at(deadline, request.send())
-            .await
-            .map_err(|_| "下载超时".to_string())?
-            .map_err(|e| e.without_url().to_string())?;
-        let status = response.status();
-        if status.is_redirection() {
-            if hop == MAX_COVER_REDIRECTS {
-                return Err("封面重定向次数过多".into());
-            }
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "封面重定向无效".to_string())?;
-            let joined = url
-                .join(location)
-                .map_err(|_| "封面重定向无效".to_string())?;
-            let next = parse_cover_url(joined.as_str())?;
-            if url.scheme() == "https" && next.scheme() != "https" {
-                return Err("封面重定向不允许降级为 HTTP".into());
-            }
-            url = next;
-            continue;
-        }
-        if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()));
-        }
-        let declared_len = response.content_length().or_else(|| {
-            response
-                .headers()
-                .get(header::CONTENT_LENGTH)?
-                .to_str()
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        });
-        if declared_len.is_some_and(|len| len > thumb::MAX_JPEG_BYTES as u64) {
+    let mut response = send_public_get_with(
+        raw_url.trim(),
+        PublicGetOptions {
+            referer,
+            user_agent: public_http::BROWSER_USER_AGENT,
+            max_redirects: MAX_COVER_REDIRECTS,
+            timeout: LIVE_COVER_TIMEOUT,
+            total_deadline: Some(deadline),
+            downgrade: HttpsDowngrade::Reject,
+        },
+        resolve,
+    )
+    .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let declared_len = response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    });
+    if declared_len.is_some_and(|len| len > thumb::MAX_JPEG_BYTES as u64) {
+        return Err("封面超过 5 MB 上限".into());
+    }
+    let initial_cap = declared_len.map_or(0, |len| {
+        (len as usize).min(thumb::MAX_JPEG_BYTES).min(64 * 1024)
+    });
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
+        .await
+        .map_err(|_| "下载超时".to_string())?
+        .map_err(|e| e.without_url().to_string())?
+    {
+        let next_len = bytes.len().saturating_add(chunk.len());
+        if next_len > thumb::MAX_JPEG_BYTES {
             return Err("封面超过 5 MB 上限".into());
         }
-        let initial_cap = declared_len.map_or(0, |len| {
-            (len as usize).min(thumb::MAX_JPEG_BYTES).min(64 * 1024)
-        });
-        let mut bytes = Vec::with_capacity(initial_cap);
-        while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
-            .await
-            .map_err(|_| "下载超时".to_string())?
-            .map_err(|e| e.without_url().to_string())?
-        {
-            let next_len = bytes.len().saturating_add(chunk.len());
-            if next_len > thumb::MAX_JPEG_BYTES {
-                return Err("封面超过 5 MB 上限".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if image_type(&bytes).is_none() {
-            return Err("下载内容不是支持的图片格式".into());
-        }
-        return Ok(bytes);
+        bytes.extend_from_slice(&chunk);
     }
-    Err("封面重定向次数过多".into())
+    if image_type(&bytes).is_none() {
+        return Err("下载内容不是支持的图片格式".into());
+    }
+    Ok(bytes)
 }
 
 async fn live_cover(

@@ -1,10 +1,9 @@
 // Adapted from Uncut export/exporter/frames.ts, MIT; see licenses/uncut/LICENSE.
 // Pure frame planner: filesystem/process operations are yielded to the Rust host, never executed from model code.
-import {type Project,subFrameTimes,itemMotionBlur,layout,visualsAt,isSvg,SOLID,isDrawnComponent,textHtml,solidHtml,componentHtml,graphicDocument,graphicInfo,graphicLocal,censusOf,SMALL_TEXT,MAX_GRAPHIC_BYTES,type CensusRun,type SoftRun,irisRadius,maskGeq,clipFx,needsPicturePass,hasOverlay,fxOverlayHtml,isPlainBox,baseBox,fitRect,colourLut,cubeText,moveBox,canvasBox} from '../core'
+import {type Project,subFrameTimes,itemMotionBlur,layout,visualsAt,isSvg,SOLID,isDrawnComponent,textHtml,solidHtml,componentHtml,graphicDocument,graphicInfo,graphicLocal,censusOf,SMALL_TEXT,MAX_GRAPHIC_BYTES,type CensusRun,type SoftRun,irisRadius,maskGeq,clipFx,needsPicturePass,hasOverlay,fxOverlayHtml,isPlainBox,baseBox,fitRect,colourLut,cubeText,moveBox,canvasBox,canvasBackground} from '../core'
 import {clipShader,shaderParamBytes,shaderModuleCode,shaderFrameBytes,shaderTime} from '../core/visual/shaders'
 import {mediaToken,sourceFramePick,svgClipHtml,untaggedFilter,blurFilters,placementOf,fxGraph,boxGraph} from './exportPlan'
 import {graphicWithAssets,type RenderAssets} from '../core/visual/renderAssets'
-import {canvasBackground} from '../core'
 import {planMasks,maskGraph} from './plan/masks'
 import {maskRegions} from '../core/timeline/masks'
 import {fxSkips} from '../core/visual/fx'

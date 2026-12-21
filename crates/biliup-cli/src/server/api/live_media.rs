@@ -165,9 +165,7 @@ fn image_response(content_type: &str, body: Bytes, cache_control: &'static str) 
 mod tests {
     use super::*;
     use crate::server::common::download::DownloadTask;
-    use crate::server::common::live_image::{
-        fetch_image, image_client, register_test_public_origin,
-    };
+    use crate::server::common::live_image::{fetch_image, register_test_public_origin};
     use crate::server::config::Config;
     use crate::server::core::downloader::{DownloaderRuntime, DownloaderType};
     use crate::server::infrastructure::context::Stage;
@@ -371,22 +369,13 @@ mod tests {
         let origin = register_test_public_origin(listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let client = image_client();
-        let err = fetch_image(
-            &client,
-            &format!("{origin}/html"),
-            "https://live.bilibili.com/1",
-        )
-        .await
-        .unwrap_err();
+        let err = fetch_image(&format!("{origin}/html"), "https://live.bilibili.com/1")
+            .await
+            .unwrap_err();
         assert!(err.contains("不是图片"), "{err}");
-        let err = fetch_image(
-            &client,
-            &format!("{origin}/missing"),
-            "https://live.bilibili.com/1",
-        )
-        .await
-        .unwrap_err();
+        let err = fetch_image(&format!("{origin}/missing"), "https://live.bilibili.com/1")
+            .await
+            .unwrap_err();
         assert!(err.contains("403"), "{err}");
     }
 

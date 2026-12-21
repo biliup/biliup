@@ -774,19 +774,14 @@ impl PreviewSink {
         if self.has_subscribers() {
             return;
         }
-        if self.ring_used && self.tx.receiver_count() == 0 {
-            self.tx = broadcast::channel(self.format.broadcast_capacity()).0;
-            self.ring_used = false;
-        }
+        self.release_broadcast_ring_if_idle();
         if !self.history.is_empty() {
             self.drop_history();
             self.history.shrink_to_fit();
         }
         if !self.gop.is_empty() || self.gop_ready {
-            self.gop.clear();
+            self.reset_gop();
             self.gop.shrink_to_fit();
-            self.gop_bytes = 0;
-            self.gop_ready = false;
         }
     }
 
@@ -914,17 +909,10 @@ impl PreviewSink {
                     // 旧 GOP 不能再和新 init 一起给新订阅者
                     if self.header.as_ref().is_some_and(|old| *old != chunk) {
                         self.drop_history();
-                        self.gop.clear();
-                        self.gop_bytes = 0;
-                        self.gop_ready = false;
+                        self.reset_gop();
                     }
                     self.fmp4_init = mp4::init_info(&chunk);
-                    let codecs = mp4::codecs_from_init(&chunk);
-                    if let HubState::Available { codecs: slot, .. } =
-                        &mut *self.hub.state.write().unwrap()
-                    {
-                        *slot = codecs;
-                    }
+                    self.set_codecs(mp4::codecs_from_init(&chunk));
                     if has_receivers {
                         self.header = Some(chunk.clone());
                         self.broadcast(chunk);
@@ -965,9 +953,7 @@ impl PreviewSink {
                 if changed_media_config {
                     self.drop_history();
                     if slot == flv::TAG_VIDEO || slot == flv::TAG_AUDIO {
-                        self.gop.clear();
-                        self.gop_bytes = 0;
-                        self.gop_ready = false;
+                        self.reset_gop();
                     }
                 }
                 if self.format == PreviewFormat::Flv {
@@ -1072,6 +1058,12 @@ impl PreviewSink {
         self.history_bytes = 0;
     }
 
+    fn reset_gop(&mut self) {
+        self.gop.clear();
+        self.gop_bytes = 0;
+        self.gop_ready = false;
+    }
+
     fn set_codecs(&self, codecs: Option<String>) {
         if let HubState::Available { codecs: slot, .. } = &mut *self.hub.state.write().unwrap() {
             *slot = codecs;
@@ -1086,9 +1078,7 @@ impl PreviewSink {
                 "preview GOP exceeds the snapshot limit, waiting for the next keyframe"
             );
             // 当前 GOP 作废，历史与之不再连续，一并放掉
-            self.gop.clear();
-            self.gop_bytes = 0;
-            self.gop_ready = false;
+            self.reset_gop();
             self.drop_history();
         } else {
             self.gop.push(chunk);
@@ -1248,7 +1238,7 @@ pub mod ts {
         video_stream_info(chunk).map(|(stream_type, _)| stream_type)
     }
 
-    fn video_es_for_codec(chunk: &[u8], pmt_pid: u16) -> Option<Vec<u8>> {
+    fn video_es_for_codec(chunk: &[u8]) -> Option<Vec<u8>> {
         let mut es = Vec::new();
         let mut video_pid = None;
         for packet in chunk.chunks_exact(PACKET) {
@@ -1259,18 +1249,6 @@ pub mod ts {
             let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
             if video_pid.is_none() {
                 if pusi
-                    && (pid == pmt_pid || pmt_pid == 0)
-                    && data.starts_with(&[0, 0, 1])
-                    && data.get(3).is_some_and(|id| (0xe0..=0xef).contains(id))
-                {
-                    let Some(&hdr_len) = data.get(8) else {
-                        continue;
-                    };
-                    if let Some(body) = data.get(9 + usize::from(hdr_len)..) {
-                        video_pid = Some(pid);
-                        es.extend_from_slice(body);
-                    }
-                } else if pusi
                     && data.starts_with(&[0, 0, 1])
                     && data.get(3).is_some_and(|id| (0xe0..=0xef).contains(id))
                 {
@@ -1309,8 +1287,8 @@ pub mod ts {
         chunk: &[u8],
         fallback_stream: Option<(u8, u16)>,
     ) -> Option<String> {
-        let (stream_type, pmt_pid) = video_stream_info(chunk).or(fallback_stream)?;
-        let es = video_es_for_codec(chunk, pmt_pid)?;
+        let (stream_type, _pmt_pid) = video_stream_info(chunk).or(fallback_stream)?;
+        let es = video_es_for_codec(chunk)?;
         for i in 0..es.len().saturating_sub(4) {
             if es.get(i..i + 3) != Some(&[0, 0, 1]) {
                 continue;
@@ -1360,15 +1338,9 @@ pub mod ts {
             }
             let pusi = pkt[1] & 0x40 != 0;
             let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
-            let afc = (pkt[3] >> 4) & 0x3;
-            let mut payload = 4;
-            if afc & 0x2 != 0 {
-                payload += 1 + usize::from(pkt[4]);
-            }
-            if afc & 0x1 == 0 || payload > PACKET {
+            let Some(data) = payload(pkt) else {
                 continue;
-            }
-            let data = &pkt[payload..];
+            };
             match video_pid {
                 None => {
                     // 还没锁定视频 PID：找 PES 起始且 stream_id 是视频的包
@@ -1548,20 +1520,12 @@ pub mod flv {
     /// 把一个 tag 编成「11 字节 tag 头 + 载荷 + 4 字节 PreviousTagSize（= 11 + 载荷长）」。
     /// 每个分块自带尾随的 PreviousTagSize，与 FLV 文件里 tag 的排列一致，可以直接拼接。
     pub fn tag_chunk(tag_type: u8, timestamp: u32, body: &[u8]) -> Bytes {
-        let mut out = BytesMut::with_capacity(11 + body.len() + 4);
-        out.put_u8(tag_type);
         let size = body.len() as u32;
-        out.put_u8((size >> 16) as u8);
-        out.put_u8((size >> 8) as u8);
-        out.put_u8(size as u8);
-        out.put_u8((timestamp >> 16) as u8);
-        out.put_u8((timestamp >> 8) as u8);
-        out.put_u8(timestamp as u8);
-        out.put_u8((timestamp >> 24) as u8);
-        out.put_slice(&[0, 0, 0]);
-        out.put_slice(body);
-        out.put_u32(11 + size);
-        out.freeze()
+        tag_chunk_from_parts(
+            &tag_header(tag_type, size, timestamp),
+            body,
+            &(11 + size).to_be_bytes(),
+        )
     }
 
     /// 已有现成的 tag 头与 PreviousTagSize 字节时（httpflv 的写出循环），直接拼接。

@@ -19,13 +19,14 @@ use crate::codec::protobuf::{ProtoReader, ProtoValue, ProtoWriter};
 use crate::codec::{MAX_DECOMPRESSED_SIZE, decompress_limited};
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DEFAULT_COLOR, DanmakuEvent};
-use crate::protocols::{ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext};
+use crate::protocols::{
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+};
 
 /// Heartbeat packet.
 const HEARTBEAT: &[u8] = b":\x02hb";
 const PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFLIGHT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const DOUYIN_WS_HOSTS: &[&str] = &[
     "wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2/",
     "wss://webcast100-ws-web-hl.douyin.com/webcast/im/push/v2/",
@@ -279,11 +280,11 @@ impl Douyin {
             .extra
             .get("user-agent")
             .map(String::as_str)
-            .unwrap_or(USER_AGENT_STRING);
+            .unwrap_or(DEFAULT_USER_AGENT);
         if let Ok(value) = HeaderValue::from_str(user_agent) {
             headers.insert(USER_AGENT, value);
         } else {
-            headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+            headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         }
 
         headers.insert(ORIGIN, HeaderValue::from_static("https://live.douyin.com"));

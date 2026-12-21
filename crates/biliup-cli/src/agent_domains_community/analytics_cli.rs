@@ -1,7 +1,7 @@
 //! `biliup analytics …`：创作者数据概览、单稿件深度分析、多稿件对比、快照趋势与导出。
 
 use super::{
-    community_config_dir, load_bili_readonly, load_bili_readonly_or_guest, parse_vid, to_app_err,
+    load_bili_readonly, load_bili_readonly_or_guest, parse_vid, to_app_err,
     write_output,
 };
 use crate::server::errors::{AppError, AppResult};
@@ -118,15 +118,6 @@ impl AnalyticsExportFormat {
 
 pub fn snapshots_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("analytics").join("snapshots")
-}
-
-pub async fn run(
-    args: AnalyticsArgs,
-    user_cookie: PathBuf,
-    proxy: Option<&str>,
-) -> AppResult<(Value, String)> {
-    let config_dir = community_config_dir();
-    run_with_config_dir(args, user_cookie, proxy, &config_dir).await
 }
 
 pub async fn run_with_config_dir(

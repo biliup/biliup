@@ -20,7 +20,7 @@ import {
   Typography,
 } from '@douyinfe/semi-ui'
 import { IconDelete, IconImage, IconLive, IconPlay, IconSend, IconUpload } from '@douyinfe/semi-icons'
-import { fetcher, type StudioEntity } from '@/app/lib/api-streamer'
+import { errorText, fetcher, type StudioEntity } from '@/app/lib/api-streamer'
 import { type Clip, updateClip, useFfmpeg } from '@/app/lib/clips'
 import { formatSessionTime, ReportedError } from '@/app/lib/markers'
 import { formatPrecise } from '@/app/lib/sessions'
@@ -58,10 +58,6 @@ import {
 import { JobStatus, NO_SUBMIT, QueueBanner } from './JobStatus'
 import { FormSheet, SheetFooterBar } from '@/app/ui/shell'
 import styles from './publish.module.scss'
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 type DtimeMode = 'template' | 'now' | 'at'
 const STREAMER_TEMPLATE = 'streamer'
@@ -145,18 +141,25 @@ function clipName(clip: Clip): string {
 
 type TypeNode = { label: string; value: number; children: { label: string; value: number }[] }
 
+function findTid(tree: TypeNode[] | undefined, tid: number | null) {
+  if (tid === null || !tree) return null
+  for (const parent of tree) {
+    const child = parent.children.find((c) => c.value === tid)
+    if (child) return { parent, child }
+  }
+  return null
+}
+
 /** 分区在树里的路径（父分区、子分区）；Cascader 的值要完整路径 */
 function tidPath(tree: TypeNode[] | undefined, tid: number | null): number[] | undefined {
-  if (tid === null || !tree) return undefined
-  const parent = tree.find((t) => t.children.some((c) => c.value === tid))
-  return parent ? [parent.value, tid] : undefined
+  const hit = findTid(tree, tid)
+  return hit ? [hit.parent.value, hit.child.value] : undefined
 }
 
 function tidName(tree: TypeNode[] | undefined, tid: number | null): string {
   if (tid === null) return '模板未设'
-  const parent = tree?.find((t) => t.children.some((c) => c.value === tid))
-  const child = parent?.children.find((c) => c.value === tid)
-  return parent && child ? `${parent.label} / ${child.label}` : `#${tid}`
+  const hit = findTid(tree, tid)
+  return hit ? `${hit.parent.label} / ${hit.child.label}` : `#${tid}`
 }
 
 function Field({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactNode }) {
@@ -440,14 +443,19 @@ function DrawerBody({
   const submitReason =
     localReason ?? (previewLoading ? null : (blocking ?? (preview.error ? `预览失败：${preview.error}` : null)))
 
-  const publish = async () => {
-    const submitNow = Date.now()
-    setNowMs(submitNow)
-    const liveProblem = !perClip ? dtimeProblem(form, submitNow) : null
+  const checkLiveDtime = () => {
+    const now = Date.now()
+    setNowMs(now)
+    const liveProblem = !perClip ? dtimeProblem(form, now) : null
     if (liveProblem) {
       Toast.warning({ content: liveProblem, duration: 4 })
-      return
+      return false
     }
+    return true
+  }
+
+  const publish = async () => {
+    if (!checkLiveDtime()) return
     setPublishing(true)
     const confirm = mustConfirm && confirmed ? { confirm_unknown: true } : {}
     try {
@@ -476,13 +484,7 @@ function DrawerBody({
   }
 
   const save = async () => {
-    const saveNow = Date.now()
-    setNowMs(saveNow)
-    const liveProblem = !perClip ? dtimeProblem(form, saveNow) : null
-    if (liveProblem) {
-      Toast.warning({ content: liveProblem, duration: 4 })
-      return
-    }
+    if (!checkLiveDtime()) return
     setSaving(true)
     try {
       await updateClip(first, { template_id: templateId ?? null, studio_override: overrideOf(form) })

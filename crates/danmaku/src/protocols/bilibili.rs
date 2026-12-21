@@ -32,12 +32,9 @@ use crate::message::{
 };
 use crate::protocols::wbi::{WbiSigner, shared_http_client};
 use crate::protocols::{
-    ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
     RecordingDecodeResult, RegistrationData,
 };
-
-/// User agent for Bilibili requests.
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// Default WebSocket URL.
 const DEFAULT_WS_URL: &str = "wss://broadcastlv.chat.bilibili.com/sub";
@@ -204,7 +201,7 @@ impl Bilibili {
             ACCEPT_LANGUAGE,
             HeaderValue::from_static("zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3"),
         );
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers.insert(
             ORIGIN,
             HeaderValue::from_static("https://live.bilibili.com"),

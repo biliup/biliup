@@ -136,7 +136,6 @@ export const POP_MOVE = "move.pop";
 /** Loop moves (the animation's `loop` slot): they repeat every loop length for as long as the text shows. */
 export const PULSE_MOVE = "move.pulse";
 export const WIGGLE_MOVE = "move.wiggle";
-export const LOOP_MOVES = [PULSE_MOVE, WIGGLE_MOVE] as const;
 /** The loop moves' default amount (their manifests'): pulse's growth share, wiggle's largest tilt in degrees. */
 export const LOOP_DEFAULTS: Readonly<Record<string, number>> = {
   [PULSE_MOVE]: (pulseJson as { params: { properties: { amount: { default: number } } } }).params.properties.amount.default,

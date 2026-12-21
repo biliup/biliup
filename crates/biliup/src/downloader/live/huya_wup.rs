@@ -36,6 +36,7 @@ pub(crate) enum TarsError {
     TypeMismatch { expected: &'static str, actual: u8 },
     NegativeLength(i64),
     LengthOverflow,
+    #[cfg(test)]
     IntegerOverflow(i64),
     MaxDepthExceeded,
     InvalidSimpleListElemType(u8),
@@ -59,6 +60,7 @@ impl std::fmt::Display for TarsError {
             }
             Self::NegativeLength(len) => write!(f, "negative Tars length/count: {len}"),
             Self::LengthOverflow => write!(f, "Tars length/offset overflow"),
+            #[cfg(test)]
             Self::IntegerOverflow(val) => write!(f, "Tars integer overflow: {val}"),
             Self::MaxDepthExceeded => {
                 write!(f, "Tars nesting depth exceeded limit ({MAX_TARS_DEPTH})")
@@ -506,7 +508,7 @@ impl<'a> TarsInputStream<'a> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_float_body(&mut self, ty: u8) -> Result<f32, TarsError> {
         match ty {
             TYPE_ZERO => Ok(0.0),
@@ -521,7 +523,7 @@ impl<'a> TarsInputStream<'a> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_double_body(&mut self, ty: u8) -> Result<f64, TarsError> {
         match ty {
             TYPE_ZERO => Ok(0.0),
@@ -577,25 +579,25 @@ impl<'a> TarsInputStream<'a> {
         Ok(ty)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_int64(&mut self, tag: u8) -> Result<i64, TarsError> {
         let ty = self.seek_required_tag(tag)?;
         self.read_int_body(ty)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_int32(&mut self, tag: u8) -> Result<i32, TarsError> {
         let val = self.read_int64(tag)?;
         i32::try_from(val).map_err(|_| TarsError::IntegerOverflow(val))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_float(&mut self, tag: u8) -> Result<f32, TarsError> {
         let ty = self.seek_required_tag(tag)?;
         self.read_float_body(ty)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_double(&mut self, tag: u8) -> Result<f64, TarsError> {
         let ty = self.seek_required_tag(tag)?;
         self.read_double_body(ty)
@@ -636,7 +638,7 @@ impl<'a> TarsInputStream<'a> {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_list<T>(
         &mut self,
         tag: u8,

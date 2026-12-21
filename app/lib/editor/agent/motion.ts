@@ -833,24 +833,31 @@ export function motionFindings(scan: MotionScan, fps: number, o: { readonly oneT
       ? { rule: "motion", key: `motion:pop:${p.frame}`, frame: p.frame, range: { start: p.frame, end: p.frame + p.span - 1 }, hard, message: `A ${p.span}-frame flash at f ${p.frame} to f ${p.frame + p.span - 1} (${secs(p.frame, fps)}): those frames differ from the frames on both sides ${p.ratio}× as much as those differ from each other (mean change ${(p.diff * 100).toFixed(1)} %): something shows for ${p.span} frames and the picture goes back, like the next shot drawn whole before its transition starts. Check the frames' branches: the state the transition starts from must be drawn from its first frame on.` }
       : { rule: "motion", key: `motion:pop:${p.frame}`, frame: p.frame, hard, message: `Single-frame pop at f ${p.frame} (${secs(p.frame, fps)}): that frame differs from both neighbours ${p.ratio}× as much as they differ from each other (mean change ${(p.diff * 100).toFixed(1)} %). Something shows or vanishes for one frame.` });
   }
+  // The longest holds (an end card held 5 s came third in time order and wasn't listed).
+  const stillMsg = (h: { readonly start: number; readonly end: number }, len: number, limit: number): CriticFinding => ({
+    rule: "motion",
+    key: `motion:still:${h.start}`,
+    frame: h.start,
+    range: { start: h.start, end: h.end },
+    hard: false,
+    message: `One still frame from f ${h.start} to f ${h.end} (${secs(h.start, fps)} to ${secs(h.end, fps)}, ${len.toFixed(1)} s): nothing on screen moves for over ${limit} s. The films that worked hold their end card about 1.5 to 3 s; shorten the hold or keep one thing moving through it (the last word landing, a slow push on the lockup), unless the request asks for the hold.`,
+  });
+  const byLen = [...scan.holds].sort((a, b) => b.end - b.start - (a.end - a.start));
   if (o.oneTake) {
     const cutsHard = o.cutsHard ?? hard;
     for (const j of scan.jumps.filter((x) => !footageJump(x, o.clipCuts)).slice(0, 4)) out.push({ rule: "motion", key: `motion:jump:${j.frame}`, frame: j.frame, hard: cutsHard, message: j.span ? `Quick swap at f ${j.frame} (${secs(j.frame, fps)}): ${(j.diff * 100).toFixed(1)} % of the picture changes in ${j.span} frames (${(j.span / fps).toFixed(2)} s) with stillness on both sides, its fastest frame ${j.ratio}× the frames around it; to the eye that is a cut. In a one-take film carry the old state into the new one (a morph, a grow or a flood over about 0.3 s), not a quick fade or swap.` : `One-frame jump at f ${j.frame} (${secs(j.frame, fps)}): ${(j.diff * 100).toFixed(1)} % of the picture changes in one frame, ${j.ratio}× the frames around it; in a one-take film that is a cut or a flood that didn't overscale over about 0.3 s.` });
-    // The longest holds (an end card held 5 s came third in time order and wasn't listed).
-    const still = o.still;
-    for (const h of [...scan.holds].sort((a, b) => b.end - b.start - (a.end - a.start)).slice(0, 2)) {
+    for (const h of byLen.slice(0, 2)) {
       const len = (h.end - h.start) / fps;
-      out.push(still !== undefined && len >= still
-        ? { rule: "motion", key: `motion:still:${h.start}`, frame: h.start, range: { start: h.start, end: h.end }, hard: false, message: `One still frame from f ${h.start} to f ${h.end} (${secs(h.start, fps)} to ${secs(h.end, fps)}, ${len.toFixed(1)} s): nothing on screen moves for over ${still} s. The films that worked hold their end card about 1.5 to 3 s; shorten the hold or keep one thing moving through it (the last word landing, a slow push on the lockup), unless the request asks for the hold.` }
+      out.push(o.still !== undefined && len >= o.still
+        ? stillMsg(h, len, o.still)
         : { rule: "motion", key: `motion:hold:${h.start}`, frame: h.start, range: { start: h.start, end: h.end }, hard: false, message: `Nothing changes from f ${h.start} to f ${h.end} (${len.toFixed(1)} s): a hold over 1 s.` });
     }
-  }
-  // A motion film that isn't one take (cuts are fine) still shouldn't park on one frame.
-  if (!o.oneTake && o.still !== undefined)
-    for (const h of [...scan.holds].filter((x) => (x.end - x.start) / fps >= o.still!).sort((a, b) => b.end - b.start - (a.end - a.start)).slice(0, 2)) {
-      const len = (h.end - h.start) / fps;
-      out.push({ rule: "motion", key: `motion:still:${h.start}`, frame: h.start, range: { start: h.start, end: h.end }, hard: false, message: `One still frame from f ${h.start} to f ${h.end} (${secs(h.start, fps)} to ${secs(h.end, fps)}, ${len.toFixed(1)} s): nothing on screen moves for over ${o.still} s. The films that worked hold their end card about 1.5 to 3 s; shorten the hold or keep one thing moving through it (the last word landing, a slow push on the lockup), unless the request asks for the hold.` });
+  } else if (o.still !== undefined) {
+    // A motion film that isn't one take (cuts are fine) still shouldn't park on one frame.
+    for (const h of byLen.filter((x) => (x.end - x.start) / fps >= o.still!).slice(0, 2)) {
+      out.push(stillMsg(h, (h.end - h.start) / fps, o.still));
     }
+  }
   // Blind round 3: a motionless first 1.5 to 2 s under a hook headline (drift only) read as a soft hook.
   if (o.oneTake && openLate(scan, fps)) {
     const at = scan.open!.frame;
@@ -954,8 +961,11 @@ export function motionLines(scan: MotionScan, fps: number, scanned: { readonly c
  * Grey frames of `w` × `h` pixels from JPEGs, decoded by one ffmpeg run (the JPEGs piped in as an
  * image2pipe stream). Throws when ffmpeg fails or returns the wrong size.
  */
+const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+const sizedWidth = (canvas: { readonly width: number; readonly height: number }, w: number) => ({ w, h: even((w * canvas.height) / canvas.width) });
+
 /** The scan's grey size for a canvas: SCAN_WIDTH wide, even height. */
-export const scanSize = (canvas: { readonly width: number; readonly height: number }) => ({ w: SCAN_WIDTH, h: Math.max(2, Math.round((SCAN_WIDTH * canvas.height) / canvas.width / 2) * 2) });
+export const scanSize = (canvas: { readonly width: number; readonly height: number }) => sizedWidth(canvas, SCAN_WIDTH);
 
 /** A strip's sheet: one row of `count` cells `cell` px wide (STRIP_CELL) with their captions (a downscaled image per strip). */
 export function stripLayout(count: number, aspect: number, cell = STRIP_CELL): SheetLayout {
@@ -1067,6 +1077,18 @@ export const FLAT_MAX = 0.35;
 const FLAT_LEVELS = 6;
 const FLAT_GRADIENT = 3;
 
+/** Most common histogram level summed over ± `radius`, returning its centre level and window count. */
+function dominantLevel(hist: Uint32Array, radius: number): { level: number; best: number } {
+  let best = 0;
+  let level = 0;
+  for (let v = 0; v < 256; v++) {
+    let c = 0;
+    for (let u = Math.max(0, v - radius); u <= Math.min(255, v + radius); u++) c += hist[u]!;
+    if (c > best) (best = c), (level = v);
+  }
+  return { level, best };
+}
+
 /**
  * The share of a grey frame (w × h) that is flat background: pixels in a flat neighbourhood (each
  * within FLAT_GRADIENT of its right and lower neighbours) whose level is the frame's most common
@@ -1089,17 +1111,7 @@ export function flatFraction(gray: Uint8Array, w: number, h: number): number {
         hist[v]!++;
       }
     }
-  // The most common flat level (summed over ± FLAT_LEVELS).
-  let best = 0;
-  let level = 0;
-  for (let v = 0; v < 256; v++) {
-    let c = 0;
-    for (let u = Math.max(0, v - FLAT_LEVELS); u <= Math.min(255, v + FLAT_LEVELS); u++) c += hist[u]!;
-    if (c > best) {
-      best = c;
-      level = v;
-    }
-  }
+  const { level } = dominantLevel(hist, FLAT_LEVELS);
   let count = 0;
   for (let i = 0; i < n; i++) if (flat[i] && Math.abs(gray[i]! - level) <= FLAT_LEVELS) count++;
   return count / n;
@@ -1135,16 +1147,7 @@ function canvasFill(gray: Uint8Array, w: number, h: number): { seen: Uint8Array;
   for (let y = 1; y < h - 1; y++) edge.push(y * w, y * w + w - 1);
   const hist = new Uint32Array(256);
   for (const i of edge) hist[gray[i]!]!++;
-  let best = 0;
-  let level = 0;
-  for (let v = 0; v < 256; v++) {
-    let c = 0;
-    for (let u = Math.max(0, v - FLAT_LEVELS); u <= Math.min(255, v + FLAT_LEVELS); u++) c += hist[u]!;
-    if (c > best) {
-      best = c;
-      level = v;
-    }
-  }
+  let { level } = dominantLevel(hist, FLAT_LEVELS);
   // The most common single level inside that window (a tie in the window sum leans to its low end).
   let peak = level;
   for (let u = Math.max(0, level - FLAT_LEVELS); u <= Math.min(255, level + FLAT_LEVELS); u++) if (hist[u]! > hist[peak]!) peak = u;
@@ -1178,6 +1181,24 @@ export interface EmptyMeasure {
  * empty: EMPTY_CONTENT or less in EMPTY_PARTS marks or fewer (a cursor, a speck). A dark UI's text,
  * a wordmark's letters and a headline are many marks or a large share. Best at EMPTY_WIDTH.
  */
+/** 8-connected flood fill starting from `seed` over pixels where `grid[j] === target`, marking them `visited`. */
+function flood8(grid: Uint8Array, w: number, h: number, seed: number, target: number, visited: number, onPixel?: (x: number, y: number) => void) {
+  const stack = [seed];
+  grid[seed] = visited;
+  while (stack.length) {
+    const i = stack.pop()!;
+    const x = i % w, y = (i - x) / w;
+    onPixel?.(x, y);
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const j = yy * w + xx;
+        if (grid[j] === target) (grid[j] = visited), stack.push(j);
+      }
+  }
+}
+
 export function emptyMeasure(gray: Uint8Array, w: number, h: number): EmptyMeasure {
   const c = canvasFill(gray, w, h);
   if (!c) return { content: 1, parts: 0, empty: false };
@@ -1185,23 +1206,10 @@ export function emptyMeasure(gray: Uint8Array, w: number, h: number): EmptyMeasu
   const content = (n - c.count) / n;
   const seen = c.seen;
   let parts = 0;
-  const stack: Array<number> = [];
   for (let s = 0; s < n && parts < 64; s++) {
     if (seen[s]) continue;
     parts++;
-    seen[s] = 1;
-    stack.push(s);
-    while (stack.length) {
-      const i = stack.pop()!;
-      const x = i % w, y = (i - x) / w;
-      for (let dy = -1; dy <= 1; dy++)
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-          const j = yy * w + xx;
-          if (!seen[j]) (seen[j] = 1), stack.push(j);
-        }
-    }
+    flood8(seen, w, h, s, 0, 1);
   }
   return { content: round(content), parts, empty: content <= EMPTY_CONTENT && parts <= EMPTY_PARTS };
 }
@@ -1225,13 +1233,7 @@ export function thinMeasure(gray: Uint8Array, w: number, h: number): ThinMeasure
   if (!n || gray.length < n) return { flat: 0, tall: 1, thin: false };
   const hist = new Uint32Array(256);
   for (let i = 0; i < n; i++) hist[gray[i]!]!++;
-  let best = 0;
-  let level = 0;
-  for (let v = 0; v < 256; v++) {
-    let c = 0;
-    for (let u = Math.max(0, v - THIN_LEVELS); u <= Math.min(255, v + THIN_LEVELS); u++) c += hist[u]!;
-    if (c > best) (best = c), (level = v);
-  }
+  const { level, best } = dominantLevel(hist, THIN_LEVELS);
   const flat = best / n;
   if (flat < THIN_FLAT) return { flat: round(flat), tall: 1, thin: false };
   const mark = new Uint8Array(n);
@@ -1248,27 +1250,15 @@ export function thinMeasure(gray: Uint8Array, w: number, h: number): ThinMeasure
   let tall = 0;
   let marks = 0;
   const minW = THIN_MARK_W * Math.min(w, h);
-  const stack: Array<number> = [];
   for (let s = 0; s < n; s++) {
     if (mark[s] !== 1) continue;
     let x0 = w, x1 = -1, y0 = h, y1 = -1;
-    mark[s] = 2;
-    stack.push(s);
-    while (stack.length) {
-      const i = stack.pop()!;
-      const x = i % w, y = (i - x) / w;
+    flood8(mark, w, h, s, 1, 2, (x, y) => {
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
       if (y < y0) y0 = y;
       if (y > y1) y1 = y;
-      for (let dy = -1; dy <= 1; dy++)
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-          const j = yy * w + xx;
-          if (mark[j] === 1) (mark[j] = 2), stack.push(j);
-        }
-    }
+    });
     if (x1 - x0 + 1 < minW) continue;
     marks++;
     tall = Math.max(tall, (y1 - y0 + 1) / h);
@@ -1281,15 +1271,13 @@ export function thinMeasure(gray: Uint8Array, w: number, h: number): ThinMeasure
  * 16:9 canvas THIN_WIDTH wide was 112 px tall, so a line's height came in 0.9 % steps and a 2.4 %
  * line read as 2.7 %; scanRenderWidth renders its frames this big.
  */
-export const thinSize = (canvas: { readonly width: number; readonly height: number }) => {
-  const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-  return canvas.width > canvas.height ? { w: even((THIN_WIDTH * canvas.width) / canvas.height), h: THIN_WIDTH } : { w: THIN_WIDTH, h: even((THIN_WIDTH * canvas.height) / canvas.width) };
-};
+export const thinSize = (canvas: { readonly width: number; readonly height: number }) =>
+  canvas.width > canvas.height ? { w: even((THIN_WIDTH * canvas.width) / canvas.height), h: THIN_WIDTH } : sizedWidth(canvas, THIN_WIDTH);
 /** The width the strips' and scan's frames are rendered at: STRIP_CELL, or wider for a landscape canvas (thinSize). */
 export const scanRenderWidth = (canvas: { readonly width: number; readonly height: number }) => Math.max(STRIP_CELL, thinSize(canvas).w);
 
 /** The emptiness grey size for a canvas: EMPTY_WIDTH wide, even height. */
-export const emptySize = (canvas: { readonly width: number; readonly height: number }) => ({ w: EMPTY_WIDTH, h: Math.max(2, Math.round((EMPTY_WIDTH * canvas.height) / canvas.width / 2) * 2) });
+export const emptySize = (canvas: { readonly width: number; readonly height: number }) => sizedWidth(canvas, EMPTY_WIDTH);
 
 /** The scale facts for the critic: each strip's flat share, and whether most are over FLAT_MAX. */
 export function flatLines(strips: ReadonlyArray<FlatStrip>, fps: number, footage: boolean): Array<string> {

@@ -503,9 +503,7 @@ impl Controller {
             .is_some_and(|r| r.reassign);
         let affected = assignments::unassign_node(&self.pool, id, now_ms(), reassign).await?;
         drop(guard);
-        if let Ok(endpoint) = endpoint_id.parse::<EndpointId>() {
-            self.evict_relay_endpoint(endpoint).await;
-        }
+        self.schedule_relay_evict().await;
         info!(node = id, %endpoint_id, rooms = affected.len(), "fleet node revoked");
         // 「本机」节点就在本进程里：确认它停下、托管行转走之后再返回，调用方接着改派时不会两边同时录
         if let Some(local) = self.local.get().filter(|local| local.node_id() == Some(id)) {
@@ -572,89 +570,94 @@ impl Controller {
             return;
         };
         let version = self.next_version();
-        let (mut rooms, mut templates) = match assignments::desired_state(&self.pool, node).await {
-            Ok(desired) => desired,
-            Err(e) => {
-                warn!(node, error = ?e, "could not build the desired state");
+        let desired = match self.build_desired_state(node, proto, version).await {
+            Ok(Some(desired)) => desired,
+            Ok(None) => return,
+            Err((what, e)) => {
+                warn!(node, error = ?e, "could not {what}");
                 return;
             }
         };
+        let message = ControllerMessage::DesiredState(desired);
+        if let Some(live) = self.live.lock().unwrap().get_mut(&node)
+            && live.outbox.send(message).is_ok()
+        {
+            live.pushed_version = Some(version);
+        }
+    }
+
+    async fn build_desired_state(
+        &self,
+        node: i64,
+        proto: u32,
+        version: u64,
+    ) -> Result<Option<DesiredState>, (&'static str, error_stack::Report<AppError>)> {
+        let (mut rooms, mut templates) = assignments::desired_state(&self.pool, node)
+            .await
+            .map_err(|e| ("build the desired state", e))?;
         let (ha, pair, handback) = match self.ha() {
-            Some(pairing) => {
-                match pairing
-                    .desired(self, node, proto, &mut rooms, &mut templates)
-                    .await
-                {
-                    Ok(ha) => ha,
-                    Err(e) => {
-                        warn!(node, error = ?e, "could not build the HA part of the desired state");
-                        return;
-                    }
-                }
-            }
+            Some(pairing) => pairing
+                .desired(self, node, proto, &mut rooms, &mut templates)
+                .await
+                .map_err(|e| ("build the HA part of the desired state", e))?,
             None => (None, None, None),
         };
         // 次版本 1 的节点照常收房间，配置不发；「本机」节点用控制面自己的配置，也不发；
         // 与控制面双向同步的配对节点，配置随同步走（H2），也不发
         let config = if proto >= CONFIG_SINCE && !self.is_local(node) && pair.is_none() {
-            match self.desired_config(node).await {
-                Ok(config) => Some(config),
-                Err(e) => {
-                    warn!(node, error = ?e, "could not build the desired config");
-                    return;
-                }
-            }
+            Some(
+                self.desired_config(node)
+                    .await
+                    .map_err(|e| ("build the desired config", e))?,
+            )
         } else {
             None
         };
         if let (Some(pairing), Some(handback)) = (self.ha(), &handback) {
             pairing.handback_sent(node, handback, version);
         }
-        let idle_releases = match assignments::idle_releases(&self.pool, node).await {
-            Ok(ids) if ids.is_empty() || proto >= protocol::AUTO_ROOMS_SINCE => ids,
+        let idle_releases = assignments::idle_releases(&self.pool, node)
+            .await
+            .map_err(|e| ("read idle handoffs", e))?;
+        if !idle_releases.is_empty() && proto < protocol::AUTO_ROOMS_SINCE {
             // A downgraded donor cannot interpret a conditional release. Never send it a stop.
-            Ok(_) => return,
-            Err(e) => {
-                warn!(node, error=?e, "could not read idle handoffs");
-                return;
-            }
-        };
+            return Ok(None);
+        }
         let intake = if proto >= protocol::INTAKE_SINCE
             && !self.is_local(node)
             && pair.is_none()
             && ha.is_none()
             && handback.is_none()
         {
-            match self.intake_tickets(node).await {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    warn!(error=?e,"read intake tickets");
-                    return;
-                }
-            }
+            Some(
+                self.intake_tickets(node)
+                    .await
+                    .map_err(|e| ("read intake tickets", e))?,
+            )
         } else {
             None
         };
         let origin_rows = if proto >= protocol::INTAKE_SINCE {
-            match sqlx::query_as::<_, (i64,i64)>("SELECT id,origin_local_id FROM fleet_rooms WHERE node_id=? AND epoch=1 AND origin_local_id IS NOT NULL AND deleted_at IS NULL").bind(node).fetch_all(&self.pool).await {
-                Ok(rows) => rows,
-                Err(e) => { warn!(node,error=?e,"could not read original room assignments"); return; }
-            }
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT id,origin_local_id FROM fleet_rooms WHERE node_id=? AND epoch=1 AND origin_local_id IS NOT NULL AND deleted_at IS NULL",
+            )
+            .bind(node)
+            .fetch_all(&self.pool)
+            .await
+            .change_context(store::db_error("read original room assignments"))
+            .map_err(|e| ("read original room assignments", e))?
         } else {
             Default::default()
         };
-        let message = ControllerMessage::DesiredState(DesiredState {
-            source_stops: if proto >= protocol::SOURCE_STOP_SINCE && !self.is_local(node) {
-                match self.source_stops(node).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(error=?e,"read source stops");
-                        return;
-                    }
-                }
-            } else {
-                Vec::new()
-            },
+        let source_stops = if proto >= protocol::SOURCE_STOP_SINCE && !self.is_local(node) {
+            self.source_stops(node)
+                .await
+                .map_err(|e| ("read source stops", e))?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(DesiredState {
+            source_stops,
             origin_rows,
             intake,
             idle_releases,
@@ -665,12 +668,7 @@ impl Controller {
             ha,
             pair,
             handback: handback.map(Box::new),
-        });
-        if let Some(live) = self.live.lock().unwrap().get_mut(&node)
-            && live.outbox.send(message).is_ok()
-        {
-            live.pushed_version = Some(version);
-        }
+        }))
     }
 
     pub async fn push_many(&self, nodes: impl IntoIterator<Item = Option<i64>>) {
@@ -717,9 +715,7 @@ impl Controller {
         .bind(now)
         .fetch_optional(&self.pool)
         .await
-        .change_context(AppError::Custom(
-            "fleet database: check open join tokens".into(),
-        ))?;
+        .change_context(store::db_error("check open join tokens"))?;
         Ok(open.is_some())
     }
 
@@ -762,7 +758,7 @@ impl Controller {
             Ok(Ok(preauth)) => preauth,
             Ok(Err(code)) => {
                 close_with(&connection, code);
-                self.evict_relay_endpoint(remote).await;
+                self.schedule_relay_evict().await;
                 return;
             }
             Err(e) => {
@@ -800,7 +796,7 @@ impl Controller {
         } else if preauth == PreAuth::JoinCandidate {
             warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
             close_with(&connection, CloseCode::Unauthorized);
-            self.evict_relay_endpoint(remote).await;
+            self.schedule_relay_evict().await;
             return;
         } else {
             self.session(connection.clone(), send, recv, remote, hello, permit)
@@ -860,12 +856,12 @@ impl Controller {
             Redeem::InvalidToken => {
                 warn!(remote = %remote.fmt_short(), token = %proof.token, "fleet join rejected: invalid or used token");
                 close_with(&connection, CloseCode::Unauthorized);
-                self.evict_relay_endpoint(remote).await;
+                self.schedule_relay_evict().await;
             }
             Redeem::Revoked => {
                 warn!(remote = %remote.fmt_short(), "fleet join rejected: key was revoked");
                 close_with(&connection, CloseCode::Revoked);
-                self.evict_relay_endpoint(remote).await;
+                self.schedule_relay_evict().await;
             }
         }
         Ok(())
@@ -886,13 +882,13 @@ impl Controller {
             Some(_) => {
                 info!(remote = %remote.fmt_short(), "fleet connection from a revoked node");
                 close_with(&connection, CloseCode::Revoked);
-                self.evict_relay_endpoint(remote).await;
+                self.schedule_relay_evict().await;
                 return Ok(());
             }
             None => {
                 warn!(remote = %remote.fmt_short(), "fleet connection from an unknown key");
                 close_with(&connection, CloseCode::Unauthorized);
-                self.evict_relay_endpoint(remote).await;
+                self.schedule_relay_evict().await;
                 return Ok(());
             }
         };
@@ -1106,7 +1102,7 @@ impl Controller {
                     }
                     info!(node = id, "fleet node left");
                     close_with(connection, CloseCode::Normal);
-                    self.evict_relay_endpoint(remote).await;
+                    self.schedule_relay_evict().await;
                     // 与移除（`revoke`）一样：它在配对里就解除配对，交还给它的行不再交还
                     if let Some(pairing) = self.ha() {
                         pairing.node_removed(self, id).await;
@@ -1237,7 +1233,7 @@ impl Controller {
         }
     }
 
-    async fn evict_relay_endpoint(&self, _endpoint: EndpointId) {
+    async fn schedule_relay_evict(&self) {
         if let Some(relay) = self.relay.lock().await.as_ref() {
             relay.schedule_evict_revoked(Duration::from_millis(250));
         }
@@ -1250,16 +1246,29 @@ impl Controller {
     }
 }
 
+fn coalesces_controller_message(
+    existing: &ControllerMessage,
+    incoming: &ControllerMessage,
+) -> bool {
+    match (existing, incoming) {
+        (ControllerMessage::DesiredState(_), ControllerMessage::DesiredState(_))
+        | (ControllerMessage::Relays { .. }, ControllerMessage::Relays { .. }) => true,
+        (
+            ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress { key: a, .. }),
+            ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress { key: b, .. }),
+        ) => a == b,
+        _ => false,
+    }
+}
+
 struct ControllerOutboxQueue {
-    entries: VecDeque<ControllerMessage>,
-    capacity: usize,
+    entries: super::outbox::CoalescingDeque<ControllerMessage>,
 }
 
 impl ControllerOutboxQueue {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: VecDeque::with_capacity(capacity.min(64)),
-            capacity: capacity.max(1),
+            entries: super::outbox::CoalescingDeque::new(capacity),
         }
     }
 
@@ -1272,80 +1281,9 @@ impl ControllerOutboxQueue {
     }
 
     fn push(&mut self, message: ControllerMessage) -> Result<(), ()> {
-        match message {
-            ControllerMessage::DesiredState(desired) => {
-                if let Some(slot) = self.entries.iter_mut().find_map(|item| match item {
-                    ControllerMessage::DesiredState(existing) => Some(existing),
-                    _ => None,
-                }) {
-                    *slot = desired;
-                    return Ok(());
-                }
-                if self.entries.len() >= self.capacity {
-                    return Err(());
-                }
-                self.entries
-                    .push_back(ControllerMessage::DesiredState(desired));
-                Ok(())
-            }
-            ControllerMessage::Relays { relays } => {
-                if let Some(slot) = self.entries.iter_mut().find_map(|item| match item {
-                    ControllerMessage::Relays { relays: existing } => Some(existing),
-                    _ => None,
-                }) {
-                    *slot = relays;
-                    return Ok(());
-                }
-                if self.entries.len() >= self.capacity {
-                    return Err(());
-                }
-                self.entries.push_back(ControllerMessage::Relays { relays });
-                Ok(())
-            }
-            ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                key,
-                room,
-                bytes,
-                at,
-            }) => {
-                if let Some(slot) = self.entries.iter_mut().find(|item| {
-                    matches!(
-                        item,
-                        ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                            key: existing_key,
-                            ..
-                        }) if *existing_key == key
-                    )
-                }) {
-                    *slot = ControllerMessage::Ha(super::ha::wire::HaMessage::UploadProgress {
-                        key,
-                        room,
-                        bytes,
-                        at,
-                    });
-                    return Ok(());
-                }
-                if self.entries.len() >= self.capacity {
-                    return Err(());
-                }
-                self.entries.push_back(ControllerMessage::Ha(
-                    super::ha::wire::HaMessage::UploadProgress {
-                        key,
-                        room,
-                        bytes,
-                        at,
-                    },
-                ));
-                Ok(())
-            }
-            other => {
-                if self.entries.len() >= self.capacity {
-                    return Err(());
-                }
-                self.entries.push_back(other);
-                Ok(())
-            }
-        }
+        self.entries
+            .push_coalescing(0, message, coalesces_controller_message)
+            .map_err(|_| ())
     }
 }
 
@@ -1411,60 +1349,49 @@ fn view(row: NodeRow, live: Option<&LiveNode>, now: i64) -> NodeView {
         live.map(|node| node.version.as_str())
             .or(row.last_version.as_deref()),
     );
-    match live {
-        Some(node) => NodeView {
-            id: row.id,
-            name: row.name,
-            endpoint_id: row.endpoint_id,
-            labels,
-            allow_hooks: row.allow_hooks,
-            trust_room_settings: row.trust_room_settings,
-            created_at: row.created_at,
-            last_seen_at: Some(node.last_message_at),
-            version: Some(node.version.clone()),
-            proto: Some(node.proto),
-            tools: node.tools.clone(),
-            online: node.online(now),
-            connected_at: Some(node.connected_at),
-            path: node.path(),
-            summary: node.summary.clone().or(stored_summary),
-            interval_ms: (node.interval_ms > 0).then_some(node.interval_ms),
-            samples: node.samples.iter().copied().collect(),
-            assigned_rooms: 0,
-            accounts: Vec::new(),
-            synced: node.accepts_desired_state().then(|| {
-                node.pushed_version.is_some() && node.pushed_version == node.acked_version
-            }),
-            config,
-            removing: false,
-            local: false,
-        },
-        None => NodeView {
-            id: row.id,
-            name: row.name,
-            endpoint_id: row.endpoint_id,
-            labels,
-            allow_hooks: row.allow_hooks,
-            trust_room_settings: row.trust_room_settings,
-            created_at: row.created_at,
-            last_seen_at: row.last_seen_at,
-            version: row.last_version,
-            proto: None,
-            tools: None,
-            online: false,
-            connected_at: None,
-            path: None,
-            summary: stored_summary,
-            interval_ms: None,
-            samples: Vec::new(),
-            assigned_rooms: 0,
-            accounts: Vec::new(),
-            synced: None,
-            config,
-            removing: false,
-            local: false,
-        },
+    let mut out = NodeView {
+        id: row.id,
+        name: row.name,
+        endpoint_id: row.endpoint_id,
+        labels,
+        allow_hooks: row.allow_hooks,
+        trust_room_settings: row.trust_room_settings,
+        created_at: row.created_at,
+        last_seen_at: row.last_seen_at,
+        version: row.last_version,
+        proto: None,
+        tools: None,
+        online: false,
+        connected_at: None,
+        path: None,
+        summary: stored_summary,
+        interval_ms: None,
+        samples: Vec::new(),
+        assigned_rooms: 0,
+        accounts: Vec::new(),
+        synced: None,
+        config,
+        removing: false,
+        local: false,
+    };
+    if let Some(node) = live {
+        out.last_seen_at = Some(node.last_message_at);
+        out.version = Some(node.version.clone());
+        out.proto = Some(node.proto);
+        out.tools = node.tools.clone();
+        out.online = node.online(now);
+        out.connected_at = Some(node.connected_at);
+        out.path = node.path();
+        if let Some(summary) = node.summary.clone() {
+            out.summary = Some(summary);
+        }
+        out.interval_ms = (node.interval_ms > 0).then_some(node.interval_ms);
+        out.samples = node.samples.iter().copied().collect();
+        out.synced = node.accepts_desired_state().then(|| {
+            node.pushed_version.is_some() && node.pushed_version == node.acked_version
+        });
     }
+    out
 }
 
 /// 在控制面侧记录解密后的帧（debug 级别，单独的 target），用来核对帧里没有白名单外的字段。

@@ -21,9 +21,10 @@ use super::{Hold, Link, Role, Unit, UnitOutput, set_role, sync_downloader};
 use crate::server::common::upload::execute_postprocessor;
 use crate::server::config::ConfigPatch;
 use crate::server::core::downloader::SegmentInfo;
-use crate::server::errors::{AppError, AppResult};
+use crate::server::errors::AppResult;
 use crate::server::fleet::events;
 use crate::server::fleet::model::DesiredRoom;
+use crate::server::fleet::persist;
 use crate::server::fleet::protocol::{Ack, DesiredState};
 use crate::server::fleet::reconcile::{FleetState, Reconciler};
 use crate::server::fleet::{FLEET_MIGRATOR, now_ms};
@@ -84,41 +85,7 @@ impl HaState {
 }
 
 pub fn load(path: &Path) -> Option<HaState> {
-    let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<HaState>(&text) {
-        Ok(state) if state.version == STATE_FILE_VERSION => Some(state),
-        Ok(state) => {
-            warn!(
-                version = state.version,
-                "{} has an unsupported version, ignoring it",
-                path.display()
-            );
-            None
-        }
-        Err(e) => {
-            warn!(error = %e, "{} is not valid, ignoring it", path.display());
-            None
-        }
-    }
-}
-
-fn save(path: &Path, state: &HaState) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(state).change_context(AppError::Unknown)?;
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", tmp.display()))?;
-        file.write_all(&body).change_context(AppError::Unknown)?;
-        file.sync_all().change_context(AppError::Unknown)?;
-    }
-    std::fs::rename(&tmp, path)
-        .change_context(AppError::Unknown)
-        .attach_with(|| format!("could not write {}", path.display()))
+    persist::load_versioned_json(path, STATE_FILE_VERSION, |state: &HaState| state.version)
 }
 
 /// 离开控制面（`biliup node leave`）时删掉，本机当过上传主机时的场次记录一起删
@@ -127,11 +94,7 @@ pub fn forget(path: &Path) {
     let wal = db.with_extension("sqlite3-wal");
     let shm = db.with_extension("sqlite3-shm");
     for file in [path, db.as_path(), wal.as_path(), shm.as_path()] {
-        match std::fs::remove_file(file) {
-            Ok(()) => info!("{} removed", file.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!(error = %e, "could not remove {}", file.display()),
-        }
+        persist::remove_file_if_exists(file, None);
     }
 }
 
@@ -145,11 +108,6 @@ fn stream_snapshot(stream: &LiveStream) -> Option<serde_json::Value> {
         ..stream.clone()
     };
     serde_json::to_value(kept).ok()
-}
-
-fn window(services: &ServiceRegister) -> i64 {
-    let minutes = services.config.read().unwrap().live_merge_minutes;
-    i64::try_from(minutes.saturating_mul(60_000)).unwrap_or(i64::MAX)
 }
 
 /// 镜像过来的一个房间
@@ -222,7 +180,13 @@ impl Standby {
         let (sessions, primary) = previous
             .map(|state| (state.sessions, state.primary))
             .unwrap_or_default();
-        let core = StandbyCore::new(&assignment, window(&services), sessions, primary, now_ms());
+        let core = StandbyCore::new(
+            &assignment,
+            super::merge_window_ms(&services),
+            sessions,
+            primary,
+            now_ms(),
+        );
         info!(mode = %assignment.mode, primary = assignment.primary, rooms = assignment.rooms.len(), "HA：本机是备机");
         let standby = Arc::new(Standby {
             core: Mutex::new(core),
@@ -297,7 +261,7 @@ impl Standby {
         if seq <= *persisted {
             return;
         }
-        if let Err(e) = save(&self.path, state) {
+        if let Err(e) = persist::save_json(&self.path, state) {
             warn!(error = ?e, "could not write {}", self.path.display());
             return;
         }
@@ -360,8 +324,8 @@ impl Standby {
                         link.ha(message);
                     }
                 }
-                PendingOut::Upload(id) => self.spawn_upload(id),
-                PendingOut::Append { id, bvid } => self.spawn_append(id, bvid),
+                PendingOut::Upload(id) => self.spawn_run(id, None),
+                PendingOut::Append { id, bvid } => self.spawn_run(id, Some(bvid)),
                 PendingOut::Discard { id, segments } => self.spawn_discard(id, segments),
                 PendingOut::Attention {
                     url,
@@ -653,16 +617,10 @@ impl Standby {
         tasks.push(task);
     }
 
-    fn spawn_upload(self: &Arc<Self>, id: String) {
+    fn spawn_run(self: &Arc<Self>, id: String, append: Option<String>) {
         let standby = self.clone();
         let job_id = id.clone();
-        self.spawn(id, async move { standby.run(job_id, None).await });
-    }
-
-    fn spawn_append(self: &Arc<Self>, id: String, bvid: String) {
-        let standby = self.clone();
-        let job_id = id.clone();
-        self.spawn(id, async move { standby.run(job_id, Some(bvid)).await });
+        self.spawn(id, async move { standby.run(job_id, append).await });
     }
 
     fn spawn_discard(&self, id: String, segments: Vec<SavedSegment>) {
@@ -1005,7 +963,7 @@ impl NodeHa {
             self.services.clone(),
             assignment.mode,
             assignment.params,
-            window(&self.services),
+            super::merge_window_ms(&self.services),
         )
         .await
     }
@@ -1306,17 +1264,20 @@ impl NodeHa {
         if let Some(member) = self.pair.take() {
             member.stop();
         }
-        if let Some(standby) = self.standby.take() {
+        let standby = self.standby.take();
+        let primary = self.primary.take();
+        let retired = self.retired.take();
+        if standby.is_some() || primary.is_some() || retired.is_some() {
             set_role(None);
+        }
+        if let Some(standby) = standby {
             standby.stop();
             standby.wait_discards().await;
         }
-        if let Some(primary) = self.primary.take() {
-            set_role(None);
+        if let Some(primary) = primary {
             primary.stop_and_close().await;
         }
-        if let Some(retired) = self.retired.take() {
-            set_role(None);
+        if let Some(retired) = retired {
             retired.wait_discards().await;
         }
     }
@@ -1331,7 +1292,7 @@ fn park(path: &Path, controller: &str, assignment: Option<&HaAssignment>) {
         return;
     }
     state.assignment = assignment.cloned();
-    if let Err(e) = save(path, &state) {
+    if let Err(e) = persist::save_json(path, &state) {
         warn!(error = ?e, "could not write {}", path.display());
     }
 }
@@ -1346,9 +1307,8 @@ mod tests {
     use crate::server::fleet::ha::wire::ReportedState;
     use crate::server::fleet::protocol::NodeMessage;
     use crate::server::fleet::reconcile::{self, Reconciler};
+    use crate::server::fleet::test_support::StuckPlatform;
     use crate::server::infrastructure::connection_pool::ConnectionManager;
-    use async_trait::async_trait;
-    use biliup::downloader::live::{LivePlugin, LiveRequest, LiveResult, LiveStatus};
     use serde_json::json;
     use tokio::sync::mpsc;
 
@@ -1361,24 +1321,6 @@ mod tests {
 
     const URL: &str = "https://stuck.example/7";
     const CONTROLLER: &str = "controller";
-
-    /// 只认 `https://stuck.example/` 的平台；检测一直不返回，不会向任何真实平台发请求
-    struct StuckPlatform;
-
-    #[async_trait]
-    impl LivePlugin for StuckPlatform {
-        fn name(&self) -> &'static str {
-            "stuck"
-        }
-
-        fn matches(&self, url: &str) -> bool {
-            url.starts_with("https://stuck.example/")
-        }
-
-        async fn check_stream(&self, _request: LiveRequest) -> LiveResult<LiveStatus> {
-            std::future::pending().await
-        }
-    }
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1601,7 +1543,7 @@ mod tests {
             assignment: Some(assignment(1)),
             ..HaState::default()
         };
-        save(&f.state_file(), &stale).unwrap();
+        persist::save_json(&f.state_file(), &stale).unwrap();
         let ha = f.resume(false).await;
         assert!(!ha.is_standby());
         assert!(!f.state_file().exists());

@@ -14,6 +14,206 @@ pub mod uploader;
 pub use uploader::bilibili;
 pub use uploader::credential;
 
+pub(crate) fn md5_hex(input: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    hasher.update(input);
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let entity = &after[1..semi];
+            let decoded = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else if entity.eq_ignore_ascii_case("amp") {
+                Some('&')
+            } else if entity.eq_ignore_ascii_case("lt") {
+                Some('<')
+            } else if entity.eq_ignore_ascii_case("gt") {
+                Some('>')
+            } else if entity.eq_ignore_ascii_case("quot") {
+                Some('"')
+            } else if entity.eq_ignore_ascii_case("apos") {
+                Some('\'')
+            } else if entity.eq_ignore_ascii_case("nbsp") {
+                Some(' ')
+            } else {
+                None
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) enum BoundedReadError {
+    Reqwest(reqwest::Error),
+    ContentLengthTooLarge { content_length: u64, max_bytes: usize },
+    ExceededLimit { max_bytes: usize },
+}
+
+/// Reads an HTTP response body up to `max_bytes`, stripping URLs from any reqwest error.
+pub(crate) async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(BoundedReadError::ContentLengthTooLarge {
+            content_length: len,
+            max_bytes,
+        });
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(256 * 1024)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BoundedReadError::Reqwest(e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedReadError::ExceededLimit { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) fn resolve_write_parent(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn replace_file_atomic(
+    temporary_path: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temporary_path, destination)
+    }
+    #[cfg(windows)]
+    {
+        if !destination.exists() {
+            return std::fs::rename(temporary_path, destination);
+        }
+        let parent = resolve_write_parent(destination);
+        let backup = parent.join(format!(
+            ".biliup-replace-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::rename(destination, &backup)?;
+        if let Err(error) = std::fs::rename(temporary_path, destination) {
+            let _ = std::fs::rename(&backup, destination);
+            return Err(error);
+        }
+        std::fs::remove_file(backup)
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling `0o600` temp file with `sync_all`.
+pub(crate) fn write_private_file_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = resolve_write_parent(path);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let mut temporary_path;
+    let mut temporary_file;
+    loop {
+        temporary_path = parent.join(format!(
+            ".{file_name}.biliup-write-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary_path) {
+            Ok(file) => {
+                temporary_file = file;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let write_result = (|| -> std::io::Result<()> {
+        temporary_file.write_all(bytes)?;
+        temporary_file.sync_all()?;
+        drop(temporary_file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &temporary_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+        replace_file_atomic(&temporary_path, path)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    write_result
+}
+
 pub async fn retry<F, Fut, O, E: std::fmt::Display>(f: F) -> Result<O, E>
 where
     F: FnMut() -> Fut,

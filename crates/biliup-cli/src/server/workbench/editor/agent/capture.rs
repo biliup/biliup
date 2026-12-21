@@ -1,6 +1,9 @@
 //! Browser-owned screen recording; reuse the normal importer, durable receipt and agent journal.
-use super::super::{self as editor, Error, text_model::conversation::Tool};
-use super::service::{Access, RunContext, Service};
+use super::super::{self as editor, Error, invalid, text_model::conversation::Tool};
+use super::{
+    ToolSpec,
+    service::{Access, RunContext, Service},
+};
 use crate::server::api::access::Caller;
 use crate::server::infrastructure::permissions::Role;
 use serde::Deserialize;
@@ -8,25 +11,14 @@ use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-static SPEC: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    ToolSpec::from_tools_json(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../resources/editor/agent-capture-tools.json"
     )))
-    .expect("capture tools")
 });
-static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-    jsonschema::validator_for(&SPEC["tools"][0]["inputSchema"]).expect("capture schema")
-});
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
-}
 pub fn tools() -> Vec<Tool> {
-    vec![Tool {
-        name: "screen_record".into(),
-        description: SPEC["tools"][0]["description"].as_str().unwrap().into(),
-        input_schema: SPEC["tools"][0]["inputSchema"].clone(),
-    }]
+    SPEC.tools()
 }
 
 #[derive(Deserialize)]
@@ -47,9 +39,7 @@ impl Service {
         cancel: &CancellationToken,
         data: &mut Value,
     ) -> Result<Value, Error> {
-        SCHEMA
-            .validate(args)
-            .map_err(|e| invalid(format!("录屏参数无效：{e}")))?;
+        SPEC.validate("screen_record", args, "未知录屏工具", "录屏参数无效：")?;
         if context.access == Access::Look {
             return Err(invalid("只读模式不能录制或导入素材"));
         }

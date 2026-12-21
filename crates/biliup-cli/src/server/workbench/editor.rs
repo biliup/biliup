@@ -59,8 +59,34 @@ pub(crate) mod suggestions;
 pub(crate) mod svg;
 pub(crate) mod text_model;
 pub(crate) mod waveform;
-fn invalid(message: &str) -> Error {
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
+}
+
+pub(crate) async fn ensure_project<'e, E>(executor: E, id: i64) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editor_projects WHERE id=?)")
+            .bind(id)
+            .fetch_one(executor)
+            .await?;
+    if !exists {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+pub(crate) async fn project_revision<'e, E>(executor: E, id: i64) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_scalar("SELECT revision FROM editor_projects WHERE id=?")
+        .bind(id)
+        .fetch_optional(executor)
+        .await?
+        .ok_or(Error::NotFound)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

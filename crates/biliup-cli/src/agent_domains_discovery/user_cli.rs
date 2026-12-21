@@ -10,14 +10,8 @@ use biliup::bilibili_api::user_social::{
     get_user_videos,
 };
 use biliup::bilibili_api::{BiliApiClient, BiliApiError, BiliApiResult};
-use clap::{Args, Subcommand};
+use clap::Subcommand;
 use serde_json::{Value, json};
-
-#[derive(Args, Debug, Clone)]
-pub struct UserArgs {
-    #[command(subcommand)]
-    pub action: UserSubcommand,
-}
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum UserSubcommand {
@@ -355,30 +349,30 @@ mod tests {
 
     #[derive(Parser)]
     struct TestUserCli {
-        #[command(flatten)]
-        user: UserArgs,
+        #[command(subcommand)]
+        action: UserSubcommand,
     }
 
     #[test]
     fn preserves_legacy_web_user_commands_and_parses_bili_subcommands() {
         let list = TestUserCli::try_parse_from(["user", "list"]).unwrap();
-        assert!(is_web_admin_action(&list.user.action));
+        assert!(is_web_admin_action(&list.action));
 
         let reset = TestUserCli::try_parse_from(["user", "reset-password", "admin"]).unwrap();
-        assert!(is_web_admin_action(&reset.user.action));
+        assert!(is_web_admin_action(&reset.action));
         assert!(matches!(
-            reset.user.action,
+            reset.action,
             UserSubcommand::ResetPassword { ref username } if username == "admin"
         ));
 
         let me = TestUserCli::try_parse_from(["user", "me"]).unwrap();
-        assert!(!is_web_admin_action(&me.user.action));
+        assert!(!is_web_admin_action(&me.action));
 
         let get = TestUserCli::try_parse_from(["user", "get", "12345"]).unwrap();
-        assert!(matches!(get.user.action, UserSubcommand::Get { uid: 12345 }));
+        assert!(matches!(get.action, UserSubcommand::Get { uid: 12345 }));
 
         let info_alias = TestUserCli::try_parse_from(["user", "info", "12345"]).unwrap();
-        assert!(matches!(info_alias.user.action, UserSubcommand::Get { uid: 12345 }));
+        assert!(matches!(info_alias.action, UserSubcommand::Get { uid: 12345 }));
 
         assert!(
             TestUserCli::try_parse_from([

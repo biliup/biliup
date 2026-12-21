@@ -150,9 +150,7 @@ export default function NodeHa() {
 
   return (
     <>
-      <TaskPlatformHeader
-        active="nodes"
-      />
+      <TaskPlatformHeader />
       <div className={dc.content}>
         {data && error ? (
           <div className={pageStyles.notice} role="status">

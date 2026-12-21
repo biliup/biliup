@@ -690,13 +690,13 @@ impl From<biliup::error::Kind> for AgentError {
     }
 }
 
-impl From<biliup::bilibili_api::BiliApiError> for AgentError {
-    fn from(err: biliup::bilibili_api::BiliApiError) -> Self {
+impl AgentError {
+    fn from_bili_api_error_ref(err: &biliup::bilibili_api::BiliApiError) -> Option<Self> {
         use biliup::bilibili_api::BiliApiError;
-        match err {
+        Some(match err {
             BiliApiError::NotLoggedIn { code, message } => {
                 let detail = format!("Bilibili API error ({code}): {message}");
-                if matches!(code, -111 | -102 | 86038) {
+                if matches!(*code, -111 | -102 | 86038) {
                     Self::auth_expired(detail)
                 } else {
                     Self::auth_required(detail)
@@ -711,25 +711,33 @@ impl From<biliup::bilibili_api::BiliApiError> for AgentError {
             BiliApiError::PermissionDenied { code, message } => {
                 Self::permission_denied(format!("Bilibili API error ({code}): {message}"))
             }
-            BiliApiError::InvalidInput(msg) => Self::invalid_argument(msg),
-            BiliApiError::Api { code, message } => Self::from_bilibili_code(code, message),
+            BiliApiError::InvalidInput(msg) => Self::invalid_argument(msg.clone()),
+            BiliApiError::Api { code, message } => Self::from_bilibili_code(*code, message.clone()),
+            _ => return None,
+        })
+    }
+}
+
+impl From<AgentError> for error_stack::Report<AppError> {
+    fn from(err: AgentError) -> Self {
+        err.into_app_report()
+    }
+}
+
+impl From<biliup::bilibili_api::BiliApiError> for AgentError {
+    fn from(err: biliup::bilibili_api::BiliApiError) -> Self {
+        if let Some(mapped) = Self::from_bili_api_error_ref(&err) {
+            return mapped;
+        }
+        use biliup::bilibili_api::BiliApiError;
+        match err {
             BiliApiError::Http(req_err) => Self::from(req_err),
             BiliApiError::Json(json_err) => Self::from(json_err),
             BiliApiError::Io(io_err) => Self::from(io_err),
             BiliApiError::Url(url_err) => Self::from(url_err),
             BiliApiError::Custom(msg) => Self::from_message(msg),
+            _ => unreachable!("handled by from_bili_api_error_ref"),
         }
-    }
-}
-
-impl From<crate::agent_ext::AgentExtError> for AgentError {
-    fn from(err: crate::agent_ext::AgentExtError) -> Self {
-        let code = ErrorCode::parse_code_str(&err.code).unwrap_or(ErrorCode::InternalError);
-        let mut out = Self::new(code, err.message).with_retryable(err.retryable);
-        if let Some(hint) = err.hint {
-            out = out.with_hint(hint);
-        }
-        out
     }
 }
 
@@ -747,36 +755,9 @@ impl From<error_stack::Report<AppError>> for AgentError {
         if let Some(agent_err) = report.downcast_ref::<AgentError>() {
             return agent_err.redacted();
         }
-        if let Some(ext_err) = report.downcast_ref::<crate::agent_ext::AgentExtError>() {
-            return Self::from(ext_err.clone());
-        }
         if let Some(bili_err) = report.downcast_ref::<biliup::bilibili_api::BiliApiError>() {
-            return match bili_err {
-                biliup::bilibili_api::BiliApiError::NotLoggedIn { code, message } => {
-                    let detail = format!("Bilibili API error ({code}): {message}");
-                    if matches!(*code, -111 | -102 | 86038) {
-                        Self::auth_expired(detail)
-                    } else {
-                        Self::auth_required(detail)
-                    }
-                }
-                biliup::bilibili_api::BiliApiError::NotFound { code, message } => {
-                    Self::not_found(format!("Bilibili API error ({code}): {message}"))
-                }
-                biliup::bilibili_api::BiliApiError::RiskControl { code, message } => {
-                    Self::rate_limited(format!("Bilibili API error ({code}): {message}"))
-                }
-                biliup::bilibili_api::BiliApiError::PermissionDenied { code, message } => {
-                    Self::permission_denied(format!("Bilibili API error ({code}): {message}"))
-                }
-                biliup::bilibili_api::BiliApiError::InvalidInput(msg) => {
-                    Self::invalid_argument(msg.clone())
-                }
-                biliup::bilibili_api::BiliApiError::Api { code, message } => {
-                    Self::from_bilibili_code(*code, message.clone())
-                }
-                other => Self::from_message(other.to_string()),
-            };
+            return Self::from_bili_api_error_ref(bili_err)
+                .unwrap_or_else(|| Self::from_message(bili_err.to_string()));
         }
         if let Some(AppError::Custom(msg)) = report.downcast_ref::<AppError>() {
             let trimmed = msg.trim();
@@ -928,10 +909,11 @@ mod tests {
         assert_eq!(e_perm.code, ErrorCode::PermissionDenied);
         assert_eq!(e_perm.exit_code(), 4);
 
-        let ext = crate::agent_ext::AgentExtError::confirmation_required(
+        let ext = crate::agent_ext::AgentExtError::new(
+            crate::agent_ext::error_codes::CONFIRMATION_REQUIRED,
             "needs approval",
-            "pass --yes",
-        );
+        )
+        .with_hint("pass --yes");
         let mapped_ext = AgentError::from(ext);
         assert_eq!(mapped_ext.code, ErrorCode::ConfirmationRequired);
         assert_eq!(mapped_ext.exit_code(), 4);

@@ -1,5 +1,5 @@
 //! Browser-selected sound folders refer only to managed assets, never to client/server paths.
-use super::{ConnectionPool, Error, FileSource, Result, invalid};
+use super::{ConnectionPool, Error, FileSource, Result, ensure_project, invalid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -28,19 +28,8 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
-async fn project(pool: &ConnectionPool, id: i64) -> Result<()> {
-    if sqlx::query_scalar::<_, i64>("SELECT id FROM editor_projects WHERE id=?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .is_none()
-    {
-        return Err(Error::NotFound);
-    }
-    Ok(())
-}
 pub async fn list(pool: &ConnectionPool, id: i64) -> Result<Vec<Value>> {
-    project(pool, id).await?;
+    ensure_project(pool, id).await?;
     let folders = sqlx::query("SELECT id,name,updated_at FROM editor_sound_folders ORDER BY updated_at DESC,id")
         .fetch_all(pool)
         .await?;
@@ -59,7 +48,7 @@ pub async fn list(pool: &ConnectionPool, id: i64) -> Result<Vec<Value>> {
     }).collect()
 }
 pub async fn save(pool: &ConnectionPool, project_id: i64, folder: Folder) -> Result<Vec<Value>> {
-    project(pool, project_id).await?;
+    ensure_project(pool, project_id).await?;
     if !valid_id(&folder.id)
         || folder.name.trim().is_empty()
         || folder.name.len() > 512
@@ -104,14 +93,14 @@ pub async fn save(pool: &ConnectionPool, project_id: i64, folder: Folder) -> Res
         if audio.as_deref() != Some("audio") {
             return Err(invalid("文件夹只能引用已导入的音频"));
         }
-        sqlx::query("INSERT OR IGNORE INTO editor_sound_files(folder_id,asset_id,name,relative_name,bytes) VALUES(?,?,?,?,?,?)")
+        sqlx::query("INSERT OR IGNORE INTO editor_sound_files(folder_id,asset_id,name,relative_name,bytes) VALUES(?,?,?,?,?)")
             .bind(&folder.id).bind(sound.asset_id).bind(sound.name).bind(sound.rel).bind(sound.bytes).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     list(pool, project_id).await
 }
 pub async fn delete(pool: &ConnectionPool, project_id: i64, id: &str) -> Result<Vec<Value>> {
-    project(pool, project_id).await?;
+    ensure_project(pool, project_id).await?;
     sqlx::query("DELETE FROM editor_sound_folders WHERE id=?")
         .bind(id)
         .execute(pool)
@@ -136,4 +125,120 @@ pub async fn sound(pool: &ConnectionPool, project_id: i64, id: &str) -> Result<(
         "source":FileSource{kind:"file".into(),asset_id:asset.into(),duration_ms:ms,file_name:row.try_get("file_name")?}}),
         path,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::infrastructure::connection_pool::ConnectionManager;
+
+    #[tokio::test]
+    async fn save_list_sound_and_delete_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("db.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let doc = serde_json::from_value(json!({
+            "format": "biliup.editor/1",
+            "origin": {"sessionId": null, "inMs": 0, "outMs": 0},
+            "sourceMarkers": [],
+            "warnings": [],
+            "project": {
+                "format": "biliup.timeline/1",
+                "name": "sound-test",
+                "canvas": {"width": 1920, "height": 1080, "fps": 30},
+                "media": [],
+                "tracks": [{"id": "main", "name": "主视频", "kind": "video", "role": "main", "items": []}]
+            },
+            "sources": {}
+        }))
+        .unwrap();
+        let saved = super::super::save(&pool, None, doc).await.unwrap();
+        let project_id = saved.summary.id;
+        let audio_path = dir.path().join("sfx.wav");
+        std::fs::write(&audio_path, b"RIFF").unwrap();
+        sqlx::query(
+            "INSERT INTO editor_assets(id,path,file_name,kind,duration_ms,probe_json,created_at) VALUES('sfx-1',?,'sfx.wav','audio',2500,?,1)",
+        )
+        .bind(audio_path.to_string_lossy().as_ref())
+        .bind(json!({"hasAudio": true}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let folders = save(
+            &pool,
+            project_id,
+            Folder {
+                id: "my-sfx".into(),
+                name: "SFX".into(),
+                sounds: vec![Sound {
+                    asset_id: "sfx-1".into(),
+                    name: "Whoosh".into(),
+                    rel: "sub/whoosh.wav".into(),
+                    bytes: 4096,
+                }],
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0]["id"], "my-sfx");
+        assert_eq!(folders[0]["sounds"][0]["id"], "my-sfx:sfx-1");
+        assert_eq!(folders[0]["sounds"][0]["ext"], "wav");
+        assert_eq!(folders[0]["sounds"][0]["seconds"], 2.5);
+
+        let listed = list(&pool, project_id).await.unwrap();
+        assert_eq!(listed, folders);
+
+        let (entry, resolved_path) = sound(&pool, project_id, "my-sfx:sfx-1").await.unwrap();
+        assert_eq!(resolved_path, audio_path);
+        assert_eq!(entry["media"]["id"], "file-sfx-1");
+        assert_eq!(entry["media"]["probe"]["frames"], 75);
+
+        let version = folders[0]["version"].as_i64().unwrap();
+        let updated = save(
+            &pool,
+            project_id,
+            Folder {
+                id: "my-sfx".into(),
+                name: "SFX v2".into(),
+                sounds: vec![Sound {
+                    asset_id: "sfx-1".into(),
+                    name: "Whoosh 2".into(),
+                    rel: "whoosh.wav".into(),
+                    bytes: 4096,
+                }],
+                version: Some(version),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated[0]["name"], "SFX v2");
+
+        // Stale version must conflict.
+        assert!(matches!(
+            save(
+                &pool,
+                project_id,
+                Folder {
+                    id: "my-sfx".into(),
+                    name: "Stale".into(),
+                    sounds: vec![Sound {
+                        asset_id: "sfx-1".into(),
+                        name: "Whoosh".into(),
+                        rel: "whoosh.wav".into(),
+                        bytes: 4096,
+                    }],
+                    version: Some(version),
+                },
+            )
+            .await,
+            Err(Error::Conflict)
+        ));
+
+        let remaining = delete(&pool, project_id, "my-sfx").await.unwrap();
+        assert!(remaining.is_empty());
+    }
 }

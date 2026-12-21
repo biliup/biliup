@@ -1,10 +1,10 @@
 //! Persistent render queue with immutable recipes and cooperative cancellation.
 use super::{assets, engine, model::*, store};
 use crate::server::infrastructure::connection_pool::ConnectionPool;
-use crate::server::workbench::{clips, recorder, session_groups, store as recordings};
+use crate::server::workbench::{clips, lock, recorder, session_groups, store as recordings};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 pub struct RenderJobs {
@@ -31,9 +31,6 @@ impl ProgressSamples {
         progress.speed = self.speed;
         progress
     }
-}
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A bounded filename stem works on both Unix and Windows. The task ID added

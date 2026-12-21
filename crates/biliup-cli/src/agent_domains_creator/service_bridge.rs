@@ -8,6 +8,8 @@
 //!   的 `/v1/*` 接口，使录制启停、运行时任务取消与重试等实时动作同样生效。
 
 use super::CreatorContext;
+use crate::agent::context::{RemoteClient, open_sqlite_readonly};
+use crate::agent::error::ErrorCode;
 use crate::server::auto_clip::jobs as auto_clip_jobs;
 use crate::server::config::Config;
 use crate::server::errors::{AppError, AppResult};
@@ -21,7 +23,6 @@ use crate::server::vod::store as vod_store;
 use crate::server::workbench::renders::store as render_store;
 use error_stack::{Report, ResultExt, bail};
 use ormlite::Model;
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -136,8 +137,7 @@ enum BridgeBackend {
         rw_pool: OnceCell<ConnectionPool>,
     },
     Remote {
-        base_url: Url,
-        client: reqwest::Client,
+        client: RemoteClient,
     },
 }
 
@@ -169,12 +169,15 @@ impl ServiceBridge {
         auth_cookie_or_token: Option<&str>,
         proxy: Option<&str>,
     ) -> AppResult<Self> {
-        let client = build_remote_client(auth_cookie_or_token, proxy, REMOTE_TIMEOUT)?;
+        let client = RemoteClient::from_auth_header(
+            remote_url.as_str(),
+            auth_cookie_or_token,
+            proxy,
+            Some(REMOTE_TIMEOUT),
+        )
+        .map_err(|e| e.into_app_report())?;
         Ok(Self {
-            backend: BridgeBackend::Remote {
-                base_url: remote_url.clone(),
-                client,
-            },
+            backend: BridgeBackend::Remote { client },
             proxy: proxy.map(str::to_owned),
         })
     }
@@ -196,14 +199,7 @@ impl ServiceBridge {
     pub fn mode_label(&self) -> String {
         match &self.backend {
             BridgeBackend::Local { db_path, .. } => format!("local({})", db_path.display()),
-            BridgeBackend::Remote { base_url, .. } => format!("remote({base_url})"),
-        }
-    }
-
-    pub fn local_db_path(&self) -> Option<&Path> {
-        match &self.backend {
-            BridgeBackend::Local { db_path, .. } => Some(db_path.as_path()),
-            BridgeBackend::Remote { .. } => None,
+            BridgeBackend::Remote { client } => format!("remote({})", client.base_url()),
         }
     }
 
@@ -226,23 +222,23 @@ impl ServiceBridge {
         if let Some(existing) = ro_pool.get() {
             return Ok(Some(existing));
         }
-        if !db_path.exists() {
+        if !db_path.is_file() {
             return Ok(None);
         }
         let opened = ro_pool
             .get_or_try_init(|| async {
-                let connect_options = sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(db_path)
-                    .read_only(true)
-                    .busy_timeout(Duration::from_secs(5));
-                sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(4)
-                    .connect_with(connect_options)
+                open_sqlite_readonly(db_path, 4, Duration::from_secs(5))
                     .await
                     .change_context(AppError::Custom(format!(
                         "以只读方式打开本地 SQLite 数据库失败: {}",
                         db_path.display()
-                    )))
+                    )))?
+                    .ok_or_else(|| {
+                        Report::new(AppError::Custom(format!(
+                            "本地 SQLite 数据库不存在: {}",
+                            db_path.display()
+                        )))
+                    })
             })
             .await?;
         Ok(Some(opened))
@@ -264,38 +260,28 @@ impl ServiceBridge {
             .await
     }
 
-    fn remote_endpoint(&self, path: &str) -> AppResult<(&reqwest::Client, Url)> {
-        let BridgeBackend::Remote { base_url, client } = &self.backend else {
+    fn remote_client(&self) -> AppResult<&RemoteClient> {
+        let BridgeBackend::Remote { client } = &self.backend else {
             bail!(AppError::Custom("当前不是远程服务模式".into()));
         };
-        let joined = join_api_url(base_url, path)?;
-        Ok((client, joined))
+        Ok(client)
     }
 
     async fn remote_get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> AppResult<T> {
-        let (client, url) = self.remote_endpoint(path)?;
-        let resp = client
-            .get(url.clone())
-            .send()
+        self.remote_client()?
+            .get_typed(path)
             .await
-            .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
-        decode_remote_json(resp, &url).await
+            .map_err(|e| e.into_app_report())
     }
 
     async fn remote_get_json_optional<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> AppResult<Option<T>> {
-        let (client, url) = self.remote_endpoint(path)?;
-        let resp = client
-            .get(url.clone())
-            .send()
+        self.remote_client()?
+            .get_optional(path)
             .await
-            .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        decode_remote_json(resp, &url).await.map(Some)
+            .map_err(|e| e.into_app_report())
     }
 
     async fn remote_send_json<B: Serialize, T: serde::de::DeserializeOwned>(
@@ -304,27 +290,17 @@ impl ServiceBridge {
         path: &str,
         body: Option<&B>,
     ) -> AppResult<T> {
-        let (client, url) = self.remote_endpoint(path)?;
-        let mut req = client.request(method, url.clone());
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-        let resp = req
-            .send()
+        self.remote_client()?
+            .send_typed(method, path, body)
             .await
-            .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
-        decode_remote_json(resp, &url).await
+            .map_err(|e| e.into_app_report())
     }
 
     async fn remote_send_empty(&self, method: reqwest::Method, path: &str) -> AppResult<()> {
-        let (client, url) = self.remote_endpoint(path)?;
-        let resp = client
-            .request(method, url.clone())
-            .send()
+        self.remote_client()?
+            .send_empty(method, path)
             .await
-            .map_err(|e| Report::new(AppError::Custom(format!("请求远端 {url} 失败: {e}"))))?;
-        ensure_remote_success(resp, &url).await?;
-        Ok(())
+            .map_err(|e| e.into_app_report())
     }
 
     // =========================================================================
@@ -826,26 +802,11 @@ impl ServiceBridge {
         if self.is_remote() {
             if want(TaskKind::Vod) {
                 let v: Value = self.remote_get_json("/v1/vod/tasks").await?;
-                let arr = v
-                    .as_array()
-                    .or_else(|| v.get("tasks").and_then(Value::as_array))
-                    .cloned()
-                    .unwrap_or_default();
-                for item in arr {
-                    tasks.push(vod_json_to_unified(item));
-                }
+                tasks.extend(extract_json_array(&v, "tasks").into_iter().map(vod_json_to_unified));
             }
             if want(TaskKind::Render) {
                 let v: Value = self.remote_get_json("/v1/renders?limit=100").await?;
-                let arr = v
-                    .get("jobs")
-                    .and_then(Value::as_array)
-                    .or_else(|| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for item in arr {
-                    tasks.push(render_json_to_unified(item));
-                }
+                tasks.extend(extract_json_array(&v, "jobs").into_iter().map(render_json_to_unified));
             }
             if want(TaskKind::Autoclip) {
                 let sessions_raw: Value = self.remote_get_json("/v1/sessions?page_size=100").await?;
@@ -866,30 +827,22 @@ impl ServiceBridge {
                     let v: Value = self
                         .remote_get_json(&format!("/v1/auto-clip/jobs?session_ids={ids_param}"))
                         .await?;
-                    let arr = v
-                        .get("jobs")
-                        .and_then(Value::as_array)
-                        .or_else(|| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    for item in arr {
-                        tasks.push(autoclip_json_to_unified(item));
-                    }
+                    tasks.extend(
+                        extract_json_array(&v, "jobs")
+                            .into_iter()
+                            .map(autoclip_json_to_unified),
+                    );
                 }
             }
             if want(TaskKind::Upload) {
                 let v: Value = self
                     .remote_get_json("/v1/upload-queue?limit=100&include_files=false")
                     .await?;
-                let arr = v
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .or_else(|| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for item in arr {
-                    tasks.push(upload_json_to_unified(item));
-                }
+                tasks.extend(
+                    extract_json_array(&v, "tasks")
+                        .into_iter()
+                        .map(upload_json_to_unified),
+                );
             }
         } else {
             let Some(pool) = self.pool_readonly().await? else {
@@ -1376,59 +1329,55 @@ impl ServiceBridge {
     // =========================================================================
 
     pub async fn probe_server_status(&self, explicit_url: Option<&Url>) -> AppResult<Value> {
-        let (target_url, client) = match (&self.backend, explicit_url) {
-            (BridgeBackend::Remote { base_url, client }, None) => {
-                (base_url.clone(), client.clone())
-            }
-            (_, Some(url)) => {
-                let c = build_remote_client(None, self.proxy.as_deref(), PROBE_TIMEOUT)?;
-                (url.clone(), c)
-            }
-            (BridgeBackend::Local { .. }, None) => {
-                let url = Url::parse(DEFAULT_LOCAL_SERVER_URL)
-                    .expect("default local server URL must parse");
-                let c = build_remote_client(None, None, PROBE_TIMEOUT)?;
-                (url, c)
-            }
+        let client = match (&self.backend, explicit_url) {
+            (BridgeBackend::Remote { client }, None) => client.clone(),
+            (_, Some(url)) => RemoteClient::new(
+                url.as_str(),
+                None,
+                None,
+                self.proxy.as_deref(),
+                Some(PROBE_TIMEOUT),
+            )
+            .map_err(|e| e.into_app_report())?,
+            (BridgeBackend::Local { .. }, None) => RemoteClient::new(
+                DEFAULT_LOCAL_SERVER_URL,
+                None,
+                None,
+                None,
+                Some(PROBE_TIMEOUT),
+            )
+            .map_err(|e| e.into_app_report())?,
         };
+        let target_url = client.base_url().clone();
 
-        let status_url = join_api_url(&target_url, "/v1/status")?;
         let mut running = false;
         let mut server_status = Value::Null;
         let mut system_stats = Value::Null;
         let mut server_tools = Value::Null;
         let mut probe_error: Option<String> = None;
 
-        match client.get(status_url.clone()).send().await {
-            Ok(resp) if resp.status().is_success() => {
+        match client.health_check().await {
+            Ok(val) => {
                 running = true;
-                server_status = resp.json::<Value>().await.unwrap_or(Value::Null);
-                if let Ok(u) = join_api_url(&target_url, "/v1/system-stats")
-                    && let Ok(r) = client.get(u).send().await
-                    && r.status().is_success()
-                {
-                    system_stats = r.json::<Value>().await.unwrap_or(Value::Null);
-                }
-                if let Ok(u) = join_api_url(&target_url, "/v1/tools")
-                    && let Ok(r) = client.get(u).send().await
-                    && r.status().is_success()
-                {
-                    server_tools = r.json::<Value>().await.unwrap_or(Value::Null);
-                }
+                server_status = val;
+                system_stats = client
+                    .get_json("/v1/system-stats", &[])
+                    .await
+                    .unwrap_or(Value::Null);
+                server_tools = client
+                    .get_json("/v1/tools", &[])
+                    .await
+                    .unwrap_or(Value::Null);
             }
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                if code == 401 || code == 403 {
-                    running = true;
-                    probe_error = Some(format!(
-                        "服务正在运行，但 /v1/status 返回 HTTP {code}（需要认证凭据）"
-                    ));
-                } else {
-                    probe_error = Some(format!("服务返回 HTTP {code}"));
-                }
+            Err(err) if matches!(err.code, ErrorCode::AuthRequired | ErrorCode::PermissionDenied) => {
+                running = true;
+                probe_error = Some(format!(
+                    "服务正在运行，但 /v1/status 需要认证凭据: {}",
+                    err.message
+                ));
             }
             Err(err) => {
-                probe_error = Some(format!("无法连接到 {target_url}: {err}"));
+                probe_error = Some(format!("无法连接到 {target_url}: {}", err.message));
             }
         }
 
@@ -1477,90 +1426,12 @@ impl ServiceBridge {
     }
 }
 
-fn build_remote_client(
-    auth: Option<&str>,
-    proxy: Option<&str>,
-    timeout: Duration,
-) -> AppResult<reqwest::Client> {
-    let mut headers = HeaderMap::new();
-    if let Some(raw_auth) = auth.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(cookie_val) = raw_auth
-            .strip_prefix("cookie:")
-            .or_else(|| raw_auth.strip_prefix("Cookie:"))
-        {
-            let val = HeaderValue::from_str(cookie_val.trim())
-                .map_err(|e| AppError::Custom(format!("无效的 Cookie 头: {e}")))?;
-            headers.insert(COOKIE, val);
-        } else if raw_auth.starts_with("Bearer ") || raw_auth.starts_with("Basic ") {
-            let val = HeaderValue::from_str(raw_auth)
-                .map_err(|e| AppError::Custom(format!("无效的 Authorization 头: {e}")))?;
-            headers.insert(AUTHORIZATION, val);
-        } else if raw_auth.contains('=') {
-            let val = HeaderValue::from_str(raw_auth)
-                .map_err(|e| AppError::Custom(format!("无效的 Cookie 头: {e}")))?;
-            headers.insert(COOKIE, val);
-        } else {
-            let val = HeaderValue::from_str(&format!("Bearer {raw_auth}"))
-                .map_err(|e| AppError::Custom(format!("无效的 Token 头: {e}")))?;
-            headers.insert(AUTHORIZATION, val);
-        }
-    }
-    let mut builder = reqwest::Client::builder()
-        .default_headers(headers)
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(5));
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.proxy(
-            reqwest::Proxy::all(p)
-                .map_err(|e| AppError::Custom(format!("无效的代理地址 `{p}`: {e}")))?,
-        );
-    }
-    builder
-        .build()
-        .map_err(|e| Report::new(AppError::Custom(format!("初始化 HTTP 客户端失败: {e}"))))
-}
-
-fn join_api_url(base: &Url, path: &str) -> AppResult<Url> {
-    let base_str = base.as_str().trim_end_matches('/');
-    let rel = path.trim_start_matches('/');
-    Url::parse(&format!("{base_str}/{rel}"))
-        .map_err(|e| Report::new(AppError::Custom(format!("拼接远端 URL 失败: {e}"))))
-}
-
-async fn ensure_remote_success(resp: reqwest::Response, url: &Url) -> AppResult<reqwest::Response> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    let body = resp.text().await.unwrap_or_default();
-    let snippet: String = body.trim().chars().take(240).collect();
-    let tag = match status.as_u16() {
-        401 => "[AUTH_REQUIRED]",
-        403 => "[PERMISSION_DENIED]",
-        404 => "[NOT_FOUND]",
-        409 => "[CONFLICT]",
-        429 => "[RATE_LIMITED]",
-        _ => "[UPSTREAM_ERROR]",
-    };
-    bail!(AppError::Custom(format!(
-        "{tag} 远端服务 {url} 返回 HTTP {}: {}",
-        status.as_u16(),
-        if snippet.is_empty() {
-            status.canonical_reason().unwrap_or("Error").to_string()
-        } else {
-            snippet
-        }
-    )));
-}
-
-async fn decode_remote_json<T: serde::de::DeserializeOwned>(
-    resp: reqwest::Response,
-    url: &Url,
-) -> AppResult<T> {
-    let resp = ensure_remote_success(resp, url).await?;
-    resp.json::<T>()
-        .await
-        .map_err(|e| Report::new(AppError::Custom(format!("解析远端 {url} JSON 响应失败: {e}"))))
+fn extract_json_array(v: &Value, key: &str) -> Vec<Value> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn parse_remote_streamer_record(value: Value) -> AppResult<StreamerRecord> {
@@ -1735,24 +1606,7 @@ fn vod_json_to_unified(v: Value) -> UnifiedTask {
 }
 
 fn render_view_to_unified(job: crate::server::workbench::renders::model::JobView) -> UnifiedTask {
-    let title = if job.session_title.is_empty() {
-        format!("合成渲染 场次 #{}", job.session_id)
-    } else {
-        format!("合成渲染: {}", job.session_title)
-    };
-    UnifiedTask {
-        id: format!("render:{}", job.id),
-        kind: TaskKind::Render,
-        raw_id: job.id.to_string(),
-        title,
-        status: job.state.clone(),
-        progress: job.ratio.map(|r| r.clamp(0.0, 1.0)),
-        error: job.error.clone(),
-        output_path: job.file_name.clone(),
-        created_at: ms_to_iso(job.created_at),
-        updated_at: ms_to_iso(job.updated_at),
-        details: serde_json::to_value(&job).unwrap_or_default(),
-    }
+    render_json_to_unified(serde_json::to_value(&job).unwrap_or_default())
 }
 
 fn render_json_to_unified(v: Value) -> UnifiedTask {

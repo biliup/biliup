@@ -59,3 +59,25 @@ impl ApiError {
 
 /// 应用程序结果类型别名
 pub type AppResult<T> = Result<T, Report<AppError>>;
+
+/// JSON 形式的 API 拒绝响应（保持 `{ "errors": [], "message": ... }` 契约）。
+pub(crate) type ApiRejection = (StatusCode, Json<ApiError>);
+
+pub(crate) fn api_error(status: StatusCode, message: impl Into<String>) -> ApiRejection {
+    (status, Json(ApiError::new(message.into())))
+}
+
+pub(crate) fn api_internal(context: &'static str, error: impl std::fmt::Display) -> ApiRejection {
+    tracing::error!(error = %error, "{context}");
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, context)
+}
+
+/// 纯文本形式的 API 错误响应（用于既有返回纯文本消息的接口，不改变线缆格式）。
+pub(crate) fn text_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, message.into()).into_response()
+}
+
+pub(crate) fn text_internal(context: &'static str, error: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %error, "{context}");
+    (StatusCode::INTERNAL_SERVER_ERROR, context).into_response()
+}

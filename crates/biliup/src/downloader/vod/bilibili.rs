@@ -842,32 +842,11 @@ fn parse_bili_target(raw_url: &str) -> Option<BiliTarget> {
 }
 
 fn parse_bilibili_cookies_json(text: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let cookies = value
-        .get("cookie_info")
-        .and_then(|info| info.get("cookies"))
-        .and_then(Value::as_array)?;
-    let joined = cookies
-        .iter()
-        .filter_map(|cookie| {
-            let name = cookie.get("name")?.as_str()?.trim();
-            let val = cookie.get("value")?.as_str()?.trim();
-            (!name.is_empty()).then(|| format!("{name}={val}"))
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    (!joined.is_empty()).then_some(joined)
+    crate::bilibili_api::wbi::parse_cookie_header_from_json(text)
 }
 
 fn has_bilibili_session_cookie(cookie: &str) -> bool {
-    cookie.split(';').any(|part| {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            k.trim() == "SESSDATA" && !v.trim().is_empty()
-        } else {
-            false
-        }
-    })
+    crate::bilibili_api::wbi::has_sessdata(cookie)
 }
 
 fn validate_page_index(requested: Option<usize>, total: usize) -> VodResult<usize> {

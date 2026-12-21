@@ -1,4 +1,5 @@
 //! Uncut's streamed 512-point FFT / mel-band spectral flux and low-band energy (MIT).
+use super::super::process::Pcm16Carry;
 pub const SAMPLE_RATE: usize = 11025;
 const WINDOW: usize = 512;
 const HOP: usize = 128;
@@ -20,7 +21,7 @@ pub struct Envelope {
     env: Vec<f32>,
     low: Vec<f32>,
     power: Vec<f32>,
-    carry: Option<u8>,
+    carry: Pcm16Carry,
     pub samples: usize,
 }
 fn deviation(values: &[f32]) -> f64 {
@@ -53,7 +54,7 @@ impl Envelope {
             env: vec![],
             low: vec![],
             power: vec![],
-            carry: None,
+            carry: Pcm16Carry::default(),
             samples: 0,
         };
         for i in 0..WINDOW {
@@ -90,19 +91,9 @@ impl Envelope {
         s
     }
     pub fn push(&mut self, bytes: &[u8]) {
-        let mut at = 0;
-        if let (Some(lo), Some(hi)) = (self.carry, bytes.first()) {
-            self.carry = None;
-            self.sample(i16::from_le_bytes([lo, *hi]) as f64 / 32768.);
-            at = 1;
-        }
-        while at + 1 < bytes.len() {
-            self.sample(i16::from_le_bytes([bytes[at], bytes[at + 1]]) as f64 / 32768.);
-            at += 2;
-        }
-        if at < bytes.len() {
-            self.carry = Some(bytes[at]);
-        }
+        let mut carry = std::mem::take(&mut self.carry);
+        carry.feed(bytes, |s| self.sample(s as f64 / 32768.));
+        self.carry = carry;
     }
     pub fn sample(&mut self, value: f64) {
         self.ring[self.written % WINDOW] = value;

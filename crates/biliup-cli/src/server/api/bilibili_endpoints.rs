@@ -5,16 +5,14 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use biliup::uploader::bilibili::ArchivePage;
+use biliup::uploader::bilibili::{ArchivePage, BiliBili};
 use biliup::uploader::credential::login_by_cookies;
 use error_stack::{Report, ResultExt};
 use ormlite::Model;
 use serde::Deserialize;
-use std::collections::HashMap;
 
 /// B站投稿预处理端点
 pub async fn archive_pre_endpoint(
-    Query(_params): Query<HashMap<String, String>>,
     State(pool): State<ConnectionPool>,
 ) -> Result<Json<serde_json::Value>, Response> {
     // 获取所有B站Cookie配置
@@ -54,16 +52,20 @@ async fn get_registered_cookie(pool: &ConnectionPool, id: i64) -> Result<Configu
         .ok_or_else(|| (StatusCode::NOT_FOUND, "B 站用户不存在").into_response())
 }
 
+async fn login_registered_user(pool: &ConnectionPool, id: i64) -> Result<BiliBili, Response> {
+    let cookie = get_registered_cookie(pool, id).await?;
+    login_by_cookies(&cookie.value, None)
+        .await
+        .change_context(AppError::Custom("无法读取或刷新该用户凭据".into()))
+        .map_err(report_to_response)
+}
+
 /// 获取已登记 B 站用户的信息；客户端只能提交不透明的数据库 ID。
 pub async fn get_user_profile_endpoint(
     Path(id): Path<i64>,
     State(pool): State<ConnectionPool>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let cookie = get_registered_cookie(&pool, id).await?;
-    let bili = login_by_cookies(&cookie.value, None)
-        .await
-        .change_context(AppError::Custom("无法读取或刷新该用户凭据".into()))
-        .map_err(report_to_response)?;
+    let bili = login_registered_user(&pool, id).await?;
 
     // 获取用户信息
     Ok(Json(
@@ -113,11 +115,7 @@ pub async fn get_user_archives_endpoint(
     Query(query): Query<ArchivesQuery>,
 ) -> Result<Json<ArchivePage>, Response> {
     let status = query.validate().map_err(IntoResponse::into_response)?;
-    let cookie = get_registered_cookie(&pool, id).await?;
-    let bili = login_by_cookies(&cookie.value, None)
-        .await
-        .change_context(AppError::Custom("无法读取或刷新该用户凭据".into()))
-        .map_err(report_to_response)?;
+    let bili = login_registered_user(&pool, id).await?;
     let page = bili
         .recent_archives_page(status, query.from_page, Some(query.max_pages))
         .await

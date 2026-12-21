@@ -10,9 +10,10 @@
 //!   optional remote node polling (`node.offline`), and concurrent webhook POST delivery with
 //!   strict SSRF private-network protection (`--allow-private-webhook` to opt in).
 
+use crate::agent::context::open_sqlite_readonly;
 use crate::agent_ext::{
     AgentExtError, CommandOutput, ExtResult, ExtRuntimeContext, append_jsonl_line,
-    build_safe_http_client_for_url, generate_id, glob_match, now_rfc3339, redact_json,
+    build_safe_http_client_for_url, generate_id, glob_match, hex_encode, now_rfc3339, redact_json,
     validate_outbound_url,
 };
 use chrono::{DateTime, TimeZone, Utc};
@@ -22,7 +23,6 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -258,7 +258,7 @@ impl EventEnvelope {
     /// Serializes this event as a single-line JSONL record (guaranteed no embedded newlines).
     pub fn to_jsonl_line(&self) -> ExtResult<String> {
         let line = serde_json::to_string(self)
-            .map_err(|e| AgentExtError::internal(format!("failed to serialize event: {e}")))?;
+            .map_err(|e| AgentExtError::internal_error(format!("failed to serialize event: {e}")))?;
         Ok(line.replace(['\r', '\n'], " "))
     }
 }
@@ -326,7 +326,7 @@ impl EventBus {
             return Ok(Vec::new());
         }
         let raw = std::fs::read_to_string(&self.jsonl_path).map_err(|e| {
-            AgentExtError::internal(format!(
+            AgentExtError::internal_error(format!(
                 "failed to read event bus '{}': {e}",
                 self.jsonl_path.display()
             ))
@@ -359,18 +359,7 @@ fn ms_to_rfc3339(ts_ms: i64) -> String {
 /// Collects derived activity events and VOD download events from an existing SQLite DB
 /// without creating or modifying the database file.
 pub async fn collect_sqlite_events(db_path: &Path, limit: usize) -> Vec<EventEnvelope> {
-    if !db_path.is_file() {
-        return Vec::new();
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(false)
-        .read_only(true);
-    let Ok(pool) = SqlitePoolOptions::new()
-        .max_connections(2)
-        .connect_with(opts)
-        .await
-    else {
+    let Ok(Some(pool)) = open_sqlite_readonly(db_path, 2, Duration::from_secs(5)).await else {
         return Vec::new();
     };
 
@@ -618,62 +607,15 @@ pub fn check_storage_threshold(
     ))
 }
 
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
 pub fn disk_available_bytes(path: &Path) -> std::io::Result<u64> {
-    use std::ffi::CString;
-    use std::mem::MaybeUninit;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let stat = unsafe { stat.assume_init() };
-    let block = if stat.f_frsize != 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    Ok(block.saturating_mul(stat.f_bavail as u64))
-}
-
-#[cfg(windows)]
-pub fn disk_available_bytes(path: &Path) -> std::io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if !matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/')) {
-        wide.push(u16::from(b'\\'));
-    }
-    wide.push(0);
-    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(available)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn disk_available_bytes(_path: &Path) -> std::io::Result<u64> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    crate::tools::query_disk_space(path).map(|info| info.available)
 }
 
 /// Computes `sha256=<hex>` HMAC signature for webhook payloads.
 pub fn compute_webhook_signature(secret: &str, body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let tag = hmac::sign(&key, body);
-    let mut hex = String::with_capacity(tag.as_ref().len() * 2 + 7);
-    hex.push_str("sha256=");
-    for b in tag.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    format!("sha256={}", hex_encode(tag.as_ref()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -914,11 +856,11 @@ pub async fn listen_to_writer<W: AsyncWrite + Unpin>(
                     writer
                         .write_all(format!("{line}\n").as_bytes())
                         .await
-                        .map_err(|e| AgentExtError::internal(format!("failed to write JSONL event: {e}")))?;
+                        .map_err(|e| AgentExtError::internal_error(format!("failed to write JSONL event: {e}")))?;
                     writer
                         .flush()
                         .await
-                        .map_err(|e| AgentExtError::internal(format!("failed to flush JSONL output: {e}")))?;
+                        .map_err(|e| AgentExtError::internal_error(format!("failed to flush JSONL output: {e}")))?;
 
                     if !opts.webhooks.is_empty() {
                         let results = dispatch_webhooks(

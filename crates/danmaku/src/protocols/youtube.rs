@@ -20,9 +20,11 @@ use urlencoding::{decode, encode};
 
 use crate::error::{DanmakuError, Result};
 use crate::message::{ChatMessage, DanmakuEvent, SuperChatMessage};
-use crate::protocols::{ConnectionInfo, DecodeResult, HeartbeatConfig, Platform, PlatformContext};
+use crate::protocols::{
+    ConnectionInfo, DEFAULT_USER_AGENT, DecodeResult, HeartbeatConfig, Platform, PlatformContext,
+    build_http_client,
+};
 
-const USER_AGENT_STRING: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const API_KEY: &str = "AIzaSyAO_FJ2SlqU84TSTEHLGCiIlwY_Y9_11qcW8";
 const DEFAULT_BASE_URL: &str = "https://www.youtube.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,11 +68,7 @@ impl YouTube {
     }
 
     pub(crate) fn with_base_url(base_url: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT);
         Self {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -83,7 +81,7 @@ impl YouTube {
 
     fn default_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STRING));
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers
     }
 
@@ -389,7 +387,7 @@ impl YouTube {
             "context": {
                 "client": {
                     "visitorData": "",
-                    "userAgent": USER_AGENT_STRING,
+                    "userAgent": DEFAULT_USER_AGENT,
                     "clientName": "WEB",
                     "clientVersion": youtube_client_version(),
                 }

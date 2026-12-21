@@ -435,17 +435,23 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
     setVisible(false)
   }
 
+  const withSyncing = (fn: () => void) => {
+    syncingRef.current = true
+    try {
+      fn()
+    } finally {
+      syncingRef.current = false
+    }
+  }
+
   const handleOverrideTextChange = (text: string) => {
     if (syncingRef.current) return
     // Keep the visual editor aligned with valid JSON edits, including removing overrides.
     try {
       const override = parseOverrideText(text)
-      syncingRef.current = true
-      try {
+      withSyncing(() => {
         snapshotRef.current = syncFormFieldsFromOverride(api.current, snapshotRef.current, override)
-      } finally {
-        syncingRef.current = false
-      }
+      })
     } catch {
       // While a JSON edit is incomplete, retain the last usable configuration.
     }
@@ -461,12 +467,7 @@ const OverrideModal: React.FC<TemplateModalProps> = ({ children, entity, initial
         Object.keys(nextOverride).length > 0 || currentText.trim() !== ''
           ? JSON.stringify(nextOverride, null, 2)
           : ''
-      syncingRef.current = true
-      try {
-        api.current?.setValue('override_text', nextText)
-      } finally {
-        syncingRef.current = false
-      }
+      withSyncing(() => api.current?.setValue('override_text', nextText))
     } catch {
       // Incomplete JSON edits remain intact until validated on save.
     }

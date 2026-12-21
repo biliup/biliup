@@ -1,4 +1,4 @@
-import {apiFetch,handleResponse} from './api-streamer'
+import {apiFetch,handleResponse,sendRequest} from './api-streamer'
 export interface Publication {
  id:string;state:'uploading'|'submitting'|'succeeded'|'failed'|'unknown';task_id:string|null;bvid:string|null;error:string|null;updated_at:number
 }
@@ -14,10 +14,7 @@ export type CoverSelection={source:'template'|'default'}|{source:'custom';id:str
 export const publicationLabels={uploading:'Uploading…',submitting:'Submitting…',succeeded:'Published',failed:'Publication failed',unknown:'Submission result unknown'} as const
 export const publishable=(entry:{kind:string;job:object})=>entry.kind==='editor'||entry.kind==='render'&&!('clip_id' in entry.job&&entry.job.clip_id)
 export const outputPublishUrl=(kind:string,id:number)=>'/v1/outputs/'+kind+'/'+id+'/publish'
-async function post<T>(url:string,body:unknown):Promise<T>{
- const response=await apiFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
- await handleResponse(response);return response.json()
-}
+const post=<T>(url:string,body:unknown):Promise<T>=>sendRequest(url,{arg:body})
 export const previewOutput=(kind:string,id:number,template_id:number,fields:Partial<PublishFields>,cover:CoverSelection)=>post<PublishPreview>(outputPublishUrl(kind,id)+'/preview',{template_id,fields,cover})
 export const submitOutput=(kind:string,id:number,draft:string,confirm_previous:boolean)=>post<Publication>(outputPublishUrl(kind,id),{draft,confirm_previous})
 export const captureOutputCover=(kind:string,id:number,at_ms:number)=>post<OutputCover>(outputPublishUrl(kind,id)+'/covers',{at_ms})

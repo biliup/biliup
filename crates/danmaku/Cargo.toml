@@ -23,7 +23,6 @@ base64 = "0.22"
 quick-xml = { workspace = true, features = ["serialize"] }
 
 # Binary parsing
-nom = "8"
 byteorder = "1.5"
 
 # Compression

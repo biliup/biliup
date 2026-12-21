@@ -1,6 +1,6 @@
 import type {Project} from '../core/timeline/types'
 import {layout} from '../core/timeline/timeline'
-import {projectChecks,disabledChecks,type Check} from '../core/checks/checks'
+import {projectChecks,disabledChecks} from '../core/checks/checks'
 import {reviewRubric,type RubricBrief} from '../core/skills/rubric'
 import {sheetFrames,sheetLayout,clock,sheetHtml,type SheetLayout} from './sheets'
 import {shotCells} from './video'

@@ -385,37 +385,7 @@ fn extract_initial_player_response(html: &str) -> Option<Value> {
 }
 
 fn extract_balanced_json_object(input: &str) -> Option<&str> {
-    let bytes = input.as_bytes();
-    if bytes.first().copied() != Some(b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&input[..=i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    extract_balanced_json(input, '{', '}')
 }
 
 async fn parse_player_with_hls(

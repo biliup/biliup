@@ -1,4 +1,4 @@
-import { fetcher } from '../api-streamer'
+import { apiFetch, fetcher, handleResponse } from '../api-streamer'
 import { loadProject, loadRevision, saveProject, stepProjectHistory, ProjectSaveConflict, type SavedProject, type ProjectSummary, type SuggestionAcceptance } from './api'
 import { documentProblems, documentFingerprint, mediaForCanvas, frameForCanvas, type EditorDocument, type FileSource, type MediaSource } from './project'
 import type { SaveReview } from './save-review'
@@ -7,9 +7,8 @@ import {prepareImportedMedia} from './media-import'
 import type { Overrun } from './core/timeline/reshoot'
 import { createHistory, editHistory, redoHistory, undoHistory, type EditorHistory } from './history'
 import {mutate} from 'swr'
-import type {SessionDetail} from '../sessions'
+import {sessionUrl,isReadable,segmentEnd,type SessionDetail} from '../sessions'
 import type {Marker} from '../markers'
-import {sessionUrl,isReadable,segmentEnd} from '../sessions'
 import {suggestionsUrl,type Suggestion,type SuggestionList} from '../auto-clip'
 import {planRecordingImport,type RecordingImport,type RecordingImportSelection} from './recording-import'
 import {readRecordingSelection,readRecordingSuggestion,requireRecordedRange,type SavedRecordingSelection} from './recording-selection'
@@ -24,20 +23,16 @@ import {subtitlesForExport} from './export/subtitles'
 import {editorText} from './i18n'
 import {activeExport} from './export/jobs'
 import {measureLoudness} from './export/loudness'
-import type { ProjectSnapshot, ExportJob, AnalysisJob, TranscriptionState, SetupCheck, GenerateJob, AgentState, AgentPlan } from './contracts'
-import {apiFetch, handleResponse} from '../api-streamer'
-import type { EditorCommands } from './commands'
+import type { ProjectSnapshot, ExportJob, AnalysisJob, TranscriptionState, SetupCheck, GenerateJob, AgentState, AgentPlan, TakeKind, AgentUi } from './contracts'
+import type { EditorCommands, Handlers } from './commands'
 import { createEditorStore } from './project-store'
 import { currentEditorStore } from './state/store/core'
 import { resetSyncedRevision, syncProjectPlayback } from './state/store/sync'
 import type { Result } from './state/connection'
-import type { Handlers } from './commands'
 import {EditorResources} from './resources'
 import {planPlaceTake,planPlaceMulti} from './core/timeline/place'
 import {takenIds} from './core/timeline/arrange'
 import type {FileUploader,FileImporter,FileImportResult} from './state/store/server'
-import type {TakeKind} from './contracts'
-import {sfxSound,sfxCredit} from './core/audio/library'
 import {SoundLibrary} from './sound-library'
 import {planAddGraphic} from '@/app/ui/editor/preview/components'
 import {isFontFile,readProjectFonts,uploadProjectFont} from './project-fonts'
@@ -46,7 +41,6 @@ import {SourceBindings} from './source-bindings'
 import {RevisionHistory} from './revision-history'
 import {readAgentPage,readAgentHead,mergeAgentTurns} from './agent-history'
 import {uploadCapture} from './capture-upload'
-import type {AgentUi} from './contracts'
 import {layout} from './core/timeline/timeline'
 import {changeRange} from './state/agentChange'
 import {nextPanelSeq} from './state/store/agentUi'
@@ -54,6 +48,7 @@ import {planAddLibrarySound} from './state/project'
 import {libraryMediaOf} from './core/audio/library'
 
 const captureTrackNames=():Readonly<Record<TakeKind,string>>=>({screen:editorText('Screen'),camera:editorText('Camera'),voiceover:editorText('Voiceover'),system:editorText('System audio')})
+const CAPTURE_RECORDING_NAMES:Readonly<Record<TakeKind,string>>={screen:'Screen recording',camera:'Camera recording',voiceover:'Voiceover',system:'System audio'}
 
 // These commands do not mutate the local timeline. Long reads and cancellation
 // must remain responsive while an import or save owns the project queue.
@@ -224,12 +219,45 @@ export class EditorSession {
     }).catch(()=>{})
     return refresh
   }
+  private async jsonRequest<T>(url:string,{method='GET',body,abort=true}:{method?:string;body?:unknown;abort?:boolean}={}):Promise<T>{
+    const response=await apiFetch(url,{method,...(body!==undefined?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),...(abort?{signal:this.importAbort.signal}:{})})
+    await handleResponse(response)
+    return response.json() as Promise<T>
+  }
   private async agentRequest<T>(path:string,input?:unknown,method='POST'):Promise<T>{
     if(!this.canEdit())throw new Error('当前账号没有剪辑权限')
     if(this.disposed)throw new Error('工程已关闭')
-    const response=await apiFetch(`/v1/editor/projects/${this.id}/agent${path}`,{method,headers:{'Content-Type':'application/json'},...(input!==undefined?{body:JSON.stringify(input)}:{}),signal:this.importAbort.signal})
-    await handleResponse(response)
-    return response.json() as Promise<T>
+    return this.jsonRequest<T>(`/v1/editor/projects/${this.id}/agent${path}`,{method,body:input})
+  }
+  private async withAgentEpoch<T>(work:()=>Promise<T>,awaitRefresh=false):Promise<T>{
+    this.agentEpoch++
+    try{return await work()}
+    finally{
+      this.agentEpoch++
+      const refresh=this.refreshAgent().catch(()=>{})
+      if(awaitRefresh)await refresh
+    }
+  }
+  private async reconcileRevision(revision:number):Promise<{remote:SavedProject;committed?:EditorDocument}>{
+    const remote=await loadProject(this.id)
+    if(this.disposed)throw new Error('工程已关闭')
+    const committed=remote.revision>revision
+      ?(remote.revision===revision+1?remote.document:await loadRevision(this.id,revision+1))
+      :undefined
+    if(this.disposed)throw new Error('工程已关闭')
+    return {remote,committed}
+  }
+  private sourceEntries(project:EditorDocument['project'],base:EditorDocument){
+    return Object.fromEntries(project.media.map(media=>[media.id,this.sources.get(media,base.sources[media.id])]))
+  }
+  private addedRange(itemIds:ReadonlyArray<string>,fallback:{start:number;end:number}){
+    const savedProject=this.history!.current.project,positions=layout(savedProject).starts
+    const added=savedProject.tracks.flatMap(track=>track.items).filter(item=>itemIds.includes(item.id))
+    return {
+      from:added.length?Math.min(...added.map(item=>positions.get(item.id)??0)):fallback.start,
+      to:added.length?Math.max(...added.map(item=>(positions.get(item.id)??0)+item.duration)):fallback.end,
+      fps:savedProject.canvas.fps,
+    }
   }
   private blockedGenerated=new Set<string>()
   private generatedImports=new Map<string,Promise<void>>()
@@ -250,9 +278,7 @@ export class EditorSession {
     const phase=this.store.getSnapshot().generateJobs.find(j=>j.id===job)?.phase
     if(phase==='done'||phase==='cancelled')return
     if(this.failed)throw new Error('请先保存当前编辑，再导入生成结果')
-    const response=await apiFetch(`/v1/editor/projects/${this.id}/generation/${encodeURIComponent(job)}`,{signal:this.importAbort.signal})
-    await handleResponse(response)
-    const result=await response.json() as {media:Media;source:FileSource}
+    const result=await this.jsonRequest<{media:Media;source:FileSource}>(`/v1/editor/projects/${this.id}/generation/${encodeURIComponent(job)}`)
     if(this.disposed)throw new Error('工程已关闭，生成结果将在重新打开时导入')
     const matching=this.matchIncomingCanvas([result.media]),project=matching.project
     const {media,existing}=prepareImportedMedia(project,result.media,result.source.durationMs)
@@ -275,9 +301,7 @@ export class EditorSession {
       // Read after pending saves, so a stale poll cannot offer an acknowledged result again.
       const jobs=await this.enqueue(async()=>{
         if(this.disposed)return []
-        const response=await apiFetch(`/v1/editor/projects/${this.id}/generation`,{signal:this.importAbort.signal})
-        await handleResponse(response)
-        const incoming=await response.json() as GenerateJob[]
+        const incoming=await this.jsonRequest<GenerateJob[]>(`/v1/editor/projects/${this.id}/generation`)
         const known=new Map(this.store.getSnapshot().generateJobs.map(job=>[job.id,job]))
         const jobs=incoming.map(job=>{
           const previous=known.get(job.id)
@@ -332,12 +356,7 @@ export class EditorSession {
     const revision=this.uncertainCaptures.get(id)
     if(revision===undefined)return
     if(this.failed||this.store.getSnapshot().biliupDirty)throw new Error(editorText('Resolve the unsaved edits before retrying the recording.'))
-    const remote=await loadProject(this.id)
-    if(this.disposed)throw new Error('工程已关闭')
-    const committed=remote.revision>revision
-      ?(remote.revision===revision+1?remote.document:await loadRevision(this.id,revision+1))
-      :undefined
-    if(this.disposed)throw new Error('工程已关闭')
+    const {remote,committed}=await this.reconcileRevision(revision)
     // The submitted revision acknowledges the take even if a later edit removed it.
     // Refresh the actual head, without re-inserting an already saved and undone recording.
     await this.applyRemoteProject(remote)
@@ -391,7 +410,7 @@ export class EditorSession {
     const already=acknowledged.media.find(media=>media.source?.takeId===input.recoveryId&&media.source?.kind===input.kind)
     if(already){this.captures.delete(input.path);return {mediaId:already.id,name:already.name,seconds:(already.probe?.frames??0)/acknowledged.canvas.fps}}
     const entry=this.captureEntry(input.path,input.kind),matching=this.matchIncomingCanvas([entry.media]),current=matching.project
-    const name=input.name?.trim()||editorText({screen:'Screen recording',camera:'Camera recording',voiceover:'Voiceover',system:'System audio'}[input.kind])
+    const name=input.name?.trim()||editorText(CAPTURE_RECORDING_NAMES[input.kind])
     const media=this.captureMedia(entry,input.kind,name,current.canvas,input.recoveryId,input.device),seconds=(entry.source.durationMs??0)/1000,frames=Math.max(1,Math.floor(seconds*current.canvas.fps))
     const ops:Op[]=[...matching.ops,...(current.media.some(m=>m.id===media.id)?[]:[{op:'add_media' as const,media}])]
     const placed=input.placeAt!==undefined?planPlaceTake(current,{mediaId:media.id,frames,frame:this.captureFrame(input,current.canvas),placement:input.kind==='voiceover'||input.kind==='system'?input.kind:'video',trackName:captureTrackNames()[input.kind]},takenIds({...current,media:[...current.media,media]})):undefined
@@ -413,7 +432,7 @@ export class EditorSession {
     const current=matching.project,ops:Op[]=[...matching.ops],seen=new Set(current.media.map(m=>m.id))
     const media=input.parts.map(part=>{
       if(!Number.isFinite(part.offsetMs)||part.offsetMs<0)throw new Error('采集时间无效')
-      const entry=this.captureEntry(part.path,part.kind),name=editorText({screen:'Screen recording',camera:'Camera recording',voiceover:'Voiceover',system:'System audio'}[part.kind])
+      const entry=this.captureEntry(part.path,part.kind),name=editorText(CAPTURE_RECORDING_NAMES[part.kind])
       const media=this.captureMedia(entry,part.kind,name,current.canvas,input.recoveryId,part.device)
       if(!seen.has(media.id)){ops.push({op:'add_media',media});seen.add(media.id)}
       return {mediaId:media.id,kind:part.kind,name,file:media.path,frames:Math.max(1,Math.floor((entry.source.durationMs??0)*current.canvas.fps/1000)),offsetMs:part.offsetMs}
@@ -484,7 +503,7 @@ export class EditorSession {
   private publish() {
     if (this.disposed) return
     const snapshot = this.snapshot()
-    this.store.set({ snapshot, history: this.revisions.state(this.saved!.revision), biliupCanEdit: this.canEdit(), biliupRevision: this.saved!.revision, biliupOrigin: this.saved!.document.origin,biliupSources:Object.fromEntries(this.history!.current.project.media.map(media=>[media.id,this.sources.get(media,this.saved!.document.sources[media.id])])) })
+    this.store.set({ snapshot, history: this.revisions.state(this.saved!.revision), biliupCanEdit: this.canEdit(), biliupRevision: this.saved!.revision, biliupOrigin: this.saved!.document.origin,biliupSources:this.sourceEntries(this.history!.current.project,this.saved!.document) })
     if (currentEditorStore() === this.store) syncProjectPlayback(snapshot)
   }
   async open() {
@@ -544,12 +563,7 @@ export class EditorSession {
   private async confirmReplacement(token:string):Promise<boolean>{
     const prepared=this.replacements.get(token),attempt=prepared?.attempt
     if(!prepared||!attempt)return false
-    const remote=await loadProject(this.id)
-    if(this.disposed)throw new Error('工程已关闭')
-    const committed=remote.revision>attempt.revision
-      ?(remote.revision===attempt.revision+1?remote.document:await loadRevision(this.id,attempt.revision+1))
-      :undefined
-    if(this.disposed)throw new Error('工程已关闭')
+    const {remote,committed}=await this.reconcileRevision(attempt.revision)
     const accepted=!!committed&&replacementFingerprint(committed)===attempt.fingerprint
     await this.applyRemoteProject(remote)
     if(this.disposed)throw new Error('工程已关闭')
@@ -731,10 +745,8 @@ export class EditorSession {
         if(!plan.items.every(id=>present.has(id))||!addedMedia.every(media=>remote.document.project.media.some(saved=>saved.id===media.id&&saved.path===media.path)))throw error
       }catch{throw error}
     }
-    const savedProject=this.history!.current.project,positions=layout(savedProject).starts
-    const added=savedProject.tracks.flatMap(track=>track.items).filter(item=>plan.items.includes(item.id))
-    return {items:plan.items,from:added.length?Math.min(...added.map(item=>positions.get(item.id)??0)):plan.start,
-      to:added.length?Math.max(...added.map(item=>(positions.get(item.id)??0)+item.duration)):plan.end}
+    const {from,to}=this.addedRange(plan.items,plan)
+    return {items:plan.items,from,to}
   }
 
   addRecordingSelection(selection:SavedRecordingSelection){
@@ -802,10 +814,8 @@ export class EditorSession {
             if(!receipt||!plan.items.every(id=>items.has(id)&&receipt.items.includes(id)))throw error
           }catch{throw error}
         }
-        const current=this.history!.current.project,positions=layout(current).starts
-        const clips=current.tracks.flatMap(track=>track.items).filter(item=>plan.items.includes(item.id))
-        const from=Math.min(...clips.map(item=>positions.get(item.id)??0)),to=Math.max(...clips.map(item=>(positions.get(item.id)??0)+item.duration))
-        return {items:plan.items,from,to,fps:current.canvas.fps}
+        const {from,to,fps}=this.addedRange(plan.items,plan)
+        return {items:plan.items,from,to,fps}
       }finally{
         void mutate(suggestionsUrl(sessionId));if(sessionId!==suggestion.session_id)void mutate(suggestionsUrl(suggestion.session_id))
       }
@@ -836,8 +846,8 @@ export class EditorSession {
   private async persist(next: EditorHistory, label: string, generated?:ReadonlyArray<string>,atomic=false,kind:'edit'|'jump'='edit',suggestion?:SuggestionAcceptance,prepared?:EditorDocument) {
     if (!this.saved || !this.history) throw new Error('工程尚未打开')
     if (!this.canEdit()) throw new Error('当前账号没有剪辑权限')
-    const document = { ...(prepared??this.saved.document), project: next.current.project,
-      sources:Object.fromEntries(next.current.project.media.map(media=>[media.id,this.sources.get(media,(prepared??this.saved!.document).sources[media.id])])) }
+    const base=prepared??this.saved.document
+    const document = { ...base, project: next.current.project, sources: this.sourceEntries(next.current.project, base) }
     const problems = documentProblems(document)
     if (problems.length) throw new Error(problems.map(problem => problem.message).join('；'))
     // A failed save keeps the complete local timeline and undo stack available for retry.
@@ -882,8 +892,7 @@ export class EditorSession {
   }
   private currentDocument(): EditorDocument {
     if(this.disposed||!this.saved||!this.history)throw new Error('工程已关闭')
-    return {...this.saved.document,project:this.history.current.project,
-      sources:Object.fromEntries(this.history.current.project.media.map(media=>[media.id,this.sources.get(media,this.saved!.document.sources[media.id])]))}
+    return {...this.saved.document,project:this.history.current.project,sources:this.sourceEntries(this.history.current.project,this.saved.document)}
   }
   reviewSave(): Promise<SaveReview> {
     return this.enqueue(async()=>{
@@ -943,8 +952,8 @@ export class EditorSession {
     'generate.jobs':()=>this.safe(async()=>await fetcher(`/v1/editor/projects/${this.id}/generation`) as GenerateJob[]),
     'generate.start':input=>this.safe(async()=>{
       if(!this.canEdit())throw new Error('当前账号没有剪辑权限')
-      const response=await apiFetch(`/v1/editor/projects/${this.id}/generation`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)})
-      await handleResponse(response);const result=await response.json();void this.refreshGenerated();return result as {jobId:string}
+      const result=await this.jsonRequest<{jobId:string}>(`/v1/editor/projects/${this.id}/generation`,{method:'POST',body:input,abort:false})
+      void this.refreshGenerated();return result
     }),
     'generate.cancel':input=>this.safe(async()=>{
       if(!this.canEdit())throw new Error('当前账号没有剪辑权限')
@@ -955,12 +964,12 @@ export class EditorSession {
     'generate.import':input=>this.safe(async()=>{await this.importGenerated(input.jobId);void this.refreshGenerated()}),
     'capture.save':input=>this.safe(()=>this.saveTake(input)),
     'keys.list':()=>this.safe(async()=>await fetcher('/v1/editor/keys') as EditorCommands['keys.list']['output']),
-    'keys.set':input=>this.safe(async()=>{const response=await apiFetch(`/v1/editor/keys/${encodeURIComponent(input.provider)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:input.key})});await handleResponse(response);return response.json() as Promise<EditorCommands['keys.set']['output']>}),
-    'keys.remove':input=>this.safe(async()=>{const response=await apiFetch(`/v1/editor/keys/${encodeURIComponent(input.provider)}`,{method:'DELETE'});await handleResponse(response);return response.json() as Promise<EditorCommands['keys.remove']['output']>}),
+    'keys.set':input=>this.safe(()=>this.jsonRequest<EditorCommands['keys.set']['output']>(`/v1/editor/keys/${encodeURIComponent(input.provider)}`,{method:'PUT',body:{key:input.key},abort:false})),
+    'keys.remove':input=>this.safe(()=>this.jsonRequest<EditorCommands['keys.remove']['output']>(`/v1/editor/keys/${encodeURIComponent(input.provider)}`,{method:'DELETE',abort:false})),
     'capture.saveMulti':input=>this.safe(()=>this.saveMultiTake(input)),
     'library.folders':()=>this.safe(()=>this.soundLibrary.list()),
     'library.state':()=>this.safe(async()=>await fetcher('/v1/editor/library/state') as EditorCommands['library.state']['output']),
-    'library.search':input=>this.safe(async()=>{const response=await apiFetch('/v1/editor/library/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input),signal:this.importAbort.signal});await handleResponse(response);return response.json() as Promise<EditorCommands['library.search']['output']>}),
+    'library.search':input=>this.safe(()=>this.jsonRequest<EditorCommands['library.search']['output']>('/v1/editor/library/search',{method:'POST',body:input})),
     'library.folderRemove':input=>this.safe(()=>this.soundLibrary.remove(input.id)),
     'library.folderAdd':input=>this.safe(async()=>{
       try{
@@ -975,9 +984,7 @@ export class EditorSession {
       const frame=frameForCanvas(input.frame,input.fps,this.history.current.project.canvas)
       let media=libraryMediaOf(this.history.current.project,input.id)
       if(!media){
-        const response=await apiFetch(`/v1/editor/projects/${this.id}/library/items/${encodeURIComponent(input.id)}`,{method:'POST',signal:this.importAbort.signal})
-        await handleResponse(response)
-        const entry=await response.json() as {media:Media;source:FileSource}
+        const entry=await this.jsonRequest<{media:Media;source:FileSource}>(`/v1/editor/projects/${this.id}/library/items/${encodeURIComponent(input.id)}`,{method:'POST'})
         if(this.disposed)throw new Error('工程已关闭')
         const prepared=prepareImportedMedia(this.history.current.project,entry.media,entry.source.durationMs)
         media={...prepared.media,source:prepared.media.source??entry.media.source}
@@ -992,9 +999,7 @@ export class EditorSession {
     'analysis.start':input=>this.safe(async()=>{
       if(!this.canEdit())throw new Error('当前账号没有剪辑权限')
       if(this.history?.current.project.media.find(media=>media.id===input.mediaId)?.path!==input.version)throw new Error(editorText('The project changed. Try the action again.'))
-      const response=await apiFetch(`/v1/editor/projects/${this.id}/analysis`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input),signal:this.importAbort.signal})
-      await handleResponse(response)
-      const result=await response.json() as EditorCommands['analysis.start']['output']
+      const result=await this.jsonRequest<EditorCommands['analysis.start']['output']>(`/v1/editor/projects/${this.id}/analysis`,{method:'POST',body:input})
       if(!this.disposed){
         // The accepted response owns these jobs even if the following status read fails.
         // Cache hits also notify consumers to reread a previously absent result.
@@ -1033,9 +1038,7 @@ export class EditorSession {
     'media.recentImport':input=>this.safe(async()=>{
       if(!this.canEdit())throw new Error('当前账号没有剪辑权限')
       if(!this.saved||!this.history)throw new Error('工程尚未打开')
-      const response=await apiFetch(`/v1/editor/projects/${this.id}/recent/${encodeURIComponent(input.id)}/import`,{method:'POST',signal:this.importAbort.signal})
-      await handleResponse(response)
-      const entry=await response.json() as {media:Media;source:MediaSource}
+      const entry=await this.jsonRequest<{media:Media;source:MediaSource}>(`/v1/editor/projects/${this.id}/recent/${encodeURIComponent(input.id)}/import`,{method:'POST'})
       if(this.disposed)throw new Error('工程已关闭')
       const matching=this.matchIncomingCanvas([entry.media])
       const {media,existing}=prepareImportedMedia(matching.project,entry.media,entry.source.durationMs)
@@ -1140,31 +1143,18 @@ export class EditorSession {
       if(!this.saved||this.failed)throw new Error('请先保存当前工程')
       const displayed=this.store.getSnapshot().agent?.plan
       if(displayed?.revision!==input.revision)throw new Error(editorText('The plan changed. Reopen it before saving your changes.'))
-      this.agentEpoch++
-      try {
-        const plan=await this.agentRequest<AgentPlan>('/plan',{...input,projectRevision:this.saved.revision},'PUT')
+      return this.withAgentEpoch(async()=>{
+        const plan=await this.agentRequest<AgentPlan>('/plan',{...input,projectRevision:this.saved!.revision},'PUT')
         const agent=this.store.getSnapshot().agent
         if(!this.disposed&&agent&&(agent.plan?.revision??-1)<=plan.revision)this.store.set({agent:{...agent,plan},agentError:undefined})
         return plan
-      } finally {
-        this.agentEpoch++
-        void this.refreshAgent().catch(()=>{})
-      }
+      })
     }),
-    'agent.approve':input=>this.safe(async()=>{
-      this.agentEpoch++
-      try {
-        return await this.agentRequest<{accepted:boolean}>('/approve',input)
-      } finally {
-        this.agentEpoch++
-        await this.refreshAgent().catch(()=>{})
-      }
-    }),
+    'agent.approve':input=>this.safe(()=>this.withAgentEpoch(()=>this.agentRequest<{accepted:boolean}>('/approve',input),true)),
     'agent.cancel':()=>this.safe(async()=>{
       const queued=this.store.getSnapshot().agentQueued
       if(queued)this.store.set({agentQueued:{...queued,paused:true}})
-      this.agentEpoch++
-      try{await this.agentRequest('/cancel')}finally{this.agentEpoch++;void this.refreshAgent().catch(()=>{})}
+      await this.withAgentEpoch(()=>this.agentRequest('/cancel'))
     }),
     'agent.screenTake':input=>this.safe(async()=>{await this.agentRequest('/screen-take',input)}),
     'agent.more':()=>this.safe(async()=>{
@@ -1233,7 +1223,7 @@ export class EditorSession {
   }
   private async writeGraphic(input:EditorCommands['graphics.write']['input']):Promise<EditorCommands['graphics.write']['output']>{
     if(this.disposed||!this.canEdit())throw new Error('当前工程不可编辑')
-    const response=await apiFetch(`/v1/editor/projects/${this.id}/graphics`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input),signal:this.importAbort.signal});await handleResponse(response);return response.json()
+    return this.jsonRequest<EditorCommands['graphics.write']['output']>(`/v1/editor/projects/${this.id}/graphics`,{method:'POST',body:input})
   }
   private modelAction(action:'download'|'cancel'|'select',input:{readonly model?:string}){return this.safe(async()=>{
     if(!this.canEdit())throw new Error('当前账号没有剪辑权限')

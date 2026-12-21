@@ -1,5 +1,5 @@
 //! Shared and project-scoped editorial resources; no arbitrary server file paths.
-use super::{ConnectionPool, Error, Result, invalid};
+use super::{ConnectionPool, Error, Result, ensure_project, invalid};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -33,15 +33,7 @@ fn check_kind(kind: &str) -> Result<()> {
     Ok(())
 }
 async fn exists(pool: &ConnectionPool, project: i64) -> Result<()> {
-    if sqlx::query_scalar::<_, i64>("SELECT id FROM editor_projects WHERE id=?")
-        .bind(project)
-        .fetch_optional(pool)
-        .await?
-        .is_none()
-    {
-        return Err(Error::NotFound);
-    }
-    Ok(())
+    ensure_project(pool, project).await
 }
 fn scope(project: i64, value: &str) -> Result<(String, Option<i64>)> {
     match value {

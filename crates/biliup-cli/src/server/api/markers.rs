@@ -13,16 +13,17 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Deserializer, Serialize};
-use tracing::{debug, error};
+use crate::server::common::util::deserialize_present as present;
+use crate::server::errors::{text_error, text_internal};
+use serde::{Deserialize, Serialize};
+use tracing::debug;
 
 fn internal(error: impl std::fmt::Display) -> Response {
-    error!(error = %error, "标记接口出错");
-    (StatusCode::INTERNAL_SERVER_ERROR, "标记接口出错").into_response()
+    text_internal("标记接口出错", error)
 }
 
 fn bad_request(message: String) -> Response {
-    (StatusCode::BAD_REQUEST, message).into_response()
+    text_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn session_not_found() -> Response {
@@ -204,15 +205,6 @@ pub async fn create_marker(
         Ok(marker) => (StatusCode::CREATED, Json(marker)).into_response(),
         Err(e) => internal(e),
     }
-}
-
-/// 区分「没给这个键」（`None`）和「给了 `null`」（`Some(None)`）。
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `PATCH /v1/sessions/{id}/markers/{mid}` 的请求体：只改给出的字段；`color: null` 或 `""` 清掉颜色。

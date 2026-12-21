@@ -1,3 +1,4 @@
+import { clamp } from './utils'
 import type { NormalizedPoint } from './mosaic-config'
 
 export type FrameDimensions = { width: number; height: number }
@@ -13,10 +14,9 @@ export function frameAspectRatio({ width, height }: FrameDimensions): string | n
 export function normalizedFramePoint(clientX: number, clientY: number, bounds: FrameBounds): NormalizedPoint | null {
   if (![clientX, clientY, bounds.left, bounds.top, bounds.width, bounds.height].every(Number.isFinite) ||
       bounds.width <= 0 || bounds.height <= 0) return null
-  const clamp = (value: number) => Math.max(0, Math.min(1, value))
   return {
-    x: clamp((clientX - bounds.left) / bounds.width),
-    y: clamp((clientY - bounds.top) / bounds.height),
+    x: clamp((clientX - bounds.left) / bounds.width, 0, 1),
+    y: clamp((clientY - bounds.top) / bounds.height, 0, 1),
   }
 }
 

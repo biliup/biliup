@@ -15,7 +15,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info};
@@ -94,6 +96,7 @@ fn catch_ffi_panic<T>(context: &str, f: impl FnOnce() -> PyResult<T>) -> PyResul
     }
 }
 
+#[cfg(test)]
 fn open_log_file_with_fallback(
     primary_dir: Option<&Path>,
     fallback_dir: &Path,
@@ -116,12 +119,7 @@ fn open_log_file_with_fallback(
         .ok()
 }
 
-fn with_log_subscriber_in<R>(
-    primary_dir: Option<&Path>,
-    fallback_dir: &Path,
-    file_name: &str,
-    f: impl FnOnce() -> R,
-) -> R {
+fn with_log_subscriber_for_file<R>(log_file: Option<std::fs::File>, f: impl FnOnce() -> R) -> R {
     let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
         "[year]-[month]-[day] [hour]:[minute]:[second]"
     ));
@@ -129,24 +127,36 @@ fn with_log_subscriber_in<R>(
         .with_writer(std::io::stderr)
         .with_timer(local_time.clone())
         .finish();
-    let (file_layer, _guard) =
-        match open_log_file_with_fallback(primary_dir, fallback_dir, file_name) {
-            Some(file) => {
-                let (non_blocking, guard) = tracing_appender::non_blocking(file);
-                (
-                    Some(
-                        tracing_subscriber::fmt::layer()
-                            .with_ansi(false)
-                            .with_timer(local_time)
-                            .with_writer(non_blocking),
-                    ),
-                    Some(guard),
-                )
-            }
-            None => (None, None),
-        };
+    let (file_layer, _guard) = match log_file {
+        Some(file) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(file);
+            (
+                Some(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_timer(local_time)
+                        .with_writer(non_blocking),
+                ),
+                Some(guard),
+            )
+        }
+        None => (None, None),
+    };
     let collector = formatting_layer.with(file_layer);
     tracing::subscriber::with_default(collector, f)
+}
+
+#[cfg(test)]
+fn with_log_subscriber_in<R>(
+    primary_dir: Option<&Path>,
+    fallback_dir: &Path,
+    file_name: &str,
+    f: impl FnOnce() -> R,
+) -> R {
+    with_log_subscriber_for_file(
+        open_log_file_with_fallback(primary_dir, fallback_dir, file_name),
+        f,
+    )
 }
 
 fn with_log_subscriber<R>(default_file_name: &str, f: impl FnOnce() -> R) -> R {
@@ -155,22 +165,20 @@ fn with_log_subscriber<R>(default_file_name: &str, f: impl FnOnce() -> R) -> R {
         std::env::var_os(LOG_DIR_ENV).as_deref(),
         default_file_name,
     );
-    match log_path {
-        Some(path) => {
-            if std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .is_ok()
-            {
-                with_configured_subscriber(Some(path.as_path()), f)
-            } else {
-                let fallback_dir = std::env::temp_dir();
-                with_log_subscriber_in(path.parent(), &fallback_dir, default_file_name, f)
-            }
-        }
-        None => with_configured_subscriber(None, f),
-    }
+    let file = log_path.and_then(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(std::env::temp_dir().join(default_file_name))
+            })
+            .ok()
+    });
+    with_log_subscriber_for_file(file, f)
 }
 
 /// 从 mapping 里按键、从其它对象上按属性取字段；字段不存在时返回 `None`。
@@ -244,37 +252,16 @@ fn resolve_log_path_from_env(
     None
 }
 
+#[cfg(test)]
 fn with_configured_subscriber<R>(log_path: Option<&std::path::Path>, f: impl FnOnce() -> R) -> R {
-    let local_time = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
-        "[year]-[month]-[day] [hour]:[minute]:[second]"
-    ));
-    let formatting_layer = tracing_subscriber::FmtSubscriber::builder()
-        .with_writer(std::io::stderr)
-        .with_timer(local_time.clone())
-        .finish();
-    let (file_layer, _guard) = match log_path.and_then(|path| {
+    let file = log_path.and_then(|path| {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .ok()
-    }) {
-        Some(file) => {
-            let (non_blocking, guard) = tracing_appender::non_blocking(file);
-            (
-                Some(
-                    tracing_subscriber::fmt::layer()
-                        .with_ansi(false)
-                        .with_timer(local_time)
-                        .with_writer(non_blocking),
-                ),
-                Some(guard),
-            )
-        }
-        None => (None, None),
-    };
-    let collector = formatting_layer.with(file_layer);
-    tracing::subscriber::with_default(collector, f)
+    });
+    with_log_subscriber_for_file(file, f)
 }
 
 fn is_hls_url(url: &str) -> bool {

@@ -6,7 +6,9 @@ pub mod download;
 pub(crate) mod downloaded;
 /// 直播间封面 / 主播头像的抓取与落盘
 pub mod live_image;
+pub(crate) mod process_tree;
 pub mod processing;
+pub(crate) mod public_http;
 /// 录制准入策略
 pub mod recording_policy;
 pub mod room_metadata;

@@ -16,6 +16,8 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::protocols::build_http_client;
+
 /// Default Bilibili navigation API endpoint for fetching WBI keys.
 const DEFAULT_NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
 
@@ -30,13 +32,8 @@ const KEY_MAP: [usize; 64] = [
 const UPDATE_INTERVAL: u64 = 2 * 60 * 60;
 
 /// Shared HTTP client reused across Bilibili / WBI requests.
-static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-});
+static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> =
+    LazyLock::new(|| build_http_client(Duration::from_secs(5), Duration::from_secs(10)));
 
 /// Process-wide TTL-cached WBI signer reused across Bilibili danmaku recorders.
 static SHARED_WBI_SIGNER: LazyLock<WbiSigner> =

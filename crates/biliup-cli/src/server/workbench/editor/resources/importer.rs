@@ -89,15 +89,17 @@ pub async fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+static CSS_URL_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r#"(?i)url\s*\(([^)]*)\)"#).unwrap());
+
 fn validate_svg(bytes: &[u8]) -> Result<()> {
     if bytes.len() > super::super::svg::MAX_BYTES {
         return Err(invalid("SVG 文件不能超过 10 MiB"));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("SVG 编码无效"))?;
-    let urls = Regex::new(r#"(?i)url\s*\(([^)]*)\)"#).unwrap();
     let safe_style = |value: &str| -> bool {
         !value.contains(['\\', '@'])
-            && urls
+            && CSS_URL_RE
                 .captures_iter(value)
                 .all(|c| c[1].trim().trim_matches(['\'', '"']).starts_with('#'))
     };

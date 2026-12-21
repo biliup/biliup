@@ -1,5 +1,4 @@
-import { editorDialogOpen, editorEvents, focusEditor } from "@/app/lib/editor/environment";
-import { editorRoot } from "@/app/lib/editor/environment";
+import { editorDialogOpen, editorEvents, editorRoot, focusEditor } from "@/app/lib/editor/environment";
 // Adapted from Uncut, MIT; see licenses/uncut/LICENSE.
 // The editor's keyboard shortcuts (G3, D118). The keymap (editor/keymap.ts, #78 D257: presets and
 // the user's own keys) is what the Keyboard shortcuts sheet and Settings show; useEditorKeys is
@@ -22,8 +21,6 @@ import { toolKeys, type Tool } from "@/app/ui/editor/timeline/tools";
 import { actionFor, keymap, keyOf, keysOf, type ActionId, type ShortcutId } from "@/app/ui/editor/workspace/keymap";
 import { isTextComposition } from '@/app/lib/editor/keyboard';
 
-/** A row's current keys (issue #78, D257: the keymap in editor/keymap.ts), for tooltips and lists. */
-export const shortcutKeys = (id: ShortcutId): ReadonlyArray<string> => keysOf(id);
 export type { ShortcutId };
 
 // Keys belong to the control while typing, picking from a list or moving a slider.

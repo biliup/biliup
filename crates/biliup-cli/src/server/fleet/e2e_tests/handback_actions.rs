@@ -6,7 +6,7 @@ use super::*;
 use crate::server::api::access;
 use crate::server::fleet::ha::handback::blocked_on;
 use crate::server::fleet::ha::member::member_for;
-use crate::server::fleet::ha::pairing::{Designate, Pairing};
+use crate::server::fleet::ha::pairing::Designate;
 use crate::server::infrastructure::context::{Worker, WorkerStatus};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -38,13 +38,7 @@ async fn send(app: &axum::Router<()>, method: Method, uri: &str) -> (StatusCode,
 }
 
 fn live_stream(url: &str) -> biliup::downloader::live::LiveStream {
-    serde_json::from_value(json!({
-        "name": "n", "url": url, "title": "直播标题", "date": "2026-01-01T00:00:00Z",
-        "live_cover_url": "", "raw_stream_url": "http://127.0.0.1:9/x.flv", "platform": "stuck",
-        "stream_headers": {}, "suffix": "flv", "danmaku": null, "downloader_hint": "StreamGears",
-        "runtime_options": null,
-    }))
-    .unwrap()
+    crate::server::fleet::test_support::fake_live_stream(url, "直播标题", "2026-01-01T00:00:00Z")
 }
 
 /// 把这个房间标成正在录（不真的拉流）
@@ -92,31 +86,17 @@ fn watch_single_recorder(
 async fn pending_handbacks_can_be_abandoned_or_handed_over_at_once() {
     let _role = super::super::ha::test_guard().await;
     let dir = tempfile::tempdir().unwrap();
-    let (controller, url, pool) = start_controller(dir.path()).await;
-    let fx = LocalFixture::new(dir.path()).await;
-    let pairing = Arc::new(Pairing::new(fx.services.clone(), dir.path()));
-    controller.attach_ha(pairing.clone());
-    let local = fx.attach(&controller).await;
-    controller.attach_local(local.clone());
-    pairing.resume(&controller, local.node_id()).await;
-    let primary = local.enable(&controller, false).await.unwrap().unwrap();
-    wait_for_node(&controller, primary, true, Duration::from_secs(30)).await;
-
-    let root = dir.path().join("standby");
-    let node_file = root.join("data/node.json");
-    let joined = node::join(
-        &ticket_for(&controller, &pool, &url).await,
-        false,
-        &node_file,
-    )
-    .await
-    .unwrap();
-    let standby = joined.node_id;
-    let s = node_services(&root).await;
-    let managed = ManagedHandle::default();
-    let agent = start_standby(&node_file, &s, &managed).await;
-    wait_for_node(&controller, standby, true, Duration::from_secs(30)).await;
-    let c = fx.services.clone();
+    let ha = HaPairFixture::start(dir.path()).await;
+    let (controller, pairing, local, primary) =
+        (ha.controller.clone(), ha.pairing.clone(), ha.local.clone(), ha.primary);
+    let JoinedNode {
+        id: standby,
+        services: s,
+        agent,
+        node_file,
+        managed,
+    } = ha.join(dir.path(), "standby").await;
+    let c = ha.fx.services.clone();
     let app = crate::server::api::fleet::router(controller.clone())
         .route_layer(from_fn(access::unrestricted));
 
@@ -353,7 +333,7 @@ async fn pending_handbacks_can_be_abandoned_or_handed_over_at_once() {
     let view = managed.read().unwrap().clone().unwrap();
     assert!(view.streamers.is_empty() && view.pair.is_none(), "{view:?}");
     assert!(member_for(&s).is_none());
-    assert!(!root.join("data/pair-holds.json").exists());
+    assert!(!dir.path().join("standby/data/pair-holds.json").exists());
     assert!(!dir.path().join("pair-handback.json").exists());
 
     agent.shutdown().await;

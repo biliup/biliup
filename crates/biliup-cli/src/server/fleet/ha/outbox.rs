@@ -7,11 +7,11 @@
 
 use super::adopt::Adoption;
 use super::sync::Book;
-use crate::server::errors::{AppError, AppResult};
-use error_stack::ResultExt;
+use crate::server::errors::AppResult;
+use crate::server::fleet::persist;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use tracing::info;
 
 pub const FILE_NAME: &str = "pair-outbox.json";
 const FILE_VERSION: u32 = 1;
@@ -54,73 +54,27 @@ impl PairFile {
 
     /// 读上次留下的；没有、坏了、版本不认识或对端换了时返回 `None`
     pub fn load(path: &Path, peer: &str) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        match serde_json::from_str::<PairFile>(&text) {
-            Ok(file) if file.version == FILE_VERSION && file.peer == peer => Some(file),
-            Ok(file) if file.version == FILE_VERSION => {
-                info!(
-                    "{} belongs to another pair ({}), starting over",
-                    path.display(),
-                    file.peer
-                );
-                None
-            }
-            Ok(file) => {
-                warn!(
-                    version = file.version,
-                    "{} has an unsupported version, ignoring it",
-                    path.display()
-                );
-                None
-            }
-            Err(e) => {
-                warn!(error = %e, "{} is not valid, ignoring it", path.display());
-                None
-            }
+        let file: PairFile =
+            persist::load_versioned_json(path, FILE_VERSION, |file: &PairFile| file.version)?;
+        if file.peer == peer {
+            Some(file)
+        } else {
+            info!(
+                "{} belongs to another pair ({}), starting over",
+                path.display(),
+                file.peer
+            );
+            None
         }
     }
 
     pub fn save(&self, path: &Path) -> AppResult<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).change_context(AppError::Unknown)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let body = serde_json::to_vec_pretty(self).change_context(AppError::Unknown)?;
-        {
-            use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&tmp)
-                .change_context(AppError::Unknown)
-                .attach_with(|| format!("could not write {}", tmp.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .change_context(AppError::Unknown)
-                    .attach_with(|| format!("could not set 0600 on {}", tmp.display()))?;
-            }
-            file.write_all(&body).change_context(AppError::Unknown)?;
-            file.sync_all().change_context(AppError::Unknown)?;
-        }
-        std::fs::rename(&tmp, path)
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not write {}", path.display()))
+        persist::save_json_private(path, self)
     }
 
     /// 解除配对或离开控制面时删掉
     pub fn forget(path: &Path) {
-        match std::fs::remove_file(path) {
-            Ok(()) => info!("{} removed", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!(error = %e, "could not remove {}", path.display()),
-        }
+        persist::remove_file_if_exists(path, None);
     }
 
     /// 排一条待发；同一个键之前排的作废。返回新序号

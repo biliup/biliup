@@ -15,7 +15,6 @@ pub mod upload_lock;
 pub mod uploader;
 pub mod web_user_cli;
 
-// use crate::server::api::router::ApplicationController;
 use crate::server::app::ApplicationController;
 use crate::server::config::{Config, StreamerConfig};
 use crate::server::core::download_manager::DownloadManager;
@@ -40,45 +39,6 @@ use tracing_subscriber::{EnvFilter, Registry, reload};
 // EnvFilter: 我们使用的过滤器类型
 // Registry: 基础的 Subscriber 类型
 pub type LogHandle = reload::Handle<EnvFilter, Registry>;
-
-pub async fn run(
-    addr: (&str, u16),
-    auth: bool,
-    log_handle: LogHandle,
-    config_path: Option<PathBuf>,
-) -> AppResult<()> {
-    run_with_cookie(
-        addr,
-        auth,
-        false,
-        log_handle,
-        config_path,
-        PathBuf::from("cookies.json"),
-    )
-    .await
-}
-
-pub async fn run_with_cookie(
-    addr: (&str, u16),
-    auth: bool,
-    secure_session_cookie: bool,
-    log_handle: LogHandle,
-    config_path: Option<PathBuf>,
-    user_cookie: PathBuf,
-) -> AppResult<()> {
-    let listener = bind(addr, auth).await?;
-    serve_on(
-        listener,
-        auth,
-        secure_session_cookie,
-        log_handle,
-        config_path,
-        user_cookie,
-        FleetOptions::default(),
-        None,
-    )
-    .await
-}
 
 /// Resolves and binds the Web server address, refusing an unauthenticated
 /// non-loopback bind.
