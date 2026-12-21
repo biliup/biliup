@@ -1,6 +1,6 @@
 [package]
 name = "biliup-desktop"
-version = "1.5.0"
+version = "1.5.1"
 description = "biliup desktop app"
 edition = "2021"
 
@@ -20,17 +20,17 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 biliup-cli = { path = "../../crates/biliup-cli", default-features = false }
 dunce = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 tracing = "0.1"
 
-# 非 iOS 平台（Windows / Linux / macOS / Android）保持完整多机 Fleet 能力；
-# iOS 单机版关闭 fleet-net，避免上游 n0-dns-resolver / netdev 链接 iPhoneOS.sdk 不存在的 macOS SystemConfiguration 符号。
-[target.'cfg(not(target_os = "ios"))'.dependencies]
-biliup-cli = { path = "../../crates/biliup-cli", features = ["fleet-net"] }
-
+# 桌面平台（Windows / Linux / macOS）保持完整多机 Fleet 能力；
+# 移动端（Android / iOS）作为单机版关闭 fleet-net，避免暴露本地 relay、
+# 避免 Android ndk_context 未初始化与 iOS SystemConfiguration 链接问题，并缩减原生库体积。
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+biliup-cli = { path = "../../crates/biliup-cli", features = ["fleet-net"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 

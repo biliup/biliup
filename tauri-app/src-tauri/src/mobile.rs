@@ -110,6 +110,7 @@ pub extern "system" fn Java_com_biliup_app_MainActivity_initTlsVerifier<'local>(
     _this: jni::objects::JObject<'local>,
     context: jni::objects::JObject<'local>,
 ) {
+    crate::ensure_rustls_crypto_provider();
     unowned_env
         .with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
@@ -207,20 +208,53 @@ pub fn discover_android_ffmpeg(resource_dir: Option<&Path>) -> Option<PathBuf> {
     find_existing_ffmpeg(&candidates)
 }
 
+#[cfg(mobile)]
+static RESUME_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(mobile)]
+struct ResumeCheckGuard;
+
+#[cfg(mobile)]
+impl Drop for ResumeCheckGuard {
+    fn drop(&mut self) {
+        RESUME_CHECK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Verifies the embedded loopback server is still responsive after Android/iOS
 /// resumes the app from background, restarts it if the OS reclaimed the
 /// loopback listener while suspended (e.g. on iOS), and re-bootstraps the
-/// WebView if it was discarded (`about:blank`) or bounced back to `/login`.
+/// WebView if it returned to `tauri.localhost`, was discarded (`about:blank`),
+/// or bounced back to `/login`.
 #[cfg(mobile)]
 pub fn handle_mobile_resume(app: &AppHandle) {
-    if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+    if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+        || crate::is_startup_in_progress()
+    {
         return;
     }
     let Some((port, bootstrap_url)) = crate::active_server_endpoint(app) else {
         return;
     };
+    if RESUME_CHECK_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let resume_guard = ResumeCheckGuard;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _resume_guard = resume_guard;
+        if crate::is_startup_in_progress() {
+            return;
+        }
         if !crate::web_ui_ready(port).await {
             tracing::warn!(
                 port,
@@ -231,14 +265,29 @@ pub fn handle_mobile_resume(app: &AppHandle) {
         }
         let main_app = app.clone();
         let _ = app.run_on_main_thread(move || {
+            if crate::is_startup_in_progress() {
+                return;
+            }
             let Some(window) = main_app.get_webview_window(crate::WINDOW_LABEL) else {
                 return;
             };
             let current = window.url().ok();
             if crate::should_rebootstrap_window_url(current.as_ref(), port) {
-                tracing::info!(port, "re-bootstrapping WebView after mobile resume");
+                tracing::info!(
+                    port,
+                    current_url = current.as_ref().map(ToString::to_string).as_deref().unwrap_or("<unknown>"),
+                    "re-bootstrapping WebView after mobile resume"
+                );
+                crate::record_startup_navigation(&main_app);
                 if let Err(err) = window.navigate(bootstrap_url) {
                     tracing::warn!("could not re-bootstrap WebView on mobile resume: {err}");
+                    if current.as_ref().is_some_and(crate::is_trusted_startup_origin) {
+                        crate::report_startup_error(
+                            &main_app,
+                            &window,
+                            &format!("无法打开 Web UI：{err}"),
+                        );
+                    }
                 }
             }
         });

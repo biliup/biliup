@@ -2,8 +2,7 @@
 // Validator for the Biliup project format and edit operations.
 // Schema checks catch shape errors; the rules below catch what a schema can't:
 // references, overlaps, ranges and module kinds.
-import Ajv2020 from "ajv/dist/2020.js";
-import type { ErrorObject, ValidateFunction } from "ajv";
+import { compileSchema, type SchemaCheck, type SchemaError } from "@/app/lib/editor/core/timeline/schema";
 // Import the shared schemas so the browser and server use the same data contracts.
 import projectSchemaJson from "@/schemas/editor/project.schema.json" with { type: "json" };
 import editOpsSchemaJson from "@/schemas/editor/edit-ops.schema.json" with { type: "json" };
@@ -14,25 +13,23 @@ import {RECORDING_MASK,type EditorMaskRegion} from './masks';
 
 export { projectDuration, resolveStarts, timelineProblems };
 
-const ajv = new Ajv2020({ allErrors: true, strict: false });
-const projectSchema = ajv.compile(projectSchemaJson);
-ajv.addSchema(editOpsSchemaJson);
+const projectSchema = compileSchema(projectSchemaJson);
 // One validator per op kind, so a bad op gets that kind's errors, not every oneOf branch's.
-const opSchemas = new Map<unknown, ValidateFunction>(
-  editOpsSchemaJson.$defs.op.oneOf.map((branch, i) => [branch.properties.op.const, ajv.compile({ $ref: `${editOpsSchemaJson.$id}#/$defs/op/oneOf/${i}` })]),
+const opSchemas = new Map<unknown, SchemaCheck>(
+  editOpsSchemaJson.$defs.op.oneOf.map((branch) => [branch.properties.op.const, compileSchema(branch, editOpsSchemaJson)]),
 );
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const paramsCache = new Map<string, ValidateFunction>();
+const paramsCache = new Map<string, SchemaCheck>();
 
-/** ajv's extra detail for "additional/unevaluated property" errors. */
-const extra = (e: ErrorObject, key: "additionalProperty" | "unevaluatedProperty") => {
-  const value = (e.params as Record<string, unknown> | undefined)?.[key];
+/** Extra detail for "additional/unevaluated property" errors. */
+const extra = (e: SchemaError, key: "additionalProperty" | "unevaluatedProperty") => {
+  const value = e.params?.[key];
   return value ? `: ${value}` : "";
 };
 
 /** D206: an enum error names the values it takes ("must be one of: rect, circle, line"), so the fix is in the refusal. */
-const allowedOf = (e: ErrorObject) => {
-  const values = (e.params as { allowedValues?: unknown } | undefined)?.allowedValues;
+const allowedOf = (e: SchemaError) => {
+  const values = e.params?.allowedValues;
   return e.keyword === "enum" && Array.isArray(values) ? ` (${values.map((v) => JSON.stringify(v)).join(", ")})` : "";
 };
 
@@ -104,7 +101,7 @@ export function validateProject(input: unknown, modules: Modules): Array<Problem
   };
   const checkParams = (manifest: ModuleManifest | undefined, value: unknown, path: string) => {
     if (!manifest?.params) return;
-    if (!paramsCache.has(manifest.id)) paramsCache.set(manifest.id, ajv.compile(manifest.params));
+    if (!paramsCache.has(manifest.id)) paramsCache.set(manifest.id, compileSchema(manifest.params));
     const check = paramsCache.get(manifest.id)!;
     if (!check(value ?? {})) {
       for (const e of check.errors!) errors.push(err("params", path + e.instancePath, `${manifest.id}: ${e.message}${allowedOf(e)}${extra(e, "additionalProperty")}`));

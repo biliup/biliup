@@ -266,13 +266,83 @@
       }
 
       function showErrorMessage(message) {
-        location.hash = "error=" + encodeURIComponent(String(message || "未知错误"));
+        var encoded = "error=" + encodeURIComponent(String(message || "未知错误"));
+        if (location.hash !== "#" + encoded) {
+          location.hash = encoded;
+        } else {
+          render();
+        }
       }
 
+      var POLL_INTERVAL_MS = 600;
+      var NAVIGATING_BACKOFF_MS = 1800;
       var retrying = false;
+      var polling = false;
+      var pollActive = false;
+      var pollTimer = null;
+
+      function stopPolling() {
+        pollActive = false;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function scheduleNextPoll(delayMs) {
+        if (!pollActive || retrying) return;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+        }
+        pollTimer = setTimeout(pollStartupNavigation, delayMs);
+      }
+
+      function pollStartupNavigation() {
+        if (retrying || polling) return;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        var promise = invokeTauri("poll_startup_navigation");
+        if (!promise) {
+          stopPolling();
+          return;
+        }
+        polling = true;
+        promise
+          .then(function (result) {
+            polling = false;
+            if (!result || typeof result !== "object") {
+              scheduleNextPoll(POLL_INTERVAL_MS);
+              return;
+            }
+            if (result.status === "failed") {
+              stopPolling();
+              showErrorMessage(result.message || "本地服务启动失败，请重试。");
+            } else if (result.status === "ignored") {
+              stopPolling();
+            } else if (result.status === "navigating") {
+              scheduleNextPoll(NAVIGATING_BACKOFF_MS);
+            } else {
+              scheduleNextPoll(POLL_INTERVAL_MS);
+            }
+          })
+          .catch(function () {
+            polling = false;
+            scheduleNextPoll(POLL_INTERVAL_MS);
+          });
+      }
+
+      function startPolling() {
+        stopPolling();
+        pollActive = true;
+        pollStartupNavigation();
+      }
+
       document.getElementById("retry-btn").addEventListener("click", function () {
         if (retrying) return;
         retrying = true;
+        stopPolling();
         var main = document.getElementById("main");
         var title = document.getElementById("title");
         var subtitle = document.getElementById("subtitle");
@@ -294,6 +364,7 @@
         promise
           .then(function () {
             retrying = false;
+            startPolling();
           })
           .catch(function (err) {
             retrying = false;
@@ -302,7 +373,26 @@
       });
 
       window.addEventListener("hashchange", render);
+      window.addEventListener("pageshow", function () {
+        render();
+        if (location.hash.indexOf("#error=") !== 0) {
+          startPolling();
+        }
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (
+          document.visibilityState === "visible" &&
+          location.hash.indexOf("#error=") !== 0
+        ) {
+          if (!pollActive) {
+            startPolling();
+          } else {
+            pollStartupNavigation();
+          }
+        }
+      });
       render();
+      startPolling();
     </script>
   </body>
 </html>
