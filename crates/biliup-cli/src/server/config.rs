@@ -167,6 +167,12 @@ pub struct Config {
     #[serde(default)]
     pub max_upload_limit: Option<u32>,
 
+    /// B 站返回 601（上传视频过快）时，同一分段/提交最多自动重传几次（不含首次）。
+    /// 留空视为 1 次，填 0 关闭；每次重传前按 10 分钟 → 15 分钟 → 30 分钟 → 1 小时阶梯等待。
+    /// 其他限流/风控与本地错误不重试。
+    #[serde(default)]
+    pub max_rate_limit_retries: Option<u32>,
+
     /// 普通直播断流后的重连窗口（秒）；窗口内安排的退避不截短，0 表示不等待。
     #[builder(default = default_delay())]
     #[serde(default = "default_delay")]

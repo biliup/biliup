@@ -149,32 +149,58 @@ where
                         .await
                 })
                 .await?;
-            upload_owned_file(path, context, upload_retries(ctx.config().max_upload_limit)).await
+            upload_owned_file(
+                path,
+                context,
+                upload_retries(ctx.config().max_upload_limit),
+                ctx.config().max_rate_limit_retries.unwrap_or(1),
+            )
+            .await
         }
     })
     .await?;
 
-    // 4. 提交到B站
+    // 4. 提交到B站（提交阶段同样可能被 601/"您投稿的频率过快" 限流拒绝：
+    //    按阶梯等待后重新提交，与分段重传共用 max_rate_limit_retries；已上传的分段不会因此重传）
     if !uploaded_videos.videos.is_empty() {
         let upload_context = upload_context
             .get()
             .expect("uploaded files have an upload context");
-        let mut recorder = ctx.recorder(ctx.streamer_info().clone()).clone();
-        recorder.filename_prefix = upload_config.title.clone();
-
-        let studio = build_studio(
-            upload_config,
-            &upload_context.bilibili,
-            uploaded_videos.videos,
-            &recorder,
-        )
-        .await?;
-        let submit_api = ctx.config().submit_api.clone();
-        if let Some(task) = TaskObservation::current() {
-            task.title(&studio.title);
-        }
-        let receipt =
-            submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        let rate_limit_retries = ctx.config().max_rate_limit_retries.unwrap_or(1);
+        let last_part = uploaded_videos.paths.last().cloned().unwrap_or_default();
+        let upload_context = &upload_context;
+        let uploaded_videos = &uploaded_videos;
+        let receipt = match retry_upload(last_part.as_path(), 0, rate_limit_retries, || {
+            let mut recorder = ctx.recorder(ctx.streamer_info().clone()).clone();
+            recorder.filename_prefix = upload_config.title.clone();
+            async move {
+                let studio = build_studio(
+                    upload_config,
+                    &upload_context.bilibili,
+                    uploaded_videos.videos.clone(),
+                    &recorder,
+                )
+                .await?;
+                let submit_api = ctx.config().submit_api.clone();
+                if let Some(task) = TaskObservation::current() {
+                    task.title(&studio.title);
+                }
+                submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await
+            }
+        })
+        .await
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                // 601 是平台明确拒绝，重试耗尽后按失败收场；否则收尾会因 submitting 状态判成 unknown
+                if is_rate_limit_error(&error) {
+                    if let Some(task) = TaskObservation::current() {
+                        task.finish("failed", Some(&format!("{error:#}")), None);
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let Some(data) = receipt.data {
             let archive = data
                 .get("bvid")
@@ -663,12 +689,21 @@ fn retry_delay(retry: u32) -> Duration {
     Duration::from_secs(30 << retry.min(4)).min(Duration::from_secs(300))
 }
 
+/// B 站 601 限流后的重传等待：随重试次数递增（10 分钟 → 15 分钟 → 30 分钟 → 1 小时封顶），
+/// 限流通常是上传量过大导致的，短间隔反复重试只会一直撞风控
+fn rate_limit_retry_delay(retry: u32) -> Duration {
+    const LADDER_MINUTES: [u64; 4] = [10, 15, 30, 60];
+    let index = (retry as usize).min(LADDER_MINUTES.len() - 1);
+    Duration::from_secs(LADDER_MINUTES[index] * 60)
+}
+
 async fn upload_owned_file(
     file_path: PathBuf,
     context: &UploadContext,
     retries: u32,
+    rate_limit_retries: u32,
 ) -> AppResult<Video> {
-    retry_on_network_error(&file_path, retries, || {
+    retry_upload(&file_path, retries, rate_limit_retries, || {
         upload_single_file(&file_path, context)
     })
     .await
@@ -679,16 +714,34 @@ async fn upload_owned_file(
 async fn retry_on_network_error<T, F, Fut>(
     file: &Path,
     retries: u32,
+    attempt: F,
+) -> AppResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = AppResult<T>>,
+{
+    retry_upload(file, retries, 0, attempt).await
+}
+
+/// 整段重传策略：网络类错误最多 `retries` 次，B 站 601 最多 `rate_limit_retries` 次，
+/// 其他错误立即返回。
+pub(crate) async fn retry_upload<T, F, Fut>(
+    file: &Path,
+    retries: u32,
+    rate_limit_retries: u32,
     mut attempt: F,
 ) -> AppResult<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = AppResult<T>>,
 {
-    for retry in 0..retries {
+    let mut network_retry = 0;
+    let mut rate_limit_retry = 0;
+    loop {
         match attempt().await {
-            Err(e) if is_network_error(&e) => {
-                let delay = retry_delay(retry);
+            Err(e) if is_network_error(&e) && network_retry < retries => {
+                let delay = retry_delay(network_retry);
+                network_retry += 1;
                 if let Some(task) = TaskObservation::current() {
                     task.retry(delay, &format!("{e:#}"));
                 }
@@ -696,15 +749,29 @@ where
                     file = ?file,
                     "上传遇到网络错误，{}s 后整个文件重传（第 {}/{} 次）：{e:#}",
                     delay.as_secs(),
-                    retry + 1,
+                    network_retry,
                     retries
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) if is_rate_limit_error(&e) && rate_limit_retry < rate_limit_retries => {
+                let delay = rate_limit_retry_delay(rate_limit_retry);
+                rate_limit_retry += 1;
+                if let Some(task) = TaskObservation::current() {
+                    task.retry(delay, &format!("{e:#}"));
+                }
+                warn!(
+                    file = ?file,
+                    "上传遇到 B 站 601 限流，{}s 后整个文件重传（第 {}/{} 次）：{e:#}",
+                    delay.as_secs(),
+                    rate_limit_retry,
+                    rate_limit_retries
                 );
                 tokio::time::sleep(delay).await;
             }
             result => return result,
         }
     }
-    attempt().await
 }
 
 fn is_network_error(report: &Report<AppError>) -> bool {
@@ -712,6 +779,22 @@ fn is_network_error(report: &Report<AppError>) -> bool {
         .frames()
         .filter_map(|frame| frame.downcast_ref::<Kind>())
         .any(Kind::is_transient)
+}
+
+fn is_rate_limit_error(report: &Report<AppError>) -> bool {
+    if report
+        .frames()
+        .filter_map(|frame| frame.downcast_ref::<Kind>())
+        .any(|kind| matches!(kind, Kind::RateLimit { code: 601, .. }))
+    {
+        return true;
+    }
+    // preupload/提交等路径的限流错误可能丢失类型帧、只剩展示文本：按文本兜底识别，
+    // 覆盖 601（上传视频过快）与提交阶段的"您投稿的频率过快"
+    let text = format!("{report:#}");
+    text.contains("upload rate limit (code: 601)")
+        || text.contains("上传视频过快")
+        || text.contains("您投稿的频率过快")
 }
 
 /// 同 [`upload_single_file`]，每一分块收到 UPOS 成功确认后回调 `progress`；
@@ -1770,6 +1853,65 @@ mosaic_config: Some(value),
         let delays: Vec<u64> = (0..7).map(|n| retry_delay(n).as_secs()).collect();
         assert_eq!(delays, [30, 60, 120, 240, 300, 300, 300]);
         assert_eq!(retry_delay(u32::MAX).as_secs(), 300);
+    }
+
+    #[test]
+    fn rate_limit_retry_delay_follows_ladder() {
+        let delays: Vec<u64> = (0..5).map(|n| rate_limit_retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [10 * 60, 15 * 60, 30 * 60, 60 * 60, 60 * 60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_601_retries_follow_ladder_and_can_be_disabled() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let result: AppResult<()> = retry_upload(Path::new("a.flv"), 0, 2, || async {
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 2 {
+                Err(Report::new(Kind::RateLimit {
+                    code: 601,
+                    message: "upload too fast".into(),
+                })
+                .change_context(AppError::Unknown))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.into_inner(), 3);
+        assert_eq!(started.elapsed().as_secs(), 10 * 60 + 15 * 60);
+
+        // 重试耗尽后返回原始限流错误
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result: AppResult<()> = retry_upload(Path::new("a.flv"), 0, 2, || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Report::new(Kind::RateLimit {
+                code: 601,
+                message: "upload too fast".into(),
+            })
+            .change_context(AppError::Unknown))
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(is_rate_limit_error(&error));
+        assert_eq!(attempts.into_inner(), 3);
+
+        // 0 次遇到 601 立即失败，不等待
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let result: AppResult<()> = retry_upload(Path::new("a.flv"), 6, 0, || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Report::new(Kind::RateLimit {
+                code: 601,
+                message: "upload too fast".into(),
+            })
+            .change_context(AppError::Unknown))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.into_inner(), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     /// `max_upload_limit` 是同一分段最多上传几次（含第一次），不填为 6 次，0 与 1 都不重试

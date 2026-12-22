@@ -170,6 +170,9 @@ const Dashboard: React.FC = () => {
               if (payload.max_upload_limit === undefined || payload.max_upload_limit === '') {
                 payload.max_upload_limit = null
               }
+              if (payload.max_rate_limit_retries === undefined || payload.max_rate_limit_retries === '') {
+                payload.max_rate_limit_retries = null
+              }
               // 后端是非负整数，不接受空值；清空即关闭
               if (
                 payload.retention_hours === undefined ||

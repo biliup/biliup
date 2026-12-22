@@ -182,6 +182,12 @@
 /* All disclosure controls share the outer edge, independently of the length of the task body. */
 .sourceName { display: flex; align-items: center; gap: 10px; }
 .task > .detailToggle { grid-column: -2; grid-row: 1; justify-self: end; }
+.task > .taskActions { grid-column: -2; grid-row: 2; display: flex; gap: 8px; justify-content: flex-end; min-width: 0; }
+.task > .taskActions > .detailToggle { flex: none; }
+.task > .taskActions > .deleteToggle { color: var(--biliup-status-danger); }
+.task > .taskActions > .deleteToggle:hover:not(:disabled) { background: color-mix(in srgb, var(--biliup-status-danger) 10%, transparent); }
+.resultStack > .deleteToggle { color: var(--biliup-status-danger); }
+.resultStack > .deleteToggle:hover:not(:disabled) { background: color-mix(in srgb, var(--biliup-status-danger) 10%, transparent); }
 .fileDetails, .queueExtra { grid-column: 1 / -1; min-width: 0; }
 .queueExtra { display: grid; gap: 4px; }
 
