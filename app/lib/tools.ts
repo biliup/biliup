@@ -128,7 +128,7 @@ export function normalizeToolsStatus(raw?: RawToolsResponse | null): ToolsStatus
     mosaic_masking: raw?.capabilities?.mosaic_masking ?? ffmpegAvailable,
     auto_clip: raw?.capabilities?.auto_clip ?? ffmpegAvailable,
     editor_export: raw?.capabilities?.editor_export ?? (ffmpegAvailable && external.chromium.available),
-    shell_hooks: raw?.capabilities?.shell_hooks ?? (can_spawn_subprocesses && !is_mobile),
+    shell_hooks: raw?.capabilities?.shell_hooks ?? can_spawn_subprocesses,
     sync_downloader: raw?.capabilities?.sync_downloader ?? ffmpegAvailable,
   }
 
@@ -170,20 +170,14 @@ export function platformDisplayName(platform: string): string {
 }
 
 export function formatFfmpegUnavailableReason(tools: ToolsStatus): string {
-  if (tools.is_mobile) {
-    if (!tools.can_spawn_subprocesses) {
-      return (
-        tools.ffmpeg.error ||
-        'iOS 应用沙盒不支持外部 FFmpeg 子进程，精确剪与转码不可用；基础录制、弹幕、VOD 下载与快速剪均已由内置纯 Rust 引擎原生支持'
-      )
-    }
+  if (!tools.can_spawn_subprocesses) {
     return (
       tools.ffmpeg.error ||
-      '当前移动端未内置 FFmpeg，精确剪与转码不可用；基础录制、弹幕、VOD 下载与快速剪均已由内置纯 Rust 引擎完成'
+      '当前运行环境不支持启动外部 FFmpeg 子进程，精确剪与转码不可用；基础录制、弹幕、VOD 封装与快速剪均已由内置纯 Rust 引擎原生支持'
     )
   }
   const detail = tools.ffmpeg.error ? `：${tools.ffmpeg.error}` : ''
-  return `服务器上的 ffmpeg 不可用${detail}。精确剪（转码）和转成 MP4 要用它：安装 ffmpeg，或在配置里把 ffmpeg_path 指向它，然后刷新页面。快速剪和源格式下载不受影响`
+  return `当前运行环境未检测到可用的 FFmpeg${detail}。精确剪（转码）和转封装 MP4 需要安装 FFmpeg 或配置 ffmpeg_path 后刷新页面；基础录制、弹幕、VOD 封装与快速剪均已由内置纯 Rust 引擎原生支持`
 }
 
 export function downloaderAvailability(
@@ -194,9 +188,30 @@ export function downloaderAvailability(
   if (downloader === 'mesio' || downloader === 'stream-gears') {
     return { disabled: false, suffix: '' }
   }
-  if (downloader === 'streamlink' || downloader === 'yt-dlp' || downloader === 'ytarchive') {
-    if (tools.is_mobile || !tools.can_spawn_subprocesses) {
-      return { disabled: true, suffix: '（需外部 CLI，移动端自动走内置引擎）' }
+  if (downloader === 'streamlink') {
+    if (!tools.can_spawn_subprocesses) {
+      return { disabled: true, suffix: '（当前环境不支持外部子进程，将自动使用内置 Mesio）' }
+    }
+    if (!tools.external.streamlink.available) {
+      return { disabled: false, suffix: '（未安装，将自动使用内置 Mesio）' }
+    }
+    return { disabled: false, suffix: '' }
+  }
+  if (downloader === 'ytarchive') {
+    if (!tools.can_spawn_subprocesses) {
+      return { disabled: true, suffix: '（当前环境不支持外部子进程，将自动使用内置 Mesio）' }
+    }
+    if (!tools.external.ytarchive.available) {
+      return { disabled: false, suffix: '（未安装，将自动使用内置 Mesio）' }
+    }
+    return { disabled: false, suffix: '' }
+  }
+  if (downloader === 'yt-dlp') {
+    if (!tools.can_spawn_subprocesses) {
+      return { disabled: true, suffix: '（当前环境不支持外部子进程，将自动使用内置纯 Rust 引擎）' }
+    }
+    if (!tools.external.yt_dlp.available) {
+      return { disabled: false, suffix: '（未安装，将自动使用内置纯 Rust 引擎）' }
     }
     return { disabled: false, suffix: '' }
   }
@@ -206,11 +221,11 @@ export function downloaderAvailability(
     downloader === 'ffmpeg-external' ||
     downloader === 'sync-downloader'
   ) {
+    if (!tools.can_spawn_subprocesses) {
+      return { disabled: true, suffix: '（当前环境不支持外部子进程）' }
+    }
     if (!tools.ffmpeg.available) {
-      return {
-        disabled: tools.is_mobile || !tools.can_spawn_subprocesses,
-        suffix: '（当前无 FFmpeg）',
-      }
+      return { disabled: false, suffix: '（当前无 FFmpeg）' }
     }
   }
   return { disabled: false, suffix: '' }

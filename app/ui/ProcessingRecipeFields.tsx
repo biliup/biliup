@@ -128,9 +128,7 @@ export default function RecipeFields({
     </div>)}
     {tools && !tools.capabilities.video_render ? (
       <p className={styles.help} role="status">
-        {tools.is_mobile
-          ? '当前移动端缺少 FFmpeg，录后画面渲染与弹幕压制不可用（弹幕 XML 录制与浏览器预览不受影响）。'
-          : '当前未检测到可用 FFmpeg，保存后的渲染步骤在安装 FFmpeg 前无法执行。'}
+        当前未检测到可用 FFmpeg，录后画面渲染与弹幕压制在配置可用 FFmpeg 前无法执行（弹幕 XML 录制与浏览器预览不受影响）。
       </p>
     ) : null}
     <div className={styles.section}><strong>视频编码</strong></div>
@@ -138,10 +136,10 @@ export default function RecipeFields({
       <label>编码器<select value={recipe.encoding?.encoder ?? 'auto'} onChange={e => update({ ...recipe, encoding: { ...recipe.encoding!, encoder: e.target.value as NonNullable<RenderRecipe['encoding']>['encoder'], device: null } })}>
         <option value="auto">自动选择可用编码器</option>
         <option value="libx264">CPU · libx264</option>
-        {(!tools?.is_mobile || recipe.encoding?.encoder === 'h264_nvenc') && <option value="h264_nvenc">NVIDIA · NVENC</option>}
-        {(!tools?.is_mobile || recipe.encoding?.encoder === 'h264_qsv') && <option value="h264_qsv">Intel · QSV</option>}
-        {(!tools?.is_mobile || recipe.encoding?.encoder === 'h264_vaapi') && <option value="h264_vaapi">VAAPI</option>}
-        {(!tools?.is_mobile || recipe.encoding?.encoder === 'h264_amf') && <option value="h264_amf">AMD · AMF</option>}
+        <option value="h264_nvenc">NVIDIA · NVENC</option>
+        <option value="h264_qsv">Intel · QSV</option>
+        <option value="h264_vaapi">VAAPI</option>
+        <option value="h264_amf">AMD · AMF</option>
       </select></label>
       <label>质量<select value={recipe.encoding?.quality ?? 'balanced'} onChange={e => update({ ...recipe, encoding: { ...recipe.encoding!, quality: e.target.value as NonNullable<RenderRecipe['encoding']>['quality'] } })}>
         <option value="space_saver">体积优先</option><option value="balanced">均衡</option><option value="high_quality">高画质</option>

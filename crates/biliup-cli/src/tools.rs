@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-pub use biliup::tools::{command, std_command};
+pub use biliup::tools::{can_spawn_subprocesses, command, std_command};
 
 const FFMPEG: &str = "ffmpeg";
 const RENDER_TOOLS_DIR: &str = "render-tools";
@@ -28,20 +28,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const EXTERNAL_TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_EXTERNAL_TOOL_CACHE_ENTRIES: usize = 64;
 
-/// Whether the current platform allows spawning child processes (`posix_spawn` / `execve`).
-///
-/// iOS App Sandbox forbids spawning external executables.
-pub const fn can_spawn_subprocesses() -> bool {
-    !cfg!(target_os = "ios")
-}
-
-/// Whether this binary targets a mobile OS (Android or iOS).
-pub const fn is_mobile() -> bool {
-    cfg!(any(target_os = "android", target_os = "ios"))
-}
-
-const IOS_FFMPEG_UNAVAILABLE_MSG: &str = "iOS 应用沙盒不支持外部 FFmpeg 子进程，录制、弹幕、VOD 下载与快速剪均已由内置纯 Rust 引擎原生支持";
-const ANDROID_FFMPEG_UNAVAILABLE_MSG: &str = "当前移动端未内置 FFmpeg，基础录制、弹幕、VOD 下载与快速剪均由纯 Rust 内置引擎完成";
+const NO_SUBPROCESS_FFMPEG_MSG: &str = "当前运行环境不支持启动外部 FFmpeg 子进程（基础录制、弹幕、VOD 下载与快速剪均由内置纯 Rust 引擎原生支持）";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -650,7 +637,7 @@ pub async fn ffmpeg_status() -> FfmpegStatus {
             },
             version: None,
             license: None,
-            error: Some(IOS_FFMPEG_UNAVAILABLE_MSG.to_string()),
+            error: Some(NO_SUBPROCESS_FFMPEG_MSG.to_string()),
         };
     }
     let path = match source {
@@ -698,7 +685,7 @@ pub async fn ffmpeg_status() -> FfmpegStatus {
 
 async fn probe_version(program: &Path, source: FfmpegSource) -> Result<FfmpegVersion, String> {
     if !can_spawn_subprocesses() {
-        return Err(IOS_FFMPEG_UNAVAILABLE_MSG.to_string());
+        return Err(NO_SUBPROCESS_FFMPEG_MSG.to_string());
     }
     let output = command(program)
         .arg("-version")
@@ -711,13 +698,9 @@ async fn probe_version(program: &Path, source: FfmpegSource) -> Result<FfmpegVer
         Ok(Ok(output)) => output,
         Ok(Err(err))
             if err.kind() == std::io::ErrorKind::NotFound
-                || (cfg!(target_os = "android")
-                    && !matches!(source, FfmpegSource::Config)
+                || (!matches!(source, FfmpegSource::Config)
                     && err.kind() == std::io::ErrorKind::PermissionDenied) =>
         {
-            if cfg!(target_os = "android") && !matches!(source, FfmpegSource::Config) {
-                return Err(ANDROID_FFMPEG_UNAVAILABLE_MSG.to_string());
-            }
             let hint = match source {
                 FfmpegSource::Config => "请检查配置里的 ffmpeg_path",
                 _ => "请安装 FFmpeg 并加入 PATH，或在配置里填写 ffmpeg_path",
@@ -945,7 +928,6 @@ libavutil      60. 26.100 / 60. 26.100\n";
     #[test]
     fn external_tools_status_and_render_fonts_status_report_expected_shape() {
         assert_eq!(can_spawn_subprocesses(), !cfg!(target_os = "ios"));
-        assert_eq!(is_mobile(), cfg!(any(target_os = "android", target_os = "ios")));
         let ext = external_tools_status();
         assert_eq!(ext.yt_dlp.fallback, Some("native_vod"));
         assert_eq!(ext.ytarchive.fallback, Some("mesio"));

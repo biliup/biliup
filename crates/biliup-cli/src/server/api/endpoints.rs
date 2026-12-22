@@ -669,7 +669,7 @@ impl std::fmt::Debug for ImportBilibiliUser {
     }
 }
 
-/// `POST /v1/users/import`：通过手机/浏览器文件管理器上传 B 站 `LoginInfo` JSON 凭据内容，
+/// `POST /v1/users/import`：通过系统或浏览器文件管理器上传 B 站 `LoginInfo` JSON 凭据内容，
 /// 严格校验后以 `0o600` 原子写入 `data/{mid}.json` 并登记为 B 站投稿账号。
 pub async fn import_user_endpoint(
     State(pool): State<ConnectionPool>,
@@ -1102,7 +1102,7 @@ mod user_payload_tests {
     }
 
     #[tokio::test]
-    async fn get_tools_exposes_backward_compatible_and_mobile_capability_fields() {
+    async fn get_tools_exposes_backward_compatible_and_runtime_capability_fields() {
         let axum::Json(v) = super::get_tools().await;
         assert!(v["ffmpeg"].is_object());
         assert!(v["platform"].is_string());
@@ -1128,6 +1128,10 @@ mod user_payload_tests {
         assert_eq!(
             v["capabilities"]["precise_clip"],
             v["ffmpeg"]["available"]
+        );
+        assert_eq!(
+            v["capabilities"]["shell_hooks"],
+            v["can_spawn_subprocesses"]
         );
     }
 }
@@ -1691,7 +1695,7 @@ pub async fn get_tools() -> Json<serde_json::Value> {
             "mosaic_masking": has_ffmpeg,
             "auto_clip": has_ffmpeg,
             "editor_export": has_ffmpeg && has_chromium,
-            "shell_hooks": can_spawn && !is_mobile,
+            "shell_hooks": can_spawn,
             "sync_downloader": has_ffmpeg,
         },
     }))

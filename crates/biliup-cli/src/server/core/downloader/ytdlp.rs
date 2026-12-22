@@ -294,7 +294,7 @@ impl YouTubeDownloader {
     async fn run_ytdlp(&self) -> AppResult<Vec<PathBuf>> {
         if !tools::can_spawn_subprocesses() {
             bail!(AppError::Custom(
-                "当前平台（iOS 沙盒）不支持外部 yt-dlp 子进程，请使用内置点播下载器".into()
+                "当前运行环境不支持外部 yt-dlp 子进程，请使用内置点播下载器".into()
             ));
         }
         let mut stop_rx = self.stop_tx.subscribe();
@@ -411,9 +411,9 @@ impl YouTubeDownloader {
     }
 
     async fn run_ytarchive(&self) -> AppResult<Vec<PathBuf>> {
-        if !tools::can_spawn_subprocesses() || tools::is_mobile() {
+        if !tools::can_spawn_subprocesses() {
             bail!(AppError::Custom(
-                "ytarchive 为桌面端外部工具，移动端不支持；请改用内置 Mesio 或自动选择下载器"
+                "当前运行环境不支持启动外部 ytarchive 子进程；请改用内置 Mesio 或自动选择下载器"
                     .into()
             ));
         }

@@ -189,7 +189,6 @@ pub fn streamer_info(stream: &LiveStream) -> StreamerInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeAvailability {
     pub can_spawn: bool,
-    pub is_mobile: bool,
     pub ffmpeg: bool,
     pub yt_dlp: bool,
     pub ytarchive: bool,
@@ -201,7 +200,6 @@ impl RuntimeAvailability {
         let can_spawn = crate::tools::can_spawn_subprocesses();
         Self {
             can_spawn,
-            is_mobile: crate::tools::is_mobile(),
             ffmpeg: can_spawn && crate::tools::ffmpeg_available_quick(),
             yt_dlp: can_spawn && crate::tools::tool_available("yt-dlp"),
             ytarchive: can_spawn && crate::tools::tool_available("ytarchive"),
@@ -310,32 +308,37 @@ pub(crate) fn downloader_runtime_with_availability(
             .trim_start_matches('.')
             .eq_ignore_ascii_case("mp4")
     });
-    let downloader_type = config_type.unwrap_or(match stream.downloader_hint {
-        // 要求 MP4 输出时仅在 FFmpeg 可用时自动改用 ffmpeg 转封装；无 FFmpeg / 移动端留在 Mesio
-        DownloaderHint::StreamGears if wants_mp4 => {
-            if avail.ffmpeg {
-                DownloaderType::Ffmpeg
-            } else {
-                warn!(
-                    url = %stream.url,
-                    "房间输出格式为 mp4，但当前环境无可用 FFmpeg，保持使用内置 Mesio 录制原生容器"
-                );
-                DownloaderType::Mesio
+    let downloader_type = match config_type {
+        Some(explicit) => explicit,
+        None => match stream.downloader_hint {
+            // 要求 MP4 输出时仅在 FFmpeg 可用时自动改用 ffmpeg 转封装；无 FFmpeg 时留在 Mesio
+            DownloaderHint::StreamGears if wants_mp4 => {
+                if avail.ffmpeg {
+                    DownloaderType::Ffmpeg
+                } else {
+                    warn!(
+                        url = %stream.url,
+                        "房间输出格式为 mp4，但当前环境无可用 FFmpeg，保持使用内置 Mesio 录制原生容器"
+                    );
+                    DownloaderType::Mesio
+                }
             }
-        }
-        // 未配置下载器时用 mesio：写出的 FLV 带 onMetaData.keyframes、每段时间戳从 0 开始，
-        // 能录 HEVC / Enhanced-FLV 与 HLS fMP4。显式配置 stream-gears 的不受影响
-        DownloaderHint::StreamGears => DownloaderType::Mesio,
-        DownloaderHint::Ffmpeg => DownloaderType::Ffmpeg,
-        DownloaderHint::Streamlink => DownloaderType::Streamlink,
-        DownloaderHint::YtDlp => DownloaderType::YtDlp,
-    });
+            // 未配置下载器时用 mesio：写出的 FLV 带 onMetaData.keyframes、每段时间戳从 0 开始，
+            // 能录 HEVC / Enhanced-FLV 与 HLS fMP4。显式配置 stream-gears 的不受影响
+            DownloaderHint::StreamGears => DownloaderType::Mesio,
+            // 内置纯 Rust 提取器解析到的点播内容全平台默认直走 NativeVod（显式指定 yt-dlp 时尊重配置）
+            DownloaderHint::NativeVod => return native_vod_runtime(stream, proxy),
+            DownloaderHint::Ffmpeg => DownloaderType::Ffmpeg,
+            DownloaderHint::Streamlink => DownloaderType::Streamlink,
+            DownloaderHint::YtDlp => DownloaderType::YtDlp,
+        },
+    };
 
     // Explicit native downloaders keep their selection and report their actual
     // container. Only automatic selection may choose ffmpeg for MP4 output.
     match downloader_type {
         DownloaderType::Streamlink => {
-            if !avail.is_mobile && avail.can_spawn && avail.streamlink {
+            if avail.can_spawn && avail.streamlink {
                 streamlink_runtime(stream)
             } else {
                 warn!(
@@ -348,7 +351,7 @@ pub(crate) fn downloader_runtime_with_availability(
         }
         // Twitch 指定 ffmpeg 时也走 streamlink：Python 版 ffmpeg 消费的是
         // streamlink --player-external-http 的代理输出（twitch.py:114-144），
-        // 去广告与 OAuth 鉴权都由 streamlink 完成；无 streamlink / 移动端直接走内置 Mesio。
+        // 去广告与 OAuth 鉴权都由 streamlink 完成；无 streamlink 时直接走内置 Mesio。
         DownloaderType::Ffmpeg
             if matches!(
                 stream.runtime_options.as_ref(),
@@ -358,7 +361,7 @@ pub(crate) fn downloader_runtime_with_availability(
                 }))
             ) =>
         {
-            if !avail.is_mobile && avail.can_spawn && avail.streamlink {
+            if avail.can_spawn && avail.streamlink {
                 streamlink_runtime(stream)
             } else {
                 warn!(
@@ -393,7 +396,7 @@ pub(crate) fn downloader_runtime_with_availability(
             if wants_ytarchive {
                 return ytdlp_runtime(stream, DownloaderType::Ytarchive, proxy);
             }
-            if !avail.is_mobile && avail.can_spawn && avail.yt_dlp {
+            if avail.can_spawn && avail.yt_dlp {
                 ytdlp_runtime(stream, downloader_type, proxy)
             } else {
                 let is_vod_option = matches!(
@@ -409,14 +412,14 @@ pub(crate) fn downloader_runtime_with_availability(
                 } else {
                     info!(
                         url = %stream.url,
-                        "yt-dlp 不可用或处于移动端，已自动切换至内置纯 Rust 点播下载器"
+                        "yt-dlp 在当前环境不可用，已自动切换至内置纯 Rust 点播下载器"
                     );
                     native_vod_runtime(stream, proxy)
                 }
             }
         }
         DownloaderType::Ytarchive => {
-            // 保留 YtArchive 运行时，由 run_ytarchive 返回清晰的本地化不可用错误（绝不触发 iOS spawn）。
+            // 保留 YtArchive 运行时，由 run_ytarchive 按子进程能力与二进制存在性返回本地化错误。
             ytdlp_runtime(stream, downloader_type, proxy)
         }
         _ => DownloaderRuntime::from_type(downloader_type),
@@ -637,7 +640,6 @@ mod tests {
     fn all_tools_available() -> RuntimeAvailability {
         RuntimeAvailability {
             can_spawn: true,
-            is_mobile: false,
             ffmpeg: true,
             yt_dlp: true,
             ytarchive: true,
@@ -645,10 +647,9 @@ mod tests {
         }
     }
 
-    fn mobile_no_tools() -> RuntimeAvailability {
+    fn no_external_tools() -> RuntimeAvailability {
         RuntimeAvailability {
             can_spawn: false,
-            is_mobile: true,
             ffmpeg: false,
             yt_dlp: false,
             ytarchive: false,
@@ -770,7 +771,7 @@ mod tests {
         let runtime = downloader_runtime(None, &stream(DownloaderHint::StreamGears), None)
             .with_ffmpeg_args(args.clone());
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
-        // Twitch 指定 ffmpeg 在桌面有 streamlink 时走 streamlink
+        // Twitch 指定 ffmpeg 在 streamlink 可用时走 streamlink
         let mut twitch = stream(DownloaderHint::Ffmpeg);
         twitch.runtime_options = Some(RuntimeOptions::Streamlink(StreamlinkOptions {
             url: None,
@@ -791,18 +792,18 @@ mod tests {
     }
 
     #[test]
-    fn mobile_and_missing_tools_route_to_pure_rust_vod_and_mesio() {
+    fn missing_tools_and_native_vod_hint_route_to_pure_rust_vod_and_mesio() {
         // 1. wants_mp4 stays on Mesio when FFmpeg is unavailable.
         let runtime = downloader_runtime_with_availability(
             None,
             &stream(DownloaderHint::StreamGears),
             Some("mp4"),
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         );
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
 
-        // 2. Twitch + Ffmpeg routes to Mesio when streamlink is unavailable/mobile.
+        // 2. Twitch + Ffmpeg routes to Mesio when streamlink is unavailable.
         let mut twitch = stream(DownloaderHint::Ffmpeg);
         twitch.runtime_options = Some(RuntimeOptions::Streamlink(StreamlinkOptions {
             url: None,
@@ -816,7 +817,7 @@ mod tests {
             &twitch,
             None,
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         );
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
 
@@ -826,7 +827,7 @@ mod tests {
             &stream(DownloaderHint::StreamGears),
             None,
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         );
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
         let runtime = downloader_runtime_with_availability(
@@ -834,14 +835,16 @@ mod tests {
             &stream(DownloaderHint::StreamGears),
             None,
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         );
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
 
-        // 4. DownloaderHint::YtDlp for VOD routes to DownloaderRuntime::Vod with proxy wired.
-        let mut yt_vod = stream(DownloaderHint::YtDlp);
-        yt_vod.raw_stream_url = "https://www.youtube.com/watch?v=abc12345678".into();
-        yt_vod.runtime_options = Some(RuntimeOptions::YtDlp(YtDlpOptions {
+        // 4. DownloaderHint::NativeVod defaults to DownloaderRuntime::Vod across all platforms
+        //    even when external yt-dlp IS installed, while explicit Some(DownloaderType::YtDlp)
+        //    honors the user's choice when yt-dlp is available.
+        let mut yt_native_vod = stream(DownloaderHint::NativeVod);
+        yt_native_vod.raw_stream_url = "https://www.youtube.com/watch?v=abc12345678".into();
+        yt_native_vod.runtime_options = Some(RuntimeOptions::YtDlp(YtDlpOptions {
             webpage_url: "https://www.youtube.com/watch?v=abc12345678".into(),
             download_url: None,
             backend: YtDlpBackend::YtDlp,
@@ -856,18 +859,41 @@ mod tests {
             download_archive: None,
             extra_ytdlp_args: vec!["--proxy=http://127.0.0.1:7890".into()],
         }));
+        let DownloaderRuntime::Vod(vod_all_tools) = downloader_runtime_with_availability(
+            None,
+            &yt_native_vod,
+            None,
+            None,
+            all_tools_available(),
+        ) else {
+            panic!("expected DownloaderRuntime::Vod for DownloaderHint::NativeVod even when yt-dlp is installed");
+        };
+        assert_eq!(vod_all_tools.proxy(), Some("http://127.0.0.1:7890"));
+        let runtime_explicit = downloader_runtime_with_availability(
+            Some(DownloaderType::YtDlp),
+            &yt_native_vod,
+            None,
+            None,
+            all_tools_available(),
+        );
+        assert!(matches!(runtime_explicit, DownloaderRuntime::YtDlp(_)));
+
+        // 5. DownloaderHint::YtDlp for VOD falls back to DownloaderRuntime::Vod when yt-dlp is unavailable.
+        let mut yt_vod = stream(DownloaderHint::YtDlp);
+        yt_vod.raw_stream_url = "https://www.youtube.com/watch?v=abc12345678".into();
+        yt_vod.runtime_options = yt_native_vod.runtime_options.clone();
         let DownloaderRuntime::Vod(vod) = downloader_runtime_with_availability(
             None,
             &yt_vod,
             None,
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         ) else {
             panic!("expected DownloaderRuntime::Vod when yt-dlp unavailable");
         };
         assert_eq!(vod.proxy(), Some("http://127.0.0.1:7890"));
 
-        // 5. Explicit YtDlp on a direct .m3u8/.flv live stream routes to Mesio when yt-dlp unavailable.
+        // 6. Explicit YtDlp on a direct .m3u8/.flv live stream routes to Mesio when yt-dlp unavailable.
         let mut direct_hls = stream(DownloaderHint::StreamGears);
         direct_hls.raw_stream_url = "https://cdn.example/live/master.m3u8".into();
         let runtime = downloader_runtime_with_availability(
@@ -875,7 +901,7 @@ mod tests {
             &direct_hls,
             None,
             None,
-            mobile_no_tools(),
+            no_external_tools(),
         );
         assert!(matches!(runtime, DownloaderRuntime::Mesio(_)));
     }

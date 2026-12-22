@@ -1,7 +1,7 @@
 //! In-process pure-Rust VOD downloader runtime (`DownloaderRuntime::Vod`).
 //!
 //! Replaces external `yt-dlp` for YouTube playback/VOD, Twitch Videos/Clips, and General VOD
-//! monitoring on Android, iOS, and desktops without `yt-dlp`. Uses `biliup::downloader::vod`
+//! monitoring across all platforms. Uses `biliup::downloader::vod`
 //! (`probe_vod` + `download_format` + pure-Rust ISO-BMFF `vod/muxer.rs`), SSRF-safe public DNS
 //! pinning (`PublicDnsResolver`), live `ByteCounter` reporting, cooperative `CancelToken`, and
 //! crash-safe `download_archive` commit on clean completion.
@@ -236,7 +236,7 @@ impl NativeVodDownloader {
         }
 
         // Preserve the actual extension produced by `download_format` (e.g. HLS TS stays `.ts`
-        // when no external FFmpeg remux hook is active on mobile).
+        // when no external FFmpeg remux hook is active).
         let actual_ext = res
             .output_path
             .extension()

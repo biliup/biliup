@@ -53,7 +53,7 @@ impl Streamlink {
     ) -> AppResult<DownloadStatus> {
         if !tools::can_spawn_subprocesses() {
             return Err(AppError::Custom(
-                "当前平台（iOS 沙盒）不支持外部 streamlink 子进程，请改用内置 Mesio 下载器".into(),
+                "当前运行环境不支持外部 streamlink 子进程，请改用内置 Mesio 下载器".into(),
             )
             .into());
         }

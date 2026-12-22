@@ -701,7 +701,8 @@ impl WorkflowStepExecutor for DirectProcessStepExecutor {
         }
         if !crate::tools::can_spawn_subprocesses() {
             return Err(
-                "external workflow subprocess execution is not supported in iOS sandbox".to_string(),
+                "external workflow subprocess execution is not supported in this runtime"
+                    .to_string(),
             );
         }
         let mut cmd = if argv[0] == "biliup" {

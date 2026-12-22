@@ -55,8 +55,6 @@ struct GeneralLive {
     url: String,
     name: String,
     credentials: LiveCredentials,
-    #[cfg(test)]
-    force_pure_rust: bool,
 }
 
 #[derive(Clone)]
@@ -69,7 +67,7 @@ struct GeneralSelection {
     stream_headers: HashMap<String, String>,
     suffix: String,
     is_live: bool,
-    use_stream_url: bool,
+    downloader_hint: DownloaderHint,
 }
 
 impl GeneralLive {
@@ -79,58 +77,41 @@ impl GeneralLive {
             url: request.url,
             name: request.name,
             credentials: request.credentials,
-            #[cfg(test)]
-            force_pure_rust: false,
         }
     }
 
     async fn check_stream(&self) -> LiveResult<LiveStatus> {
         validate_external_http_url(&self.url)?;
 
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let selection = match self.probe_pure_rust().await? {
-            Some(sel) => sel,
-            None => return Ok(LiveStatus::Offline),
-        };
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let selection = {
-            #[cfg(test)]
-            let skip_cli = self.force_pure_rust;
-            #[cfg(not(test))]
-            let skip_cli = false;
-
-            if skip_cli {
-                match self.probe_pure_rust().await? {
-                    Some(sel) => sel,
-                    None => return Ok(LiveStatus::Offline),
+        // 全平台统一优先使用纯 Rust 探测（12 平台 VOD 提取器 + DirectVod HLS/FLV/MP4/HTML 直连）；
+        // 仅当纯 Rust 未命中且当前运行环境允许外部子进程时，依次回退 yt-dlp 与 streamlink。
+        let selection = if let Some(sel) = self.probe_pure_rust().await? {
+            sel
+        } else if tools::can_spawn_subprocesses() {
+            let info = self.extract_info(&self.url).await?;
+            if let Some(info) = info
+                && let Some(entry) = self.select_entry(&info)
+            {
+                let entry = self.resolve_entry(entry).await?;
+                self.selection(&entry)?
+            } else if let Some(raw_stream_url) = self.streamlink_url().await {
+                GeneralSelection {
+                    webpage_url: self.url.clone(),
+                    download_url: Some(self.url.clone()),
+                    title: self.name.clone(),
+                    thumbnail: String::new(),
+                    suffix: media_ext_from_url(&raw_stream_url)
+                        .unwrap_or_else(|| "flv".to_string()),
+                    raw_stream_url,
+                    stream_headers: HashMap::new(),
+                    is_live: true,
+                    downloader_hint: DownloaderHint::StreamGears,
                 }
             } else {
-                let info = self.extract_info(&self.url).await?;
-                if let Some(info) = info
-                    && let Some(entry) = self.select_entry(&info)
-                {
-                    let entry = self.resolve_entry(entry).await?;
-                    self.selection(&entry)?
-                } else if let Some(raw_stream_url) = self.streamlink_url().await {
-                    GeneralSelection {
-                        webpage_url: self.url.clone(),
-                        download_url: Some(self.url.clone()),
-                        title: self.name.clone(),
-                        thumbnail: String::new(),
-                        suffix: media_ext_from_url(&raw_stream_url)
-                            .unwrap_or_else(|| "flv".to_string()),
-                        raw_stream_url,
-                        stream_headers: HashMap::new(),
-                        is_live: true,
-                        use_stream_url: true,
-                    }
-                } else if let Some(sel) = self.probe_pure_rust().await? {
-                    sel
-                } else {
-                    return Ok(LiveStatus::Offline);
-                }
+                return Ok(LiveStatus::Offline);
             }
+        } else {
+            return Ok(LiveStatus::Offline);
         };
 
         Ok(LiveStatus::Live {
@@ -146,11 +127,7 @@ impl GeneralLive {
                 stream_headers: selection.stream_headers,
                 suffix: selection.suffix.clone(),
                 danmaku: None,
-                downloader_hint: if selection.use_stream_url {
-                    DownloaderHint::StreamGears
-                } else {
-                    DownloaderHint::YtDlp
-                },
+                downloader_hint: selection.downloader_hint,
                 runtime_options: Some(RuntimeOptions::YtDlp(YtDlpOptions {
                     webpage_url: selection.webpage_url,
                     download_url: selection.download_url,
@@ -170,10 +147,10 @@ impl GeneralLive {
         })
     }
 
-    /// Pure-Rust fallback powered by `vod::probe_vod` (12 dedicated VOD extractors + `DirectVod`
+    /// Pure-Rust probe powered by `vod::probe_vod` (12 dedicated VOD extractors + `DirectVod`
     /// MIME / `#EXTM3U` / HTML `<video>` & `og:video` probing).
     /// - Live HLS (no `#EXT-X-ENDLIST`) and continuous HTTP-FLV/TS -> `DownloaderHint::StreamGears`.
-    /// - Finite VOD (MP4/WebM/DASH/finite HLS) -> `DownloaderHint::YtDlp` (handled by `NativeVod` on mobile).
+    /// - Finite VOD (MP4/WebM/DASH/finite HLS) -> `DownloaderHint::NativeVod` (in-process on all platforms).
     async fn probe_pure_rust(&self) -> LiveResult<Option<GeneralSelection>> {
         let vod_req = VodRequest {
             client: self.client.clone(),
@@ -233,7 +210,7 @@ impl GeneralLive {
                         stream_headers: strip_cookie_headers(best.headers),
                         suffix,
                         is_live: true,
-                        use_stream_url: true,
+                        downloader_hint: DownloaderHint::StreamGears,
                     }))
                 } else {
                     Ok(Some(GeneralSelection {
@@ -245,7 +222,7 @@ impl GeneralLive {
                         stream_headers: HashMap::new(),
                         suffix: "mp4".to_string(),
                         is_live: false,
-                        use_stream_url: false,
+                        downloader_hint: DownloaderHint::NativeVod,
                     }))
                 }
             }
@@ -280,7 +257,7 @@ impl GeneralLive {
                         stream_headers: strip_cookie_headers(best.headers),
                         suffix: best.ext,
                         is_live: true,
-                        use_stream_url: true,
+                        downloader_hint: DownloaderHint::StreamGears,
                     }))
                 } else {
                     let suffix = if best.ext.is_empty() {
@@ -297,7 +274,7 @@ impl GeneralLive {
                         stream_headers: HashMap::new(),
                         suffix,
                         is_live: false,
-                        use_stream_url: false,
+                        downloader_hint: DownloaderHint::NativeVod,
                     }))
                 }
             }
@@ -310,18 +287,22 @@ impl GeneralLive {
                 stream_headers: HashMap::new(),
                 suffix: "mp4".to_string(),
                 is_live: false,
-                use_stream_url: false,
+                downloader_hint: DownloaderHint::NativeVod,
             })),
         }
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     async fn extract_info(&self, url: &str) -> LiveResult<Option<Value>> {
         let mut command = build_ytdlp_info_command(url)?;
         let output = match command.output().await {
             Ok(output) => output,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                debug!(url, "未检测到 yt-dlp，将继续尝试 streamlink 与内置纯 Rust 探测");
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                debug!(url, "未检测到可用的 yt-dlp，将继续尝试 streamlink 回退");
                 return Ok(None);
             }
             Err(err) => {
@@ -338,7 +319,6 @@ impl GeneralLive {
         parse_ytdlp_stdout(&output.stdout)
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     async fn streamlink_url(&self) -> Option<String> {
         let mut command = build_streamlink_url_command(&self.url).ok()?;
         let output = command.output().await.ok()?;
@@ -356,7 +336,6 @@ impl GeneralLive {
             .map(str::to_string)
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn select_entry<'a>(&self, value: &'a Value) -> Option<&'a Value> {
         let object = value.as_object()?;
         if self.entry_allowed(value) {
@@ -369,7 +348,6 @@ impl GeneralLive {
             .and_then(|entries| entries.iter().find_map(|entry| self.select_entry(entry)))
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn entry_allowed(&self, entry: &Value) -> bool {
         if entry.get("live_status").and_then(Value::as_str) == Some("is_upcoming") {
             return false;
@@ -382,7 +360,6 @@ impl GeneralLive {
             || entry.get("formats").and_then(Value::as_array).is_some()
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     async fn resolve_entry(&self, entry: &Value) -> LiveResult<Value> {
         if entry.get("_type").and_then(Value::as_str) != Some("url") {
             return Ok(entry.clone());
@@ -399,7 +376,6 @@ impl GeneralLive {
             .unwrap_or_else(|| entry.clone()))
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn selection(&self, entry: &Value) -> LiveResult<GeneralSelection> {
         let webpage_url = match string_field(entry, &["webpage_url", "original_url", "url"]) {
             Some(url) => validate_external_http_url(&url)?.to_string(),
@@ -429,11 +405,14 @@ impl GeneralLive {
             stream_headers: HashMap::new(),
             suffix,
             is_live,
-            use_stream_url,
+            downloader_hint: if use_stream_url {
+                DownloaderHint::StreamGears
+            } else {
+                DownloaderHint::YtDlp
+            },
         })
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn stream_url(&self, entry: &Value) -> Option<String> {
         if let Some(manifest_url) = entry.get("manifest_url").and_then(Value::as_str)
             && validate_external_http_url(manifest_url).is_ok()
@@ -576,7 +555,6 @@ async fn verify_direct_progressive_reachable(
     })
 }
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn build_ytdlp_info_command(url: &str) -> LiveResult<Command> {
     let url = validate_external_http_url(url)?;
     let mut command = tools::command("yt-dlp");
@@ -593,7 +571,6 @@ fn build_ytdlp_info_command(url: &str) -> LiveResult<Command> {
     Ok(command)
 }
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn build_streamlink_url_command(url: &str) -> LiveResult<Command> {
     let url = validate_external_http_url(url)?;
     let mut command = tools::command("streamlink");
@@ -606,7 +583,6 @@ fn build_streamlink_url_command(url: &str) -> LiveResult<Command> {
     Ok(command)
 }
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn parse_ytdlp_stdout(stdout: &[u8]) -> LiveResult<Option<Value>> {
     parse_ytdlp_stdout_with_label(stdout, "解析通用下载信息失败")
 }
@@ -705,7 +681,10 @@ mod tests {
             "formats": [{"protocol": "m3u8_native", "url": "--exec=calc"}],
         });
         let selection = live.selection(&bad_manifest).unwrap();
-        assert!(!selection.use_stream_url);
+        assert!(!matches!(
+            selection.downloader_hint,
+            DownloaderHint::StreamGears
+        ));
         assert_eq!(selection.raw_stream_url, "https://example.com/live");
     }
 
@@ -777,8 +756,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let run_pure = |path: &str| {
-            let mut gl = GeneralLive::new(live_request(&format!("{base}{path}")));
-            gl.force_pure_rust = true;
+            let gl = GeneralLive::new(live_request(&format!("{base}{path}")));
             async move { gl.check_stream().await.unwrap() }
         };
 
@@ -790,11 +768,11 @@ mod tests {
         assert_eq!(stream.raw_stream_url, format!("{base}/live.m3u8"));
         assert_eq!(stream.suffix, "m3u8");
 
-        // 2. Finite HLS VOD -> YtDlp (NativeVod on mobile)
+        // 2. Finite HLS VOD -> NativeVod (in-process across all platforms)
         let LiveStatus::Live { stream } = run_pure("/vod.m3u8").await else {
             panic!("vod.m3u8 should be Live (VOD)");
         };
-        assert!(matches!(stream.downloader_hint, DownloaderHint::YtDlp));
+        assert!(matches!(stream.downloader_hint, DownloaderHint::NativeVod));
         assert_eq!(stream.suffix, "mp4");
 
         // 3. Continuous HTTP-FLV (no Content-Length) -> StreamGears
@@ -804,11 +782,11 @@ mod tests {
         assert!(matches!(stream.downloader_hint, DownloaderHint::StreamGears));
         assert_eq!(stream.suffix, "flv");
 
-        // 4. Finite MP4 (with Content-Length) -> YtDlp
+        // 4. Finite MP4 (with Content-Length) -> NativeVod
         let LiveStatus::Live { stream } = run_pure("/clip.mp4").await else {
             panic!("clip.mp4 should be Live (VOD)");
         };
-        assert!(matches!(stream.downloader_hint, DownloaderHint::YtDlp));
+        assert!(matches!(stream.downloader_hint, DownloaderHint::NativeVod));
         assert_eq!(stream.suffix, "mp4");
 
         // 5. Offline 404 .flv -> Offline (must NOT false-positive as Live!)

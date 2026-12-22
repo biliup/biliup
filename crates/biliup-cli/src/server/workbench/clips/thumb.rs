@@ -73,14 +73,10 @@ pub async fn frame_with_quality(
 ) -> Result<Vec<u8>, ThumbError> {
     let status = crate::tools::ffmpeg_status().await;
     if !status.available {
-        let message = if crate::tools::is_mobile() {
-            "移动端无法从录像截取帧，请改用直播间封面或上传封面图片".into()
-        } else {
-            format!(
-                "取帧要用 FFmpeg，但{}；可以改用直播间封面或上传图片",
-                status.error.unwrap_or_else(|| "找不到 FFmpeg".into())
-            )
-        };
+        let message = format!(
+            "取帧要用 FFmpeg，但{}；可以改用直播间封面或上传图片",
+            status.error.unwrap_or_else(|| "找不到 FFmpeg".into())
+        );
         return Err(ThumbError::NoFfmpeg(message));
     }
     let _permit = PERMITS

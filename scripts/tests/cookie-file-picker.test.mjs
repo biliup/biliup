@@ -193,37 +193,124 @@ test('readCookieFile enforces 1 MiB limit, non-empty check, and rejects binary N
   await assert.rejects(() => cookieMod.readCookieFile(binaryFake, 'vod'), /二进制/)
 })
 
-test('tools.ts normalizes legacy/mobile /v1/tools payloads and formats mobile-safe capability hints', () => {
-  const ios = toolsMod.normalizeToolsStatus({
+test('tools.ts gates strictly on capabilities with identical cross-platform behavior (no mobile special-casing)', () => {
+  const sandboxed = toolsMod.normalizeToolsStatus({
     platform: 'ios',
     is_mobile: true,
     can_spawn_subprocesses: false,
     builtin_muxer: true,
     ffmpeg: { available: false, error: null },
   })
-  assert.equal(ios.is_mobile, true)
-  assert.equal(ios.can_spawn_subprocesses, false)
-  assert.equal(ios.capabilities.quick_clip, true)
-  assert.equal(ios.capabilities.precise_clip, false)
-  assert.equal(ios.capabilities.shell_hooks, false)
+  assert.equal(sandboxed.is_mobile, true)
+  assert.equal(sandboxed.can_spawn_subprocesses, false)
+  assert.equal(sandboxed.capabilities.quick_clip, true)
+  assert.equal(sandboxed.capabilities.precise_clip, false)
+  assert.equal(sandboxed.capabilities.shell_hooks, false)
 
-  const iosReason = toolsMod.formatFfmpegUnavailableReason(ios)
-  assert.match(iosReason, /iOS/)
-  assert.ok(!iosReason.includes('ffmpeg_path'), 'iOS reason must not tell user to set ffmpeg_path')
+  const sandboxedReason = toolsMod.formatFfmpegUnavailableReason(sandboxed)
+  assert.match(sandboxedReason, /外部 FFmpeg 子进程/)
+  assert.match(sandboxedReason, /纯 Rust 引擎/)
+  assert.ok(!sandboxedReason.includes('ffmpeg_path'), 'sandboxed reason must not tell user to set ffmpeg_path')
+  assert.ok(!sandboxedReason.includes('移动端'), 'reason must not contain mobile-only phrasing')
 
-  assert.equal(toolsMod.downloaderAvailability('mesio', ios).disabled, false)
-  assert.equal(toolsMod.downloaderAvailability('stream-gears', ios).disabled, false)
-  assert.equal(toolsMod.downloaderAvailability('streamlink', ios).disabled, true)
-  assert.equal(toolsMod.downloaderAvailability('yt-dlp', ios).disabled, true)
-  assert.equal(toolsMod.downloaderAvailability('ffmpeg', ios).disabled, true)
+  assert.equal(toolsMod.downloaderAvailability('mesio', sandboxed).disabled, false)
+  assert.equal(toolsMod.downloaderAvailability('stream-gears', sandboxed).disabled, false)
+  assert.equal(toolsMod.downloaderAvailability('streamlink', sandboxed).disabled, true)
+  assert.equal(toolsMod.downloaderAvailability('yt-dlp', sandboxed).disabled, true)
+  assert.equal(toolsMod.downloaderAvailability('ytarchive', sandboxed).disabled, true)
+  assert.equal(toolsMod.downloaderAvailability('ffmpeg', sandboxed).disabled, true)
+  assert.equal(toolsMod.downloaderAvailability('sync-downloader', sandboxed).disabled, true)
 
-  const desktop = toolsMod.normalizeToolsStatus({
-    platform: 'linux',
-    is_mobile: false,
-    ffmpeg: { available: true, version: '8.1' },
+  const allDownloaders = [
+    'mesio',
+    'stream-gears',
+    'streamlink',
+    'yt-dlp',
+    'ytarchive',
+    'ffmpeg',
+    'ffmpeg-internal',
+    'ffmpeg-external',
+    'sync-downloader',
+  ]
+
+  // Cross-platform parity when external tools are missing (same capabilities on android/linux/macos/windows)
+  const missingExternal = {
+    can_spawn_subprocesses: true,
+    builtin_muxer: true,
+    ffmpeg: { available: false, error: null },
+    external: {
+      yt_dlp: { available: false, fallback: 'native_vod' },
+      ytarchive: { available: false, fallback: 'mesio' },
+      streamlink: { available: false, fallback: 'mesio' },
+      whisper_cli: { available: false, fallback: null },
+      chromium: { available: false, fallback: null },
+    },
+  }
+  const androidMissing = toolsMod.normalizeToolsStatus({ platform: 'android', is_mobile: true, ...missingExternal })
+  const linuxMissing = toolsMod.normalizeToolsStatus({ platform: 'linux', is_mobile: false, ...missingExternal })
+  const macosMissing = toolsMod.normalizeToolsStatus({ platform: 'macos', is_mobile: false, ...missingExternal })
+  const windowsMissing = toolsMod.normalizeToolsStatus({ platform: 'windows', is_mobile: false, ...missingExternal })
+
+  assert.equal(androidMissing.is_mobile, true)
+  assert.equal(linuxMissing.is_mobile, false)
+  assert.equal(androidMissing.capabilities.shell_hooks, true)
+
+  for (const peer of [linuxMissing, macosMissing, windowsMissing]) {
+    assert.deepEqual(androidMissing.capabilities, peer.capabilities)
+    assert.equal(
+      toolsMod.formatFfmpegUnavailableReason(androidMissing),
+      toolsMod.formatFfmpegUnavailableReason(peer),
+    )
+    for (const dl of allDownloaders) {
+      assert.deepEqual(
+        toolsMod.downloaderAvailability(dl, androidMissing),
+        toolsMod.downloaderAvailability(dl, peer),
+        `downloaderAvailability(${dl}) must match across android and ${peer.platform}`,
+      )
+    }
+  }
+  assert.deepEqual(toolsMod.downloaderAvailability('streamlink', androidMissing), {
+    disabled: false,
+    suffix: '（未安装，将自动使用内置 Mesio）',
   })
-  assert.equal(desktop.capabilities.precise_clip, true)
-  assert.equal(toolsMod.downloaderAvailability('ffmpeg', desktop).disabled, false)
+  assert.deepEqual(toolsMod.downloaderAvailability('ytarchive', androidMissing), {
+    disabled: false,
+    suffix: '（未安装，将自动使用内置 Mesio）',
+  })
+  assert.deepEqual(toolsMod.downloaderAvailability('yt-dlp', androidMissing), {
+    disabled: false,
+    suffix: '（未安装，将自动使用内置纯 Rust 引擎）',
+  })
+  assert.deepEqual(toolsMod.downloaderAvailability('ffmpeg', androidMissing), {
+    disabled: false,
+    suffix: '（当前无 FFmpeg）',
+  })
+
+  // Cross-platform parity when external tools are available
+  const allInstalled = {
+    can_spawn_subprocesses: true,
+    builtin_muxer: true,
+    ffmpeg: { available: true, version: '8.1' },
+    external: {
+      yt_dlp: { available: true, fallback: 'native_vod' },
+      ytarchive: { available: true, fallback: 'mesio' },
+      streamlink: { available: true, fallback: 'mesio' },
+      whisper_cli: { available: true, fallback: null },
+      chromium: { available: true, fallback: null },
+    },
+  }
+  const androidReady = toolsMod.normalizeToolsStatus({ platform: 'android', is_mobile: true, ...allInstalled })
+  const linuxReady = toolsMod.normalizeToolsStatus({ platform: 'linux', is_mobile: false, ...allInstalled })
+  assert.deepEqual(androidReady.capabilities, linuxReady.capabilities)
+  assert.equal(androidReady.capabilities.precise_clip, true)
+  assert.equal(androidReady.capabilities.shell_hooks, true)
+  for (const dl of allDownloaders) {
+    assert.deepEqual(toolsMod.downloaderAvailability(dl, androidReady), { disabled: false, suffix: '' })
+    assert.deepEqual(
+      toolsMod.downloaderAvailability(dl, androidReady),
+      toolsMod.downloaderAvailability(dl, linuxReady),
+    )
+  }
 })
 
 test('Req #3 regression guard: PageHeader and FormPage have no description prop and no secondary page passes header subtitles', () => {

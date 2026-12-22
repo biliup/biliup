@@ -223,26 +223,24 @@ import { formatFfmpegUnavailableReason, useTools } from './tools'
 
 export { useTools } from './tools'
 
-type FfmpegState = { ready: boolean; reason: string | null; isMobile: boolean }
+type FfmpegState = { ready: boolean; reason: string | null }
 
 /**
- * 精确剪（转码）、非 MP4 产物的 MP4 下载（转封装）要用服务器上的 ffmpeg。`reason` 为 null 表示可用，
- * 否则是给按钮提示用的原因（移动端自动返回本地化能力说明，而非提示安装 ffmpeg）。
+ * 精确剪（转码）、非 MP4 产物的 MP4 下载（转封装）需要可用 FFmpeg。`reason` 为 null 表示可用，
+ * 否则是给按钮提示用的运行环境能力说明。
  */
 export function useFfmpeg(): FfmpegState {
   const { tools, error, errorMessage } = useTools()
   if (error) {
     return {
       ready: false,
-      isMobile: false,
       reason: `读不到服务器的 ffmpeg 状态（${errorMessage ?? errorText(error)}），精确剪和 MP4 下载暂不可用`,
     }
   }
-  if (!tools) return { ready: false, isMobile: false, reason: '正在检查运行环境能力…' }
-  if (tools.ffmpeg.available) return { ready: true, isMobile: tools.is_mobile, reason: null }
+  if (!tools) return { ready: false, reason: '正在检查运行环境能力…' }
+  if (tools.ffmpeg.available) return { ready: true, reason: null }
   return {
     ready: false,
-    isMobile: tools.is_mobile,
     reason: formatFfmpegUnavailableReason(tools),
   }
 }

@@ -184,7 +184,7 @@ async fn repair_file_if_needed_skips_gracefully_when_ffmpeg_is_unavailable() {
     ]);
     std::fs::write(&path, &raw).unwrap();
 
-    let repaired = repair_file_if_needed_with(&path, false, Some("mobile: no ffmpeg"))
+    let repaired = repair_file_if_needed_with(&path, false, Some("ffmpeg unavailable"))
         .await
         .unwrap();
     assert!(

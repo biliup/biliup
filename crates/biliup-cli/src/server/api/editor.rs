@@ -709,46 +709,41 @@ pub async fn setup_checks(State(pool): State<ConnectionPool>) -> Response {
     let model_ready = keys
         .iter()
         .any(|k| k["provider"] == model.provider && k["set"] == true);
-    let is_mobile = crate::tools::is_mobile() || !crate::tools::can_spawn_subprocesses();
+    let can_spawn = crate::tools::can_spawn_subprocesses();
     let browser = editor::export::available();
     let whisper = editor::analysis::speech_models::binary();
     let ffmpeg = crate::tools::ffmpeg_status().await;
     let ready = ffmpeg.available;
     let browser_detail = match &browser {
         Ok(_) => "图形渲染器已就绪".to_string(),
-        Err(_) if is_mobile => {
-            "视频编辑器最终导出需要桌面端/服务端的 Chromium 与 FFmpeg".to_string()
-        }
         Err(err) => err.clone(),
     };
-    let browser_fix = if is_mobile {
-        "移动端支持时间线编排与实时预览，最终成片导出请在桌面端或服务端节点完成"
+    let browser_fix = if !can_spawn {
+        "当前运行环境不支持启动外部浏览器子进程；支持时间线编排与实时预览，最终成片导出请在支持子进程的节点完成"
     } else {
-        "在服务器安装 Chromium、Chrome 或 Edge，或设置 BILIUP_EDITOR_BROWSER"
+        "安装 Chromium、Chrome 或 Edge，或设置 BILIUP_EDITOR_BROWSER"
     };
     let ffmpeg_detail = if ready {
         "已就绪".to_string()
-    } else if is_mobile {
+    } else {
         ffmpeg
             .error
-            .unwrap_or_else(|| "当前移动端未内置 FFmpeg，时间线探测与预览走内置纯 Rust 引擎".into())
-    } else {
-        "服务器未找到可用的 FFmpeg".to_string()
+            .unwrap_or_else(|| "当前环境未找到可用的 FFmpeg（时间线探测与预览由内置纯 Rust 引擎支持）".into())
     };
-    let ffmpeg_fix = if is_mobile {
-        "移动端基础录播与预览无需 FFmpeg；最终导出与转码请在桌面端或服务端完成"
+    let ffmpeg_fix = if !can_spawn {
+        "当前运行环境不支持启动外部 FFmpeg 子进程；基础录播、时间线探测与预览由内置引擎原生支持"
     } else {
-        "在服务器安装 FFmpeg 并加入 PATH，或配置 ffmpeg_path"
+        "安装 FFmpeg 并加入 PATH，或配置 ffmpeg_path"
     };
     let whisper_detail = if whisper.is_some() {
         "本地语音转写已就绪"
-    } else if is_mobile {
-        "移动端不支持本地 whisper-cli 语音转写"
+    } else if !can_spawn {
+        "当前运行环境不支持启动外部 whisper-cli 子进程"
     } else {
-        "服务器尚未安装 whisper-cli"
+        "当前环境尚未安装 whisper-cli"
     };
-    let whisper_fix = if is_mobile {
-        "本地语音转写需要桌面端或服务端安装 whisper.cpp"
+    let whisper_fix = if !can_spawn {
+        "本地语音转写需要允许外部子进程的环境并安装 whisper.cpp"
     } else {
         "安装 whisper.cpp 并加入 PATH，或设置 BILIUP_WHISPER_BIN"
     };

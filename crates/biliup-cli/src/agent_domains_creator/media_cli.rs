@@ -340,13 +340,14 @@ async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOu
         MediaAction::Info { file, pure_rust } => {
             let path = expand_path(file);
             ensure_input_file(&path)?;
-            let info = if !pure_rust {
-                match probe_media_ffprobe(&path).await {
-                    Ok(info) => info,
-                    Err(_) => probe_media_pure_rust(&path)?,
+            let info = match probe_media_pure_rust(&path) {
+                Ok(info) => info,
+                Err(pure_err) => {
+                    if pure_rust || !crate::tools::can_spawn_subprocesses() {
+                        return Err(pure_err);
+                    }
+                    probe_media_ffprobe(&path).await.map_err(|_| pure_err)?
                 }
-            } else {
-                probe_media_pure_rust(&path)?
             };
             let dur_str = info
                 .duration_secs
@@ -1257,7 +1258,7 @@ async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOu
 // 纯 Rust 媒体头解析（FLV / MP4 ISO-BMFF / MPEG-TS，委托共享 probe_native）
 // =============================================================================
 
-/// 纯 Rust 解析媒体文件（支持 FLV、MP4/fMP4/MOV、MPEG-TS），在缺少 `ffprobe` 或移动端下无缝回退。
+/// 纯 Rust 解析媒体文件（支持 FLV、MP4/fMP4/MOV、MPEG-TS），全平台优先使用，无需外部 `ffprobe`。
 pub fn probe_media_pure_rust(path: &Path) -> AppResult<MediaInfo> {
     let native = crate::server::common::processing::probe_native::probe_file(path)
         .map_err(AppError::Custom)?;
@@ -1291,7 +1292,7 @@ pub fn probe_media_pure_rust(path: &Path) -> AppResult<MediaInfo> {
 async fn probe_media_ffprobe(path: &Path) -> AppResult<MediaInfo> {
     if !crate::tools::can_spawn_subprocesses() {
         bail!(AppError::Custom(
-            "当前平台（iOS 沙盒）不支持运行 ffprobe 子进程，已仅使用内置纯 Rust 解析器".into()
+            "当前运行环境不支持运行 ffprobe 子进程，已仅使用内置纯 Rust 解析器".into()
         ));
     }
     let ffprobe = locate_ffprobe();
@@ -1743,7 +1744,7 @@ pub fn extract_keyframes_pure_rust(path: &Path) -> AppResult<Vec<KeyframePoint>>
 async fn extract_keyframes_ffprobe(path: &Path) -> AppResult<Vec<KeyframePoint>> {
     if !crate::tools::can_spawn_subprocesses() {
         bail!(AppError::Custom(
-            "当前平台（iOS 沙盒）不支持运行 ffprobe 子进程提取关键帧".into()
+            "当前运行环境不支持运行 ffprobe 子进程提取关键帧".into()
         ));
     }
     let ffprobe = locate_ffprobe();
@@ -2278,7 +2279,7 @@ async fn run_ffmpeg_args(args: &[String]) -> AppResult<()> {
 async fn run_ffmpeg_args_in_dir(args: &[String], cwd: Option<&Path>) -> AppResult<()> {
     if !crate::tools::can_spawn_subprocesses() {
         bail!(AppError::Custom(
-            "当前平台（iOS 沙盒）不支持启动外部 FFmpeg 子进程".into()
+            "当前运行环境不支持启动外部 FFmpeg 子进程".into()
         ));
     }
     let mut cmd = ffmpeg_command();

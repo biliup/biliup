@@ -241,7 +241,7 @@ pub(crate) async fn run_process(
     mut report: impl FnMut(i64, &str),
 ) -> Result<String, String> {
     if !crate::tools::can_spawn_subprocesses() {
-        return Err("当前平台（iOS 沙盒）不支持启动外部 FFmpeg 子进程".into());
+        return Err("当前运行环境不支持启动外部 FFmpeg 子进程".into());
     }
     if cancel.is_cancelled() {
         return Err("合成已取消".into());

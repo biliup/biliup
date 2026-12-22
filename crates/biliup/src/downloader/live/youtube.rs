@@ -19,10 +19,10 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use tokio::fs;
 use tokio::process::Command;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tracing::debug;
 
 pub struct Youtube {
@@ -76,8 +76,8 @@ struct YoutubeLive {
     proxy: Option<String>,
     /// Optional API base override for offline unit tests (defaults to `https://www.youtube.com`).
     native_api_base: String,
-    #[cfg(test)]
-    force_native: bool,
+    /// Set when the optional `yt-dlp` fallback resolved an entry after native extraction failed.
+    used_ytdlp: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -133,8 +133,7 @@ impl YoutubeLive {
             youtube_danmaku: options.danmaku,
             proxy: options.proxy,
             native_api_base: DEFAULT_YOUTUBE_BASE.to_string(),
-            #[cfg(test)]
-            force_native: false,
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -196,8 +195,10 @@ impl YoutubeLive {
                 danmaku: self.danmaku_source(&selection),
                 downloader_hint: if selection.is_live {
                     DownloaderHint::StreamGears
-                } else {
+                } else if self.used_ytdlp.load(Ordering::Relaxed) {
                     DownloaderHint::YtDlp
+                } else {
+                    DownloaderHint::NativeVod
                 },
                 runtime_options: Some(RuntimeOptions::YtDlp(YtDlpOptions {
                     webpage_url: selection.webpage_url,
@@ -220,44 +221,57 @@ impl YoutubeLive {
         })
     }
 
-    // ---------- 原生纯 Rust / yt-dlp 提取 ----------
+    // ---------- 原生纯 Rust（主链路）+ 可选 yt-dlp 回退 ----------
 
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            return self.extract_info_native(url, flat).await;
-        }
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            #[cfg(test)]
-            if self.force_native {
-                return self.extract_info_native(url, flat).await;
+        match self.extract_info_native(url, flat).await {
+            Ok(val) => Ok(val),
+            Err(native_err) => {
+                if !tools::can_spawn_subprocesses() {
+                    return Err(native_err);
+                }
+                debug!(
+                    url,
+                    error = %native_err,
+                    "内置纯 Rust YouTube 解析失败，尝试回退 yt-dlp"
+                );
+                match self.extract_info_ytdlp(url, flat).await {
+                    Ok(Some(val)) => {
+                        self.used_ytdlp.store(true, Ordering::Relaxed);
+                        Ok(Some(val))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(native_err),
+                }
             }
+        }
+    }
 
-            let mut command = self.build_ytdlp_command(url, flat)?;
-            let output = match command.output().await {
-                Ok(output) => output,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    debug!(
-                        url,
-                        "未检测到 yt-dlp，自动切换为内置纯 Rust YouTube 解析器"
-                    );
-                    return self.extract_info_native(url, flat).await;
-                }
-                Err(err) => {
-                    return Err(LiveError::custom(format!(
-                        "运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"
-                    )));
-                }
-            };
-
-            if !output.status.success() {
+    async fn extract_info_ytdlp(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        let mut command = self.build_ytdlp_command(url, flat)?;
+        let output = match command.output().await {
+            Ok(output) => output,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                debug!(url, "未检测到可用的 yt-dlp，跳过外部回退");
                 return Ok(None);
             }
+            Err(err) => {
+                return Err(LiveError::custom(format!(
+                    "运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"
+                )));
+            }
+        };
 
-            parse_ytdlp_stdout(&output.stdout)
+        if !output.status.success() {
+            return Ok(None);
         }
+
+        parse_ytdlp_stdout(&output.stdout)
     }
 
     async fn extract_info_native(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
@@ -283,7 +297,6 @@ impl YoutubeLive {
         youtube_native::extract_live_or_playlist_info(&self.client, url, flat, &opts).await
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn build_ytdlp_command(&self, url: &str, flat: bool) -> LiveResult<Command> {
         let url = validate_external_http_url(url)?;
         let mut command = tools::command("yt-dlp");
@@ -625,7 +638,6 @@ use super::archive::{
     resolve_scoped_archive_path,
 };
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn parse_ytdlp_stdout(stdout: &[u8]) -> LiveResult<Option<Value>> {
     parse_ytdlp_stdout_with_label(stdout, "解析 YouTube 信息失败")
 }
@@ -858,7 +870,7 @@ mod tests {
             youtube_danmaku: false,
             proxy: None,
             native_api_base: DEFAULT_YOUTUBE_BASE.to_string(),
-            force_native: false,
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -1570,7 +1582,6 @@ mod tests {
         live.url = format!("{base}/@streamer/live");
         live.youtube_danmaku = true;
         live.native_api_base = base.clone();
-        live.force_native = true;
 
         let LiveStatus::Live { stream } = live.check_stream().await.unwrap() else {
             panic!("channel /live should resolve to LiveStatus::Live");
@@ -1584,13 +1595,12 @@ mod tests {
             Some(("youtube", "https://www.youtube.com/watch?v=live_abc123"))
         );
 
-        // 2. Channel `/streams` skips upcoming and picks replay VOD with YtDlp hint + date check.
+        // 2. Channel `/streams` skips upcoming and picks replay VOD with NativeVod hint + date check.
         let mut vod_live = youtube_live(false, true, true);
         vod_live.url = format!("{base}/@streamer/streams");
         vod_live.after_date = Some("20260601".to_string());
         vod_live.before_date = Some("20260630".to_string());
         vod_live.native_api_base = base.clone();
-        vod_live.force_native = true;
 
         let LiveStatus::Live { stream: vod_stream } = vod_live.check_stream().await.unwrap() else {
             panic!("channel /streams should resolve replay VOD");
@@ -1601,7 +1611,7 @@ mod tests {
             "https://www.youtube.com/watch?v=vod_2222222"
         );
         assert_eq!(vod_stream.suffix, "mp4");
-        assert!(matches!(vod_stream.downloader_hint, DownloaderHint::YtDlp));
+        assert!(matches!(vod_stream.downloader_hint, DownloaderHint::NativeVod));
         assert!(vod_stream.danmaku.is_none());
 
         server.abort();

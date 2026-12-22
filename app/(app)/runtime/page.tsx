@@ -165,11 +165,9 @@ function ToolsCapabilityCard({ tools }: { tools: ToolsStatus }) {
         ? tools.ffmpeg.version
           ? `可用 (${tools.ffmpeg.version})`
           : '可用'
-        : tools.is_mobile
-          ? tools.can_spawn_subprocesses
-            ? '移动端未内置（基础功能走纯 Rust 引擎）'
-            : '当前平台不支持（仅桌面/服务端）'
-          : '未安装（精确剪/压制不可用）',
+        : !tools.can_spawn_subprocesses
+          ? '当前运行环境不支持外部子进程（基础功能走内置纯 Rust 引擎）'
+          : '未安装（精确剪/压制不可用，基础功能走内置纯 Rust 引擎）',
       color: tools.ffmpeg.available ? 'green' : 'grey',
     },
     {
@@ -195,8 +193,8 @@ function ToolsCapabilityCard({ tools }: { tools: ToolsStatus }) {
       available: tools.external.whisper_cli.available,
       detail: tools.external.whisper_cli.available
         ? '可用'
-        : tools.is_mobile
-          ? '当前平台不支持（仅桌面/服务端）'
+        : !tools.can_spawn_subprocesses
+          ? '当前运行环境不支持外部子进程'
           : '未安装（可选本地转写）',
       color: tools.external.whisper_cli.available ? 'green' : 'grey',
     },
@@ -205,8 +203,8 @@ function ToolsCapabilityCard({ tools }: { tools: ToolsStatus }) {
       available: tools.external.chromium.available,
       detail: tools.external.chromium.available
         ? '可用'
-        : tools.is_mobile
-          ? '当前平台不支持（仅桌面/服务端）'
+        : !tools.can_spawn_subprocesses
+          ? '当前运行环境不支持外部子进程'
           : '未安装（编辑器最终导出需要）',
       color: tools.external.chromium.available ? 'green' : 'grey',
     },
@@ -220,13 +218,11 @@ function ToolsCapabilityCard({ tools }: { tools: ToolsStatus }) {
           <Tag size="small" color="blue">
             {platformDisplayName(tools.platform)}
           </Tag>
-          {tools.is_mobile ? (
-            <Tag size="small" color="green">
-              移动原生模式
-            </Tag>
-          ) : null}
+          <Tag size="small" color="green">
+            内置纯 Rust 引擎
+          </Tag>
           {!tools.can_spawn_subprocesses ? (
-            <Tag size="small" color="grey">
+            <Tag size="small" color="amber">
               沙盒零子进程
             </Tag>
           ) : null}

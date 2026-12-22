@@ -87,16 +87,10 @@ pub async fn snapshot() -> GpuSnapshot {
 }
 
 async fn collect() -> GpuSnapshot {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        return GpuSnapshot {
-            devices: Vec::new(),
-            sampled_at: unix_ms(),
-        };
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "macos"),
+        allow(unused_mut)
+    )]
     let mut devices: Vec<GpuDevice> = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -250,7 +244,6 @@ async fn collect() -> GpuSnapshot {
     GpuSnapshot {
         devices,
         sampled_at: unix_ms(),
-    }
     }
 }
 

@@ -441,7 +441,7 @@ impl HookStep {
     ) -> AppResult<Option<String>> {
         if !tools::can_spawn_subprocesses() {
             bail!(AppError::Custom(
-                "当前平台（iOS 沙盒）不支持执行自定义 Shell 命令钩子，请改用内置的 rm / mv / webhook 动作"
+                "当前运行环境不支持执行自定义 Shell 命令钩子，请改用内置的 rm / mv / webhook 动作"
                     .into()
             ));
         }

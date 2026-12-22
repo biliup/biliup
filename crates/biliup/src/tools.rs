@@ -2,6 +2,12 @@
 
 use std::ffi::OsStr;
 
+/// Whether the current OS runtime allows spawning external child processes
+/// (`posix_spawn` / `execve`). iOS App Sandbox forbids spawning child binaries.
+pub const fn can_spawn_subprocesses() -> bool {
+    !cfg!(target_os = "ios")
+}
+
 /// Without this, a host that has no console (the desktop app is a
 /// GUI-subsystem program) gets a new console window for every console program
 /// it starts. A host running in a terminal must not use it: its children would

@@ -1446,7 +1446,7 @@ impl PluginManager {
                 checks.push(DoctorCheckItem {
                     name: "health_probe".into(),
                     status: "warn".into(),
-                    detail: "skipped --health-check: iOS sandbox forbids spawning external processes"
+                    detail: "skipped --health-check: current runtime forbids spawning external processes"
                         .into(),
                     fix_hint: None,
                 });
@@ -1592,7 +1592,7 @@ impl PluginManager {
 
         if !crate::tools::can_spawn_subprocesses() {
             return Err(AgentExtError::permission_denied(format!(
-                "refusing to execute external plugin '{name}': iOS sandbox forbids spawning child processes"
+                "refusing to execute external plugin '{name}': current runtime forbids spawning child processes"
             )));
         }
 

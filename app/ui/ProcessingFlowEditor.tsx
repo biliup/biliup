@@ -183,14 +183,14 @@ export function ProcessingFlowEditor({ value = {}, onChange, disabled, stage: ke
     if (cmd === 'run' && !tools.capabilities.shell_hooks) {
       return {
         disabled: true,
-        suffix: tools.can_spawn_subprocesses ? '（移动端受限）' : '（当前平台不支持）',
+        suffix: '（当前环境不支持外部子进程）',
       }
     }
     if (cmd === 'remux' && !tools.capabilities.mp4_remux) {
-      return { disabled: tools.is_mobile, suffix: '（需要 FFmpeg）' }
+      return { disabled: !tools.can_spawn_subprocesses, suffix: '（需要 FFmpeg）' }
     }
     if (cmd === 'render' && !tools.capabilities.video_render) {
-      return { disabled: tools.is_mobile, suffix: '（需要 FFmpeg）' }
+      return { disabled: !tools.can_spawn_subprocesses, suffix: '（需要 FFmpeg）' }
     }
     return { disabled: false, suffix: '' }
   }

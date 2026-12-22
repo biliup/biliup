@@ -19,15 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use tracing::debug;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -425,8 +424,7 @@ struct TwitchVideosLive {
     name: String,
     twitch_auth_token: Option<String>,
     gql_url: String,
-    #[cfg(test)]
-    force_native_gql: bool,
+    used_ytdlp: AtomicBool,
 }
 
 impl TwitchVideosLive {
@@ -437,8 +435,7 @@ impl TwitchVideosLive {
             name: request.name,
             twitch_auth_token: request.credentials.twitch_cookie,
             gql_url: GQL_URL.to_string(),
-            #[cfg(test)]
-            force_native_gql: false,
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -472,7 +469,11 @@ impl TwitchVideosLive {
                 platform: "twitch".to_string(),
                 stream_headers: HashMap::new(),
                 danmaku: None,
-                downloader_hint: DownloaderHint::YtDlp,
+                downloader_hint: if self.used_ytdlp.load(Ordering::Relaxed) {
+                    DownloaderHint::YtDlp
+                } else {
+                    DownloaderHint::NativeVod
+                },
                 runtime_options: Some(RuntimeOptions::YtDlp(YtDlpOptions {
                     webpage_url: selection.webpage_url,
                     download_url: selection.download_url,
@@ -492,61 +493,83 @@ impl TwitchVideosLive {
         })
     }
 
-    /// 运行纯 Rust GQL 或 yt-dlp 提取信息。
-    /// - Android / iOS 始终走纯 Rust Twitch GQL（不启动外部 yt-dlp 子进程）。
-    /// - 桌面端优先沿用 yt-dlp，当系统未安装 yt-dlp 时自动回退到纯 Rust GQL。
+    /// 全平台统一优先走纯 Rust Twitch GQL 解析视频 / 剪辑列表；
+    /// 仅当 URL 不在 GQL 覆盖范围或 GQL 请求失败且当前环境允许外部子进程时，才可选回退 `yt-dlp`。
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
         let url = validate_external_http_url(url)?;
 
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            let _ = flat;
-            return self.extract_info_gql(url).await;
+        if parse_twitch_videos_url(url).is_some() {
+            match self.extract_info_gql(url).await {
+                Ok(val) => return Ok(val),
+                Err(gql_err) => {
+                    if !tools::can_spawn_subprocesses() {
+                        return Err(gql_err);
+                    }
+                    debug!(
+                        url,
+                        error = %gql_err,
+                        "纯 Rust Twitch GQL 视频列表查询失败，尝试回退 yt-dlp"
+                    );
+                    return match self.extract_info_ytdlp(url, flat).await {
+                        Ok(Some(val)) => {
+                            self.used_ytdlp.store(true, Ordering::Relaxed);
+                            Ok(Some(val))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(_) => Err(gql_err),
+                    };
+                }
+            }
         }
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            #[cfg(test)]
-            if self.force_native_gql {
-                return self.extract_info_gql(url).await;
-            }
+        if !tools::can_spawn_subprocesses() {
+            return Ok(None);
+        }
+        let val = self.extract_info_ytdlp(url, flat).await?;
+        if val.is_some() {
+            self.used_ytdlp.store(true, Ordering::Relaxed);
+        }
+        Ok(val)
+    }
 
-            let mut auth_token = effective_auth_token(self.twitch_auth_token.as_deref());
-            loop {
-                let cookie_file = match auth_token.as_deref() {
-                    Some(token) => write_cookie_file(token).await,
-                    None => None,
-                };
-                let mut command = Self::build_ytdlp_command(url, flat, cookie_file.as_deref())?;
+    async fn extract_info_ytdlp(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        let mut auth_token = effective_auth_token(self.twitch_auth_token.as_deref());
+        loop {
+            let cookie_file = match auth_token.as_deref() {
+                Some(token) => write_cookie_file(token).await,
+                None => None,
+            };
+            let mut command = Self::build_ytdlp_command(url, flat, cookie_file.as_deref())?;
 
-                let output = match command.output().await {
-                    Ok(output) => output,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        debug!(
-                            url,
-                            "未检测到 yt-dlp，自动切换为内置纯 Rust Twitch GQL 视频列表解析"
-                        );
-                        return self.extract_info_gql(url).await;
-                    }
-                    Err(err) => {
-                        return Err(LiveError::custom(format!(
-                            "运行 yt-dlp 获取 Twitch 视频信息失败: {err}"
-                        )));
-                    }
-                };
-                if output.status.success() {
-                    return parse_ytdlp_stdout(&output.stdout);
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if stderr.contains("Unauthorized")
-                    && let Some(token) = auth_token.take()
+            let output = match command.output().await {
+                Ok(output) => output,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
                 {
-                    // 带 token 被拒时记为失效并改用匿名请求重试一次
-                    mark_auth_token_invalid(&token);
-                    continue;
+                    debug!(url, "未检测到可用的 yt-dlp，跳过 Twitch 外部回退");
+                    return Ok(None);
                 }
-                return Ok(None);
+                Err(err) => {
+                    return Err(LiveError::custom(format!(
+                        "运行 yt-dlp 获取 Twitch 视频信息失败: {err}"
+                    )));
+                }
+            };
+            if output.status.success() {
+                return parse_ytdlp_stdout(&output.stdout);
             }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("Unauthorized")
+                && let Some(token) = auth_token.take()
+            {
+                // 带 token 被拒时记为失效并改用匿名请求重试一次
+                mark_auth_token_invalid(&token);
+                continue;
+            }
+            return Ok(None);
         }
     }
 
@@ -629,7 +652,6 @@ impl TwitchVideosLive {
         })))
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn build_ytdlp_command(
         url: &str,
         flat: bool,
@@ -1020,7 +1042,6 @@ async fn post_gql_value(
     }
 }
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn parse_ytdlp_stdout(stdout: &[u8]) -> LiveResult<Option<Value>> {
     parse_ytdlp_stdout_with_label(stdout, "解析 Twitch 视频信息失败")
 }
@@ -1531,9 +1552,9 @@ mod tests {
             },
         });
         vods.gql_url = gql_endpoint.clone();
-        vods.force_native_gql = true;
 
         let info = vods.extract_info(&vods.url, true).await.unwrap().unwrap();
+        assert!(!vods.used_ytdlp.load(Ordering::Relaxed));
         let archive: HashSet<String> = ["v1110001".to_string()].into();
         let selected = vods.select_entry(&info, &archive).unwrap();
         let resolved = vods.resolve_entry(selected).await.unwrap();
@@ -1551,9 +1572,9 @@ mod tests {
             credentials: LiveCredentials::default(),
         });
         clips.gql_url = gql_endpoint;
-        clips.force_native_gql = true;
 
         let clip_info = clips.extract_info(&clips.url, true).await.unwrap().unwrap();
+        assert!(!clips.used_ytdlp.load(Ordering::Relaxed));
         let clip_archive: HashSet<String> = ["ArchivedClipSlug".to_string()].into();
         let clip_selected = clips.select_entry(&clip_info, &clip_archive).unwrap();
         let clip_sel = clips.selection(clip_selected).unwrap();

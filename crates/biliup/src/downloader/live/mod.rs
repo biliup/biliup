@@ -500,6 +500,8 @@ pub enum DownloaderHint {
     Ffmpeg,
     Streamlink,
     YtDlp,
+    /// Built-in pure-Rust VOD downloader (`DownloaderRuntime::Vod`) usable on all platforms.
+    NativeVod,
 }
 
 pub fn builtin_plugins() -> Vec<Arc<dyn LivePlugin + Send + Sync>> {

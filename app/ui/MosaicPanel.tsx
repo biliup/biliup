@@ -36,11 +36,7 @@ function MosaicInput({ value, streamerId, active, onChange }: MosaicInputProps) 
           fullMode={false}
           closeIcon={null}
           style={{ marginBottom: 12 }}
-          description={
-            tools?.is_mobile
-              ? '当前移动端缺少 FFmpeg，开启画面遮挡后为防止隐私泄露，未打码录像（.unmasked）会被严格隔离且禁止上传或导出。'
-              : '当前未检测到可用 FFmpeg，开启画面遮挡后未打码录像（.unmasked）将被隔离且无法自动处理或上传。'
-          }
+          description="当前未检测到可用 FFmpeg，开启画面遮挡后为防止隐私泄露，未打码录像（.unmasked）会被严格隔离且禁止自动处理、上传或导出。"
         />
       ) : null}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>

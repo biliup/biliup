@@ -72,7 +72,7 @@ impl SyncDownloader {
                 .error
                 .unwrap_or_else(|| "找不到 FFmpeg".into());
             return Err(AppError::Custom(format!(
-                "边录边传（sync-downloader）需要 FFmpeg，当前不可用：{reason}；移动端请改用内置 Mesio 录制后上传"
+                "边录边传（sync-downloader）需要 FFmpeg，当前不可用：{reason}；请改用内置 Mesio 录制后上传"
             ))
             .into());
         }
@@ -589,7 +589,7 @@ async fn probe_command_exists(name: &str, arg: &str) -> bool {
 }
 
 async fn streamlink_available() -> bool {
-    if !tools::can_spawn_subprocesses() || tools::is_mobile() {
+    if !tools::can_spawn_subprocesses() {
         return false;
     }
     use std::sync::LazyLock;

@@ -189,7 +189,7 @@ async fn run(
     seconds: u64,
 ) -> Result<(Vec<u8>, String), String> {
     if !crate::tools::can_spawn_subprocesses() {
-        return Err("当前平台（iOS 沙盒）不支持启动外部 FFmpeg 解码图形素材".into());
+        return Err("当前运行环境不支持启动外部 FFmpeg 解码图形素材".into());
     }
     let ffmpeg = crate::tools::ffmpeg_status().await;
     if !ffmpeg.available {
@@ -646,7 +646,7 @@ fn start(
     from: usize,
 ) -> Result<Decoder, String> {
     if !crate::tools::can_spawn_subprocesses() {
-        return Err("当前平台（iOS 沙盒）不支持启动外部 FFmpeg 解码图形素材".into());
+        return Err("当前运行环境不支持启动外部 FFmpeg 解码图形素材".into());
     }
     let mut command = process();
     command.args(["-v", "error"]);

@@ -102,32 +102,26 @@ impl NiconicoLive {
     }
 
     async fn streamlink_available(&self) -> LiveResult<bool> {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            return Err(niconico_mobile_unsupported_error());
+        if !tools::can_spawn_subprocesses() {
+            return Err(niconico_subprocess_unavailable_error());
         }
+        let mut command = self.build_streamlink_command()?;
+        let output = command.output().await.map_err(|err| {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                niconico_streamlink_missing_error()
+            } else {
+                LiveError::custom(format!(
+                    "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
+                ))
+            }
+        })?;
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mut command = self.build_streamlink_command()?;
-            let output = command.output().await.map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    LiveError::custom(
-                        "Niconico 直播录制需要 streamlink，当前环境未检测到 streamlink，请安装后加入 PATH",
-                    )
-                } else {
-                    LiveError::custom(format!(
-                        "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
-                    ))
-                }
-            })?;
-
-            Ok(output.status.success()
-                && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
-        }
+        Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn build_streamlink_command(&self) -> LiveResult<Command> {
         let url = validate_external_http_url(&self.url)?;
         let mut command = tools::command("streamlink");
@@ -137,7 +131,6 @@ impl NiconicoLive {
         Ok(command)
     }
 
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn apply_streamlink_args(&self, command: &mut Command) -> LiveResult<()> {
         if let Some(email) = self.email.as_deref().filter(|value| !value.is_empty()) {
             command.arg(format!("--niconico-email={email}"));
@@ -191,9 +184,14 @@ impl NiconicoLive {
     }
 }
 
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
-fn niconico_mobile_unsupported_error() -> LiveError {
-    LiveError::custom("Niconico 直播录制当前需要桌面端 streamlink，移动端暂不支持")
+fn niconico_subprocess_unavailable_error() -> LiveError {
+    LiveError::custom("Niconico 直播录制需要外部 streamlink，当前运行环境不支持启动外部子进程")
+}
+
+fn niconico_streamlink_missing_error() -> LiveError {
+    LiveError::custom(
+        "Niconico 直播录制需要 streamlink，当前环境未检测到可用的 streamlink，请安装后加入 PATH",
+    )
 }
 
 fn extract_json_string(text: &str, key: &str) -> Option<String> {
@@ -278,10 +276,15 @@ mod tests {
     }
 
     #[test]
-    fn mobile_unsupported_error_has_clear_localized_message() {
-        let err = niconico_mobile_unsupported_error();
-        let msg = err.to_string();
-        assert!(msg.contains("Niconico"));
-        assert!(msg.contains("移动端"));
+    fn capability_errors_have_clear_platform_neutral_messages() {
+        let no_spawn = niconico_subprocess_unavailable_error().to_string();
+        assert!(no_spawn.contains("Niconico"));
+        assert!(no_spawn.contains("streamlink"));
+        assert!(!no_spawn.contains("移动端"));
+
+        let missing = niconico_streamlink_missing_error().to_string();
+        assert!(missing.contains("Niconico"));
+        assert!(missing.contains("streamlink"));
+        assert!(missing.contains("PATH"));
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! Shared by `biliup media info` (`agent_domains_creator/media_cli.rs`), danmaku ASS preview
 //! (`server/common/processing/engine.rs`), and the video editor recording probe
-//! (`server/workbench/editor/media.rs`) so mobile (Android & iOS) and FFmpeg-free setups
-//! resolve exact video dimensions, audio presence, duration, and frame rate without spawning
-//! `ffmpeg` or `ffprobe`.
+//! (`server/workbench/editor/media.rs`) so all platforms (with or without external FFmpeg)
+//! resolve exact video dimensions, audio presence, duration, and frame rate in-process without
+//! spawning `ffmpeg` or `ffprobe`.
 
 use flv::framing::{PREV_TAG_SIZE_FIELD_SIZE, TAG_HEADER_SIZE, parse_tag_header_bytes};
 use flv::tag::FlvTagType;

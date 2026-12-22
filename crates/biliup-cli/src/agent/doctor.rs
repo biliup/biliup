@@ -205,7 +205,6 @@ fn check_cli_version() -> DoctorCheckItem {
             "protocol_version": OUTPUT_PROTOCOL_VERSION,
             "features": features,
             "can_spawn_subprocesses": crate::tools::can_spawn_subprocesses(),
-            "is_mobile": crate::tools::is_mobile(),
             "builtin": {
                 "danmaku": true,
                 "danmaku_factory": true,
@@ -248,10 +247,10 @@ async fn check_ffmpeg() -> DoctorCheckItem {
                 "available": false,
                 "source": status.source,
             })),
-            fix_hint: Some(if crate::tools::is_mobile() {
-                "Mobile builds use built-in pure-Rust recording, danmaku, VOD muxing, and quick clips without external FFmpeg.".into()
+            fix_hint: Some(if !crate::tools::can_spawn_subprocesses() {
+                "Subprocess spawning is disallowed in this runtime; built-in pure-Rust recording, danmaku, VOD muxing, and quick clips work natively without external FFmpeg.".into()
             } else {
-                "Install FFmpeg and add it to PATH, or set `ffmpeg_path` in your biliup configuration."
+                "Built-in pure-Rust recording, danmaku, VOD muxing, and quick clips work without FFmpeg. For transcoding, precise clips, or masking, install FFmpeg and add it to PATH or set `ffmpeg_path`."
                     .into()
             }),
         }
@@ -264,7 +263,7 @@ async fn check_ffprobe() -> DoctorCheckItem {
             id: "ffprobe".into(),
             name: "FFprobe".into(),
             status: CheckStatus::Warn,
-            summary: "ffprobe unavailable in iOS sandbox (using built-in pure-Rust media parser)".into(),
+            summary: "ffprobe unavailable (subprocess spawning disallowed; using built-in pure-Rust media parser)".into(),
             details: Some(json!({"available": false, "can_spawn_subprocesses": false})),
             fix_hint: None,
         };

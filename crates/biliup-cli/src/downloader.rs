@@ -447,10 +447,42 @@ pub async fn download_with_extended_options(
             )
             .await
         }
+        DownloaderHint::NativeVod => {
+            let vod_url = match stream.runtime_options.as_ref() {
+                Some(biliup::downloader::live::RuntimeOptions::YtDlp(opts)) => opts
+                    .download_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .or_else(|| (!opts.webpage_url.trim().is_empty()).then_some(opts.webpage_url.as_str()))
+                    .unwrap_or(url),
+                _ if !stream.raw_stream_url.trim().is_empty() => stream.raw_stream_url.as_str(),
+                _ => url,
+            };
+            let info = try_probe_vod(
+                check_client.client.clone(),
+                vod_url,
+                user_cookie,
+                cli_opts.page,
+            )
+            .await
+            .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
+            if info.formats.is_empty() {
+                return Err(Report::new(AppError::Custom(format!(
+                    "内置点播引擎未解析到可下载格式: {vod_url}"
+                ))));
+            }
+            download_probed_vod(
+                check_client.client,
+                info,
+                &output,
+                cli_opts.quality.as_deref(),
+            )
+            .await
+        }
         DownloaderHint::Streamlink | DownloaderHint::YtDlp => {
             if !crate::tools::can_spawn_subprocesses() {
                 return Err(Report::new(AppError::Custom(format!(
-                    "当前平台（iOS 沙盒）不支持 {} 的外部 {:?} 子进程下载，请改用内置点播/直播引擎",
+                    "当前运行环境不支持 {} 的外部 {:?} 子进程下载，请改用内置点播/直播引擎",
                     stream.platform, stream.downloader_hint
                 ))));
             }
@@ -521,7 +553,7 @@ async fn try_live_plugin_download(
             .await?;
             Ok(true)
         }
-        DownloaderHint::Streamlink | DownloaderHint::YtDlp => Ok(false),
+        DownloaderHint::NativeVod | DownloaderHint::Streamlink | DownloaderHint::YtDlp => Ok(false),
     }
 }
 
@@ -1353,12 +1385,7 @@ fn utf8_tail_snippet(text: &str, max_chars: usize) -> &str {
 }
 
 pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
-    if cfg!(any(target_os = "android", target_os = "ios"))
-        || !crate::tools::can_spawn_subprocesses()
-    {
-        return None;
-    }
-    if !crate::tools::ffmpeg_status().await.available {
+    if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available {
         return None;
     }
     Some(Arc::new(

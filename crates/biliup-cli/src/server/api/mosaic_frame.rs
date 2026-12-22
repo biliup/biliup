@@ -112,11 +112,7 @@ impl FrameError {
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "获取直播画面超时，请稍后重试"),
             Self::NoFfmpeg => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                if crate::tools::is_mobile() {
-                    "移动端无法调用 FFmpeg 截取实时画面，请手动调整区域或在桌面端配置"
-                } else {
-                    "获取直播画面需要 FFmpeg，请检查 FFmpeg 路径配置"
-                },
+                "获取直播画面需要 FFmpeg，当前未检测到可用的 FFmpeg；请配置 FFmpeg 路径或手动调整区域",
             ),
             Self::TooLarge => (
                 StatusCode::SERVICE_UNAVAILABLE,

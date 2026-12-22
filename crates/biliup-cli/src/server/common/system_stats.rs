@@ -268,7 +268,7 @@ fn now_ms() -> i64 {
 struct Sampler {
     system: System,
     /// Android `untrusted_app` 被 SELinux 禁止读取 `/sys/class/net`，iOS 应用沙盒亦限制底层网卡接口查询，
-    /// 移动端跳过网卡轮询避免每 2 秒触发沙盒/SELinux 告警。
+    /// 这两个目标系统跳过网卡轮询以避免每 2 秒触发内核沙盒/SELinux 告警。
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     networks: Networks,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

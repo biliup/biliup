@@ -4,7 +4,6 @@ import { Form, useFormApi } from '@douyinfe/semi-ui'
 import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 import { pluginSwitchInitValue } from './index'
-import { useTools } from '@/app/lib/tools'
 
 type Props = {
   entity: any
@@ -16,7 +15,6 @@ type Props = {
 const Twitch: React.FC<Props> = props => {
   const { initValues, bare } = props
   const formApi = useFormApi()
-  const { tools } = useTools()
 
   useEffect(() => {
     if (initValues) {
@@ -45,13 +43,7 @@ const Twitch: React.FC<Props> = props => {
               <br />
               更好的办法是开通 Twitch Turbo 会员并在下方填入 Twitch Cookie，可直接免广告。
               <br />
-              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>；默认的 mesio 和 stream-gears 直接拉流，此开关不起作用。
-              {tools?.is_mobile ? (
-                <>
-                  <br />
-                  移动端使用内置纯 Rust GQL + Usher 引擎经 <strong>mesio</strong> 拉流，无需安装 streamlink 或 yt-dlp。
-                </>
-              ) : null}
+              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>；默认通过内置纯 Rust GQL + Usher 引擎经 <strong>mesio</strong> 直接拉流（无需安装 streamlink 或 yt-dlp），此开关不起作用。
             </div>
           }
           label="去除广告（twitch_disable_ads）"
@@ -86,7 +78,7 @@ const Twitch: React.FC<Props> = props => {
               <br />
               该值会过期（作者实测可用四个月以上）；失效后日志会输出警告并忽略它继续录制，请及时更换。
               <br />
-              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>{tools?.is_mobile ? '（移动端默认走内置 mesio 引擎，此项不生效）' : ''}。
+              <strong>仅下载插件为 streamlink 或 ffmpeg 时生效</strong>（默认走内置 mesio 引擎时此项不生效）。
             </div>
           }
           label="Twitch Cookie（twitch_cookie）"

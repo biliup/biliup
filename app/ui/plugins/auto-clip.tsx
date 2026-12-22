@@ -182,9 +182,7 @@ const AutoClip: React.FC<Props> = ({ disabled, entity }) => {
     status?.ffmpeg_available ?? (tools ? tools.capabilities.auto_clip : true)
   const autoClipFfmpegNotice =
     status?.ffmpeg_error ||
-    (tools?.is_mobile
-      ? '当前移动端缺少 FFmpeg，自动切片需要提取 16kHz 音频与关键帧，请在桌面端或服务端节点使用。'
-      : '当前未检测到可用 FFmpeg，自动切片提取音频与关键帧将无法运行。')
+    '当前未检测到可用 FFmpeg，自动切片需要提取 16kHz 音频与关键帧，配置可用 FFmpeg 后即可运行。'
 
   const section = (values?.auto_clip ?? {}) as Record<string, any>
   const saved = (entity?.auto_clip ?? {}) as Record<string, any>

@@ -3,7 +3,7 @@ pub mod cover_downloader;
 pub mod ffmpeg_downloader;
 /// mesio（rust-srec）进程内下载 + 修复管线
 pub mod mesio;
-/// 纯 Rust 进程内点播下载器（移动端及无 yt-dlp 环境替代 yt-dlp）
+/// 纯 Rust 进程内点播下载器（全平台默认点播运行时，无需外部 yt-dlp）
 pub mod native_vod;
 /// Stream-gears下载器实现
 pub mod stream_gears;
