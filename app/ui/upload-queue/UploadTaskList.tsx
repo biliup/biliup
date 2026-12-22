@@ -190,7 +190,7 @@ function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFi
   </div>
 }
 
-function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
+function TaskRow({ task, lane, expanded, onToggle, onDeleted }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void; onDeleted?: (id: string) => void }) {
   const detailsId = useId()
   const [deleting, setDeleting] = useState(false)
   const [deleteVisible, setDeleteVisible] = useState(false)
@@ -232,6 +232,7 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
       await deleteUploadQueueRecord(task.id)
       setDeleteVisible(false)
       await mutate(['upload-task', task.id] as const, undefined, { revalidate: false })
+      onDeleted?.(task.id)
       await mutate((key) => Array.isArray(key) && key[0] === 'upload-queue', undefined, { revalidate: true })
     } catch (error) {
       setDeleteError(error instanceof Error ? error.message : String(error))
@@ -332,7 +333,7 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
   </article>
 }
 
-export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
+export function UploadTaskList({ tasks, onDeleted }: { tasks: UploadQueueTask[]; onDeleted?: (id: string) => void }) {
   const [openTasks, setOpenTasks] = useState<Set<string>>(() => new Set())
   function toggle(id: string) {
     setOpenTasks(current => {
@@ -359,7 +360,7 @@ export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
                 : source === 'sync' ? <><small className={styles.columnHint}>分段动态</small><small className={styles.columnHint}>线路与传输</small></>
                 : source === 'manual' ? <><small className={styles.transferHeading}>文件 / 传输</small><small className={styles.issueHeading}>{lane === 'attention' ? '结果 / 异常' : '重试 / 异常'}</small></> : null}
             </div>
-            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} />)}
+            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} onDeleted={onDeleted} />)}
           </section>
         })}
       </section>)}

@@ -1,6 +1,6 @@
 'use client'
 import { Suspense, useState } from 'react'
-import {useSearchParams} from 'next/navigation'
+import {useRouter, useSearchParams} from 'next/navigation'
 import Link from 'next/link'
 import { Button, Spin } from '@douyinfe/semi-ui'
 import { IconCloudStroked } from '@douyinfe/semi-icons'
@@ -25,6 +25,7 @@ export default function UploadQueuePage() {
 }
 function UploadQueueContent() {
   const params=useSearchParams(),focusedTask=params.get('task')
+  const router=useRouter()
   const { can } = useMe()
   const canView = can('file.view')
   const [source, setSource] = useState('')
@@ -78,7 +79,7 @@ function UploadQueueContent() {
           </div>
 
           {!data && loading ? <div className={styles.loading}><Spin /><span>正在读取上传队列…</span></div>
-            : tasks.length > 0 ? <UploadTaskList tasks={tasks} />
+            : tasks.length > 0 ? <UploadTaskList tasks={tasks} onDeleted={id => { if (id === focusedTask) router.replace('/upload-queue') }} />
               : data ? <div className={styles.empty}><strong>当前没有上传任务</strong><span>调整来源或状态筛选，或等待新投稿任务进入队列。</span></div>
                 : connectionError ? <div className={styles.empty}>暂时无法读取上传队列。</div>
                   : <div className={styles.loading}><Spin /></div>}
