@@ -102,11 +102,21 @@ impl NiconicoLive {
     }
 
     async fn streamlink_available(&self) -> LiveResult<bool> {
+        if !tools::can_spawn_subprocesses() {
+            return Err(niconico_subprocess_unavailable_error());
+        }
         let mut command = self.build_streamlink_command()?;
         let output = command.output().await.map_err(|err| {
-            LiveError::custom(format!(
-                "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
-            ))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                niconico_streamlink_missing_error()
+            } else {
+                LiveError::custom(format!(
+                    "运行 Niconico streamlink 失败，请确认已安装并在 PATH 中: {err}"
+                ))
+            }
         })?;
 
         Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
@@ -151,10 +161,16 @@ impl NiconicoLive {
     }
 
     async fn title(&self) -> String {
-        let Ok(response) = self.client.get(&self.url).send().await else {
+        let Ok(response) = self
+            .client
+            .get(&self.url)
+            .send()
+            .await
+            .map_err(|err| err.without_url())
+        else {
             return self.name.clone();
         };
-        let Ok(text) = response.text().await else {
+        let Ok(text) = response.text().await.map_err(|err| err.without_url()) else {
             return self.name.clone();
         };
         if let Some(title) = Regex::new(r#""name":"(.*?)","description":"(.*?)""#)
@@ -166,6 +182,16 @@ impl NiconicoLive {
         }
         extract_json_string(&text, "name").unwrap_or_else(|| self.name.clone())
     }
+}
+
+fn niconico_subprocess_unavailable_error() -> LiveError {
+    LiveError::custom("Niconico 直播录制需要外部 streamlink，当前运行环境不支持启动外部子进程")
+}
+
+fn niconico_streamlink_missing_error() -> LiveError {
+    LiveError::custom(
+        "Niconico 直播录制需要 streamlink，当前环境未检测到可用的 streamlink，请安装后加入 PATH",
+    )
 }
 
 fn extract_json_string(text: &str, key: &str) -> Option<String> {
@@ -247,5 +273,18 @@ mod tests {
         assert!(!plugin.matches("nicovideo.jp/watch/lv123456"));
         assert!(!plugin.matches("https://example.com/?u=https://live.nicovideo.jp/watch/lv123456"));
         assert!(!plugin.matches("https://live.nicovideo.jp.evil.example/watch/lv123456"));
+    }
+
+    #[test]
+    fn capability_errors_have_clear_platform_neutral_messages() {
+        let no_spawn = niconico_subprocess_unavailable_error().to_string();
+        assert!(no_spawn.contains("Niconico"));
+        assert!(no_spawn.contains("streamlink"));
+        assert!(!no_spawn.contains("移动端"));
+
+        let missing = niconico_streamlink_missing_error().to_string();
+        assert!(missing.contains("Niconico"));
+        assert!(missing.contains("streamlink"));
+        assert!(missing.contains("PATH"));
     }
 }

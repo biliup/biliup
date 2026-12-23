@@ -2,7 +2,7 @@
 //! encoder permit and lifecycle lock with recording cleanup and the existing render queue.
 use super::{Error, MediaSource, RecordingSource};
 use crate::server::{
-    common::processing::{engine, transcode},
+    common::processing::{engine, probe_native, transcode},
     infrastructure::connection_pool::ConnectionPool,
     workbench::{SingleFlight, store},
 };
@@ -181,16 +181,52 @@ pub async fn probe(
         };
         return super::imports::probe(pool, source, project_fps).await;
     };
-    let cancel = CancellationToken::new();
-    let _cancel = cancel.clone().drop_guard();
-    let _permit = transcode::acquire(&cancel).await?;
-    let info = engine::probe(path, &cancel).await?;
-    let (num, den) = info.frame_rate.split_once('/').unwrap_or(("30", "1"));
-    let fps = num.parse::<f64>().unwrap_or(30.) / den.parse::<f64>().unwrap_or(1.);
-    Ok(
-        json!({"width":info.width,"height":info.height,"hasAudio":info.has_audio,"fps":fps,
-        "frames":(info.duration_ms.unwrap_or(source.duration_ms).min(source.duration_ms) as f64 / 1000. * project_fps).floor().max(1.) as i64}),
-    )
+    let native_result = probe_native::probe_file_async(path).await;
+    if let Ok(native) = &native_result
+        && let Some((width, height)) = native.valid_dimensions()
+    {
+        let fps = native.fps().unwrap_or(30.0);
+        let duration_ms = native
+            .duration_ms()
+            .unwrap_or(source.duration_ms)
+            .min(source.duration_ms);
+        return Ok(json!({
+            "width": width,
+            "height": height,
+            "hasAudio": native.has_audio(),
+            "fps": fps,
+            "frames": (duration_ms as f64 / 1000. * project_fps).floor().max(1.) as i64
+        }));
+    }
+    if crate::tools::can_spawn_subprocesses() && crate::tools::ffmpeg_status().await.available {
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let _permit = transcode::acquire(&cancel).await?;
+        let info = engine::probe(path, &cancel).await?;
+        let (num, den) = info.frame_rate.split_once('/').unwrap_or(("30", "1"));
+        let fps = num.parse::<f64>().unwrap_or(30.) / den.parse::<f64>().unwrap_or(1.);
+        return Ok(json!({
+            "width": info.width,
+            "height": info.height,
+            "hasAudio": info.has_audio,
+            "fps": fps,
+            "frames": (info.duration_ms.unwrap_or(source.duration_ms).min(source.duration_ms) as f64 / 1000. * project_fps).floor().max(1.) as i64
+        }));
+    }
+    let native = native_result?;
+    let (width, height) = native.valid_dimensions().unwrap_or((1920, 1080));
+    let fps = native.fps().unwrap_or(30.0);
+    let duration_ms = native
+        .duration_ms()
+        .unwrap_or(source.duration_ms)
+        .min(source.duration_ms);
+    Ok(json!({
+        "width": width,
+        "height": height,
+        "hasAudio": native.has_audio(),
+        "fps": fps,
+        "frames": (duration_ms as f64 / 1000. * project_fps).floor().max(1.) as i64
+    }))
 }
 
 /// A bounded sprite: twelve individually sought frames, not a full decode of a long recording.
@@ -242,6 +278,12 @@ pub async fn picture(
     if tokio::fs::try_exists(&output).await.unwrap_or(false) {
         super::touch_cache_file(&output);
         return Ok((output, layout));
+    }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        return Err(ffmpeg
+            .error
+            .unwrap_or_else(|| "生成编辑器缩略图需要 FFmpeg，当前环境不可用".into()));
     }
     let cancel = CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();

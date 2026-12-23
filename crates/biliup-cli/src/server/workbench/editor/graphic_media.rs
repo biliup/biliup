@@ -188,6 +188,15 @@ async fn run(
     max: usize,
     seconds: u64,
 ) -> Result<(Vec<u8>, String), String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前运行环境不支持启动外部 FFmpeg 解码图形素材".into());
+    }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        return Err(ffmpeg
+            .error
+            .unwrap_or_else(|| "解码图形素材需要 FFmpeg，当前环境不可用".into()));
+    }
     let _permit = tokio::select! {_ = cancel.cancelled()=>return Err("素材解码已取消".into()),p=PROBES.acquire()=>p.map_err(|_|"素材解码服务已停止")?};
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command
@@ -636,6 +645,9 @@ fn start(
     height: u32,
     from: usize,
 ) -> Result<Decoder, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前运行环境不支持启动外部 FFmpeg 解码图形素材".into());
+    }
     let mut command = process();
     command.args(["-v", "error"]);
     if from > 0 {

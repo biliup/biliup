@@ -602,7 +602,7 @@ async fn environment_keys_are_isolated_to_configured_origins_during_connectivity
 
 #[test]
 fn status_without_configuration_is_all_off() {
-    let view = status_view(&AutoClipConfig::default(), None, None);
+    let view = status_view(&AutoClipConfig::default(), None, None, false, Some("missing".into()));
     assert!(!view.enabled);
     assert!(!view.configured);
     assert_eq!(view.key_source, None);
@@ -610,6 +610,10 @@ fn status_without_configuration_is_all_off() {
     assert_eq!(view.max_asr_minutes, 300);
     assert_eq!(view.max_chat_tokens, 300_000);
     assert_eq!(view.last_test, None);
-    let env = status_view(&AutoClipConfig::default(), None, Some("sk-env".into()));
+    assert!(!view.ffmpeg_available);
+    assert_eq!(view.ffmpeg_error.as_deref(), Some("missing"));
+    let env = status_view(&AutoClipConfig::default(), None, Some("sk-env".into()), true, None);
     assert_eq!(env.key_source, Some(KeySource::Env));
+    assert!(env.ffmpeg_available);
+    assert_eq!(env.ffmpeg_error, None);
 }

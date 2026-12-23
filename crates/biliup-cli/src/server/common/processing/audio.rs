@@ -250,6 +250,15 @@ async fn validate_packet_timestamps(path: &Path, require_aac: bool) -> AppResult
 /// unchanged; only a fully checked, same-directory temporary file replaces it.
 /// The caller must invalidate any byte-offset indexes when this returns true.
 pub(crate) async fn repair_file_if_needed(path: &Path) -> AppResult<bool> {
+    let ffmpeg = tools::ffmpeg_status().await;
+    repair_file_if_needed_with(path, ffmpeg.available, ffmpeg.error.as_deref()).await
+}
+
+async fn repair_file_if_needed_with(
+    path: &Path,
+    ffmpeg_available: bool,
+    ffmpeg_error: Option<&str>,
+) -> AppResult<bool> {
     if path
         .extension()
         .is_some_and(|extension| extension == "part")
@@ -269,6 +278,15 @@ pub(crate) async fn repair_file_if_needed(path: &Path) -> AppResult<bool> {
     else {
         return Ok(false);
     };
+    if !ffmpeg_available {
+        warn!(
+            file = %path.display(),
+            non_increasing_packets,
+            error = ffmpeg_error.unwrap_or("ffmpeg unavailable"),
+            "检测到 AAC 音频包时间戳重复或回退，但当前环境无可用 FFmpeg，跳过音频修复并保留原片继续上传"
+        );
+        return Ok(false);
+    }
     warn!(file = %path.display(), non_increasing_packets,
         "检测到 AAC 音频包时间戳重复或回退，将修复音频以避免播放卡顿");
     let parent = path

@@ -292,6 +292,11 @@ impl YouTubeDownloader {
     }
 
     async fn run_ytdlp(&self) -> AppResult<Vec<PathBuf>> {
+        if !tools::can_spawn_subprocesses() {
+            bail!(AppError::Custom(
+                "当前运行环境不支持外部 yt-dlp 子进程，请使用内置点播下载器".into()
+            ));
+        }
         let mut stop_rx = self.stop_tx.subscribe();
         if *stop_rx.borrow() {
             return Ok(Vec::new());
@@ -406,6 +411,18 @@ impl YouTubeDownloader {
     }
 
     async fn run_ytarchive(&self) -> AppResult<Vec<PathBuf>> {
+        if !tools::can_spawn_subprocesses() {
+            bail!(AppError::Custom(
+                "当前运行环境不支持启动外部 ytarchive 子进程；请改用内置 Mesio 或自动选择下载器"
+                    .into()
+            ));
+        }
+        if !tools::tool_available(&self.cfg.ytarchive_bin) {
+            bail!(AppError::Custom(format!(
+                "找不到外部工具 {}，请安装并加入 PATH，或改用内置 Mesio / 自动选择下载器",
+                self.cfg.ytarchive_bin
+            )));
+        }
         let mut stop_rx = self.stop_tx.subscribe();
         if *stop_rx.borrow() {
             return Ok(Vec::new());

@@ -66,26 +66,6 @@ export default function LiveView({ streamerId }: { streamerId: number }) {
           {name ? `直播预览 · ${name}` : '直播预览'}
         </span>
       }
-      description={
-        streamer ? (
-          <span className={styles.headMeta}>
-            <Tag size="small" color="grey">
-              {platformName(streamer.url)}
-            </Tag>
-            {format ? (
-              <Tag size="small" color="grey">
-                {format}
-              </Tag>
-            ) : null}
-            <span>{rate ? `写盘 ${rate}` : '写盘速率 —'}</span>
-            {info?.title ? (
-              <span className={styles.headLiveTitle} title={info.title}>
-                {info.title}
-              </span>
-            ) : null}
-          </span>
-        ) : undefined
-      }
       actions={
         <Button icon={<IconArrowLeft />} onClick={back} aria-label="返回">
           <span className={styles.hideNarrow}>返回</span>
@@ -122,7 +102,7 @@ export default function LiveView({ streamerId }: { streamerId: number }) {
       </div>
     )
   } else {
-    body = <LiveStage key={streamer.id} streamer={streamer} streamers={streamers} />
+    body = <LiveStage key={streamer.id} streamer={streamer} streamers={streamers} info={info} rate={rate} format={format} />
   }
 
   return (
@@ -143,7 +123,19 @@ function latestInfo(infos: StreamerInfo[] | undefined, url: string): StreamerInf
 }
 
 /** 一个直播间的播放区 + 标记 + 码率图；按直播间 id 挂载，换直播间即整块重建 */
-function LiveStage({ streamer, streamers }: { streamer: LiveStreamerEntity; streamers: LiveStreamerEntity[] }) {
+function LiveStage({
+  streamer,
+  streamers,
+  info,
+  rate,
+  format,
+}: {
+  streamer: LiveStreamerEntity
+  streamers: LiveStreamerEntity[]
+  info?: StreamerInfo
+  rate: string | null
+  format: string | null
+}) {
   const { Text } = Typography
   const router = useRouter()
   const { can } = useMe()
@@ -207,6 +199,24 @@ function LiveStage({ streamer, streamers }: { streamer: LiveStreamerEntity; stre
   return (
     <div className={styles.page}>
       <section className={styles.card}>
+        <div className={styles.metaBar}>
+          <span className={styles.headMeta}>
+            <Tag size="small" color="grey">
+              {platformName(streamer.url)}
+            </Tag>
+            {format ? (
+              <Tag size="small" color="grey">
+                {format}
+              </Tag>
+            ) : null}
+            <span>{rate ? `写盘 ${rate}` : '写盘速率 —'}</span>
+            {info?.title ? (
+              <span className={styles.headLiveTitle} title={info.title}>
+                {info.title}
+              </span>
+            ) : null}
+          </span>
+        </div>
         <div className={styles.toolbar}>
           {switchable.length > 1 ? (
             <span className={styles.control}>

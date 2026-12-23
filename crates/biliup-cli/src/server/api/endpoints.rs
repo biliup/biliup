@@ -33,7 +33,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use biliup::bilibili_api::library::write_private_file;
 use biliup::credential::{Credential, save_login_info};
+use biliup::uploader::credential::{LoginInfo, lock_credential_file};
 use chrono::Utc;
 use clap::ValueEnum;
 use error_stack::{Report, ResultExt};
@@ -649,6 +651,238 @@ pub struct AddBilibiliUser {
     value: PathBuf,
 }
 
+const MAX_BILI_IMPORT_BYTES: usize = 512 * 1024;
+const MAX_COOKIE_FILE_IMPORT_BYTES: usize = 1024 * 1024;
+const YOUTUBE_COOKIE_REL_PATH: &str = "data/cookies/youtube_cookies.txt";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBilibiliUser {
+    content: String,
+}
+
+impl std::fmt::Debug for ImportBilibiliUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportBilibiliUser")
+            .field("content", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `POST /v1/users/import`：通过系统或浏览器文件管理器上传 B 站 `LoginInfo` JSON 凭据内容，
+/// 严格校验后以 `0o600` 原子写入 `data/{mid}.json` 并登记为 B 站投稿账号。
+pub async fn import_user_endpoint(
+    State(pool): State<ConnectionPool>,
+    Json(payload): Json<ImportBilibiliUser>,
+) -> Result<Json<Configuration>, Response> {
+    let config = import_user_into_dir(&pool, None, payload).await?;
+    Ok(Json(config))
+}
+
+async fn import_user_into_dir(
+    pool: &ConnectionPool,
+    base_dir: Option<&std::path::Path>,
+    payload: ImportBilibiliUser,
+) -> Result<Configuration, Response> {
+    if payload.content.len() > MAX_BILI_IMPORT_BYTES {
+        return Err((StatusCode::BAD_REQUEST, "凭据文件过大（超过 512 KiB）").into_response());
+    }
+    if payload.content.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "不支持二进制文件，请选择 UTF-8 编码的 cookies.json").into_response());
+    }
+    let trimmed = payload.content.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "凭据文件内容为空").into_response());
+    }
+    let info: LoginInfo = serde_json::from_str(trimmed).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "无效的 B 站登录凭据 JSON：请选择由 biliup login 或扫码登录生成的 cookies.json（需包含 token_info 与 cookie_info）",
+        )
+            .into_response()
+    })?;
+    let has_cookies = info
+        .cookie_info
+        .get("cookies")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    if info.token_info.mid == 0
+        || info.token_info.access_token.trim().is_empty()
+        || !has_cookies
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "B 站登录凭据缺少有效的 mid、access_token 或 cookie_info.cookies",
+        )
+            .into_response());
+    }
+
+    let data_dir = match base_dir {
+        Some(root) => root.join("data"),
+        None => PathBuf::from("data"),
+    };
+    fs::create_dir_all(&data_dir)
+        .await
+        .change_context(AppError::Unknown)
+        .map_err(report_to_response)?;
+    let filename = match base_dir {
+        Some(_) => data_dir.join(format!("{}.json", info.token_info.mid)),
+        None => PathBuf::from(format!("data/{}.json", info.token_info.mid)),
+    };
+    save_login_info(&filename, &info)
+        .await
+        .change_context(AppError::Unknown)
+        .map_err(report_to_response)?;
+    let registered = register_bilibili_cookie(pool, &filename)
+        .await
+        .map_err(report_to_response)?
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "凭据已写入但无法登记账号，请重试",
+            )
+                .into_response()
+        })?;
+    info!(mid = info.token_info.mid, "imported Bilibili user credentials via file upload");
+    Ok(registered)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportCookieFileRequest {
+    platform: String,
+    content: String,
+}
+
+impl std::fmt::Debug for ImportCookieFileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportCookieFileRequest")
+            .field("platform", &self.platform)
+            .field("content", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `POST /v1/configuration/cookie-file`：校验并原子写入平台所需的磁盘 Netscape Cookie 文件（当前仅白名单 `youtube`）。
+pub async fn import_cookie_file_endpoint(
+    Json(payload): Json<ImportCookieFileRequest>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let path = import_cookie_file_into_dir(None, payload).await?;
+    Ok(Json(json!({ "path": path })))
+}
+
+fn validate_and_normalize_netscape_cookies(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_COOKIE_FILE_IMPORT_BYTES {
+        return Err("Cookie 文件过大（超过 1 MiB）");
+    }
+    if raw.contains('\0') {
+        return Err("不支持二进制文件，请选择文本格式的 Cookie 文件");
+    }
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    if cleaned.trim().is_empty() {
+        return Err("Cookie 文件内容为空");
+    }
+    let mut normalized_lines = Vec::new();
+    let mut has_header = false;
+    let mut valid_entries = 0usize;
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') && !trimmed.starts_with("#HttpOnly_") {
+            if trimmed.to_ascii_lowercase().contains("netscape http cookie file") {
+                has_header = true;
+            }
+            normalized_lines.push(line.to_string());
+            continue;
+        }
+        if line
+            .chars()
+            .any(|c| c.is_control() && c != '\t')
+        {
+            return Err("Cookie 文件包含非法控制字符");
+        }
+        let effective = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let cols: Vec<&str> = effective.split('\t').collect();
+        if cols.len() < 7 {
+            return Err("无效的 Netscape Cookie 行：每条 Cookie 需包含 7 列制表符分隔字段");
+        }
+        let domain = cols[0].trim();
+        let flag = cols[1].trim();
+        let path = cols[2].trim();
+        let secure = cols[3].trim();
+        let expires = cols[4].trim();
+        let name = cols[5].trim();
+        if domain.is_empty()
+            || domain.chars().any(char::is_whitespace)
+            || !(flag.eq_ignore_ascii_case("TRUE") || flag.eq_ignore_ascii_case("FALSE"))
+            || !path.starts_with('/')
+            || !(secure.eq_ignore_ascii_case("TRUE") || secure.eq_ignore_ascii_case("FALSE"))
+            || expires.parse::<i64>().is_err()
+            || name.is_empty()
+        {
+            return Err("Cookie 文件包含格式不合法的 Netscape 记录");
+        }
+        valid_entries += 1;
+        normalized_lines.push(line.to_string());
+    }
+    if valid_entries == 0 {
+        return Err("未在文件中找到有效的 Netscape Cookie 记录");
+    }
+    let mut out = String::new();
+    if !has_header {
+        out.push_str("# Netscape HTTP Cookie File\n");
+    }
+    for line in normalized_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+async fn import_cookie_file_into_dir(
+    base_dir: Option<&std::path::Path>,
+    payload: ImportCookieFileRequest,
+) -> Result<&'static str, Response> {
+    let platform = payload.platform.trim().to_ascii_lowercase();
+    if platform != "youtube" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "不支持的 Cookie 文件平台（当前仅允许 youtube）",
+        )
+            .into_response());
+    }
+    let normalized = validate_and_normalize_netscape_cookies(&payload.content)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    let target_path = match base_dir {
+        Some(root) => root.join(YOUTUBE_COOKIE_REL_PATH),
+        None => PathBuf::from(YOUTUBE_COOKIE_REL_PATH),
+    };
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .change_context(AppError::Unknown)
+            .map_err(report_to_response)?;
+    }
+    let _guard = lock_credential_file(&target_path)
+        .await
+        .change_context(AppError::Unknown)
+        .map_err(report_to_response)?;
+    let write_path = target_path.clone();
+    tokio::task::spawn_blocking(move || write_private_file(&write_path, normalized.as_bytes()))
+        .await
+        .change_context(AppError::Unknown)
+        .map_err(report_to_response)?
+        .change_context(AppError::Unknown)
+        .map_err(report_to_response)?;
+
+    info!(platform = "youtube", path = YOUTUBE_COOKIE_REL_PATH, "imported platform Netscape cookie file");
+    Ok(YOUTUBE_COOKIE_REL_PATH)
+}
+
 #[cfg(test)]
 mod user_payload_tests {
     use super::{AddBilibiliUser, PostUploads};
@@ -690,6 +924,215 @@ mod user_payload_tests {
         .unwrap();
         assert_eq!(payload.template_id, 7);
         assert_eq!(payload.files, ["video.mp4"]);
+    }
+
+    #[test]
+    fn import_payloads_reject_unknown_fields_and_redact_debug_output() {
+        use super::{ImportBilibiliUser, ImportCookieFileRequest};
+
+        assert!(
+            serde_json::from_value::<ImportBilibiliUser>(serde_json::json!({
+                "content": "{}",
+                "extra": 1
+            }))
+            .is_err()
+        );
+        let user: ImportBilibiliUser = serde_json::from_value(serde_json::json!({
+            "content": "super-secret-bili-token-xyz"
+        }))
+        .unwrap();
+        let debug = format!("{user:?}");
+        assert!(!debug.contains("super-secret-bili-token-xyz"));
+        assert!(debug.contains("<redacted>"));
+
+        assert!(
+            serde_json::from_value::<ImportCookieFileRequest>(serde_json::json!({
+                "platform": "youtube",
+                "content": "",
+                "path": "/etc/passwd"
+            }))
+            .is_err()
+        );
+        let cookie_req: ImportCookieFileRequest = serde_json::from_value(serde_json::json!({
+            "platform": "youtube",
+            "content": "super-secret-yt-cookie-xyz"
+        }))
+        .unwrap();
+        let debug = format!("{cookie_req:?}");
+        assert!(!debug.contains("super-secret-yt-cookie-xyz"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn import_user_validates_writes_private_file_and_registers_account() {
+        use super::{ImportBilibiliUser, import_user_into_dir};
+        use crate::server::infrastructure::connection_pool::ConnectionManager;
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionManager::new_pool(dir.path().join("data.sqlite3").to_str().unwrap())
+            .await
+            .unwrap();
+
+        let valid_json = serde_json::json!({
+            "cookie_info": {
+                "cookies": [
+                    { "name": "SESSDATA", "value": "secret-sess", "http_only": 1, "expires": 1999999999 }
+                ],
+                "domains": [".bilibili.com"]
+            },
+            "sso": [],
+            "token_info": {
+                "access_token": "secret-access-token",
+                "expires_in": 15552000,
+                "mid": 12345678,
+                "refresh_token": "secret-refresh-token"
+            },
+            "platform": "BiliTV"
+        })
+        .to_string();
+
+        // Supports UTF-8 BOM
+        let config = import_user_into_dir(
+            &pool,
+            Some(dir.path()),
+            ImportBilibiliUser {
+                content: format!("\u{feff}{valid_json}"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.key, "bilibili-cookies");
+        let saved_path = dir.path().join("data").join("12345678.json");
+        assert!(saved_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Rejects non-LoginInfo JSON without echoing secrets
+        let bad = import_user_into_dir(
+            &pool,
+            Some(dir.path()),
+            ImportBilibiliUser {
+                content: r#"[{"name":"SESSDATA","value":"leaked-secret-value"}]"#.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(bad.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("leaked-secret-value"));
+
+        // Rejects LoginInfo with mid == 0
+        let zero_mid = import_user_into_dir(
+            &pool,
+            Some(dir.path()),
+            ImportBilibiliUser {
+                content: serde_json::json!({
+                    "cookie_info": { "cookies": [{ "name": "SESSDATA", "value": "x" }] },
+                    "token_info": { "access_token": "tok", "expires_in": 100, "mid": 0, "refresh_token": "r" }
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(zero_mid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn import_cookie_file_validates_platform_netscape_and_writes_0600() {
+        use super::{
+            ImportCookieFileRequest, YOUTUBE_COOKIE_REL_PATH, import_cookie_file_into_dir,
+        };
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let netscape = "\u{feff}# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tabc123\r\n.google.com\tTRUE\t/\tTRUE\t1999999999\tSID\txyz789\r\n";
+        let path = import_cookie_file_into_dir(
+            Some(dir.path()),
+            ImportCookieFileRequest {
+                platform: "youtube".into(),
+                content: netscape.into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, YOUTUBE_COOKIE_REL_PATH);
+        let written = dir.path().join(YOUTUBE_COOKIE_REL_PATH);
+        assert!(written.is_file());
+        let saved_text = std::fs::read_to_string(&written).unwrap();
+        assert!(!saved_text.starts_with('\u{feff}'));
+        assert!(saved_text.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tabc123\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Disallowed platform is rejected
+        let err = import_cookie_file_into_dir(
+            Some(dir.path()),
+            ImportCookieFileRequest {
+                platform: "../evil".into(),
+                content: netscape.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+
+        // Non-Netscape or NUL-containing input is rejected
+        for bad_content in ["", "SESSDATA=123", "# only comment\n", "a\0b"] {
+            let err = import_cookie_file_into_dir(
+                Some(dir.path()),
+                ImportCookieFileRequest {
+                    platform: "youtube".into(),
+                    content: bad_content.into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{bad_content:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_tools_exposes_backward_compatible_and_runtime_capability_fields() {
+        let axum::Json(v) = super::get_tools().await;
+        assert!(v["ffmpeg"].is_object());
+        assert!(v["platform"].is_string());
+        assert!(v["is_mobile"].is_boolean());
+        assert_eq!(v["can_spawn_subprocesses"], !cfg!(target_os = "ios"));
+        assert_eq!(v["builtin_muxer"], true);
+        assert_eq!(v["builtin"]["mesio"], true);
+        assert_eq!(v["builtin"]["danmaku"], true);
+        assert_eq!(v["builtin"]["danmaku_factory"], true);
+        assert_eq!(v["builtin"]["native_vod"], true);
+        assert_eq!(v["builtin"]["quick_remux"], true);
+        assert_eq!(v["builtin"]["youtube_native"], true);
+        assert_eq!(v["builtin"]["twitch_native"], true);
+        assert_eq!(v["builtin"]["general_native"], true);
+        assert!(v["render_fonts"]["available"].is_boolean());
+        assert!(v["render_fonts"]["count"].is_u64());
+        assert_eq!(v["external"]["yt_dlp"]["fallback"], "native_vod");
+        assert_eq!(v["external"]["streamlink"]["fallback"], "mesio");
+        assert_eq!(v["capabilities"]["live_recording"], true);
+        assert_eq!(v["capabilities"]["danmaku_preview"], true);
+        assert_eq!(v["capabilities"]["vod_download"], true);
+        assert_eq!(v["capabilities"]["quick_clip"], true);
+        assert_eq!(
+            v["capabilities"]["precise_clip"],
+            v["ffmpeg"]["available"]
+        );
+        assert_eq!(
+            v["capabilities"]["shell_hooks"],
+            v["can_spawn_subprocesses"]
+        );
     }
 }
 
@@ -1211,15 +1654,50 @@ fn runtime_platform() -> &'static str {
     }
 }
 
-/// 外部工具是否可用（目前只有 ffmpeg）与运行时平台信息，前端据此决定依赖工具与内建封装能力。
+/// 外部工具、内置纯 Rust 引擎、弹幕字体与运行时能力快照。
 pub async fn get_tools() -> Json<serde_json::Value> {
     let platform = runtime_platform();
     let is_mobile = matches!(platform, "android" | "ios");
+    let can_spawn = crate::tools::can_spawn_subprocesses();
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    let render_fonts = crate::tools::render_fonts_status();
+    let external = crate::tools::external_tools_status();
+    let has_ffmpeg = ffmpeg.available;
+    let has_chromium = external.chromium.available;
     Json(json!({
-        "ffmpeg": crate::tools::ffmpeg_status().await,
+        "ffmpeg": ffmpeg,
         "platform": platform,
         "is_mobile": is_mobile,
+        "can_spawn_subprocesses": can_spawn,
         "builtin_muxer": true,
+        "builtin": {
+            "mesio": true,
+            "stream_gears": true,
+            "danmaku": true,
+            "danmaku_factory": true,
+            "native_vod": true,
+            "quick_remux": true,
+            "youtube_native": true,
+            "twitch_native": true,
+            "general_native": true,
+        },
+        "render_fonts": render_fonts,
+        "external": external,
+        "capabilities": {
+            "live_recording": true,
+            "live_danmaku": true,
+            "danmaku_preview": true,
+            "vod_download": true,
+            "quick_clip": true,
+            "precise_clip": has_ffmpeg,
+            "mp4_remux": has_ffmpeg,
+            "video_render": has_ffmpeg,
+            "mosaic_masking": has_ffmpeg,
+            "auto_clip": has_ffmpeg,
+            "editor_export": has_ffmpeg && has_chromium,
+            "shell_hooks": can_spawn,
+            "sync_downloader": has_ffmpeg,
+        },
     }))
 }
 

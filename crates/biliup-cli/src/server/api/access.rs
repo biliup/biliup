@@ -225,6 +225,7 @@ mod tests {
         ("GET", "/v1/clips/1/download"),
         ("GET", "/v1/configuration"),
         ("PUT", "/v1/configuration"),
+        ("POST", "/v1/configuration/cookie-file"),
         ("GET", "/v1/douyu/auth/status"),
         ("POST", "/v1/douyu/auth/refresh"),
         ("GET", "/v1/streamer-info"),
@@ -236,6 +237,7 @@ mod tests {
         ("DELETE", "/v1/upload/streamers/1"),
         ("GET", "/v1/users"),
         ("POST", "/v1/users"),
+        ("POST", "/v1/users/import"),
         ("GET", "/v1/users/1"),
         ("DELETE", "/v1/users/1"),
         ("GET", "/v1/users/1/archives"),
@@ -410,6 +412,10 @@ mod tests {
             .route("/v1/clips/{cid}/export", post(|| async { StatusCode::OK }))
             .route("/v1/clips/{cid}/download", ok())
             .route("/v1/configuration", any())
+            .route(
+                "/v1/configuration/cookie-file",
+                post(|| async { StatusCode::OK }),
+            )
             .route("/v1/douyu/auth/status", ok())
             .route("/v1/douyu/auth/refresh", post(|| async { StatusCode::OK }))
             .route("/v1/streamer-info", ok())
@@ -419,6 +425,7 @@ mod tests {
             .route("/v1/upload/streamers", any())
             .route("/v1/upload/streamers/{id}", any())
             .route("/v1/users", any())
+            .route("/v1/users/import", post(|| async { StatusCode::OK }))
             .route("/v1/users/{id}", any())
             .route("/v1/users/{id}/archives", ok())
             .route("/bili/archive/pre", ok())

@@ -6,8 +6,9 @@
  * Usage:
  *   node tauri-app/src-tauri/mobile/android/apply-android-overlays.mjs
  *
- * Optional env override for testing:
+ * Optional env overrides for testing:
  *   BILIUP_SRC_TAURI_DIR=/path/to/scratch/src-tauri
+ *   BILIUP_RENDER_FONTS_DIR=/path/to/render-tools/fonts
  */
 
 import fs from "node:fs";
@@ -18,6 +19,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcTauriDir = process.env.BILIUP_SRC_TAURI_DIR
   ? path.resolve(process.env.BILIUP_SRC_TAURI_DIR)
   : path.resolve(__dirname, "..", "..");
+const renderFontsSourceDir = process.env.BILIUP_RENDER_FONTS_DIR
+  ? path.resolve(process.env.BILIUP_RENDER_FONTS_DIR)
+  : path.resolve(__dirname, "..", "..", "..", "..", "crates", "biliup-cli", "assets", "render-tools", "fonts");
 const androidDir = path.join(srcTauriDir, "gen", "android");
 const appDir = path.join(androidDir, "app");
 const appMainDir = path.join(appDir, "src", "main");
@@ -26,6 +30,8 @@ const buildGradlePath = path.join(appDir, "build.gradle.kts");
 const proguardPath = path.join(appDir, "proguard-rules.pro");
 const xmlDir = path.join(appMainDir, "res", "xml");
 const javaRoot = path.join(appMainDir, "java");
+const jniLibsDir = path.join(appMainDir, "jniLibs");
+const assetsFontsDir = path.join(appMainDir, "assets", "render-tools", "fonts");
 
 const FALLBACK_PERMISSIONS = [
   "android.permission.INTERNET",
@@ -134,6 +140,127 @@ function replaceOrInsertMarkedBlock(content, beginMarker, endMarker, block, inse
   return insertFn(content, block);
 }
 
+function removeMarkedBlock(content, beginMarker, endMarker) {
+  const startIdx = content.indexOf(beginMarker);
+  if (startIdx === -1) {
+    return content;
+  }
+  const endIdx = content.indexOf(endMarker, startIdx);
+  if (endIdx === -1) {
+    throw new Error(`Found ${beginMarker} without matching ${endMarker}`);
+  }
+  const lineStart = content.lastIndexOf("\n", startIdx) + 1;
+  let afterEnd = endIdx + endMarker.length;
+  if (content.startsWith("\r\n", afterEnd)) {
+    afterEnd += 2;
+  } else if (content.startsWith("\n", afterEnd)) {
+    afterEnd += 1;
+  }
+  return `${content.slice(0, lineStart)}${content.slice(afterEnd)}`;
+}
+
+function hasBundledAndroidFfmpeg(rootDir) {
+  if (!fs.existsSync(rootDir)) {
+    return false;
+  }
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name === "libffmpeg.so") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function filesAreIdentical(srcPath, destPath, srcSize) {
+  if (!fs.existsSync(destPath)) {
+    return false;
+  }
+  const destStat = fs.statSync(destPath);
+  if (!destStat.isFile() || destStat.size !== srcSize) {
+    return false;
+  }
+  return fs.readFileSync(srcPath).equals(fs.readFileSync(destPath));
+}
+
+function syncBundledRenderFonts(sourceDir, destDir) {
+  if (!fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) {
+    const removedStale = fs.existsSync(destDir);
+    if (removedStale) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    return { bundledFonts: 0, bundledFiles: 0, copiedFiles: 0, removedStale };
+  }
+
+  const entries = fs
+    .readdirSync(sourceDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const fontFiles = entries.filter((name) => /\.(otf|ttf|ttc)$/i.test(name));
+  if (fontFiles.length === 0) {
+    const removedStale = fs.existsSync(destDir);
+    if (removedStale) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    return { bundledFonts: 0, bundledFiles: 0, copiedFiles: 0, removedStale };
+  }
+
+  const selectedFiles = entries.filter(
+    (name) =>
+      /\.(otf|ttf|ttc)$/i.test(name) ||
+      (/\.txt$/i.test(name) && name.toLowerCase() !== "manifest.txt"),
+  );
+  const selectedSet = new Set(selectedFiles);
+
+  fs.mkdirSync(destDir, { recursive: true });
+
+  for (const existing of fs.readdirSync(destDir, { withFileTypes: true })) {
+    if (existing.name === "manifest.txt") {
+      continue;
+    }
+    if (!existing.isFile() || !selectedSet.has(existing.name)) {
+      fs.rmSync(path.join(destDir, existing.name), { recursive: true, force: true });
+    }
+  }
+
+  let copiedFiles = 0;
+  const manifestLines = [];
+  for (const name of selectedFiles) {
+    const srcPath = path.join(sourceDir, name);
+    const destPath = path.join(destDir, name);
+    const srcSize = fs.statSync(srcPath).size;
+    if (!filesAreIdentical(srcPath, destPath, srcSize)) {
+      fs.copyFileSync(srcPath, destPath);
+      copiedFiles += 1;
+    }
+    manifestLines.push(`${name}\t${srcSize}\n`);
+  }
+
+  const manifestContent = manifestLines.join("");
+  const manifestOutPath = path.join(destDir, "manifest.txt");
+  const existingManifest = fs.existsSync(manifestOutPath)
+    ? fs.readFileSync(manifestOutPath, "utf8")
+    : null;
+  if (existingManifest !== manifestContent) {
+    fs.writeFileSync(manifestOutPath, manifestContent, "utf8");
+  }
+
+  return {
+    bundledFonts: fontFiles.length,
+    bundledFiles: selectedFiles.length,
+    copiedFiles,
+    removedStale: false,
+  };
+}
+
 function ensureGradleImport(content, importLine) {
   if (content.includes(importLine)) {
     return content;
@@ -146,7 +273,7 @@ function ensureGradleImport(content, importLine) {
   return `${importLine}\n${content}`;
 }
 
-function patchBuildGradle(gradle) {
+function patchBuildGradle(gradle, { useLegacyJniPackaging = false } = {}) {
   let updated = gradle;
 
   updated = ensureGradleImport(updated, "import java.util.Properties");
@@ -211,6 +338,38 @@ function patchBuildGradle(gradle) {
       return text.replace(/^(\s*buildTypes\s*\{)/m, `${block}\n$1`);
     },
   );
+
+  // Android 10+ W^X only lets us execve() an optional bundled `libffmpeg.so`
+  // when AGP extracts jniLibs into `nativeLibraryDir`. Enable legacy jniLibs
+  // packaging only when `libffmpeg.so` is actually present so standard APKs
+  // retain modern uncompressed in-APK `.so` packaging.
+  const packagingBegin = "// BEGIN biliup-android-overlay-packaging";
+  const packagingEnd = "// END biliup-android-overlay-packaging";
+  if (useLegacyJniPackaging) {
+    const packagingBlock = [
+      `    ${packagingBegin}`,
+      "    packaging {",
+      "        jniLibs {",
+      "            useLegacyPackaging = true",
+      "        }",
+      "    }",
+      `    ${packagingEnd}`,
+    ].join("\n");
+    updated = replaceOrInsertMarkedBlock(
+      updated,
+      packagingBegin,
+      packagingEnd,
+      packagingBlock,
+      (text, block) => {
+        if (!/^\s*buildTypes\s*\{/m.test(text)) {
+          throw new Error("Unable to locate `buildTypes {` block in app/build.gradle.kts");
+        }
+        return text.replace(/^(\s*buildTypes\s*\{)/m, `${block}\n$1`);
+      },
+    );
+  } else {
+    updated = removeMarkedBlock(updated, packagingBegin, packagingEnd);
+  }
 
   const releaseSigningBlock = [
     "            // BEGIN biliup-android-overlay-release-signing",
@@ -378,11 +537,25 @@ function main() {
     pkgName,
   );
 
+  const fontSync = syncBundledRenderFonts(renderFontsSourceDir, assetsFontsDir);
+  if (fontSync.bundledFonts > 0) {
+    console.log(
+      `[apply-android-overlays] Bundled ${fontSync.bundledFonts} render font(s) (${fontSync.bundledFiles} asset files, ${fontSync.copiedFiles} updated) into ${assetsFontsDir}`,
+    );
+  } else {
+    console.log(
+      `[apply-android-overlays] No render fonts (*.otf/*.ttf) found in ${renderFontsSourceDir}; skipping Android font asset bundling`,
+    );
+  }
+
+  const useLegacyJniPackaging = hasBundledAndroidFfmpeg(jniLibsDir);
   const originalGradle = fs.readFileSync(buildGradlePath, "utf8");
-  const patchedGradle = patchBuildGradle(originalGradle);
+  const patchedGradle = patchBuildGradle(originalGradle, { useLegacyJniPackaging });
   if (patchedGradle !== originalGradle) {
     fs.writeFileSync(buildGradlePath, patchedGradle, "utf8");
-    console.log(`[apply-android-overlays] Patched ${buildGradlePath}`);
+    console.log(
+      `[apply-android-overlays] Patched ${buildGradlePath}${useLegacyJniPackaging ? " (enabled jniLibs.useLegacyPackaging for bundled libffmpeg.so)" : ""}`,
+    );
   } else {
     console.log(`[apply-android-overlays] Gradle config already up to date: ${buildGradlePath}`);
   }

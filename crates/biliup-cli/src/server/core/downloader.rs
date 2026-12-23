@@ -3,6 +3,8 @@ pub mod cover_downloader;
 pub mod ffmpeg_downloader;
 /// mesio（rust-srec）进程内下载 + 修复管线
 pub mod mesio;
+/// 纯 Rust 进程内点播下载器（全平台默认点播运行时，无需外部 yt-dlp）
+pub mod native_vod;
 /// Stream-gears下载器实现
 pub mod stream_gears;
 pub mod streamlink;
@@ -15,6 +17,7 @@ use crate::server::common::timerange;
 use crate::server::common::util::{Recorder, parse_segment_time};
 use crate::server::core::downloader::ffmpeg_downloader::FfmpegDownloader;
 use crate::server::core::downloader::mesio::Mesio;
+use crate::server::core::downloader::native_vod::NativeVodDownloader;
 use crate::server::core::downloader::stream_gears::StreamGears;
 use crate::server::core::downloader::streamlink::Streamlink;
 use crate::server::core::downloader::sync_downloader::SyncDownloader;
@@ -198,6 +201,7 @@ pub enum DownloaderRuntime {
     StreamGears(StreamGears),
     StreamLink(Streamlink),
     YtDlp(Box<YouTubeDownloader>),
+    Vod(Box<NativeVodDownloader>),
     Sync(SyncDownloader),
     Mesio(Mesio),
 }
@@ -250,6 +254,7 @@ impl DownloaderRuntime {
             Self::StreamGears(d) => d.download(callback, download_config).await,
             DownloaderRuntime::StreamLink(d) => d.download(callback, download_config).await,
             Self::YtDlp(d) => d.download(callback, download_config).await,
+            Self::Vod(d) => d.download(callback, download_config).await,
             Self::Mesio(d) => d.download(callback, download_config).await,
             Self::Sync(_) => Err(AppError::Custom(
                 "sync-downloader 应走边录边传专用流程，而不是落盘分段回调".into(),
@@ -264,6 +269,7 @@ impl DownloaderRuntime {
             Self::StreamGears(d) => d.stop().await,
             DownloaderRuntime::StreamLink(d) => d.stop().await,
             Self::YtDlp(d) => d.stop().await,
+            Self::Vod(d) => d.stop().await,
             Self::Sync(d) => d.stop().await,
             Self::Mesio(d) => d.stop().await,
         }

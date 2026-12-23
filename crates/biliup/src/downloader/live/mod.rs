@@ -301,6 +301,7 @@ pub struct YoutubeOptions {
     pub max_resolution: Option<u32>,
     pub max_videosize: Option<String>,
     pub danmaku: bool,
+    pub proxy: Option<String>,
 }
 
 impl Default for YoutubeOptions {
@@ -315,6 +316,7 @@ impl Default for YoutubeOptions {
             max_resolution: None,
             max_videosize: None,
             danmaku: false,
+            proxy: None,
         }
     }
 }
@@ -498,6 +500,8 @@ pub enum DownloaderHint {
     Ffmpeg,
     Streamlink,
     YtDlp,
+    /// Built-in pure-Rust VOD downloader (`DownloaderRuntime::Vod`) usable on all platforms.
+    NativeVod,
 }
 
 pub fn builtin_plugins() -> Vec<Arc<dyn LivePlugin + Send + Sync>> {

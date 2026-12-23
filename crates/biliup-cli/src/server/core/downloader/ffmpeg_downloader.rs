@@ -209,6 +209,12 @@ impl FfmpegDownloader {
         mut callback: Box<dyn FnMut(SegmentEvent) + Send + Sync + 'a>,
         download_config: DownloadConfig,
     ) -> AppResult<DownloadStatus> {
+        if !tools::can_spawn_subprocesses() {
+            return Err(AppError::Custom(
+                "当前运行环境不支持外部 FFmpeg 子进程，请改用内置 Mesio 下载器".into(),
+            )
+            .into());
+        }
         let args = self.build_ffmpeg_args_external_segment(&download_config);
         let output_file = download_config.generate_output_filename(&download_config.suffix);
 
@@ -278,6 +284,12 @@ impl FfmpegDownloader {
         mut callback: Box<dyn FnMut(SegmentEvent) + Send + Sync + 'a>,
         download_config: DownloadConfig,
     ) -> AppResult<DownloadStatus> {
+        if !tools::can_spawn_subprocesses() {
+            return Err(AppError::Custom(
+                "当前运行环境不支持外部 FFmpeg 子进程，请改用内置 Mesio 下载器".into(),
+            )
+            .into());
+        }
         let args = self.build_ffmpeg_args_internal_segment(&download_config);
 
         let mut cmd = tools::ffmpeg_command();

@@ -104,6 +104,12 @@ pub async fn generate(
         super::touch_cache_file(&cache);
         return Ok(Some(value));
     }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        return Err(ffmpeg
+            .error
+            .unwrap_or_else(|| "生成音频波形需要 FFmpeg，当前环境不可用".to_string()));
+    }
     let _slot = DECODES.acquire().await.map_err(|e| e.to_string())?;
     let mut command = crate::tools::ffmpeg_command();
     command

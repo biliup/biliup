@@ -74,7 +74,6 @@ export default function Add() {
   return (
     <FormPage
       title="新建投稿模板"
-      description="配置投稿模板,保存后可用于上传录制文件"
       back={{ href: '/upload-manager', label: '投稿管理' }}
       okText="创建模板"
       okIcon={<IconPlusCircle />}

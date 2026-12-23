@@ -4,6 +4,9 @@ use super::{
     LiveStream, RuntimeOptions, YtDlpBackend, YtDlpOptions, media_ext_from_url,
     parse_ytdlp_stdout as parse_ytdlp_stdout_with_label, string_field, validate_external_http_url,
 };
+use crate::downloader::youtube_native::{
+    self, DEFAULT_YOUTUBE_BASE, NativeExtractOptions,
+};
 use crate::tools;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -16,9 +19,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use tokio::fs;
 use tokio::process::Command;
+use tracing::debug;
 
 pub struct Youtube {
     re: Regex,
@@ -68,6 +73,11 @@ struct YoutubeLive {
     max_resolution: Option<u32>,
     max_videosize: Option<String>,
     youtube_danmaku: bool,
+    proxy: Option<String>,
+    /// Optional API base override for offline unit tests (defaults to `https://www.youtube.com`).
+    native_api_base: String,
+    /// Set when the optional `yt-dlp` fallback resolved an entry after native extraction failed.
+    used_ytdlp: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -121,6 +131,9 @@ impl YoutubeLive {
             max_resolution: options.max_resolution,
             max_videosize: options.max_videosize,
             youtube_danmaku: options.danmaku,
+            proxy: options.proxy,
+            native_api_base: DEFAULT_YOUTUBE_BASE.to_string(),
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -155,7 +168,13 @@ impl YoutubeLive {
             .clone()
             .unwrap_or_else(|| selection.webpage_url.clone());
         let suffix = if selection.is_live {
-            media_ext_from_url(&raw_stream_url).unwrap_or_else(|| "flv".to_string())
+            media_ext_from_url(&raw_stream_url).unwrap_or_else(|| {
+                if raw_stream_url.contains("/hls_") || raw_stream_url.contains("m3u8") {
+                    "m3u8".to_string()
+                } else {
+                    "flv".to_string()
+                }
+            })
         } else {
             "mp4".to_string()
         };
@@ -176,8 +195,10 @@ impl YoutubeLive {
                 danmaku: self.danmaku_source(&selection),
                 downloader_hint: if selection.is_live {
                     DownloaderHint::StreamGears
-                } else {
+                } else if self.used_ytdlp.load(Ordering::Relaxed) {
                     DownloaderHint::YtDlp
+                } else {
+                    DownloaderHint::NativeVod
                 },
                 runtime_options: Some(RuntimeOptions::YtDlp(YtDlpOptions {
                     webpage_url: selection.webpage_url,
@@ -200,19 +221,80 @@ impl YoutubeLive {
         })
     }
 
-    // ---------- yt-dlp 提取 ----------
+    // ---------- 原生纯 Rust（主链路）+ 可选 yt-dlp 回退 ----------
 
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        match self.extract_info_native(url, flat).await {
+            Ok(val) => Ok(val),
+            Err(native_err) => {
+                if !tools::can_spawn_subprocesses() {
+                    return Err(native_err);
+                }
+                debug!(
+                    url,
+                    error = %native_err,
+                    "内置纯 Rust YouTube 解析失败，尝试回退 yt-dlp"
+                );
+                match self.extract_info_ytdlp(url, flat).await {
+                    Ok(Some(val)) => {
+                        self.used_ytdlp.store(true, Ordering::Relaxed);
+                        Ok(Some(val))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(native_err),
+                }
+            }
+        }
+    }
+
+    async fn extract_info_ytdlp(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
         let mut command = self.build_ytdlp_command(url, flat)?;
-        let output = command.output().await.map_err(|err| {
-            LiveError::custom(format!("运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"))
-        })?;
+        let output = match command.output().await {
+            Ok(output) => output,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                debug!(url, "未检测到可用的 yt-dlp，跳过外部回退");
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(LiveError::custom(format!(
+                    "运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"
+                )));
+            }
+        };
 
         if !output.status.success() {
             return Ok(None);
         }
 
         parse_ytdlp_stdout(&output.stdout)
+    }
+
+    async fn extract_info_native(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
+        let cookie_header = match self.cookie_file.as_deref() {
+            Some(path) => youtube_native::load_youtube_cookie_header(path).await,
+            None => None,
+        };
+        #[cfg(test)]
+        let allow_api_base_cookie_host = self.native_api_base != DEFAULT_YOUTUBE_BASE;
+        #[cfg(not(test))]
+        let allow_api_base_cookie_host = false;
+
+        let opts = NativeExtractOptions {
+            api_base: &self.native_api_base,
+            cookie: cookie_header.as_deref(),
+            proxy: self.proxy.as_deref(),
+            enable_download_live: self.enable_download_live,
+            prefer_vcodec: self.prefer_vcodec.as_deref(),
+            max_resolution: self.max_resolution,
+            need_upload_date: self.after_date.is_some() || self.before_date.is_some(),
+            allow_api_base_cookie_host,
+        };
+        youtube_native::extract_live_or_playlist_info(&self.client, url, flat, &opts).await
     }
 
     fn build_ytdlp_command(&self, url: &str, flat: bool) -> LiveResult<Command> {
@@ -786,6 +868,9 @@ mod tests {
             max_resolution: None,
             max_videosize: None,
             youtube_danmaku: false,
+            proxy: None,
+            native_api_base: DEFAULT_YOUTUBE_BASE.to_string(),
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -1421,5 +1506,114 @@ mod tests {
         .await;
         assert!(ids_b.contains("legacy_vid_1"));
         assert!(!ids_b.contains("ch_a_vid_2"));
+    }
+
+    #[tokio::test]
+    async fn native_youtube_live_and_channel_streams_work_without_ytdlp() {
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_for_handler = base.clone();
+
+        let app = Router::new()
+            .route(
+                "/@streamer/live",
+                get(|| async {
+                    r#"<html><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"live_abc123","title":"Channel Live Title","isLive":true,"isLiveContent":true}};</script></html>"#
+                }),
+            )
+            .route(
+                "/@streamer/streams",
+                get(|| async {
+                    r#"<html><script>var ytInitialData = {"contents":{"richGridRenderer":{"contents":[
+                        {"richItemRenderer":{"content":{"videoRenderer":{"videoId":"up_11111111","title":{"simpleText":"Upcoming"},"upcomingEventData":{"startTime":"1999999999"}}}}},
+                        {"richItemRenderer":{"content":{"videoRenderer":{"videoId":"vod_2222222","title":{"simpleText":"Replay VOD"}}}}}
+                    ]}}};</script></html>"#
+                }),
+            )
+            .route(
+                "/youtubei/v1/player",
+                post(move |Json(body): Json<Value>| {
+                    let base = base_for_handler.clone();
+                    async move {
+                        match body["videoId"].as_str().unwrap_or("") {
+                            "live_abc123" => Json(json!({
+                                "playabilityStatus": {"status": "OK"},
+                                "videoDetails": {
+                                    "videoId": "live_abc123",
+                                    "title": "Channel Live Title",
+                                    "isLive": true,
+                                    "isLiveContent": true,
+                                    "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/live_abc123/maxresdefault.jpg", "width": 1280, "height": 720}]}
+                                },
+                                "streamingData": {
+                                    "hlsManifestUrl": format!("{base}/hls/live_abc123/index.m3u8")
+                                }
+                            })),
+                            "vod_2222222" => Json(json!({
+                                "playabilityStatus": {"status": "OK"},
+                                "videoDetails": {
+                                    "videoId": "vod_2222222",
+                                    "title": "Replay VOD",
+                                    "isLive": false,
+                                    "isLiveContent": true
+                                },
+                                "microformat": {
+                                    "playerMicroformatRenderer": {
+                                        "publishDate": "2026-06-10"
+                                    }
+                                }
+                            })),
+                            _ => Json(json!({
+                                "playabilityStatus": {"status": "LIVE_STREAM_OFFLINE"},
+                                "videoDetails": {"videoId": "up_11111111", "isUpcoming": true}
+                            })),
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. Channel `/live` resolves live HLS stream + DanmakuSource + StreamGears hint.
+        let mut live = youtube_live(true, true, false);
+        live.url = format!("{base}/@streamer/live");
+        live.youtube_danmaku = true;
+        live.native_api_base = base.clone();
+
+        let LiveStatus::Live { stream } = live.check_stream().await.unwrap() else {
+            panic!("channel /live should resolve to LiveStatus::Live");
+        };
+        assert_eq!(stream.title, "Channel Live Title");
+        assert_eq!(stream.raw_stream_url, format!("{base}/hls/live_abc123/index.m3u8"));
+        assert_eq!(stream.suffix, "m3u8");
+        assert!(matches!(stream.downloader_hint, DownloaderHint::StreamGears));
+        assert_eq!(
+            stream.danmaku.as_ref().map(|d| (d.platform.as_str(), d.url.as_str())),
+            Some(("youtube", "https://www.youtube.com/watch?v=live_abc123"))
+        );
+
+        // 2. Channel `/streams` skips upcoming and picks replay VOD with NativeVod hint + date check.
+        let mut vod_live = youtube_live(false, true, true);
+        vod_live.url = format!("{base}/@streamer/streams");
+        vod_live.after_date = Some("20260601".to_string());
+        vod_live.before_date = Some("20260630".to_string());
+        vod_live.native_api_base = base.clone();
+
+        let LiveStatus::Live { stream: vod_stream } = vod_live.check_stream().await.unwrap() else {
+            panic!("channel /streams should resolve replay VOD");
+        };
+        assert_eq!(vod_stream.title, "Replay VOD");
+        assert_eq!(
+            vod_stream.raw_stream_url,
+            "https://www.youtube.com/watch?v=vod_2222222"
+        );
+        assert_eq!(vod_stream.suffix, "mp4");
+        assert!(matches!(vod_stream.downloader_hint, DownloaderHint::NativeVod));
+        assert!(vod_stream.danmaku.is_none());
+
+        server.abort();
     }
 }

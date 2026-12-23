@@ -4,21 +4,19 @@ import { ReactNode } from 'react'
 import Link from 'next/link'
 import styles from './PageHeader.module.scss'
 
-const { Title, Text } = Typography
+const { Title } = Typography
 
 /**
- * 统一的页面头部范式：标题 + 描述 + 右侧操作区。
+ * 统一的页面头部范式：标题 / 面包屑 + 右侧操作区。
  * 所有业务页面都应以 <PageHeader /> 开头，保证全局一致。
  */
 export default function PageHeader({
   title,
-  description,
   icon,
   actions,
   breadcrumbs,
 }: {
   title: ReactNode
-  description?: ReactNode
   icon?: ReactNode
   actions?: ReactNode
   breadcrumbs?: { href: string; label: string }[]
@@ -34,11 +32,6 @@ export default function PageHeader({
         <Title heading={4} style={{ margin: 0 }}>
           {title}
         </Title>}
-        {description ? (
-          <Text type="tertiary" size="small">
-            {description}
-          </Text>
-        ) : null}
       </div>
       {actions ? <div className={styles.actions}>{actions}</div> : null}
     </header>

@@ -500,6 +500,9 @@ impl ClipExports {
         if to <= from {
             return Err("所选范围里没有录像画面，换个范围再剪".into());
         }
+        if let Some(error) = ffmpeg_unavailable().await {
+            return Err(format!("精确剪要用 FFmpeg 转码，但{error}"));
+        }
         let name = format!("{}.mp4", clip.id);
         let part = dir.join(format!("{name}.part"));
         let target = dir.join(&name);

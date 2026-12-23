@@ -28,6 +28,12 @@ pub struct Browser {
 }
 
 pub fn executable() -> Result<PathBuf, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err(
+            "当前运行环境不支持启动外部浏览器子进程；工程最终导出需要可用的 Chromium 与 FFmpeg"
+                .into(),
+        );
+    }
     if let Some(path) = std::env::var_os("BILIUP_EDITOR_BROWSER") {
         let path = PathBuf::from(path);
         return path

@@ -1,6 +1,7 @@
 'use client'
 import React, { useEffect } from 'react'
 import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel, { digitsToNumber } from './PlatformPanel'
 
 type Props = {
@@ -119,7 +120,17 @@ const Bilibili: React.FC<Props> = props => {
           mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
-              按占位符格式填入 B 站登录 Cookie，推荐使用「
+              <div style={{ marginBottom: 6 }}>
+                <CookieFilePickerButton
+                  target="bilibili-header"
+                  label="从文件选择 Cookie"
+                  notifySuccess
+                  onParsed={(parsed) => {
+                    formApi.setValue('user.bili_cookie', parsed.value)
+                  }}
+                />
+              </div>
+              按占位符格式填入或从文件导入 B 站登录 Cookie（支持 Netscape cookies.txt、JSON 或 biliup cookies.json）。推荐使用「
               <a
                 href="https://github.com/biliup/biliup-rs"
                 title="「biliup-rs」 Github 项目主页"

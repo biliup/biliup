@@ -289,6 +289,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         "/v1/publish-jobs/{jid}" if method == Method::DELETE => UploadSubmit,
         "/v1/configuration" if get => ConfigView,
         "/v1/configuration" if method == Method::PUT => ConfigEdit,
+        "/v1/configuration/cookie-file" if method == Method::POST => ConfigEdit,
         "/v1/douyu/validate-cookie" if method == Method::POST => ConfigEdit,
         "/v1/douyu/auth/status" if get => ConfigEdit,
         "/v1/streamers/{id}/mosaic-frame" if get => StreamerHooks,
@@ -318,7 +319,7 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         // 编辑投稿模板时要从已登记的 B 站账号里选一个，所以列表与资料归模板编辑；
         // 新增、删除账号与扫码登录归账号管理。
         "/v1/users" | "/v1/users/{id}" if get => TemplateEdit,
-        "/v1/users" if method == Method::POST => AccountManage,
+        "/v1/users" | "/v1/users/import" if method == Method::POST => AccountManage,
         "/v1/users/{id}" if method == Method::DELETE => AccountManage,
         "/v1/users/{id}/archives" if get => AccountManage,
         "/v1/get_qrcode" if get => AccountManage,

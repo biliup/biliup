@@ -709,14 +709,49 @@ pub async fn setup_checks(State(pool): State<ConnectionPool>) -> Response {
     let model_ready = keys
         .iter()
         .any(|k| k["provider"] == model.provider && k["set"] == true);
+    let can_spawn = crate::tools::can_spawn_subprocesses();
     let browser = editor::export::available();
     let whisper = editor::analysis::speech_models::binary();
-    let ready = crate::tools::ffmpeg_status().await.available;
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    let ready = ffmpeg.available;
+    let browser_detail = match &browser {
+        Ok(_) => "图形渲染器已就绪".to_string(),
+        Err(err) => err.clone(),
+    };
+    let browser_fix = if !can_spawn {
+        "当前运行环境不支持启动外部浏览器子进程；支持时间线编排与实时预览，最终成片导出请在支持子进程的节点完成"
+    } else {
+        "安装 Chromium、Chrome 或 Edge，或设置 BILIUP_EDITOR_BROWSER"
+    };
+    let ffmpeg_detail = if ready {
+        "已就绪".to_string()
+    } else {
+        ffmpeg
+            .error
+            .unwrap_or_else(|| "当前环境未找到可用的 FFmpeg（时间线探测与预览由内置纯 Rust 引擎支持）".into())
+    };
+    let ffmpeg_fix = if !can_spawn {
+        "当前运行环境不支持启动外部 FFmpeg 子进程；基础录播、时间线探测与预览由内置引擎原生支持"
+    } else {
+        "安装 FFmpeg 并加入 PATH，或配置 ffmpeg_path"
+    };
+    let whisper_detail = if whisper.is_some() {
+        "本地语音转写已就绪"
+    } else if !can_spawn {
+        "当前运行环境不支持启动外部 whisper-cli 子进程"
+    } else {
+        "当前环境尚未安装 whisper-cli"
+    };
+    let whisper_fix = if !can_spawn {
+        "本地语音转写需要允许外部子进程的环境并安装 whisper.cpp"
+    } else {
+        "安装 whisper.cpp 并加入 PATH，或设置 BILIUP_WHISPER_BIN"
+    };
     Json(json!([
         {"id":"model","name":"文本与图形模型","status":if model_ready{"ready"}else{"missing"},"optional":true,"detail":if model_ready{format!("{} · {}",model.provider,model.model)}else{"尚未设置 API 密钥".into()}},
-        {"id":"renderer","name":"Chromium","status":if browser.is_ok(){"ready"}else{"missing"},"optional":false,"detail":browser.err().unwrap_or("图形渲染器已就绪".into())},
-        {"id":"ffmpeg","name":"FFmpeg","status":if ready{"ready"}else{"missing"},"optional":false,"detail":if ready{"已就绪"}else{"服务器未找到可用的 FFmpeg"},"fix":{"text":"在服务器安装 FFmpeg 并加入 PATH，或配置 ffmpeg_path"}},
-        {"id":"whisper","name":"whisper.cpp","status":if whisper.is_some(){"ready"}else{"missing"},"optional":true,"detail":if whisper.is_some(){"本地语音转写已就绪"}else{"服务器尚未安装 whisper-cli"},"fix":{"text":"安装 whisper.cpp 并加入 PATH，或设置 BILIUP_WHISPER_BIN"}}
+        {"id":"renderer","name":"Chromium","status":if browser.is_ok(){"ready"}else{"missing"},"optional":false,"detail":browser_detail,"fix":{"text":browser_fix}},
+        {"id":"ffmpeg","name":"FFmpeg","status":if ready{"ready"}else{"missing"},"optional":false,"detail":ffmpeg_detail,"fix":{"text":ffmpeg_fix}},
+        {"id":"whisper","name":"whisper.cpp","status":if whisper.is_some(){"ready"}else{"missing"},"optional":true,"detail":whisper_detail,"fix":{"text":whisper_fix}}
     ])).into_response()
 }
 pub async fn analysis_jobs(

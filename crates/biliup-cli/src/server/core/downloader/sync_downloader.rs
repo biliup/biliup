@@ -66,6 +66,17 @@ impl SyncDownloader {
     ) -> AppResult<Option<SegmentStdout>> {
         self.kill_children().await;
 
+        let ffmpeg_status = tools::ffmpeg_status().await;
+        if !ffmpeg_status.available {
+            let reason = ffmpeg_status
+                .error
+                .unwrap_or_else(|| "找不到 FFmpeg".into());
+            return Err(AppError::Custom(format!(
+                "边录边传（sync-downloader）需要 FFmpeg，当前不可用：{reason}；请改用内置 Mesio 录制后上传"
+            ))
+            .into());
+        }
+
         let url = &download_config.url;
         let hls = is_hls_url(url);
         let use_streamlink = hls && streamlink_available().await;
@@ -562,6 +573,9 @@ const STREAMLINK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMLINK_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 async fn probe_command_exists(name: &str, arg: &str) -> bool {
+    if !tools::can_spawn_subprocesses() {
+        return false;
+    }
     let mut cmd = tools::command(name);
     cmd.arg(arg)
         .stdin(Stdio::null())
@@ -575,6 +589,9 @@ async fn probe_command_exists(name: &str, arg: &str) -> bool {
 }
 
 async fn streamlink_available() -> bool {
+    if !tools::can_spawn_subprocesses() {
+        return false;
+    }
     use std::sync::LazyLock;
     use std::time::Instant;
     use tokio::sync::Mutex;

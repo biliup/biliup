@@ -9,7 +9,7 @@ use crate::server::core::downloader::ws_expire::resolve_ws_expire_override;
 use crate::server::core::downloader::{
     DanmakuClient, DownloadStatus, DownloaderRuntime, SegmentEvent, SegmentInfo,
 };
-use crate::server::core::live::{danmaku_client, downloader_runtime, live_request};
+use crate::server::core::live::{danmaku_client, downloader_runtime_with_proxy, live_request};
 use crate::server::core::monitor::Monitor;
 use crate::server::errors::{AppError, AppResult};
 use crate::server::fleet::ha::UnitOutput;
@@ -529,6 +529,7 @@ impl DownloadTask {
         let mut last_seen = processor.output().seen;
         crate::server::fleet::ha::unit_started(ctx);
         let ordinary_live = self.sync_session.is_none()
+            && !matches!(self.downloader, DownloaderRuntime::Vod(_))
             && !matches!(&stream.runtime_options,
             Some(biliup::downloader::live::RuntimeOptions::YtDlp(options)) if !options.is_live);
         let mut reconnect = ReconnectWindow::default();
@@ -597,8 +598,9 @@ impl DownloadTask {
             // Playlist/RSS discovery selects one video before constructing this
             // downloader. Finish that VOD session instead of reusing its frozen
             // URL for the next selected entry (and starving the upload queue).
-            if matches!(&stream.runtime_options,
-                Some(biliup::downloader::live::RuntimeOptions::YtDlp(options)) if !options.is_live)
+            if (matches!(self.downloader, DownloaderRuntime::Vod(_))
+                || matches!(&stream.runtime_options,
+                    Some(biliup::downloader::live::RuntimeOptions::YtDlp(options)) if !options.is_live))
                 && matches!(&components, Ok(DownloadStatus::StreamEnded))
             {
                 break components;
@@ -661,10 +663,13 @@ impl DownloadTask {
                     // 可下载的新视频（archive 命中 / 格式不可用），继续重试只会空转，
                     // 把房间交回监控循环按 checker_sleep 再轮询。
                     if !produced
-                        && matches!(self.downloader, DownloaderRuntime::YtDlp(_))
+                        && matches!(
+                            self.downloader,
+                            DownloaderRuntime::YtDlp(_) | DownloaderRuntime::Vod(_)
+                        )
                         && matches!(&components, Ok(DownloadStatus::StreamEnded))
                     {
-                        info!(url = url, "yt-dlp 无新内容可下载，结束本次轮询");
+                        info!(url = url, "点播下载器无新内容可下载，结束本次轮询");
                         break components;
                     }
                 }
@@ -1045,6 +1050,9 @@ fn preview_hub_for(downloader: &DownloaderRuntime) -> PreviewHub {
         DownloaderRuntime::YtDlp(_) => PreviewHub::unavailable(
             "yt-dlp / ytarchive 子进程直接写盘，媒体数据不经过 biliup，无法预览",
         ),
+        DownloaderRuntime::Vod(_) => {
+            PreviewHub::unavailable("内置点播下载器直接下载完整视频，不提供直播预览")
+        }
         DownloaderRuntime::Sync(_) => PreviewHub::unavailable("边录边传走投稿管线，不提供预览"),
     }
 }
@@ -1107,10 +1115,12 @@ fn retry_delay(retry_count: u32, base_delay: Duration, max_delay: Duration) -> D
 
 /// 按房间配置构造这一场录制用的下载器：下载插件、录制格式，以及只对 ffmpeg 生效的「ffmpeg参数」。
 fn room_downloader_runtime(ctx: &Context) -> DownloaderRuntime {
-    downloader_runtime(
-        ctx.config().downloader,
+    let config = ctx.config();
+    downloader_runtime_with_proxy(
+        config.downloader,
         ctx.live_stream(),
         ctx.live_streamer().format.as_deref(),
+        config.effective_proxy(),
     )
     .with_ffmpeg_args(ffmpeg_args(ctx.live_streamer().opt_args.as_ref()))
 }

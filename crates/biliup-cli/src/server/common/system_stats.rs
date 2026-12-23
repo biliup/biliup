@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use sysinfo::Networks;
 use sysinfo::{CGroupLimits, IpNetwork, System};
 #[cfg(target_os = "linux")]
@@ -42,7 +42,7 @@ const DISK_STALE_AFTER: Duration = Duration::from_secs(30);
 /// 没有 sysfs 可查的平台上按名字认出的虚拟网卡：Hyper-V 虚拟交换机（WSL / Docker Desktop）、
 /// VMware / VirtualBox 的主机网卡，以及 macOS 的 AWDL（隔空投送）、低延迟 WLAN、网桥与 anpi。
 /// 它们转发的流量同时算在物理网卡上。
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 const VIRTUAL_NIC_PREFIXES: &[&str] = &[
     "vEthernet",
     "VMware",
@@ -267,10 +267,11 @@ fn now_ms() -> i64 {
 /// sysinfo 的状态；CPU 占用与网卡流量都是相邻两次刷新的差值。
 struct Sampler {
     system: System,
-    /// Android `untrusted_app` 被 SELinux 禁止读取 `/sys/class/net`，跳过网卡轮询避免每 2 秒刷屏 `avc: denied`。
-    #[cfg(not(target_os = "android"))]
+    /// Android `untrusted_app` 被 SELinux 禁止读取 `/sys/class/net`，iOS 应用沙盒亦限制底层网卡接口查询，
+    /// 这两个目标系统跳过网卡轮询以避免每 2 秒触发内核沙盒/SELinux 告警。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     networks: Networks,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     refreshed_at: Instant,
     cores: CpuInfo,
 }
@@ -286,9 +287,9 @@ impl Sampler {
         };
         Self {
             system,
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             networks: Networks::new_with_refreshed_list(),
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             refreshed_at: Instant::now(),
             cores,
         }
@@ -298,7 +299,7 @@ impl Sampler {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let (rx, tx, interfaces) = {
             self.networks.refresh(true);
             let now = Instant::now();
@@ -329,7 +330,7 @@ impl Sampler {
                 selected.into_iter().map(str::to_owned).collect(),
             )
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let (rx, tx, interfaces) = (0u64, 0u64, Vec::new());
 
         let cpu = self.system.global_cpu_usage();
@@ -636,7 +637,7 @@ fn memory_usage(total: u64, available: u64, cgroup: Option<CGroupLimits>) -> Opt
 }
 
 /// 选网卡用到的几个属性
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 struct NicInfo<'a> {
     name: &'a str,
     loopback: bool,
@@ -646,7 +647,7 @@ struct NicInfo<'a> {
 }
 
 /// 参与网速统计的网卡（按名字排序）：优先物理网卡；一块都没有时退回全部非回环网卡。
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn select_interfaces<'a>(nics: &[NicInfo<'a>]) -> Vec<&'a str> {
     let mut physical: Vec<&str> = nics
         .iter()
@@ -664,14 +665,14 @@ fn select_interfaces<'a>(nics: &[NicInfo<'a>]) -> Vec<&'a str> {
     physical
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn is_loopback(name: &str, networks: &[IpNetwork]) -> bool {
     name == "lo"
         || name == "lo0"
         || (!networks.is_empty() && networks.iter().all(|net| net.addr.is_loopback()))
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn is_virtual_nic(name: &str) -> bool {
     VIRTUAL_NIC_PREFIXES
         .iter()
@@ -689,7 +690,7 @@ fn sysfs_is_virtual(name: &str) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn sysfs_is_virtual(_name: &str) -> bool {
     false
 }

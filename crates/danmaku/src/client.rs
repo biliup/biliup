@@ -1183,9 +1183,13 @@ async fn run_with_control<T>(
     }
 }
 
+fn default_tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[cfg(not(target_os = "android"))]
 fn platform_tls_connector() -> Result<Connector> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = default_tls_crypto_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .map_err(|e| DanmakuError::Decode(e.to_string()))?
@@ -1193,6 +1197,33 @@ fn platform_tls_connector() -> Result<Connector> {
         .map_err(|e| DanmakuError::Decode(e.to_string()))?
         .with_no_client_auth();
     Ok(Connector::Rustls(Arc::new(config)))
+}
+
+#[cfg(not(target_os = "android"))]
+fn select_ws_tls_connector<F>(
+    ws_url: &str,
+    platform_name: &str,
+    allow_default_tls_fallback: bool,
+    build_platform_connector: F,
+) -> Result<Option<Connector>>
+where
+    F: FnOnce() -> Result<Connector>,
+{
+    if !ws_url.starts_with("wss://") {
+        return Ok(None);
+    }
+    match build_platform_connector() {
+        Ok(connector) => Ok(Some(connector)),
+        Err(err) if allow_default_tls_fallback => {
+            warn!(
+                "{}: Platform TLS verifier unavailable ({}), falling back to default rustls root verifier",
+                platform_name, err
+            );
+            let _ = default_tls_crypto_provider().install_default();
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn connect_websocket(
@@ -1221,18 +1252,15 @@ async fn connect_websocket(
         }
 
         #[cfg(not(target_os = "android"))]
-        let connector = if ws_url.starts_with("wss://") {
-            Some(platform_tls_connector()?)
-        } else {
-            None
-        };
+        let connector =
+            select_ws_tls_connector(ws_url, platform_name, true, platform_tls_connector)?;
         #[cfg(target_os = "android")]
         let connector = {
             if ws_url.starts_with("wss://") {
                 // Belt-and-suspenders on Android: let tokio-tungstenite use its
                 // bundled `rustls-tls-webpki-roots` verifier and ensure the
-                // ring CryptoProvider is installed as default.
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                // default CryptoProvider is installed.
+                let _ = default_tls_crypto_provider().install_default();
             }
             None
         };
@@ -2481,5 +2509,30 @@ mod tests {
         handle.stop().await.unwrap();
         server.abort();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn ws_tls_connector_falls_back_to_default_roots_on_verifier_error() {
+        // Plaintext ws:// never builds a TLS connector.
+        let ws = select_ws_tls_connector("ws://127.0.0.1:8080/chat", "test", true, || {
+            panic!("should not build TLS connector for ws://")
+        })
+        .unwrap();
+        assert!(ws.is_none());
+
+        // When fallback is enabled (universal default across non-Android platforms),
+        // a platform verifier failure degrades to tokio-tungstenite's default rustls verifier.
+        let fallback = select_ws_tls_connector("wss://example.com/chat", "test", true, || {
+            Err(DanmakuError::Decode("platform verifier unavailable".into()))
+        })
+        .unwrap();
+        assert!(fallback.is_none());
+
+        // When fallback is explicitly disabled, platform verifier failure still surfaces an error.
+        let res = select_ws_tls_connector("wss://example.com/chat", "test", false, || {
+            Err(DanmakuError::Decode("platform verifier unavailable".into()))
+        });
+        assert!(matches!(res, Err(DanmakuError::Decode(_))));
     }
 }

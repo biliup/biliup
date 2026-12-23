@@ -21,8 +21,8 @@ use crate::server::api::endpoints::{
     delete_template_endpoint, delete_user_endpoint, get_configuration, get_qrcode, get_status,
     get_streamer_info, get_streamer_info_files, get_streamers_endpoint, get_tools,
     get_upload_streamer_endpoint, get_upload_streamers_endpoint, get_users_endpoint, get_videos,
-    login_by_qrcode, pause_streamers_endpoint, post_streamers_endpoint, post_uploads,
-    put_configuration, put_streamers_endpoint,
+    import_cookie_file_endpoint, import_user_endpoint, login_by_qrcode, pause_streamers_endpoint,
+    post_streamers_endpoint, post_uploads, put_configuration, put_streamers_endpoint,
 };
 use crate::server::api::live_media::{get_live_avatar, get_live_cover};
 use crate::server::api::live_preview::{
@@ -320,6 +320,12 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
                 .put(put_configuration)
                 .layer(axum::middleware::from_fn(no_store)), // 含账号凭据，禁止 HTTP 缓存
         )
+        .route(
+            "/v1/configuration/cookie-file",
+            post(import_cookie_file_endpoint)
+                .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+                .layer(axum::middleware::from_fn(no_store)),
+        )
         // 自动切片（实验）：模型接口连通性测试与状态
         .route("/v1/auto-clip/test", post(test_auto_clip))
         .route("/v1/auto-clip/status", get(auto_clip_status))
@@ -360,6 +366,12 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         .route("/v1/upload/streamers", post(add_upload_streamer_endpoint)) // 添加上传模板
         // 用户管理路由
         .route("/v1/users", get(get_users_endpoint).post(add_user_endpoint)) // 获取用户列表/添加用户
+        .route(
+            "/v1/users/import",
+            post(import_user_endpoint)
+                .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+                .layer(axum::middleware::from_fn(no_store)),
+        )
         .route(
             "/v1/users/{id}",
             get(get_user_profile_endpoint).delete(delete_user_endpoint),

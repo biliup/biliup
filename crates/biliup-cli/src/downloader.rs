@@ -379,6 +379,7 @@ pub async fn download_with_extended_options(
     let segmentable = Segmentable::new(split_time.map(|t| t.into()), split_size);
     let loaded_cookie = load_user_cookie(user_cookie, url);
     let mut options = LiveOptions::default();
+    options.youtube.proxy = proxy.map(str::to_string);
     let mut credentials = LiveCredentials::default();
     apply_cookie_to_plugin(
         plugin.name(),
@@ -446,7 +447,45 @@ pub async fn download_with_extended_options(
             )
             .await
         }
+        DownloaderHint::NativeVod => {
+            let vod_url = match stream.runtime_options.as_ref() {
+                Some(biliup::downloader::live::RuntimeOptions::YtDlp(opts)) => opts
+                    .download_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .or_else(|| (!opts.webpage_url.trim().is_empty()).then_some(opts.webpage_url.as_str()))
+                    .unwrap_or(url),
+                _ if !stream.raw_stream_url.trim().is_empty() => stream.raw_stream_url.as_str(),
+                _ => url,
+            };
+            let info = try_probe_vod(
+                check_client.client.clone(),
+                vod_url,
+                user_cookie,
+                cli_opts.page,
+            )
+            .await
+            .map_err(|err| Report::new(AppError::Custom(err.to_string())))?;
+            if info.formats.is_empty() {
+                return Err(Report::new(AppError::Custom(format!(
+                    "内置点播引擎未解析到可下载格式: {vod_url}"
+                ))));
+            }
+            download_probed_vod(
+                check_client.client,
+                info,
+                &output,
+                cli_opts.quality.as_deref(),
+            )
+            .await
+        }
         DownloaderHint::Streamlink | DownloaderHint::YtDlp => {
+            if !crate::tools::can_spawn_subprocesses() {
+                return Err(Report::new(AppError::Custom(format!(
+                    "当前运行环境不支持 {} 的外部 {:?} 子进程下载，请改用内置点播/直播引擎",
+                    stream.platform, stream.downloader_hint
+                ))));
+            }
             Err(Report::new(AppError::Custom(format!(
                 "biliup download 不支持 {} 的 {:?} 运行时下载，请使用服务端录制链路",
                 stream.platform, stream.downloader_hint
@@ -469,6 +508,7 @@ async fn try_live_plugin_download(
     let segmentable = Segmentable::new(split_time.map(|t| t.into()), split_size);
     let loaded_cookie = load_user_cookie(user_cookie, url);
     let mut options = LiveOptions::default();
+    options.youtube.proxy = proxy.map(str::to_string);
     let mut credentials = LiveCredentials::default();
     apply_cookie_to_plugin(
         plugin.name(),
@@ -513,7 +553,7 @@ async fn try_live_plugin_download(
             .await?;
             Ok(true)
         }
-        DownloaderHint::Streamlink | DownloaderHint::YtDlp => Ok(false),
+        DownloaderHint::NativeVod | DownloaderHint::Streamlink | DownloaderHint::YtDlp => Ok(false),
     }
 }
 
@@ -1345,10 +1385,7 @@ fn utf8_tail_snippet(text: &str, max_chars: usize) -> &str {
 }
 
 pub(crate) async fn resolve_ffmpeg_external_mux_hook(low_priority: bool) -> Option<ExternalMuxHook> {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
-        return None;
-    }
-    if !crate::tools::ffmpeg_status().await.available {
+    if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available {
         return None;
     }
     Some(Arc::new(
@@ -1411,7 +1448,7 @@ pub(crate) fn load_user_cookie(user_cookie: Option<&Path>, target_url: &str) -> 
 }
 
 pub(crate) fn parse_cookie_content(raw: &str, target_url: &str) -> Option<LoadedCookie> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1464,6 +1501,31 @@ pub(crate) fn parse_cookie_content(raw: &str, target_url: &str) -> Option<Loaded
                 header_value,
                 is_bilibili_login_file: false,
             });
+        }
+
+        if let Some(map) = value.as_object()
+            && !map.is_empty()
+            && map.values().all(Value::is_string)
+        {
+            let mut pairs = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let name = k.trim();
+                let val = v.as_str()?.trim();
+                if name.is_empty()
+                    || name.contains([';', '=', '\r', '\n'])
+                    || val.contains([';', '\r', '\n'])
+                {
+                    return None;
+                }
+                pairs.push(format!("{name}={val}"));
+            }
+            let header_value = pairs.join("; ");
+            if !header_value.is_empty() && HeaderValue::from_str(&header_value).is_ok() {
+                return Some(LoadedCookie {
+                    header_value,
+                    is_bilibili_login_file: false,
+                });
+            }
         }
         return None;
     }
@@ -2561,6 +2623,25 @@ mod tests {
         assert!(validate_bilibili_subtitle_cdn_url("https://hdslb.com.evil.example/sub.json").is_err());
         assert!(validate_bilibili_subtitle_cdn_url("http://127.0.0.1:8080/sub.json").is_err());
         assert!(validate_bilibili_subtitle_cdn_url("http://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn parse_cookie_content_strips_utf8_bom_and_supports_flat_json_object() {
+        let bom_netscape = "\u{feff}# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tabc\n";
+        let parsed = parse_cookie_content(bom_netscape, "https://www.youtube.com/watch?v=1").unwrap();
+        assert_eq!(parsed.header_value, "SAPISID=abc");
+        assert!(!parsed.is_bilibili_login_file);
+
+        let bom_flat_json = "\u{feff}{\"SESSDATA\":\"sess123\",\"bili_jct\":\"jct456\"}";
+        let parsed = parse_cookie_content(bom_flat_json, "https://www.bilibili.com/video/BV1xx").unwrap();
+        assert!(parsed.header_value.contains("SESSDATA=sess123"));
+        assert!(parsed.header_value.contains("bili_jct=jct456"));
+        assert!(!parsed.is_bilibili_login_file);
+
+        // Nested / non-scalar JSON objects must not be treated as flat KV cookies.
+        assert!(parse_cookie_content(r#"{"nested":{"a":"b"}}"#, "https://example.com").is_none());
+        // Values containing CRLF or semicolons are rejected.
+        assert!(parse_cookie_content(r#"{"a":"1\r\nEvil: 2"}"#, "https://example.com").is_none());
     }
 
     #[tokio::test]
