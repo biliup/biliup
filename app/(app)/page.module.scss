@@ -232,7 +232,7 @@
 @media (max-width: 900px) {
   .page { grid-template-columns: minmax(0, 1fr); height: auto; overflow: visible; flex: none; }
   .workspace { overflow: visible; }
-  .activity { position: static; height: auto; border-left: 0; border-top: 1px solid var(--biliup-border-subtle); }
+  .activity { position: static; height: auto; overflow: visible; overscroll-behavior: auto; border-left: 0; border-top: 1px solid var(--biliup-border-subtle); }
 }
 @media (max-width: 640px) {
   .head { padding-left: 40px; }
