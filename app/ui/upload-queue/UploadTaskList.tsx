@@ -222,7 +222,7 @@ function TaskRow({ task, lane, expanded, onToggle, onDeleted }: { task: UploadQu
   const problem = task.error || (task.state === 'unknown' ? '请核对稿件列表确认提交结果。' : task.state === 'interrupted' ? '服务重启时任务尚未完成。' : null)
   const showProblem = problem && !files?.some(f => f.error === problem)
   const manual = task.source === 'manual'
-  const stackResult = lane === 'attention'
+  const stackResult = manual && lane === 'attention'
   const detailsButton = <FileDetailsButton task={task} expanded={expanded} controls={detailsId} onToggle={onToggle} />
   const canDelete = ['failed', 'partial', 'interrupted', 'unknown', 'paused', 'cancelled', 'skipped'].includes(task.state) && !task.bvid
   async function deleteRecord() {
@@ -303,7 +303,7 @@ function TaskRow({ task, lane, expanded, onToggle, onDeleted }: { task: UploadQu
             {!featurePublication && task.bvid && <PublicationLink bvid={task.bvid} />}
             <CreatedAt task={task} />
           </div>
-          {!manual && !stackResult && notes}
+          {!manual && notes}
         </div>
       </div>
       {clip ? <div className={styles.clipFlow}>{links}{transfer}</div>
