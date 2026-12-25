@@ -222,3 +222,8 @@ export async function fetchUploadQueueTask(id: string): Promise<UploadQueueTask>
   await handleResponse(response)
   return response.json()
 }
+
+export async function deleteUploadQueueRecord(id: string): Promise<void> {
+  const response = await apiFetch(`/v1/upload-queue/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  await handleResponse(response)
+}

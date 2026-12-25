@@ -27,6 +27,7 @@ export const DELIVERABLE_KEYS = [
   'lines',
   'threads',
   'max_upload_limit',
+  'max_rate_limit_retries',
   'delay',
   'event_loop_interval',
   'checker_sleep',
