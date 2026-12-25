@@ -689,10 +689,10 @@ fn retry_delay(retry: u32) -> Duration {
     Duration::from_secs(30 << retry.min(4)).min(Duration::from_secs(300))
 }
 
-/// B 站 601 限流后的重传等待：随重试次数递增（10 分钟 → 15 分钟 → 30 分钟 → 1 小时封顶），
-/// 限流通常是上传量过大导致的，短间隔反复重试只会一直撞风控
+/// B 站 601 限流后的重传等待：最小 30 分钟，之后翻倍到 1 小时封顶。
+/// 限流本来就是上传过于频繁导致的，短间隔重试只会陷入"重试 → 再被拒"的死亡循环。
 fn rate_limit_retry_delay(retry: u32) -> Duration {
-    const LADDER_MINUTES: [u64; 4] = [10, 15, 30, 60];
+    const LADDER_MINUTES: [u64; 2] = [30, 60];
     let index = (retry as usize).min(LADDER_MINUTES.len() - 1);
     Duration::from_secs(LADDER_MINUTES[index] * 60)
 }
@@ -1858,7 +1858,7 @@ mosaic_config: Some(value),
     #[test]
     fn rate_limit_retry_delay_follows_ladder() {
         let delays: Vec<u64> = (0..5).map(|n| rate_limit_retry_delay(n).as_secs()).collect();
-        assert_eq!(delays, [10 * 60, 15 * 60, 30 * 60, 60 * 60, 60 * 60]);
+        assert_eq!(delays, [30 * 60, 60 * 60, 60 * 60, 60 * 60, 60 * 60]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1880,7 +1880,7 @@ mosaic_config: Some(value),
         .await;
         assert!(result.is_ok());
         assert_eq!(attempts.into_inner(), 3);
-        assert_eq!(started.elapsed().as_secs(), 10 * 60 + 15 * 60);
+        assert_eq!(started.elapsed().as_secs(), 30 * 60 + 60 * 60);
 
         // 重试耗尽后返回原始限流错误
         let attempts = std::sync::atomic::AtomicUsize::new(0);

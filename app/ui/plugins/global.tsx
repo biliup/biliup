@@ -447,7 +447,7 @@ const Global: React.FC<Props> = ({ disabled }) => {
           field="max_rate_limit_retries"
           min={0}
           precision={0}
-          extraText="B 站返回 601（上传视频过快）时，同一分段最多自动重传几次（不含首次），每次等待时间随次数递增：10 分钟 → 15 分钟 → 30 分钟 → 1 小时封顶。留空视为 1 次（推荐）；填 0 表示关闭自动重传。其他限流、风控不会重传"
+          extraText="B 站返回 601（上传视频过快）时，同一分段最多自动重传几次（不含首次），每次等待至少 30 分钟，重试次数多了延长到 1 小时封顶。留空视为 1 次（推荐）；填 0 表示关闭自动重传。其他限流、风控不会重传"
           label="601 限流自动重试次数（max_rate_limit_retries）"
           style={{ width: '100%' }}
           fieldStyle={{
