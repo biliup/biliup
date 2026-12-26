@@ -7,6 +7,7 @@ import { Button, Empty, Notification, Spin } from '@douyinfe/semi-ui'
 import { fetcher, put, sendRequest, type LiveStreamerEntity, type StudioEntity } from '@/app/lib/api-streamer'
 import { revalidateStreamers } from '@/app/lib/markers'
 import { formListToHookStep } from '@/app/lib/postprocessor'
+import { streamerFromForm } from '@/app/lib/streamer-form'
 import { useMe } from '@/app/lib/use-me'
 import StreamerEditor from '@/app/ui/StreamerEditor'
 import { FormPage } from '@/app/ui/shell'
@@ -36,10 +37,7 @@ function EditorPage() {
   if (state) return <FormPage title={title} back={BACK}>{state}</FormPage>
 
   const save = async (values: Record<string, any>) => {
-    const payload: Record<string, any> = { ...entity, ...values }
-    delete payload.status
-    delete payload.statusTag
-    delete payload.upload_status
+    const payload = streamerFromForm(entity, values)
     if (can('streamer.hooks') && payload.postprocessor) payload.postprocessor = formListToHookStep(payload.postprocessor)
     try {
       if (entity) await put('/v1/streamers', { arg: payload })
