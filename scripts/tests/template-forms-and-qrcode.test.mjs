@@ -25,6 +25,9 @@ await build({
         parseTemplateEditId,
         resolveTemplateTidField,
         extractTidFromFormValue,
+        templateToFormValues,
+        copyTemplateFormValues,
+        buildTemplatePayload,
         delayFromDtime,
         dtimeFromDelay,
         applyDtimeWheelChange,
@@ -61,6 +64,9 @@ const {
   parseTemplateEditId,
   resolveTemplateTidField,
   extractTidFromFormValue,
+  templateToFormValues,
+  copyTemplateFormValues,
+  buildTemplatePayload,
   delayFromDtime,
   dtimeFromDelay,
   applyDtimeWheelChange,
@@ -191,6 +197,109 @@ test('parseTemplateEditId and resolveTemplateTidField handle missing id, /bili/a
   lock.release()
   assert.equal(lock.acquire(), true)
   lock.release()
+})
+
+const sourceTemplate = {
+  id: 42,
+  template_name: '测试模板',
+  user_cookie: 'account:7',
+  copyright: 1,
+  copyright_source: '',
+  tid: 172,
+  tid_v2: 1800,
+  cover_path: '/cover/test.jpg',
+  title: '{streamer} - 精彩集锦',
+  description: '测试简介 @credits',
+  dynamic: '测试动态',
+  tags: ['游戏', '集锦'],
+  dtime: 8 * 3600 + 30 * 60,
+  dolby: 1,
+  hires: 0,
+  no_reprint: 1,
+  is_only_self: 0,
+  up_selection_reply: true,
+  up_close_reply: false,
+  up_close_danmu: true,
+  charging_pay: 1,
+  mission_id: 77,
+  credits: [{ username: '示例用户', uid: 123 }],
+  uploader: 'biliup-rs',
+  extra_fields: '{"test":true}',
+}
+
+test('copyTemplateFormValues preserves configuration but not source identity or mutable references', () => {
+  const template = structuredClone(sourceTemplate)
+  const form = copyTemplateFormValues(template, [4, 172], ['account:7', 'account:8'])
+  const expected = {
+    ...templateToFormValues(template, [4, 172]),
+    template_name: '测试模板 - 副本',
+  }
+  assert.deepEqual(form, expected)
+  assert.equal(Object.hasOwn(form, 'id'), false)
+  assert.equal(form.user_cookie, 'account:7')
+  assert.deepEqual(form.tid, [4, 172])
+  assert.deepEqual(form.tags, ['游戏', '集锦'])
+  assert.deepEqual(form.sound, ['dolby'])
+  assert.deepEqual(form.interaction, ['up_close_danmu', 'up_selection_reply'])
+  assert.equal(form.charging_pay, true)
+  assert.equal(form.no_reprint, true)
+  assert.equal(form.is_only_self, false)
+  assert.equal(form.isDtime, true)
+  assert.equal(form.dtime, template.dtime)
+  assert.equal(form.tid_v2, template.tid_v2)
+  assert.equal(form.uploader, template.uploader)
+  assert.equal(form.extra_fields, template.extra_fields)
+
+  // Independent form edits must never mutate the cached source template.
+  form.tags.push('独立标签')
+  form.credits[0].username = '副本用户'
+  assert.deepEqual(template, sourceTemplate)
+})
+
+test('copyTemplateFormValues clears unregistered accounts and edit-only account:current', () => {
+  for (const user_cookie of ['account:current', 'account:999', '/removed.json', null, '']) {
+    const template = { ...sourceTemplate, user_cookie, cover_path: null }
+    const form = copyTemplateFormValues(template, 172, ['account:7', 'account:current'])
+    assert.equal(form.user_cookie, undefined)
+    assert.equal(form.cover_path, null)
+    assert.equal(form.tid, 172)
+    assert.equal(Object.hasOwn(form, 'id'), false)
+  }
+  const adminTemplate = { ...sourceTemplate, user_cookie: '/registered.json' }
+  assert.equal(copyTemplateFormValues(adminTemplate, 172, ['/registered.json']).user_cookie, '/registered.json')
+  // Editing retains the opaque placeholder associated with its existing ID.
+  assert.equal(templateToFormValues({ ...sourceTemplate, user_cookie: 'account:current' }, 172).user_cookie, 'account:current')
+})
+
+test('buildTemplatePayload converts form fields and omits IDs on create even with a stale form ID', () => {
+  const form = copyTemplateFormValues(sourceTemplate, [4, 172], ['account:7'])
+  const copy = buildTemplatePayload({ ...form, id: 42, irrelevant: 'unexpected' })
+  assert.equal(Object.hasOwn(copy, 'id'), false)
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(copy)), 'id'), false)
+  assert.equal(Object.hasOwn(copy, 'irrelevant'), false)
+  const expected = {
+    ...sourceTemplate,
+    template_name: '测试模板 - 副本',
+    up_selection_reply: 1,
+    up_close_reply: 0,
+    up_close_danmu: 1,
+  }
+  delete expected.id
+  assert.deepEqual(copy, expected)
+  // The edit path uses its trusted route ID, never a hidden or stale form ID.
+  const edited = buildTemplatePayload({ ...templateToFormValues(sourceTemplate, 172), id: 999 }, 42)
+  assert.equal(edited.id, 42)
+  assert.equal(edited.template_name, sourceTemplate.template_name)
+  assert.equal(edited.tid, sourceTemplate.tid)
+
+  const noSchedule = buildTemplatePayload({ ...form, tid: 9999, isDtime: false, sound: undefined, interaction: 'invalid' })
+  assert.equal(noSchedule.tid, 9999)
+  assert.equal(noSchedule.dtime, null)
+  assert.equal(noSchedule.dolby, 0)
+  assert.equal(noSchedule.hires, 0)
+  assert.equal(noSchedule.up_close_danmu, 0)
+  assert.equal(noSchedule.up_close_reply, 0)
+  assert.equal(noSchedule.up_selection_reply, 0)
 })
 
 test('executeQrLoginAttempt clears stale QR url on timeout/error, propagates signal, and supports retry', async () => {

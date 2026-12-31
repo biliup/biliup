@@ -132,6 +132,7 @@
 /* 底栏操作：右对齐，压在卡片底部（与节点 / 模板卡片一致），卡片高度不齐也贴底 */
 .foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
@@ -141,7 +142,7 @@
 }
 
 .foot :global(.semi-button) {
-  padding: 4px 8px;
+  padding: 4px;
   font-size: var(--biliup-type-caption);
 }
 

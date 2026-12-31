@@ -267,6 +267,7 @@ export default function UploadManager() {
                   deleteHint={pairDeleteHint}
                   onSend={() => showDialog(item)}
                   onEdit={() => router.push(`/upload-manager/edit?id=${item.id}`)}
+                  onCopy={() => router.push(`/upload-manager/add?copyFrom=${item.id}`)}
                   onDelete={() => onConfirm(item.id)}
                 />
               )

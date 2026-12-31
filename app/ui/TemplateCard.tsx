@@ -1,7 +1,7 @@
 'use client'
 import React from 'react'
 import { Button, Popconfirm, Tag, Tooltip, Typography } from '@douyinfe/semi-ui'
-import { IconDeleteStroked, IconEdit2Stroked, IconSendStroked } from '@douyinfe/semi-icons'
+import { IconCopyStroked, IconDeleteStroked, IconEdit2Stroked, IconSendStroked } from '@douyinfe/semi-icons'
 import type { StudioEntity } from '@/app/lib/api-streamer'
 import styles from './template-card.module.scss'
 
@@ -46,11 +46,12 @@ export interface TemplateCardProps {
   deleteHint?: string
   onSend: () => void
   onEdit: () => void
+  onCopy: () => void
   onDelete: () => Promise<void> | void
 }
 
 /**
- * 投稿模板卡片：名称 + 标题模板 + 账号 / 类型 / 分区 / 定时 + 标签，底部是投稿、编辑、删除。
+ * 投稿模板卡片：名称 + 标题模板 + 账号 / 类型 / 分区 / 定时 + 标签，底部是投稿、编辑、复制、删除。
  * 与「节点管理」的模板卡片、直播间卡片共用同一套卡片语言（圆角、描边、hover 抬升、底栏操作）。
  * 名称最多两行，不再被右侧按钮挤成两个字。
  */
@@ -68,6 +69,7 @@ export default function TemplateCard({
   deleteHint,
   onSend,
   onEdit,
+  onCopy,
   onDelete,
 }: TemplateCardProps) {
   const delay = formatDelay(template.dtime)
@@ -165,6 +167,18 @@ export default function TemplateCard({
               onClick={onEdit}
             >
               编辑
+            </Button>
+          ) : null}
+          {canEdit ? (
+            <Button
+              size="small"
+              theme="borderless"
+              icon={<IconCopyStroked />}
+              disabled={managed}
+              title={managed ? managedHint : '复制模板'}
+              onClick={onCopy}
+            >
+              复制
             </Button>
           ) : null}
           {canEdit ? (
