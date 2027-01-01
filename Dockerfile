@@ -36,9 +36,6 @@ ENV TZ="Asia/Shanghai" \
 	BILIUP_EDITOR_BROWSER_NO_SANDBOX="1"
 RUN pip3 install --no-cache-dir "yt-dlp>=2025.7.21" "streamlink>=7.5.0"
 EXPOSE 19159/tcp
-COPY --from=binary-builder /biliup/target/release/biliup /usr/local/bin/biliup
-COPY --from=binary-builder /biliup/crates/biliup-cli/assets/render-tools /usr/local/bin/render-tools
-COPY --from=binary-builder /biliup/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN set -eux; \
 	packages="ca-certificates chromium gosu libssl3t64 libva-drm2"; \
 	if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
@@ -49,8 +46,6 @@ RUN set -eux; \
 	apt-get update; \
 	apt-get install -y --no-install-recommends $packages; \
 	rm -rf /var/lib/apt/lists/*; \
-	mkdir -p /usr/local/share/fonts; \
-	ln -sfn /usr/local/bin/render-tools/fonts /usr/local/share/fonts/biliup; \
 	groupadd --gid 1000 biliup; \
 	useradd --uid 1000 --gid 1000 --create-home --home-dir /home/biliup --shell /usr/sbin/nologin biliup; \
 	for grp in video render; do \
@@ -59,9 +54,7 @@ RUN set -eux; \
 		fi; \
 	done; \
 	mkdir -p /opt; \
-	chown biliup:biliup /opt; \
-	chmod 0755 /usr/local/bin/biliup /usr/local/bin/docker-entrypoint.sh; \
-	chmod -R a+rX /usr/local/bin/render-tools
+	chown biliup:biliup /opt
 
 RUN set -eux; \
 	\
@@ -133,6 +126,15 @@ RUN set -eux; \
 		/var/tmp/* \
 		/var/log/* \
 	;
+
+COPY --from=binary-builder /biliup/target/release/biliup /usr/local/bin/biliup
+COPY --from=binary-builder /biliup/crates/biliup-cli/assets/render-tools /usr/local/bin/render-tools
+COPY --from=binary-builder /biliup/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN set -eux; \
+	mkdir -p /usr/local/share/fonts; \
+	ln -sfn /usr/local/bin/render-tools/fonts /usr/local/share/fonts/biliup; \
+	chmod 0755 /usr/local/bin/biliup /usr/local/bin/docker-entrypoint.sh; \
+	chmod -R a+rX /usr/local/bin/render-tools
 
 VOLUME /opt
 WORKDIR /opt
