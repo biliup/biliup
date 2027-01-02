@@ -846,9 +846,11 @@ impl Platform for Bilibili {
     }
 
     fn heartbeat_config(&self) -> HeartbeatConfig {
+        // Bilibili can keep sending messages without replying to WebSocket Ping.
+        // Use the protocol heartbeat and inbound read timeout to detect silent connections.
         HeartbeatConfig::binary(HEARTBEAT.to_vec(), Duration::from_secs(30))
             .with_read_timeout(Some(Duration::from_secs(90)))
-            .with_ws_ping(Duration::from_secs(30), Duration::from_secs(15))
+            .without_ws_ping()
     }
 
     fn should_disconnect_on_decode_error(&self, _err: &DanmakuError) -> bool {
@@ -1524,11 +1526,15 @@ mod tests {
     }
 
     #[test]
-    fn bilibili_heartbeat_config_enables_read_timeout_and_ws_ping() {
+    fn bilibili_keeps_protocol_heartbeat_and_read_timeout_without_ws_ping() {
         let hb = Bilibili::new().heartbeat_config();
+        assert!(matches!(
+            hb.data,
+            Some(crate::protocols::HeartbeatData::Binary(data)) if data == HEARTBEAT
+        ));
         assert_eq!(hb.interval, Duration::from_secs(30));
         assert_eq!(hb.read_timeout, Some(Duration::from_secs(90)));
-        assert_eq!(hb.ws_ping_interval, Some(Duration::from_secs(30)));
-        assert_eq!(hb.ws_pong_timeout, Some(Duration::from_secs(15)));
+        assert_eq!(hb.ws_ping_interval, None);
+        assert_eq!(hb.ws_pong_timeout, None);
     }
 }
