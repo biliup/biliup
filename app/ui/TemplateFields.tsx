@@ -87,6 +87,104 @@ export function extractTidFromFormValue(tidFieldValue: unknown): number {
   return Array.isArray(tidFieldValue) ? Number(tidFieldValue[1]) : Number(tidFieldValue)
 }
 
+type TemplateFormValues = Partial<Omit<StudioEntity,
+  'id' | 'tid' | 'charging_pay' | 'no_reprint' | 'is_only_self' | 'dtime' | 'credits' | 'uploader'
+>> & {
+  tid?: unknown
+  sound?: unknown
+  interaction?: unknown
+  charging_pay?: boolean
+  no_reprint?: boolean
+  is_only_self?: boolean
+  isDtime?: boolean
+  dtime?: number | null
+  credits?: StudioEntity['credits'] | null
+  uploader?: string | null
+}
+
+/** 模板的 API 数据 → 新建、编辑共用的表单字段。不要把源模板 ID 放进表单。 */
+export function templateToFormValues(
+  template: StudioEntity,
+  tidValue: ReturnType<typeof resolveTemplateTidField>['tidValue'],
+) {
+  // 接口返回的互动开关是布尔值，其余开关是 0 / 1。
+  const flagOn = (flag: unknown) => flag === 1 || flag === true
+  return {
+    template_name: template.template_name,
+    user_cookie: template.user_cookie,
+    copyright: template.copyright,
+    copyright_source: template.copyright_source,
+    tid: tidValue,
+    tid_v2: template.tid_v2,
+    cover_path: template.cover_path,
+    title: template.title,
+    description: template.description,
+    dynamic: template.dynamic,
+    tags: [...(template.tags ?? [])],
+    sound: (flagOn(template.dolby) ? ['dolby'] : []).concat(flagOn(template.hires) ? ['hires'] : []),
+    interaction: (flagOn(template.up_close_danmu) ? ['up_close_danmu'] : [])
+      .concat(flagOn(template.up_close_reply) ? ['up_close_reply'] : [])
+      .concat(flagOn(template.up_selection_reply) ? ['up_selection_reply'] : []),
+    charging_pay: flagOn(template.charging_pay),
+    no_reprint: flagOn(template.no_reprint),
+    is_only_self: flagOn(template.is_only_self),
+    mission_id: template.mission_id,
+    dtime: template.dtime,
+    isDtime: Boolean(template.dtime),
+    credits: Array.isArray(template.credits) ? template.credits.map(credit => ({ ...credit })) : null,
+    uploader: template.uploader,
+    extra_fields: template.extra_fields,
+  }
+}
+
+/** 只给副本回填仍登记的账号；account:current 是编辑专用占位值，新建时无法解析。 */
+export function copyTemplateFormValues(
+  template: StudioEntity,
+  tidValue: ReturnType<typeof resolveTemplateTidField>['tidValue'],
+  registeredAccounts: readonly string[],
+) {
+  const values = templateToFormValues(template, tidValue)
+  const account = values.user_cookie
+  const canCopyAccount = Boolean(account && account !== 'account:current' && registeredAccounts.includes(account))
+  return {
+    ...values,
+    template_name: `${values.template_name} - 副本`,
+    user_cookie: canCopyAccount ? account : undefined,
+  }
+}
+
+/** 只有编辑页允许传入目标 ID。新建（含复制）始终省略 ID，防止覆盖源模板。 */
+export function buildTemplatePayload(values: TemplateFormValues, editId?: number) {
+  const hasFlag = (list: unknown, key: string) => Array.isArray(list) && list.includes(key) ? 1 : 0
+  return {
+    ...(editId === undefined ? {} : { id: editId }),
+    template_name: values.template_name,
+    user_cookie: values.user_cookie,
+    copyright: values.copyright,
+    copyright_source: values.copyright_source ?? '',
+    tid: extractTidFromFormValue(values.tid),
+    tid_v2: values.tid_v2 ?? null,
+    cover_path: values.cover_path ?? '',
+    title: values.title ?? '',
+    description: values.description ?? '',
+    dynamic: values.dynamic ?? '',
+    tags: values.tags ?? [],
+    dolby: hasFlag(values.sound, 'dolby'),
+    hires: hasFlag(values.sound, 'hires'),
+    up_selection_reply: hasFlag(values.interaction, 'up_selection_reply'),
+    up_close_reply: hasFlag(values.interaction, 'up_close_reply'),
+    up_close_danmu: hasFlag(values.interaction, 'up_close_danmu'),
+    charging_pay: values.charging_pay ? 1 : 0,
+    no_reprint: values.no_reprint ? 1 : 0,
+    is_only_self: values.is_only_self ? 1 : 0,
+    mission_id: values.mission_id,
+    dtime: values.isDtime ? values.dtime ?? null : null,
+    credits: values.credits ?? null,
+    uploader: values.uploader ?? null,
+    extra_fields: values.extra_fields ?? '',
+  }
+}
+
 /** 把已保存的定时发布延迟 dtime(秒)换算成滚轮的「小时 / 分钟」;没有或不在可选范围内时用默认的 4 小时 0 分 */
 export function delayFromDtime(dtime: unknown): { hours: number; minutes: number } {
   if (typeof dtime === 'number' && Number.isFinite(dtime) && dtime > 0) {

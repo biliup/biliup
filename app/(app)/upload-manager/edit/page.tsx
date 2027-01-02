@@ -4,7 +4,8 @@ import React, { Suspense, useRef } from 'react'
 import { Banner, Button, Empty, Form, Notification, Spin, Toast, Typography } from '@douyinfe/semi-ui'
 import { fetcher, sendRequest, StudioEntity } from '@/app/lib/api-streamer'
 import TemplateFields, {
-  extractTidFromFormValue,
+  buildTemplatePayload,
+  templateToFormValues,
   parseTemplateEditId,
   resolveTemplateTidField,
 } from '@/app/ui/TemplateFields'
@@ -113,58 +114,15 @@ const Edit = () => {
     )
   }
 
-  // 本机模板接口回来的这三个互动开关是布尔值（后端 UploadStreamer 里是 Option<bool>），
-  // 其余开关是 0 / 1。只认 1 时打开过的开关回显成关，一保存就被写成 0
-  const flagOn = (flag: unknown) => flag === 1 || flag === true
   const { plainTid, tidValue, missingParent } = resolveTemplateTidField(data.tid, typeTree)
-
-  const uploadStreamers = {
-    ...data,
-    tid: tidValue,
-    sound: (data.dolby === 1 ? ['dolby'] : []).concat(data.hires === 1 ? ['hires'] : []),
-    interaction: (flagOn(data.up_close_danmu) ? ['up_close_danmu'] : [])
-      .concat(flagOn(data.up_close_reply) ? ['up_close_reply'] : [])
-      .concat(flagOn(data.up_selection_reply) ? ['up_selection_reply'] : []),
-    charging_pay: data.charging_pay === 1,
-    no_reprint: data.no_reprint === 1,
-    is_only_self: data.is_only_self === 1,
-    isDtime: Boolean(data.dtime),
-  }
+  const uploadStreamers = templateToFormValues(data, tidValue)
 
   const handleSave = async () => {
     if (!submissionLock.acquire()) return
     try {
       const values = await api.current?.validate()
       if (!values) return
-      const sound: string[] = Array.isArray(values.sound) ? values.sound : []
-      const interaction: string[] = Array.isArray(values.interaction) ? values.interaction : []
-      const studioEntity: StudioEntity = {
-        template_name: values.template_name,
-        user_cookie: values.user_cookie,
-        copyright: values.copyright,
-        id: values.id,
-        copyright_source: values.copyright_source ?? '',
-        tid: extractTidFromFormValue(values.tid),
-        tid_v2: values.tid_v2 ?? null,
-        cover_path: values.cover_path ?? '',
-        title: values.title ?? '',
-        description: values.description ?? '',
-        dynamic: values.dynamic ?? '',
-        tags: values.tags ?? [],
-        dolby: sound.includes('dolby') ? 1 : 0,
-        hires: sound.includes('hires') ? 1 : 0,
-        up_selection_reply: interaction.includes('up_selection_reply') ? 1 : 0,
-        up_close_reply: interaction.includes('up_close_reply') ? 1 : 0,
-        up_close_danmu: interaction.includes('up_close_danmu') ? 1 : 0,
-        charging_pay: values.charging_pay ? 1 : 0,
-        no_reprint: values.no_reprint ? 1 : 0,
-        is_only_self: values.is_only_self ? 1 : 0,
-        mission_id: values.mission_id,
-        dtime: values.isDtime ? values.dtime : null,
-        credits: values.credits ?? null,
-        uploader: values.uploader ?? null,
-        extra_fields: values.extra_fields ?? '',
-      }
+      const studioEntity = buildTemplatePayload(values, templateId)
       try {
         const result = await trigger(studioEntity)
         await mutate(result)
