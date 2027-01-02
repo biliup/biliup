@@ -1148,6 +1148,7 @@ fn sanitize_preferred_vod_stem(raw: &str, ext: &str) -> String {
     let clean_ext = sanitize_ext(ext);
     let suffix = format!(".{clean_ext}");
     let without_ext = if trimmed.len() > suffix.len()
+        && trimmed.is_char_boundary(trimmed.len() - suffix.len())
         && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
     {
         &trimmed[..trimmed.len() - suffix.len()]
@@ -1157,9 +1158,19 @@ fn sanitize_preferred_vod_stem(raw: &str, ext: &str) -> String {
     sanitize_vod_filename_stem(without_ext)
 }
 
+/// 多数文件系统的单个文件名上限是 255 字节（一个汉字占 3 字节），
+/// 下载时的临时文件名还要再加哈希和 `.video.part` 等后缀，这里为它们留出余量。
+const MAX_VOD_STEM_BYTES: usize = 200;
+
 pub fn sanitize_vod_filename_stem(raw: &str) -> String {
     let base = sanitize_download_title(raw);
-    let truncated: String = base.chars().take(120).collect();
+    let mut truncated = String::new();
+    for ch in base.chars().take(120) {
+        if truncated.len() + ch.len_utf8() > MAX_VOD_STEM_BYTES {
+            break;
+        }
+        truncated.push(ch);
+    }
     let trimmed = truncated.trim_end_matches([' ', '.']);
     if trimmed.is_empty() || trimmed == "." {
         "video".to_string()
@@ -1532,6 +1543,30 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(resolve_download_file_under_root(&downloads, link.to_str().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn chinese_filenames_keep_char_boundaries_and_fit_the_filesystem() {
+        for (raw, expected) in [
+            ("直播回放", "直播回放"),
+            ("直播回放.mp4", "直播回放"),
+            ("直播回放.MP4", "直播回放"),
+            ("第1期", "第1期"),
+            ("lecture.mp4", "lecture"),
+            (".mp4", ".mp4"),
+        ] {
+            assert_eq!(sanitize_preferred_vod_stem(raw, "mp4"), expected);
+        }
+
+        assert_eq!(sanitize_vod_filename_stem(&"a".repeat(130)), "a".repeat(120));
+        assert_eq!(sanitize_vod_filename_stem(&"播".repeat(130)), "播".repeat(66));
+
+        // 下载引擎最长的临时文件名也必须能在磁盘上创建。
+        let dir = tempfile::tempdir().unwrap();
+        let path = build_unique_download_path(dir.path(), &"播".repeat(130), "webm", 7);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let part = format!(".{name}.video.4194304.1000.hls.part");
+        std::fs::write(dir.path().join(part), b"ok").unwrap();
     }
 
     #[test]
