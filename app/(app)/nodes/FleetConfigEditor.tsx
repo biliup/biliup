@@ -365,7 +365,6 @@ export function FleetGlobalConfigPage({ canManage }: { canManage: boolean }) {
   return (
     <FormPage
       title={GLOBAL_TITLE}
-      description={canManage ? '所有节点共享的下载、上传与平台参数，保存后下发到所有在线节点' : '只读：修改需要「管理节点」权限'}
       back={FLEET_CONFIG_BACK}
       okText={canManage ? '保存' : undefined}
       onOk={() => apiRef.current?.submitForm()}
@@ -374,6 +373,14 @@ export function FleetGlobalConfigPage({ canManage }: { canManage: boolean }) {
       fill
     >
       <div className={styles.intro}>
+        {!canManage ? (
+          <Banner
+            type="info"
+            fullMode={false}
+            closeIcon={null}
+            description="只读：修改全局配置需要「管理节点」权限"
+          />
+        ) : null}
         <div className={styles.meta}>
           {data.saved ? (
             <>

@@ -409,7 +409,11 @@ function DrawerBody({
       setCoverBusy(null)
     }
   }
-  const frameReason = !canEdit ? NO_EDIT : !ffmpeg.ready ? `取帧要用服务器上的 ffmpeg：${ffmpeg.reason ?? '不可用'}。可以上传图片` : null
+  const frameReason = !canEdit
+    ? NO_EDIT
+    : !ffmpeg.ready
+      ? `取帧需要可用 FFmpeg：${ffmpeg.reason ?? '不可用'}。可以直接上传封面图片`
+      : null
   const pickFile = (file: File | undefined) => {
     if (!file) return
     if (!COVER_TYPES.includes(file.type)) {

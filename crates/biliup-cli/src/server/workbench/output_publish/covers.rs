@@ -315,6 +315,14 @@ pub async fn frame(
     at_ms: i64,
 ) -> Result<Cover> {
     let _lifecycle = super::MEDIA_LIFECYCLE.read().await;
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        let message = format!(
+            "成片截帧需要 FFmpeg，但{}；请上传封面图片或配置 FFmpeg",
+            ffmpeg.error.unwrap_or_else(|| "找不到 FFmpeg".into())
+        );
+        return Err(invalid(message));
+    }
     let output = super::output(pool, jobs, kind, output_id).await?;
     if at_ms < 0 || at_ms >= output.duration_ms {
         return Err(invalid("截帧位置超出成片时长"));

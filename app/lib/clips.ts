@@ -219,27 +219,28 @@ export async function downloadClip(clip: Pick<Clip, 'id'>, format: 'source' | 'm
   a.remove()
 }
 
-interface ToolsStatus {
-  ffmpeg: { available: boolean; error: string | null }
-}
+import { formatFfmpegUnavailableReason, useTools } from './tools'
+
+export { useTools } from './tools'
 
 type FfmpegState = { ready: boolean; reason: string | null }
 
 /**
- * 精确剪（转码）、非 MP4 产物的 MP4 下载（转封装）要用服务器上的 ffmpeg。`reason` 为 null 表示可用，
- * 否则是给按钮提示用的原因。
+ * 精确剪（转码）、非 MP4 产物的 MP4 下载（转封装）需要可用 FFmpeg。`reason` 为 null 表示可用，
+ * 否则是给按钮提示用的运行环境能力说明。
  */
 export function useFfmpeg(): FfmpegState {
-  const { data, error } = useSWR<ToolsStatus>('/v1/tools', fetcher, {
-    revalidateOnFocus: true,
-    shouldRetryOnError: false,
-  })
-  if (error) return { ready: false, reason: `读不到服务器的 ffmpeg 状态（${errorText(error)}），精确剪和 MP4 下载暂不可用` }
-  if (!data) return { ready: false, reason: '正在检查服务器上的 ffmpeg…' }
-  if (data.ffmpeg.available) return { ready: true, reason: null }
-  const detail = data.ffmpeg.error ? `：${data.ffmpeg.error}` : ''
+  const { tools, error, errorMessage } = useTools()
+  if (error) {
+    return {
+      ready: false,
+      reason: `读不到服务器的 ffmpeg 状态（${errorMessage ?? errorText(error)}），精确剪和 MP4 下载暂不可用`,
+    }
+  }
+  if (!tools) return { ready: false, reason: '正在检查运行环境能力…' }
+  if (tools.ffmpeg.available) return { ready: true, reason: null }
   return {
     ready: false,
-    reason: `服务器上的 ffmpeg 不可用${detail}。精确剪（转码）和转成 MP4 要用它：安装 ffmpeg，或在配置里把 ffmpeg_path 指向它，然后刷新页面。快速剪和源格式下载不受影响`,
+    reason: formatFfmpegUnavailableReason(tools),
   }
 }

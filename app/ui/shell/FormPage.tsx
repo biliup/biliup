@@ -6,7 +6,6 @@ import styles from './shell.module.scss'
 
 export type FormPageProps = {
   title: ReactNode
-  description?: ReactNode
   /** 面包屑的父级页面。页面没有「取消」 */
   back: { href: string; label: string }
   breadcrumbs?: { href: string; label: string }[]
@@ -30,7 +29,6 @@ export type FormPageProps = {
 /** 表单页：面包屑、标题与主按钮，加上表单内容或画布。 */
 export default function FormPage({
   title,
-  description,
   back,
   breadcrumbs,
   okText,
@@ -62,7 +60,6 @@ export default function FormPage({
           ? [{ href: '/status', label: '任务平台' }, ...(back.href === '/nodes' ? [] : [{ href: '/nodes', label: '节点管理' }]), back]
           : [back])}
         title={title}
-        description={description}
         actions={
           headerExtra || okText ? (
             <>

@@ -240,6 +240,9 @@ pub(crate) async fn run_process(
     stall: Duration,
     mut report: impl FnMut(i64, &str),
 ) -> Result<String, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前运行环境不支持启动外部 FFmpeg 子进程".into());
+    }
     if cancel.is_cancelled() {
         return Err("合成已取消".into());
     }
@@ -454,6 +457,28 @@ pub(crate) async fn probe(path: &Path, cancel: &CancellationToken) -> Result<Med
 pub async fn capabilities() -> RenderCapabilities {
     let cancel = CancellationToken::new();
     let converter = super::danmaku::check_converter(&cancel).await;
+    let font = crate::tools::render_font().is_some();
+    let ffmpeg_status = crate::tools::ffmpeg_status().await;
+    if !ffmpeg_status.available {
+        let mut error = None;
+        if let Err(ref err) = converter {
+            tracing::warn!(%err, "built-in danmaku converter check failed");
+            error = Some(format!("内置弹幕转换不可用：{err}"));
+        }
+        error = error.or(ffmpeg_status.error).or_else(|| {
+            Some("没有可用的 H.264 编码器，请检查 FFmpeg 与显卡驱动".into())
+        });
+        return RenderCapabilities {
+            available: false,
+            ffmpeg: false,
+            libass: false,
+            libx264: false,
+            danmaku_factory: converter.is_ok(),
+            font,
+            encoders: Vec::new(),
+            error,
+        };
+    }
     let encoders = encoding::capabilities(&cancel).await;
     let mut status = RenderCapabilities {
         available: false,
@@ -463,7 +488,7 @@ pub async fn capabilities() -> RenderCapabilities {
             .iter()
             .any(|encoder| encoder.name == "libx264" && encoder.available),
         danmaku_factory: converter.is_ok(),
-        font: crate::tools::render_font().is_some(),
+        font,
         encoders,
         error: None,
     };
@@ -523,6 +548,34 @@ pub async fn capabilities() -> RenderCapabilities {
     status
 }
 
+pub(crate) async fn probe_dimensions(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u32, u32), String> {
+    let ffmpeg_ok =
+        crate::tools::can_spawn_subprocesses() && crate::tools::ffmpeg_status().await.available;
+    probe_dimensions_with(path, cancel, ffmpeg_ok).await
+}
+
+async fn probe_dimensions_with(
+    path: &Path,
+    cancel: &CancellationToken,
+    ffmpeg_available: bool,
+) -> Result<(u32, u32), String> {
+    if let Ok((width, height)) = super::probe_native::probe_dimensions_async(path).await {
+        return Ok((width, height));
+    }
+    if ffmpeg_available {
+        let media = probe(path, cancel).await?;
+        return Ok((media.width, media.height));
+    }
+    tracing::warn!(
+        path = %path.display(),
+        "无法纯 Rust 解析录像分辨率且当前环境无可用 FFmpeg，弹幕预览回退默认 1920x1080 画布"
+    );
+    Ok((1920, 1080))
+}
+
 pub async fn preview(
     source: &SourceSpan,
     settings: &RenderRecipe,
@@ -538,9 +591,10 @@ pub async fn preview_on_canvas(
     canvas_path: Option<&Path>,
 ) -> Result<AssPreview, String> {
     settings.validate()?;
-    let media = probe(canvas_path.unwrap_or(&source.path), cancel).await?;
-    let width = media.width.div_ceil(2) * 2;
-    let height = media.height.div_ceil(2) * 2;
+    let (raw_width, raw_height) =
+        probe_dimensions(canvas_path.unwrap_or(&source.path), cancel).await?;
+    let width = raw_width.div_ceil(2) * 2;
+    let height = raw_height.div_ceil(2) * 2;
     super::danmaku::generate(source, &settings.danmaku, width, height, cancel).await
 }
 
@@ -804,6 +858,12 @@ async fn render_internal(
     request.settings.validate()?;
     if request.sources.is_empty() {
         return Err("所选范围没有录像".into());
+    }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        return Err(ffmpeg
+            .error
+            .unwrap_or_else(|| "视频合成/遮挡处理需要 FFmpeg，当前环境不可用".into()));
     }
     let mut previous_end = None;
     for source in &request.sources {

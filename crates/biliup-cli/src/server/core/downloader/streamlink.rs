@@ -51,6 +51,12 @@ impl Streamlink {
         mut callback: Box<dyn FnMut(SegmentEvent) + Send + Sync + 'a>,
         download_config: DownloadConfig,
     ) -> AppResult<DownloadStatus> {
+        if !tools::can_spawn_subprocesses() {
+            return Err(AppError::Custom(
+                "当前运行环境不支持外部 streamlink 子进程，请改用内置 Mesio 下载器".into(),
+            )
+            .into());
+        }
         // Streamlink writes the selected stream verbatim. A requested suffix
         // cannot remux it; name the completed file from its actual header.
         let name = download_config.recorder.generate_filename_in(

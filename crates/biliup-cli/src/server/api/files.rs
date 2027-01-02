@@ -11,8 +11,10 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -218,6 +220,7 @@ fn windows_explorer_select_arg(path: &Path) -> Result<std::ffi::OsString, String
     )))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 async fn run_checked(
     command: &mut tokio::process::Command,
     ok: fn(std::process::ExitStatus) -> bool,

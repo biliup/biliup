@@ -87,6 +87,10 @@ pub async fn snapshot() -> GpuSnapshot {
 }
 
 async fn collect() -> GpuSnapshot {
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "macos"),
+        allow(unused_mut)
+    )]
     let mut devices: Vec<GpuDevice> = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -126,6 +130,7 @@ async fn collect() -> GpuSnapshot {
 
     // nvidia-smi also covers NVIDIA devices on Windows, where DRM sysfs is not
     // present. Do not synthesize an NVIDIA entry if its driver tool is absent.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     match nvidia_rows().await {
         Some((rows, error)) => {
             let (encoder_metrics, encoder_error) = match nvidia_encoder_rows().await {
@@ -641,6 +646,9 @@ async fn intel_gpu_top_sample(
     mut cmd: Command,
     limit: Duration,
 ) -> Result<serde_json::Value, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前平台不支持外部 GPU 监测工具".into());
+    }
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -885,10 +893,21 @@ struct NvidiaRow {
     encoder: Option<f64>,
     mem_used: Option<u64>,
     mem_total: Option<u64>,
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "macos"),
+        allow(dead_code)
+    )]
     source_xml: bool,
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 async fn nvidia_rows() -> Option<(Vec<NvidiaRow>, Option<String>)> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return None;
+    }
     let mut cmd = crate::tools::command("nvidia-smi");
     cmd.args([
         "--query-gpu=pci.bus_id,index,name,utilization.gpu,memory.used,memory.total",
@@ -918,7 +937,14 @@ async fn nvidia_rows() -> Option<(Vec<NvidiaRow>, Option<String>)> {
     }
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 async fn nvidia_encoder_rows() -> Result<std::collections::HashMap<String, f64>, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前平台不支持 nvidia-smi".into());
+    }
     let mut cmd = crate::tools::command("nvidia-smi");
     cmd.args(["dmon", "-s", "u", "-c", "1"]);
     if let Ok(bytes) = bounded_command_output(cmd, COMMAND_TIMEOUT).await
@@ -951,6 +977,10 @@ async fn nvidia_encoder_rows() -> Result<std::collections::HashMap<String, f64>,
     }
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 fn lookup_nvidia_encoder(row: &NvidiaRow, metrics: &HashMap<String, f64>) -> Option<f64> {
     metrics
         .get(&format!("pci:{}", normalize_pci_bus(&row.bus_id)?))
@@ -958,7 +988,14 @@ fn lookup_nvidia_encoder(row: &NvidiaRow, metrics: &HashMap<String, f64>) -> Opt
         .copied()
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 async fn nvidia_xml_rows() -> Option<(Vec<NvidiaRow>, Option<String>)> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return None;
+    }
     let mut cmd = crate::tools::command("nvidia-smi");
     cmd.args(["-q", "-x"]);
     let bytes = bounded_command_output(cmd, COMMAND_TIMEOUT).await.ok()?;
@@ -1152,6 +1189,10 @@ fn parse_u64(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 fn append_error(current: Option<String>, next: &str) -> Option<String> {
     Some(match current {
         Some(current) => format!("{current}; {next}"),

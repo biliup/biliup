@@ -31,6 +31,13 @@
   white-space: nowrap;
 }
 
+.metaBar {
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--biliup-border-subtle);
+  font-size: var(--biliup-type-caption);
+  color: var(--biliup-text-tertiary);
+}
+
 .headMeta {
   display: inline-flex;
   flex-wrap: wrap;
@@ -212,6 +219,9 @@
 @media (max-width: 600px) {
   .hideNarrow {
     display: none;
+  }
+  .metaBar {
+    padding: 8px 12px;
   }
   .toolbar {
     padding: 10px 12px;

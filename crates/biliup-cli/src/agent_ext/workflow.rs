@@ -699,6 +699,12 @@ impl WorkflowStepExecutor for DirectProcessStepExecutor {
         if argv.is_empty() {
             return Err("empty step command".to_string());
         }
+        if !crate::tools::can_spawn_subprocesses() {
+            return Err(
+                "external workflow subprocess execution is not supported in this runtime"
+                    .to_string(),
+            );
+        }
         let mut cmd = if argv[0] == "biliup" {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("biliup"));
             let mut c = Command::new(exe);

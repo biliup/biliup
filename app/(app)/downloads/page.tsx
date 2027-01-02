@@ -20,6 +20,7 @@ import {
   ClipboardPaste,
   Clock,
   Download,
+  FileText,
   FileVideo,
   Layers,
   Link2,
@@ -34,11 +35,14 @@ import {
   Upload,
   User,
   Video,
+  X,
   XCircle,
 } from 'lucide-react'
 import PageHeader from '../components/PageHeader'
+import CookieFilePickerButton from '@/app/ui/CookieFilePickerButton'
 import { FormDialog } from '@/app/ui/shell'
 import { useMe } from '@/app/lib/use-me'
+import { useTools } from '@/app/lib/tools'
 import { useIsMobile } from '@/app/lib/useIsMobile'
 import {
   cancelVodTask,
@@ -120,6 +124,7 @@ function getStatusMeta(status: VodTaskStatus | string, stage: string | null) {
 
 export default function DownloadsPage() {
   const { me, can } = useMe()
+  const { tools } = useTools()
   const isMobile = useIsMobile()
   const canControl = can('recording.control')
   const canUpload = can('upload.submit')
@@ -136,6 +141,7 @@ export default function DownloadsPage() {
 
   const [urlInput, setUrlInput] = useState('')
   const [cookieInput, setCookieInput] = useState('')
+  const [cookieFile, setCookieFile] = useState<{ name: string; content: string; summary: string } | null>(null)
   const [filenameInput, setFilenameInput] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [probing, setProbing] = useState(false)
@@ -229,11 +235,12 @@ export default function DownloadsPage() {
     setProbing(true)
     setProbeError(null)
     try {
+      const effectiveCookie = cookieFile?.content ?? (cookieInput.trim() || undefined)
       const info = await probeVod(
         {
           url: cleanUrl,
           page,
-          cookie: cookieInput.trim() || undefined,
+          cookie: effectiveCookie,
         },
         { signal: controller.signal },
       )
@@ -310,12 +317,13 @@ export default function DownloadsPage() {
     if (!targetUrl) return
     setSubmitting(true)
     try {
+      const effectiveCookie = cookieFile?.content ?? (cookieInput.trim() || undefined)
       await createVodTask({
         url: targetUrl,
         format_id: selectedFormat.format_id,
         page: probedInfo.current_page ?? undefined,
         filename: filenameInput.trim() || undefined,
-        cookie: cookieInput.trim() || undefined,
+        cookie: effectiveCookie,
       })
       Toast.success({ content: '已加入下载队列' })
       await mutateTasks()
@@ -456,7 +464,6 @@ export default function DownloadsPage() {
     <>
       <PageHeader
         title="视频下载"
-        description="支持 B 站、YouTube、抖音、TikTok、X、Twitch、快手、小红书、微博等主流平台，单机解析与可选清晰度下载"
         icon={<Download size={20} strokeWidth={1.75} aria-hidden="true" />}
       />
 
@@ -532,20 +539,60 @@ export default function DownloadsPage() {
           {advancedOpen && (
             <div className={styles.advancedPanel}>
               <div className={styles.fieldGroup}>
-                <label htmlFor="vod-cookie-input" className={styles.fieldLabel}>
-                  临时 Cookie（可选）
-                </label>
-                <Input
-                  id="vod-cookie-input"
-                  mode="password"
-                  value={cookieInput}
-                  onChange={setCookieInput}
-                  placeholder="仅本次解析/下载生效，用于 4K、会员或登录可见视频"
-                  showClear
-                  disabled={probing || !canControl}
-                />
+                <div className={styles.fieldHeaderRow}>
+                  <label htmlFor="vod-cookie-input" className={styles.fieldLabel}>
+                    临时 Cookie（可选）
+                  </label>
+                  <CookieFilePickerButton
+                    target="vod"
+                    label="从文件选择"
+                    disabled={probing || !canControl}
+                    onParsed={(parsed, fileName) => {
+                      setCookieFile({
+                        name: fileName,
+                        content: parsed.value,
+                        summary: parsed.summary,
+                      })
+                      setCookieInput('')
+                      Toast.success({ content: `已加载 Cookie 文件：${fileName}` })
+                    }}
+                  />
+                </div>
+                {cookieFile ? (
+                  <div className={styles.cookieFileChip}>
+                    <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <div className={styles.cookieFileInfo}>
+                      <span className={styles.cookieFileName} title={cookieFile.name}>
+                        {cookieFile.name}
+                      </span>
+                      <span className={styles.cookieFileMeta}>{cookieFile.summary}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={styles.cookieFileClear}
+                      aria-label="清除已选 Cookie 文件"
+                      disabled={probing || !canControl}
+                      onClick={() => setCookieFile(null)}
+                    >
+                      <X size={14} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <Input
+                    id="vod-cookie-input"
+                    mode="password"
+                    value={cookieInput}
+                    onChange={(val) => {
+                      setCookieInput(val)
+                      if (cookieFile) setCookieFile(null)
+                    }}
+                    placeholder="粘贴 Cookie 或点右上角从文件管理选择 cookies.txt / cookies.json"
+                    showClear
+                    disabled={probing || !canControl}
+                  />
+                )}
                 <span className={styles.fieldExtra}>
-                  不会明文显示；留空时自动尝试使用服务端已配置的平台凭证。
+                  支持 Netscape cookies.txt、浏览器导出的 JSON 与 biliup cookies.json，自动按链接匹配域名；留空时使用服务端已配置凭证。
                 </span>
               </div>
               <div className={styles.fieldGroup}>
@@ -596,6 +643,11 @@ export default function DownloadsPage() {
                 {platform.display_name}
               </span>
             ))}
+            {tools?.builtin_muxer && !tools.ffmpeg.available ? (
+              <span className={styles.builtinMuxerTag} title="无需 FFmpeg，已由纯 Rust 内置 MP4 封装器原生处理音视频合并">
+                内置纯 Rust MP4 封装
+              </span>
+            ) : null}
           </div>
         </section>
 

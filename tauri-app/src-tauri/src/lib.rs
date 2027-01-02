@@ -43,7 +43,6 @@ const BUNDLED_FFMPEG: [&str; 2] = ["ffmpeg", "ffmpeg.exe"];
 const BUNDLED_FFMPEG: [&str; 2] = ["ffmpeg", "ffmpeg"];
 /// Fonts shared by the danmaku preview and FFmpeg (`render-tools/fonts`).
 /// Danmaku conversion itself is linked into this executable.
-#[cfg(not(target_os = "android"))]
 const BUNDLED_RENDER_TOOLS: &str = "render-tools";
 
 struct Server {
@@ -321,8 +320,10 @@ fn spawn_server_startup_inner(
     set_startup_phase(app, StartupPhase::Starting);
 
     let resource_dir = app.path().resource_dir().ok();
+    let app_data_dir = app.path().app_data_dir().ok();
     let ffmpeg = bundled_ffmpeg(resource_dir.clone());
-    let render_tools = bundled_render_tools(resource_dir);
+    let render_tools =
+        bundled_render_tools(resource_dir, app_data_dir.as_deref().or(Some(data_dir)));
     if let Some(state) = app.try_state::<mobile::RuntimeState>() {
         state.set_paths(data_dir, downloads_dir, ffmpeg.is_some());
     }
@@ -816,6 +817,10 @@ fn start(
         Some(path) => tracing::info!(path = %path.display(), "bundled ffmpeg found"),
         None => tracing::info!("no bundled ffmpeg; using the ffmpeg_path setting or PATH"),
     }
+    match &render_tools {
+        Some(path) => tracing::info!(path = %path.display(), "bundled render tools found"),
+        None => tracing::info!("no bundled render tools directory found"),
+    }
 
     if let Some(legacy_dir) = data_dir::find_legacy_root(legacy_roots) {
         match data_dir::migrate_legacy_data(legacy_dir, data_dir) {
@@ -1102,16 +1107,36 @@ fn bundled_ffmpeg(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
-fn bundled_render_tools(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
+#[cfg(any(target_os = "android", test))]
+fn android_extracted_render_tools(app_data_dir: Option<&Path>) -> Option<PathBuf> {
+    let base = app_data_dir?;
+    // On Android, Tauri's `app.path().app_data_dir()` resolves to `/data/data/<pkg>`
+    // (`Context.dataDir`), while `MainActivity.onCreate` extracts bundled fonts into
+    // `Context.filesDir/render-tools/fonts/` (`<app_data_dir>/files/render-tools/fonts/`).
+    // Check `<app_data_dir>/files/render-tools` first, then fall back to `<app_data_dir>/render-tools`.
+    [
+        base.join("files").join(BUNDLED_RENDER_TOOLS),
+        base.join(BUNDLED_RENDER_TOOLS),
+    ]
+    .into_iter()
+    .find(|dir| dir.join("fonts").is_dir())
+}
+
+fn bundled_render_tools(
+    resource_dir: Option<PathBuf>,
+    app_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     {
         // `app.path().resource_dir()` returns `asset://localhost/` on Android,
-        // which is not a readable filesystem directory.
+        // which is not a readable filesystem directory. `MainActivity.onCreate`
+        // extracts `assets/render-tools/fonts/*` into `<filesDir>/render-tools/fonts/`.
         let _ = resource_dir;
-        None
+        android_extracted_render_tools(app_data_dir)
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = app_data_dir;
         let path = dunce::simplified(&resource_dir?)
             .to_path_buf()
             .join(BUNDLED_RENDER_TOOLS);
@@ -1737,6 +1762,177 @@ mod tests {
         let libffmpeg = native_dir.join("libffmpeg.so");
         fs::write(&libffmpeg, b"").unwrap();
         assert_eq!(mobile::find_existing_ffmpeg(&candidates), Some(libffmpeg));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn android_extracted_render_tools_requires_fonts_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "biliup-android-render-tools-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let files_dir = root.join("files");
+        let res_dir = root.join("resources");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&res_dir).unwrap();
+
+        assert_eq!(android_extracted_render_tools(None), None);
+        assert_eq!(android_extracted_render_tools(Some(&files_dir)), None);
+
+        let render_tools = files_dir.join(BUNDLED_RENDER_TOOLS);
+        fs::create_dir_all(&render_tools).unwrap();
+        // `render-tools/` alone without `fonts/` must not be treated as extracted.
+        assert_eq!(android_extracted_render_tools(Some(&files_dir)), None);
+
+        let fonts_path = render_tools.join("fonts");
+        fs::write(&fonts_path, b"not-a-dir").unwrap();
+        assert_eq!(android_extracted_render_tools(Some(&files_dir)), None);
+        fs::remove_file(&fonts_path).unwrap();
+
+        fs::create_dir_all(&fonts_path).unwrap();
+        fs::write(fonts_path.join("NotoSansSC-Regular.otf"), b"font-bytes").unwrap();
+        assert_eq!(
+            android_extracted_render_tools(Some(&files_dir)),
+            Some(render_tools.clone())
+        );
+        // Real Android passes `Context.dataDir` (`root`), under which `files/render-tools/fonts/` lives.
+        assert_eq!(
+            android_extracted_render_tools(Some(&root)),
+            Some(render_tools.clone())
+        );
+
+        #[cfg(not(target_os = "android"))]
+        {
+            assert_eq!(bundled_render_tools(Some(res_dir.clone()), Some(&files_dir)), None);
+            let bundled = res_dir.join(BUNDLED_RENDER_TOOLS);
+            fs::create_dir_all(bundled.join("fonts")).unwrap();
+            assert_eq!(
+                bundled_render_tools(Some(res_dir.clone()), None),
+                Some(bundled)
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn android_overlay_script_bundles_fonts_and_gates_legacy_jni_packaging() {
+        let root = std::env::temp_dir().join(format!(
+            "biliup-android-overlay-script-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let scratch_src_tauri = root.join("src-tauri");
+        let app_dir = scratch_src_tauri.join("gen/android/app");
+        let app_main = app_dir.join("src/main");
+        let java_dir = app_main.join("java/com/biliup/app");
+        let fonts_src = root.join("fonts-src");
+        let empty_fonts_src = root.join("fonts-empty");
+        fs::create_dir_all(&java_dir).unwrap();
+        fs::create_dir_all(&fonts_src).unwrap();
+        fs::create_dir_all(&empty_fonts_src).unwrap();
+
+        fs::write(
+            app_main.join("AndroidManifest.xml"),
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <application android:label=\"biliup\">\n    </application>\n</manifest>\n",
+        )
+        .unwrap();
+        fs::write(
+            java_dir.join("MainActivity.kt"),
+            "package com.biliup.app\nclass MainActivity : TauriActivity()\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("build.gradle.kts"),
+            "import java.util.Properties\n\nandroid {\n    buildTypes {\n        getByName(\"release\") {\n            isMinifyEnabled = true\n        }\n    }\n}\n\ndependencies {\n}\n",
+        )
+        .unwrap();
+        fs::write(fonts_src.join("NotoSansSC-Regular.otf"), b"fake-cjk-font").unwrap();
+        fs::write(fonts_src.join("NotoEmoji.ttf"), b"fake-emoji").unwrap();
+        fs::write(fonts_src.join("OFL.txt"), b"OFL license").unwrap();
+
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("mobile/android/apply-android-overlays.mjs");
+        let run_overlay = |fonts_dir: &Path| {
+            let output = std::process::Command::new("node")
+                .arg(&script)
+                .env("BILIUP_SRC_TAURI_DIR", &scratch_src_tauri)
+                .env("BILIUP_RENDER_FONTS_DIR", fonts_dir)
+                .output()
+                .expect("failed to run apply-android-overlays.mjs via node");
+            assert!(
+                output.status.success(),
+                "apply-android-overlays.mjs failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        // 1. Standard build (no libffmpeg.so): bundles fonts + manifest, no legacy jniLibs packaging.
+        run_overlay(&fonts_src);
+        let assets_fonts = app_main.join("assets/render-tools/fonts");
+        assert_eq!(
+            fs::read(assets_fonts.join("NotoSansSC-Regular.otf")).unwrap(),
+            b"fake-cjk-font"
+        );
+        assert_eq!(
+            fs::read(assets_fonts.join("NotoEmoji.ttf")).unwrap(),
+            b"fake-emoji"
+        );
+        assert_eq!(
+            fs::read(assets_fonts.join("OFL.txt")).unwrap(),
+            b"OFL license"
+        );
+        let manifest = fs::read_to_string(assets_fonts.join("manifest.txt")).unwrap();
+        assert_eq!(
+            manifest,
+            "NotoEmoji.ttf\t10\nNotoSansSC-Regular.otf\t13\nOFL.txt\t11\n"
+        );
+        let gradle_without_ffmpeg = fs::read_to_string(app_dir.join("build.gradle.kts")).unwrap();
+        assert!(!gradle_without_ffmpeg.contains("useLegacyPackaging"));
+
+        let main_activity = fs::read_to_string(java_dir.join("MainActivity.kt")).unwrap();
+        assert!(main_activity.contains("APP_NATIVE_LIB_DIR"));
+        assert!(main_activity.contains("extractBundledRenderFonts()"));
+        assert!(main_activity.contains("DocumentAnyFileChooserParams"));
+        assert!(main_activity.contains("ACTION_OPEN_DOCUMENT"));
+        assert!(main_activity.contains("FLAG_GRANT_READ_URI_PERMISSION"));
+
+        // 2. Idempotent re-run produces identical gradle and manifest.
+        run_overlay(&fonts_src);
+        assert_eq!(
+            fs::read_to_string(app_dir.join("build.gradle.kts")).unwrap(),
+            gradle_without_ffmpeg
+        );
+        assert_eq!(
+            fs::read_to_string(assets_fonts.join("manifest.txt")).unwrap(),
+            manifest
+        );
+
+        // 3. Optional bundled libffmpeg.so enables jniLibs.useLegacyPackaging = true.
+        let libffmpeg = app_main.join("jniLibs/arm64-v8a/libffmpeg.so");
+        fs::create_dir_all(libffmpeg.parent().unwrap()).unwrap();
+        fs::write(&libffmpeg, b"elf").unwrap();
+        run_overlay(&fonts_src);
+        let gradle_with_ffmpeg = fs::read_to_string(app_dir.join("build.gradle.kts")).unwrap();
+        assert!(gradle_with_ffmpeg.contains("useLegacyPackaging = true"));
+        // Idempotent with libffmpeg.so present.
+        run_overlay(&fonts_src);
+        assert_eq!(
+            fs::read_to_string(app_dir.join("build.gradle.kts")).unwrap(),
+            gradle_with_ffmpeg
+        );
+
+        // 4. Removing libffmpeg.so and fonts restores standard gradle and cleans stale font assets.
+        fs::remove_file(&libffmpeg).unwrap();
+        run_overlay(&empty_fonts_src);
+        assert_eq!(
+            fs::read_to_string(app_dir.join("build.gradle.kts")).unwrap(),
+            gradle_without_ffmpeg
+        );
+        assert!(!assets_fonts.exists());
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

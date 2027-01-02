@@ -53,7 +53,10 @@ function createUnpackedRelease(unpackDir, tag, target, options = {}) {
 
   if (withRenderTools) {
     const destRenderTools = path.join(archiveDir, 'render-tools')
-    fs.cpSync(renderToolsAssets, destRenderTools, { recursive: true })
+    fs.cpSync(renderToolsAssets, destRenderTools, {
+      recursive: true,
+      filter: (src) => !/\.(otf|ttf|ttc)$/i.test(src),
+    })
     const fontsDir = path.join(destRenderTools, 'fonts')
     fs.mkdirSync(fontsDir, { recursive: true })
     for (const font of fonts) {

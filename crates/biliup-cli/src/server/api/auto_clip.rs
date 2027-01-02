@@ -99,6 +99,9 @@ pub struct StatusView {
     pub max_asr_minutes: u64,
     pub max_chat_tokens: u64,
     pub last_test: Option<LastTest>,
+    /// 本机是否有可用的 FFmpeg（音频抽轨与缩略图强依赖）
+    pub ffmpeg_available: bool,
+    pub ffmpeg_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -118,10 +121,13 @@ pub async fn auto_clip_status(
         warn!(%error, "读取自动切片连通性测试结果失败");
         None
     });
+    let ffmpeg = crate::tools::ffmpeg_status().await;
     Json(status_view(
         &current,
         report.as_ref(),
         std::env::var(API_KEY_ENV).ok(),
+        ffmpeg.available,
+        ffmpeg.error,
     ))
 }
 
@@ -129,6 +135,8 @@ fn status_view(
     config: &AutoClipConfig,
     report: Option<&ProbeReport>,
     env_key: Option<String>,
+    ffmpeg_available: bool,
+    ffmpeg_error: Option<String>,
 ) -> StatusView {
     let vision = report
         .filter(|report| report.matches_chat(config))
@@ -161,6 +169,8 @@ fn status_view(
             vision: report.vision.status,
             asr: report.asr.status,
         }),
+        ffmpeg_available,
+        ffmpeg_error,
     }
 }
 

@@ -2,6 +2,7 @@
 import React, { useState } from 'react'
 import useSWR from 'swr'
 import {
+  Banner,
   Button,
   Collapsible,
   Form,
@@ -23,6 +24,7 @@ import {
 } from '@douyinfe/semi-icons'
 import SectionTitle from '../../(app)/components/SectionTitle'
 import { API_BASE, fetcher, handleResponse } from '../../lib/api-streamer'
+import { useTools } from '../../lib/tools'
 import styles from '../../styles/dashboard.module.scss'
 import { FormDialog } from '../shell'
 
@@ -45,6 +47,8 @@ type ProbeReport = {
 
 type AutoClipStatus = {
   key_source: 'env' | 'config' | null
+  ffmpeg_available?: boolean
+  ffmpeg_error?: string | null
 }
 
 export type AutoClipValues = Record<string, unknown> | null | undefined
@@ -169,10 +173,16 @@ const AutoClip: React.FC<Props> = ({ disabled, entity }) => {
   const [confirming, setConfirming] = useState(false)
   const [testing, setTesting] = useState(false)
   const [report, setReport] = useState<ProbeReport | null>(null)
+  const { tools } = useTools()
   const { data: status, mutate: refreshStatus } = useSWR<AutoClipStatus>(
     '/v1/auto-clip/status',
     fetcher,
   )
+  const autoClipFfmpegReady =
+    status?.ffmpeg_available ?? (tools ? tools.capabilities.auto_clip : true)
+  const autoClipFfmpegNotice =
+    status?.ffmpeg_error ||
+    '当前未检测到可用 FFmpeg，自动切片需要提取 16kHz 音频与关键帧，配置可用 FFmpeg 后即可运行。'
 
   const section = (values?.auto_clip ?? {}) as Record<string, any>
   const saved = (entity?.auto_clip ?? {}) as Record<string, any>
@@ -253,6 +263,15 @@ const AutoClip: React.FC<Props> = ({ disabled, entity }) => {
       {/* 折叠时字段仍挂载：空间配置整表覆盖保存，卸载会丢键 */}
       <Collapsible isOpen={open} keepDOM>
         <div id="auto-clip-body" className={styles.autoClipBody}>
+          {!autoClipFfmpegReady ? (
+            <Banner
+              type="warning"
+              fullMode={false}
+              closeIcon={null}
+              style={{ marginBottom: 12 }}
+              description={autoClipFfmpegNotice}
+            />
+          ) : null}
           <Typography.Paragraph type="tertiary" style={{ fontSize: 14 }}>
             用你配置的模型从录像里挑出候选片段（语音转写 + 弹幕 + 截图），接受后才变成切片草稿，不会自动导出或投稿。
             候选在回看页的「候选」里处理；可以在「媒体库」或回看页手动「生成候选」，也可以在直播间编辑里打开

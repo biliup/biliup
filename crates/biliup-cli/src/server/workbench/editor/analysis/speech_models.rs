@@ -69,6 +69,9 @@ pub fn model(id: &str) -> Result<&'static Model, String> {
         .ok_or_else(|| "未知的语音模型".into())
 }
 pub fn binary() -> Option<PathBuf> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return None;
+    }
     if let Some(path) = std::env::var_os("BILIUP_WHISPER_BIN") {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);

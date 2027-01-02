@@ -8,3 +8,4 @@ pub mod live;
 pub mod preview;
 pub mod util;
 pub mod vod;
+pub(crate) mod youtube_native;

@@ -14,8 +14,20 @@ use tokio_util::sync::CancellationToken;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const SUCCESS_TTL: Duration = Duration::from_secs(300);
 const FAILURE_TTL: Duration = Duration::from_secs(30);
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 const DEVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 const DEVICE_QUERY_MAX_BYTES: usize = 4096;
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 const DEVICE_QUERY_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -400,6 +412,9 @@ pub(crate) async fn test_encoder_with_args(
     output_args: &[String],
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err("当前平台不支持外部 FFmpeg 编码器探测".into());
+    }
     if cancel.is_cancelled() {
         return Err("合成已取消".into());
     }
@@ -560,6 +575,10 @@ fn render_nodes(intel_only: bool) -> Vec<String> {
 /// NVIDIA adapter indices are obtained from the driver, then each adapter is
 /// genuinely probed with -gpu. A default-only capability would incorrectly
 /// reject a saved configuration targeting another working adapter.
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 fn parse_nvidia_indexes(text: &str) -> Vec<String> {
     let mut indexes: Vec<u32> = text
         .lines()
@@ -576,6 +595,10 @@ fn parse_nvidia_indexes(text: &str) -> Vec<String> {
     indexes.into_iter().map(|index| index.to_string()).collect()
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 async fn query_nvidia_indexes(
     mut command: Command,
     cancel: &CancellationToken,
@@ -616,10 +639,26 @@ async fn query_nvidia_indexes(
     outcome
 }
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 type DeviceQueryCache = Option<(Instant, Vec<String>)>;
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 static NVIDIA_DEVICES: OnceLock<Mutex<DeviceQueryCache>> = OnceLock::new();
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 static DEVICE_QUERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg_attr(
+    any(target_os = "android", target_os = "ios", target_os = "macos"),
+    allow(dead_code)
+)]
 fn cached_nvidia_indexes() -> Option<Vec<String>> {
     NVIDIA_DEVICES
         .get_or_init(Mutex::default)
@@ -630,7 +669,19 @@ fn cached_nvidia_indexes() -> Option<Vec<String>> {
         .map(|(_, indexes)| indexes.clone())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
 async fn nvidia_indexes(cancel: &CancellationToken) -> Result<Vec<String>, String> {
+    if cancel.is_cancelled() {
+        return Err("合成已取消".into());
+    }
+    Ok(vec![])
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+async fn nvidia_indexes(cancel: &CancellationToken) -> Result<Vec<String>, String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Ok(vec![]);
+    }
     if cancel.is_cancelled() {
         return Err("合成已取消".into());
     }
@@ -762,6 +813,9 @@ pub(super) async fn select(
 }
 
 pub async fn capabilities(cancel: &CancellationToken) -> Vec<EncoderCapability> {
+    if !crate::tools::can_spawn_subprocesses() || !crate::tools::ffmpeg_status().await.available {
+        return vec![];
+    }
     let mut status = vec![];
     for encoder in std::iter::once(VideoEncoder::Libx264).chain(HARDWARE_ORDER) {
         let Ok(candidates) = candidates(encoder, None, cancel).await else {

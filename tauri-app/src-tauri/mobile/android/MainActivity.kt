@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
+import android.system.Os
 import android.util.Base64
 import android.util.Log
 import android.view.View
@@ -76,6 +77,11 @@ class MainActivity : TauriActivity() {
         // Edge-to-edge must be enabled before `super.onCreate` so Android 15/16
         // system bar transparency and light/dark icon contrast work properly.
         enableEdgeToEdge()
+        // Export `nativeLibraryDir` (for optional bundled `libffmpeg.so`) and
+        // extract APK-bundled render fonts into `filesDir/render-tools/fonts/`
+        // before `super.onCreate` spawns Tauri's Rust runtime and server.
+        configureNativeLibDirEnv()
+        extractBundledRenderFonts()
         // Initialize `rustls-platform-verifier` before `super.onCreate` spawns
         // Tauri's Rust runtime and embedded server.
         ensureNativeTlsVerifierInitialized()
@@ -193,6 +199,100 @@ class MainActivity : TauriActivity() {
         val current = runCatching { webView.webChromeClient }.getOrNull() ?: return
         if (current is ForwardingWebChromeClient) return
         webView.webChromeClient = ForwardingWebChromeClient(current)
+    }
+
+    private fun configureNativeLibDirEnv() {
+        val nativeLibDir = applicationInfo?.nativeLibraryDir
+        if (nativeLibDir.isNullOrBlank()) return
+        runCatching {
+            Os.setenv(ENV_APP_NATIVE_LIB_DIR, nativeLibDir, true)
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to export $ENV_APP_NATIVE_LIB_DIR", err)
+        }
+    }
+
+    private fun extractBundledRenderFonts() {
+        try {
+            val assetManager = applicationContext.assets
+            val entries = readBundledRenderFontEntries(assetManager)
+            if (entries.isEmpty()) return
+
+            val targetDir = File(applicationContext.filesDir, RENDER_TOOLS_FONTS_ASSET_DIR)
+            if (!targetDir.exists() && !targetDir.mkdirs()) {
+                Log.w(TAG, "Unable to create render fonts directory: ${targetDir.absolutePath}")
+                return
+            }
+
+            var extractedCount = 0
+            for ((fileName, manifestBytes) in entries) {
+                val assetPath = "$RENDER_TOOLS_FONTS_ASSET_DIR/$fileName"
+                val targetFile = File(targetDir, fileName)
+                val expectedBytes = manifestBytes ?: runCatching {
+                    assetManager.openFd(assetPath).use { it.length }
+                }.getOrNull()
+                if (expectedBytes != null && targetFile.isFile && targetFile.length() == expectedBytes) {
+                    continue
+                }
+                val partFile = File(targetDir, "$fileName.part")
+                try {
+                    assetManager.open(assetPath).use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            input.copyTo(output, BUFFER_SIZE)
+                            output.flush()
+                        }
+                    }
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    extractedCount++
+                } catch (err: Throwable) {
+                    runCatching { partFile.delete() }
+                    Log.w(TAG, "Failed to extract bundled render font asset: $fileName", err)
+                }
+            }
+            if (extractedCount > 0) {
+                Log.i(
+                    TAG,
+                    "Extracted $extractedCount bundled render font asset(s) to ${targetDir.absolutePath}",
+                )
+            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to extract bundled render fonts", err)
+        }
+    }
+
+    private fun readBundledRenderFontEntries(
+        assetManager: android.content.res.AssetManager,
+    ): List<Pair<String, Long?>> {
+        val manifestEntries = runCatching {
+            assetManager.open("$RENDER_TOOLS_FONTS_ASSET_DIR/manifest.txt").bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                val list = mutableListOf<Pair<String, Long?>>()
+                reader.forEachLine { rawLine ->
+                    val line = rawLine.trim()
+                    if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+                    val tabIdx = line.indexOf('\t')
+                    val name = (if (tabIdx >= 0) line.substring(0, tabIdx) else line).trim()
+                    if (!isSafeRenderFontAssetName(name)) return@forEachLine
+                    val size = if (tabIdx >= 0) {
+                        line.substring(tabIdx + 1).trim().toLongOrNull()
+                    } else {
+                        null
+                    }
+                    list.add(name to size)
+                }
+                list
+            }
+        }.getOrNull()
+        if (!manifestEntries.isNullOrEmpty()) {
+            return manifestEntries
+        }
+
+        val listed = runCatching { assetManager.list(RENDER_TOOLS_FONTS_ASSET_DIR) }.getOrNull()
+            ?: return emptyList()
+        return listed
+            .filter { isSafeRenderFontAssetName(it) }
+            .map { it to null }
     }
 
     private fun ensureNativeTlsVerifierInitialized() {
@@ -684,8 +784,13 @@ class MainActivity : TauriActivity() {
                 filePathCallback?.onReceiveValue(null)
                 return true
             }
+            val effectiveParams = if (shouldUseDocumentFilePicker(fileChooserParams)) {
+                DocumentAnyFileChooserParams(fileChooserParams)
+            } else {
+                fileChooserParams
+            }
             return try {
-                delegate.onShowFileChooser(webView, filePathCallback, fileChooserParams)
+                delegate.onShowFileChooser(webView, filePathCallback, effectiveParams)
             } catch (err: Throwable) {
                 Log.e(
                     WEBVIEW_LOG_TAG,
@@ -834,6 +939,29 @@ class MainActivity : TauriActivity() {
         override fun getVideoLoadingProgressView(): View? = delegate.videoLoadingProgressView
     }
 
+    /**
+     * Opens the system Storage Access Framework file manager (`ACTION_OPEN_DOCUMENT`)
+     * with wildcard MIME type so Android OEM document pickers never grey out `.json`, `.cookie`,
+     * `.cookies`, or extensionless text files while returning a readable `content://` URI.
+     */
+    private class DocumentAnyFileChooserParams(
+        private val original: WebChromeClient.FileChooserParams,
+    ) : WebChromeClient.FileChooserParams() {
+        override fun getMode(): Int = original.mode
+        override fun getAcceptTypes(): Array<String> = arrayOf("*/*")
+        override fun isCaptureEnabled(): Boolean = false
+        override fun getTitle(): CharSequence? = original.title
+        override fun getFilenameHint(): String? = original.filenameHint
+        override fun createIntent(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (original.mode == MODE_OPEN_MULTIPLE) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     private class SafeAnyFileChooserParams(
         private val original: WebChromeClient.FileChooserParams,
     ) : WebChromeClient.FileChooserParams() {
@@ -845,6 +973,10 @@ class MainActivity : TauriActivity() {
         override fun createIntent(): Intent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
+            if (original.mode == MODE_OPEN_MULTIPLE) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
 
@@ -852,6 +984,8 @@ class MainActivity : TauriActivity() {
         private const val TAG = "BiliupMainActivity"
         private const val WEBVIEW_LOG_TAG = "BiliupWebView"
         private const val NATIVE_LIB_NAME = "biliup_desktop_lib"
+        private const val ENV_APP_NATIVE_LIB_DIR = "APP_NATIVE_LIB_DIR"
+        private const val RENDER_TOOLS_FONTS_ASSET_DIR = "render-tools/fonts"
         private const val BLOB_BRIDGE_NAME = "__BILIUP_DOWNLOAD_BRIDGE__"
         private const val REQUEST_POST_NOTIFICATIONS = 1001
         private const val CONNECT_TIMEOUT_MS = 15_000
@@ -874,6 +1008,50 @@ class MainActivity : TauriActivity() {
 
         private val downloadExecutor = Executors.newFixedThreadPool(2) { runnable ->
             Thread(runnable, "biliup-download").apply { isDaemon = true }
+        }
+
+        private fun isSafeRenderFontAssetName(name: String): Boolean {
+            if (name.isEmpty() || name.equals("manifest.txt", ignoreCase = true)) return false
+            if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
+            val lower = name.lowercase()
+            return lower.endsWith(".otf") ||
+                lower.endsWith(".ttf") ||
+                lower.endsWith(".ttc") ||
+                lower.endsWith(".txt")
+        }
+
+        private fun shouldUseDocumentFilePicker(
+            params: WebChromeClient.FileChooserParams,
+        ): Boolean {
+            if (params.isCaptureEnabled) return false
+            val tokens = params.acceptTypes
+                ?.flatMap { it.split(',') }
+                ?.map { it.trim().lowercase() }
+                ?.filter { it.isNotEmpty() }
+                ?: emptyList()
+            if (tokens.isEmpty()) return false
+
+            val hasMediaType = tokens.any { token ->
+                token.startsWith("image/") ||
+                    token.startsWith("video/") ||
+                    token.startsWith("audio/") ||
+                    token == ".jpg" ||
+                    token == ".jpeg" ||
+                    token == ".png" ||
+                    token == ".webp" ||
+                    token == ".mp4"
+            }
+            if (hasMediaType) return false
+
+            return tokens.any { token ->
+                token == ".txt" ||
+                    token == ".json" ||
+                    token == ".cookie" ||
+                    token == ".cookies" ||
+                    token == "text/plain" ||
+                    token == "application/json" ||
+                    token == "*/*"
+            }
         }
 
         private fun isLoopbackHost(host: String): Boolean =

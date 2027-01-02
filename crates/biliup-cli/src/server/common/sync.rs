@@ -238,6 +238,14 @@ pub(crate) async fn run_sync_pipeline(
     if upload_config.is_noop_uploader() {
         return Err(AppError::Custom("边录边传不支持 Noop 上传器".into()).into());
     }
+    let ffmpeg = crate::tools::ffmpeg_status().await;
+    if !ffmpeg.available {
+        let reason = ffmpeg.error.unwrap_or_else(|| "找不到 FFmpeg".into());
+        return Err(AppError::Custom(format!(
+            "边录边传需要 FFmpeg，当前不可用：{reason}；请改用内置 Mesio 下载器"
+        ))
+        .into());
+    }
 
     let guard = crate::server::common::upload::observe_context(ctx, "sync", "sync", false);
     if let Some(guard) = &guard {

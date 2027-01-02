@@ -11,6 +11,7 @@ import { downloadFormatPolicy, savedDownloadFormat } from '../lib/download-forma
 import { errorFieldPaths, findInvalidFieldElements } from '../lib/fleet-config'
 import { useMe } from '../lib/use-me'
 import { useAutoClip } from '../lib/auto-clip'
+import { downloaderAvailability, useTools } from '../lib/tools'
 import AfterLiveSwitch from './auto-clip/AfterLiveSwitch'
 import { FormPage } from './shell'
 import ProcessingFlowField, { ProcessingFlowGraph, FLOW_NODES, isInnerNode, type FlowNode } from './ProcessingFlowEditor'
@@ -198,7 +199,27 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
 }) {
   const { values } = useFormState()
   const formApi = useFormApi()
+  const { tools } = useTools()
+  const localTools = fleet ? null : tools
   const downloader = values.override?.downloader ?? inheritedDownloader
+  const downloaderOptions = [
+    { value: 'mesio', base: 'mesio（推荐）' },
+    { value: 'stream-gears', base: 'stream-gears' },
+    { value: 'streamlink', base: 'streamlink' },
+    { value: 'ffmpeg', base: 'FFmpeg（支持转封装）' },
+    { value: 'ffmpeg-internal', base: 'FFmpeg 内部分段（支持转封装）' },
+    { value: 'ffmpeg-external', base: 'FFmpeg 外部分段（支持转封装）' },
+    { value: 'yt-dlp', base: 'yt-dlp' },
+    { value: 'ytarchive', base: 'ytarchive（YouTube 直播）' },
+    { value: 'sync-downloader', base: 'sync-downloader（边录边传）' },
+  ].map(({ value, base }) => {
+    const avail = downloaderAvailability(value, localTools)
+    return {
+      value,
+      label: `${base}${avail.suffix}`,
+      disabled: avail.disabled && values.override?.downloader !== value,
+    }
+  })
   // Without hook permission the API omits per-room overrides, so the effective
   // downloader is unknown. Preserve the saved suffix when editing other fields.
   const formatPolicy = downloadFormatPolicy(hooks ? downloader : undefined, values.url)
@@ -262,17 +283,7 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
       <div hidden={selected !== 'download'} data-flow-node="download">
               {hooks && <Form.Select field="override.downloader" label="下载器" showClear
                 placeholder={inheritedDownloader ? `跟随全局：${inheritedDownloader}` : fleet ? '跟随录制节点设置' : '自动选择'}
-                style={{ width: '100%' }} optionList={[
-                  { value: 'mesio', label: 'mesio' },
-                  { value: 'stream-gears', label: 'stream-gears' },
-                  { value: 'streamlink', label: 'streamlink' },
-                  { value: 'ffmpeg', label: 'FFmpeg（支持转封装）' },
-                  { value: 'ffmpeg-internal', label: 'FFmpeg 内部分段（支持转封装）' },
-                  { value: 'ffmpeg-external', label: 'FFmpeg 外部分段（支持转封装）' },
-                  { value: 'yt-dlp', label: 'yt-dlp' },
-                  { value: 'ytarchive', label: 'ytarchive（YouTube 直播）' },
-                  { value: 'sync-downloader', label: 'sync-downloader（边录边传）' },
-                ]} />}
+                style={{ width: '100%' }} optionList={downloaderOptions} />}
               <div hidden={!formatPolicy.formats.length}>
                 <Form.Select field="format" label="保存后缀（转封装）" showClear
                   disabled={!formatPolicy.formats.length} style={{ width: 200 }}
@@ -333,6 +344,7 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
                 )}
               </ArrayField>
 
+              <div hidden={Boolean(localTools && !localTools.can_spawn_subprocesses)}>
               {hooks ? <ArrayField field="opt_args">
                 {({ add, arrayFields }) => (
                   <Form.Section text="ffmpeg参数">
@@ -366,6 +378,7 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
                 : <Form.Section text="ffmpeg参数">
                   <p className={styles.help}>ffmpeg 参数仅超级管理员可配置，保存时保持原样。</p>
                 </Form.Section>}
+              </div>
       </div>
       <div hidden={selected !== 'upload'} data-flow-node="upload">
         <Form.Select showClear field="upload_streamers_id" label={{ text: '投稿模板', optional: true }}

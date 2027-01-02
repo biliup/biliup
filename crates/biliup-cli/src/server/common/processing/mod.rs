@@ -6,6 +6,7 @@ pub mod engine;
 pub mod gpu;
 pub mod masking;
 pub mod model;
+pub mod probe_native;
 pub mod transcode;
 use crate::server::config::{Config, ConfigPatch};
 use crate::server::infrastructure::models::hook_step::HookStep;

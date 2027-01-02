@@ -186,7 +186,6 @@ const Edit = () => {
   return (
     <FormPage
       title={`编辑投稿模板「${data.template_name}」`}
-      description="修改模板信息并保存"
       back={BACK}
       okText="保存模板"
       onOk={handleSave}

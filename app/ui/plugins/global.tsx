@@ -6,6 +6,8 @@ import { Form, Select, Space, Switch, useFormApi, useFormState } from '@douyinfe
 import { IconUpload, IconDownload } from '@douyinfe/semi-icons'
 import { FileSizeField } from '../FileSizeInput'
 import { SegmentTimeField } from '../SegmentTimeField'
+import { usePathname } from 'next/navigation'
+import { downloaderAvailability, useTools } from '@/app/lib/tools'
 
 /** 打开「投稿后保留录像」时默认保留的小时数 */
 const DEFAULT_RETENTION_HOURS = 24
@@ -19,6 +21,10 @@ const Global: React.FC<Props> = ({ disabled }) => {
   // useFormApi 不订阅表单值变化，切换下拉框后条件渲染不会刷新；useFormState 会
   const { values } = useFormState()
   const formApi = useFormApi()
+  const pathname = usePathname()
+  const { tools } = useTools()
+  const fleetEditor = pathname === '/nodes' || pathname?.startsWith('/nodes/')
+  const localTools = fleetEditor ? null : tools
   const isSyncDownloader = values?.downloader === 'sync-downloader'
   // 开关不是表单字段（整体覆盖保存时不能多出键），状态由小时数推出来：大于 0 即开
   const retentionOn = Number(values?.retention_hours) > 0
@@ -79,12 +85,26 @@ const Global: React.FC<Props> = ({ disabled }) => {
           }}
           showClear={true}
         >
-          <Select.Option value="streamlink">streamlink（hls多线程下载）</Select.Option>
-          <Select.Option value="ffmpeg">ffmpeg</Select.Option>
-          <Select.Option value="stream-gears">stream-gears</Select.Option>
-          <Select.Option value="sync-downloader">sync-downloader（边录边传）</Select.Option>
-          <Select.Option value="ytarchive">ytarchive（仅适用于 Youtube Live）</Select.Option>
-          <Select.Option value="mesio">mesio（默认）</Select.Option>
+          {[
+            { value: 'mesio', base: 'mesio（默认）' },
+            { value: 'stream-gears', base: 'stream-gears' },
+            { value: 'streamlink', base: 'streamlink（hls多线程下载）' },
+            { value: 'ffmpeg', base: 'ffmpeg' },
+            { value: 'sync-downloader', base: 'sync-downloader（边录边传）' },
+            { value: 'ytarchive', base: 'ytarchive（仅适用于 Youtube Live）' },
+          ].map(({ value, base }) => {
+            const avail = downloaderAvailability(value, localTools)
+            return (
+              <Select.Option
+                key={value}
+                value={value}
+                disabled={avail.disabled && values?.downloader !== value}
+              >
+                {base}
+                {avail.suffix}
+              </Select.Option>
+            )
+          })}
         </Form.Select>
         <Form.Input field="recording_dir" label="录像目录（recording_dir）" placeholder="留空使用工作目录" extraText="普通下载器将新录像写入此目录。请先创建或挂载目录；数据库位置不变。" />
         {isSyncDownloader ? (

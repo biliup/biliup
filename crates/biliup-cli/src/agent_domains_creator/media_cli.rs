@@ -50,7 +50,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use url::Url;
 
-const MAX_BOX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const HYPE_KEYWORDS: &[&str] = &[
     "哈哈", "草", "666", "牛", "卧槽", "绝了", "精彩", "高能", "离谱", "笑死", "名场面",
     "燃起来", "神操作", "太强", "翻盘", "wow", "insane", "clutch", "pog", "lmao", "gg",
@@ -341,13 +340,14 @@ async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOu
         MediaAction::Info { file, pure_rust } => {
             let path = expand_path(file);
             ensure_input_file(&path)?;
-            let info = if !pure_rust {
-                match probe_media_ffprobe(&path).await {
-                    Ok(info) => info,
-                    Err(_) => probe_media_pure_rust(&path)?,
+            let info = match probe_media_pure_rust(&path) {
+                Ok(info) => info,
+                Err(pure_err) => {
+                    if pure_rust || !crate::tools::can_spawn_subprocesses() {
+                        return Err(pure_err);
+                    }
+                    probe_media_ffprobe(&path).await.map_err(|_| pure_err)?
                 }
-            } else {
-                probe_media_pure_rust(&path)?
             };
             let dur_str = info
                 .duration_secs
@@ -1255,627 +1255,46 @@ async fn run_inner(args: MediaArgs, ctx: &CreatorContext) -> AppResult<CommandOu
 }
 
 // =============================================================================
-// 纯 Rust 媒体头解析（FLV / MP4 ISO-BMFF / MPEG-TS）
+// 纯 Rust 媒体头解析（FLV / MP4 ISO-BMFF / MPEG-TS，委托共享 probe_native）
 // =============================================================================
 
-/// 纯 Rust 解析媒体文件（支持 FLV、MP4/fMP4/MOV、MPEG-TS），在缺少 `ffprobe` 或移动端下无缝回退。
+/// 纯 Rust 解析媒体文件（支持 FLV、MP4/fMP4/MOV、MPEG-TS），全平台优先使用，无需外部 `ffprobe`。
 pub fn probe_media_pure_rust(path: &Path) -> AppResult<MediaInfo> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| AppError::Custom(format!("读取文件元数据失败 {}: {e}", path.display())))?;
-    let size_bytes = meta.len();
-    let mut file = File::open(path)
-        .map_err(|e| AppError::Custom(format!("打开媒体文件失败 {}: {e}", path.display())))?;
-    let mut magic = [0u8; 16];
-    let n = file
-        .read(&mut magic)
-        .map_err(|e| AppError::Custom(format!("读取文件头失败: {e}")))?;
-    file.seek(SeekFrom::Start(0)).ok();
-
-    if n >= 9 && &magic[0..3] == b"FLV" {
-        return probe_flv_pure_rust(path, &mut file, size_bytes);
-    }
-    if n >= 8
-        && matches!(
-            &magic[4..8],
-            b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"free" | b"wide" | b"skip"
-        )
-    {
-        return probe_mp4_pure_rust(path, &mut file, size_bytes);
-    }
-    if n >= 1 && magic[0] == 0x47 && (size_bytes >= 188) {
-        return probe_ts_pure_rust(path, &mut file, size_bytes);
-    }
-    bail!(AppError::Custom(format!(
-        "纯 Rust 解析器不支持该文件格式（非 FLV/MP4/TS），请安装 ffprobe/FFmpeg: {}",
-        path.display()
-    )));
-}
-
-fn probe_flv_pure_rust(path: &Path, file: &mut File, size_bytes: u64) -> AppResult<MediaInfo> {
-    let mut reader = BufReader::new(file);
-    let mut hdr = [0u8; 9];
-    reader
-        .read_exact(&mut hdr)
-        .map_err(|e| AppError::Custom(format!("读取 FLV 头失败: {e}")))?;
-    let flags = hdr[4];
-    let has_audio = (flags & 0x04) != 0;
-    let has_video = (flags & 0x01) != 0;
-    let data_offset = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as u64;
-    if data_offset < 9 || data_offset > size_bytes {
-        bail!(AppError::Custom("FLV 文件头 data_offset 无效".into()));
-    }
-    reader.seek(SeekFrom::Start(data_offset)).ok();
-
-    let mut prev_size = [0u8; 4];
-    if reader.read_exact(&mut prev_size).is_err() {
-        return Ok(MediaInfo {
-            path: path.display().to_string(),
-            size_bytes,
-            container: "flv".into(),
-            duration_secs: None,
-            width: None,
-            height: None,
-            bitrate_kbps: None,
-            keyframes: Some(0),
-            streams: Vec::new(),
-            parser: "pure-rust-flv".into(),
-        });
-    }
-
-    let mut min_ts: Option<u32> = None;
-    let mut max_ts: u32 = 0;
-    let mut video_codec: Option<String> = None;
-    let mut audio_codec: Option<String> = None;
-    let mut keyframes = 0usize;
-    let mut meta_duration: Option<f64> = None;
-    let mut meta_width: Option<u32> = None;
-    let mut meta_height: Option<u32> = None;
-    let mut meta_fps: Option<f64> = None;
-    let mut meta_vbitrate: Option<u64> = None;
-    let mut meta_abitrate: Option<u64> = None;
-
-    let mut pos = data_offset + 4;
-    let mut tag_hdr = [0u8; TAG_HEADER_SIZE];
-    while pos + (TAG_HEADER_SIZE + PREV_TAG_SIZE_FIELD_SIZE) as u64 <= size_bytes {
-        if reader.read_exact(&mut tag_hdr).is_err() {
-            break;
-        }
-        let Ok(parsed) = parse_tag_header_bytes(tag_hdr) else {
-            break;
-        };
-        let data_size = parsed.data_size as u64;
-        if pos + TAG_HEADER_SIZE as u64 + data_size > size_bytes {
-            break;
-        }
-
-        match parsed.tag_type {
-            FlvTagType::ScriptData => {
-                if data_size <= 1024 * 1024 {
-                    let mut payload = vec![0u8; data_size as usize];
-                    if reader.read_exact(&mut payload).is_ok() {
-                        parse_flv_amf0_metadata(
-                            &payload,
-                            &mut meta_duration,
-                            &mut meta_width,
-                            &mut meta_height,
-                            &mut meta_fps,
-                            &mut meta_vbitrate,
-                            &mut meta_abitrate,
-                        );
-                    }
-                } else {
-                    let _ = reader.seek(SeekFrom::Current(data_size as i64));
-                }
-            }
-            FlvTagType::Video => {
-                min_ts = Some(min_ts.map_or(parsed.timestamp_ms, |m| m.min(parsed.timestamp_ms)));
-                max_ts = max_ts.max(parsed.timestamp_ms);
-                let peek_len = data_size.min(8) as usize;
-                let mut peek = [0u8; 8];
-                if peek_len > 0 && reader.read_exact(&mut peek[..peek_len]).is_ok() {
-                    let first = peek[0];
-                    let enhanced = (first & 0x80) != 0;
-                    if enhanced {
-                        let frame_type = (first >> 4) & 0x07;
-                        if frame_type == 1 && (first & 0x0F) != 0 {
-                            keyframes += 1;
-                        }
-                        if video_codec.is_none() && peek_len >= 5 {
-                            video_codec = Some(
-                                String::from_utf8_lossy(&peek[1..5])
-                                    .trim()
-                                    .to_ascii_uppercase(),
-                            );
-                        }
-                    } else {
-                        let frame_type = (first >> 4) & 0x0F;
-                        let codec_id = first & 0x0F;
-                        if frame_type == 1 && (peek_len < 2 || peek[1] != 0) {
-                            keyframes += 1;
-                        }
-                        if video_codec.is_none() {
-                            video_codec = Some(
-                                match codec_id {
-                                    7 => "AVC/H.264",
-                                    12 => "HEVC/H.265",
-                                    4 | 5 => "VP6",
-                                    2 => "H.263",
-                                    _ => "VIDEO",
-                                }
-                                .to_string(),
-                            );
-                        }
-                    }
-                }
-                let rem = data_size.saturating_sub(peek_len as u64);
-                if rem > 0 {
-                    let _ = reader.seek(SeekFrom::Current(rem as i64));
-                }
-            }
-            FlvTagType::Audio => {
-                min_ts = Some(min_ts.map_or(parsed.timestamp_ms, |m| m.min(parsed.timestamp_ms)));
-                max_ts = max_ts.max(parsed.timestamp_ms);
-                if data_size > 0 {
-                    let mut b0 = [0u8; 1];
-                    if reader.read_exact(&mut b0).is_ok() && audio_codec.is_none() {
-                        let sound_fmt = (b0[0] >> 4) & 0x0F;
-                        audio_codec = Some(
-                            match sound_fmt {
-                                10 => "AAC",
-                                2 => "MP3",
-                                13 => "Opus",
-                                0 | 3 => "PCM",
-                                _ => "AUDIO",
-                            }
-                            .to_string(),
-                        );
-                    }
-                    if data_size > 1 {
-                        let _ = reader.seek(SeekFrom::Current((data_size - 1) as i64));
-                    }
-                }
-            }
-            FlvTagType::Unknown(_) => {
-                let _ = reader.seek(SeekFrom::Current(data_size as i64));
-            }
-        }
-
-        if reader.read_exact(&mut prev_size).is_err() {
-            break;
-        }
-        pos += (TAG_HEADER_SIZE + PREV_TAG_SIZE_FIELD_SIZE) as u64 + data_size;
-    }
-
-    let duration_secs = meta_duration.filter(|d| d.is_finite() && *d > 0.0).or_else(|| {
-        min_ts.map(|min| max_ts.saturating_sub(min) as f64 / 1000.0)
-    });
-    let mut streams = Vec::new();
-    if has_video || video_codec.is_some() {
-        streams.push(MediaStreamInfo {
-            kind: "video".into(),
-            codec: video_codec.unwrap_or_else(|| "unknown".into()),
-            width: meta_width,
-            height: meta_height,
-            fps: meta_fps,
-            bitrate_kbps: meta_vbitrate,
-            sample_rate: None,
-            channels: None,
-        });
-    }
-    if has_audio || audio_codec.is_some() {
-        streams.push(MediaStreamInfo {
-            kind: "audio".into(),
-            codec: audio_codec.unwrap_or_else(|| "unknown".into()),
-            width: None,
-            height: None,
-            fps: None,
-            bitrate_kbps: meta_abitrate,
-            sample_rate: None,
-            channels: None,
-        });
-    }
-    let bitrate_kbps = duration_secs
-        .filter(|&d| d > 0.1)
-        .map(|d| ((size_bytes as f64 * 8.0) / d / 1000.0).round() as u64);
-
+    let native = crate::server::common::processing::probe_native::probe_file(path)
+        .map_err(AppError::Custom)?;
     Ok(MediaInfo {
-        path: path.display().to_string(),
-        size_bytes,
-        container: "flv".into(),
-        duration_secs,
-        width: meta_width,
-        height: meta_height,
-        bitrate_kbps,
-        keyframes: Some(keyframes),
-        streams,
-        parser: "pure-rust-flv".into(),
-    })
-}
-
-fn parse_flv_amf0_metadata(
-    data: &[u8],
-    duration: &mut Option<f64>,
-    width: &mut Option<u32>,
-    height: &mut Option<u32>,
-    fps: &mut Option<f64>,
-    vbitrate: &mut Option<u64>,
-    abitrate: &mut Option<u64>,
-) {
-    // 扫描 AMF0 字符串键 + Number(0x00) 8字节 IEEE754 double，容错处理 ECMA Array 与 Object。
-    let extract_num = |key: &[u8]| -> Option<f64> {
-        let klen = (key.len() as u16).to_be_bytes();
-        let mut pat = Vec::with_capacity(2 + key.len() + 1);
-        pat.extend_from_slice(&klen);
-        pat.extend_from_slice(key);
-        pat.push(0x00); // AMF0 Number marker
-        let idx = data.windows(pat.len()).position(|w| w == pat.as_slice())?;
-        let start = idx + pat.len();
-        let bytes: [u8; 8] = data.get(start..start + 8)?.try_into().ok()?;
-        let val = f64::from_be_bytes(bytes);
-        val.is_finite().then_some(val)
-    };
-    if let Some(d) = extract_num(b"duration").filter(|&v| v > 0.0) {
-        *duration = Some(d);
-    }
-    if let Some(w) = extract_num(b"width").filter(|&v| v > 0.0) {
-        *width = Some(w.round() as u32);
-    }
-    if let Some(h) = extract_num(b"height").filter(|&v| v > 0.0) {
-        *height = Some(h.round() as u32);
-    }
-    if let Some(f) = extract_num(b"framerate").filter(|&v| v > 0.0) {
-        *fps = Some(f);
-    }
-    if let Some(vb) = extract_num(b"videodatarate").filter(|&v| v > 0.0) {
-        *vbitrate = Some(vb.round() as u64);
-    }
-    if let Some(ab) = extract_num(b"audiodatarate").filter(|&v| v > 0.0) {
-        *abitrate = Some(ab.round() as u64);
-    }
-}
-
-fn probe_mp4_pure_rust(path: &Path, file: &mut File, size_bytes: u64) -> AppResult<MediaInfo> {
-    let mut offset = 0u64;
-    let mut container = "mp4".to_string();
-    let mut moov_bytes: Option<Vec<u8>> = None;
-    let mut fragmented = false;
-
-    while offset + 8 <= size_bytes {
-        let Some((box_type, header_len, box_size)) = read_mp4_box_header(file, offset, size_bytes)
-        else {
-            break;
-        };
-        let payload_len = box_size.saturating_sub(header_len);
-        match &box_type {
-            b"ftyp" if payload_len >= 4 && payload_len <= 1024 => {
-                let mut buf = vec![0u8; payload_len as usize];
-                if file.seek(SeekFrom::Start(offset + header_len)).is_ok()
-                    && file.read_exact(&mut buf).is_ok()
-                {
-                    let brand = String::from_utf8_lossy(&buf[0..4]).trim().to_string();
-                    if !brand.is_empty() {
-                        container = format!("mp4 ({brand})");
-                    }
-                }
-            }
-            b"moov" if payload_len <= MAX_BOX_SCAN_BYTES => {
-                let mut buf = vec![0u8; payload_len as usize];
-                if file.seek(SeekFrom::Start(offset + header_len)).is_ok()
-                    && file.read_exact(&mut buf).is_ok()
-                {
-                    moov_bytes = Some(buf);
-                }
-            }
-            b"moof" => {
-                fragmented = true;
-            }
-            _ => {}
-        }
-        if box_size == 0 {
-            break;
-        }
-        offset = offset.saturating_add(box_size);
-    }
-
-    let mut duration_secs: Option<f64> = None;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut streams: Vec<MediaStreamInfo> = Vec::new();
-    let mut keyframes: Option<usize> = None;
-
-    if let Some(moov) = moov_bytes.as_deref() {
-        for (btype, payload) in iter_mp4_boxes(moov) {
-            match btype {
-                b"mvhd" => {
-                    if let Some(dur) = parse_mvhd_duration(payload) {
-                        duration_secs = Some(dur);
-                    }
-                }
-                b"trak" => {
-                    if let Some((stream, kf_count)) = parse_mp4_trak(payload) {
-                        if stream.kind == "video" {
-                            width = width.or(stream.width);
-                            height = height.or(stream.height);
-                            if kf_count.is_some() {
-                                keyframes = kf_count;
-                            }
-                        }
-                        streams.push(stream);
-                    }
-                }
-                b"mvex" => {
-                    fragmented = true;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if fragmented && !container.contains("fmp4") {
-        container = format!("{container} [fragmented]");
-    }
-    let bitrate_kbps = duration_secs
-        .filter(|&d| d > 0.1)
-        .map(|d| ((size_bytes as f64 * 8.0) / d / 1000.0).round() as u64);
-
-    Ok(MediaInfo {
-        path: path.display().to_string(),
-        size_bytes,
-        container,
-        duration_secs,
-        width,
-        height,
-        bitrate_kbps,
-        keyframes,
-        streams,
-        parser: "pure-rust-mp4".into(),
-    })
-}
-
-fn read_mp4_box_header(file: &mut File, offset: u64, file_len: u64) -> Option<([u8; 4], u64, u64)> {
-    if offset + 8 > file_len {
-        return None;
-    }
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut hdr = [0u8; 8];
-    file.read_exact(&mut hdr).ok()?;
-    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
-    if size32 == 1 {
-        if offset + 16 > file_len {
-            return None;
-        }
-        let mut ext = [0u8; 8];
-        file.read_exact(&mut ext).ok()?;
-        let size64 = u64::from_be_bytes(ext);
-        if size64 < 16 || offset.saturating_add(size64) > file_len {
-            return None;
-        }
-        Some((box_type, 16, size64))
-    } else if size32 == 0 {
-        Some((box_type, 8, file_len.saturating_sub(offset)))
-    } else if size32 < 8 || offset.saturating_add(size32) > file_len {
-        None
-    } else {
-        Some((box_type, 8, size32))
-    }
-}
-
-fn iter_mp4_boxes(buf: &[u8]) -> Vec<(&[u8; 4], &[u8])> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 8 <= buf.len() {
-        let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        let btype: &[u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap();
-        let (hdr_len, total_len) = if size32 == 1 {
-            if pos + 16 > buf.len() {
-                break;
-            }
-            let s64 = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap());
-            let Ok(s) = usize::try_from(s64) else {
-                break;
-            };
-            (16, s)
-        } else if size32 == 0 {
-            (8, buf.len() - pos)
-        } else {
-            (8, size32)
-        };
-        if total_len < hdr_len || pos.saturating_add(total_len) > buf.len() {
-            break;
-        }
-        out.push((btype, &buf[pos + hdr_len..pos + total_len]));
-        pos += total_len;
-    }
-    out
-}
-
-fn parse_mvhd_duration(payload: &[u8]) -> Option<f64> {
-    let version = *payload.first()?;
-    if version == 0 && payload.len() >= 20 {
-        let timescale = u32::from_be_bytes(payload[12..16].try_into().ok()?);
-        let duration = u32::from_be_bytes(payload[16..20].try_into().ok()?);
-        (timescale > 0 && duration > 0).then(|| duration as f64 / timescale as f64)
-    } else if version == 1 && payload.len() >= 32 {
-        let timescale = u32::from_be_bytes(payload[20..24].try_into().ok()?);
-        let duration = u64::from_be_bytes(payload[24..32].try_into().ok()?);
-        (timescale > 0 && duration > 0).then(|| duration as f64 / timescale as f64)
-    } else {
-        None
-    }
-}
-
-fn parse_mp4_trak(trak: &[u8]) -> Option<(MediaStreamInfo, Option<usize>)> {
-    let mut tkhd_w: Option<u32> = None;
-    let mut tkhd_h: Option<u32> = None;
-    let mut kind = String::new();
-    let mut codec = String::new();
-    let mut stsd_w: Option<u32> = None;
-    let mut stsd_h: Option<u32> = None;
-    let mut sample_rate: Option<u32> = None;
-    let mut channels: Option<u32> = None;
-    let mut keyframe_count: Option<usize> = None;
-
-    for (btype, payload) in iter_mp4_boxes(trak) {
-        match btype {
-            b"tkhd" => {
-                if let Some(&ver) = payload.first() {
-                    let wh_off = if ver == 1 { 88 } else { 76 };
-                    if payload.len() >= wh_off + 8 {
-                        let w = u32::from_be_bytes(payload[wh_off..wh_off + 4].try_into().unwrap())
-                            >> 16;
-                        let h = u32::from_be_bytes(
-                            payload[wh_off + 4..wh_off + 8].try_into().unwrap(),
-                        ) >> 16;
-                        if w > 0 {
-                            tkhd_w = Some(w);
-                        }
-                        if h > 0 {
-                            tkhd_h = Some(h);
-                        }
-                    }
-                }
-            }
-            b"mdia" => {
-                for (mtype, mpay) in iter_mp4_boxes(payload) {
-                    match mtype {
-                        b"hdlr" if mpay.len() >= 12 => {
-                            kind = match &mpay[8..12] {
-                                b"vide" => "video".into(),
-                                b"soun" => "audio".into(),
-                                b"subt" | b"sbtl" | b"text" => "subtitle".into(),
-                                other => String::from_utf8_lossy(other).into_owned(),
-                            };
-                        }
-                        b"minf" => {
-                            for (itype, ipay) in iter_mp4_boxes(mpay) {
-                                if itype == b"stbl" {
-                                    for (stype, spay) in iter_mp4_boxes(ipay) {
-                                        if stype == b"stsd" && spay.len() >= 16 {
-                                            // FullBox: 4 bytes version/flags + 4 bytes entry_count
-                                            if let Some((entry_fourcc, entry_pay)) =
-                                                iter_mp4_boxes(&spay[8..]).into_iter().next()
-                                            {
-                                                codec = String::from_utf8_lossy(entry_fourcc)
-                                                    .into_owned();
-                                                if entry_pay.len() >= 28 {
-                                                    let w = u16::from_be_bytes(
-                                                        entry_pay[24..26].try_into().unwrap(),
-                                                    ) as u32;
-                                                    let h = u16::from_be_bytes(
-                                                        entry_pay[26..28].try_into().unwrap(),
-                                                    ) as u32;
-                                                    if w > 0 && h > 0 {
-                                                        stsd_w = Some(w);
-                                                        stsd_h = Some(h);
-                                                    }
-                                                }
-                                                if entry_pay.len() >= 28 && kind == "audio" {
-                                                    let ch = u16::from_be_bytes(
-                                                        entry_pay[16..18].try_into().unwrap(),
-                                                    ) as u32;
-                                                    let sr = u32::from_be_bytes(
-                                                        entry_pay[24..28].try_into().unwrap(),
-                                                    ) >> 16;
-                                                    if ch > 0 {
-                                                        channels = Some(ch);
-                                                    }
-                                                    if sr > 0 {
-                                                        sample_rate = Some(sr);
-                                                    }
-                                                }
-                                            }
-                                        } else if stype == b"stss" && spay.len() >= 8 {
-                                            let cnt = u32::from_be_bytes(
-                                                spay[4..8].try_into().unwrap(),
-                                            ) as usize;
-                                            keyframe_count = Some(cnt);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if kind.is_empty() && codec.is_empty() {
-        return None;
-    }
-    let width = if kind == "video" {
-        tkhd_w.or(stsd_w)
-    } else {
-        None
-    };
-    let height = if kind == "video" {
-        tkhd_h.or(stsd_h)
-    } else {
-        None
-    };
-    Some((
-        MediaStreamInfo {
-            kind: if kind.is_empty() {
-                "unknown".into()
-            } else {
-                kind
-            },
-            codec: if codec.is_empty() {
-                "unknown".into()
-            } else {
-                codec
-            },
-            width,
-            height,
-            fps: None,
-            bitrate_kbps: None,
-            sample_rate,
-            channels,
-        },
-        keyframe_count,
-    ))
-}
-
-fn probe_ts_pure_rust(path: &Path, file: &mut File, size_bytes: u64) -> AppResult<MediaInfo> {
-    let mut buf = vec![0u8; size_bytes.min(2 * 1024 * 1024) as usize];
-    let n = file.read(&mut buf).unwrap_or(0);
-    let mut sync_packets = 0usize;
-    let mut pos = 0usize;
-    while pos + 188 <= n {
-        if buf[pos] == 0x47 {
-            sync_packets += 1;
-            pos += 188;
-        } else {
-            pos += 1;
-        }
-    }
-    Ok(MediaInfo {
-        path: path.display().to_string(),
-        size_bytes,
-        container: "mpegts".into(),
-        duration_secs: None,
-        width: None,
-        height: None,
-        bitrate_kbps: None,
-        keyframes: None,
-        streams: vec![MediaStreamInfo {
-            kind: "transport".into(),
-            codec: format!("mpegts ({sync_packets} packets sampled)"),
-            width: None,
-            height: None,
-            fps: None,
-            bitrate_kbps: None,
-            sample_rate: None,
-            channels: None,
-        }],
-        parser: "pure-rust-ts".into(),
+        path: native.path,
+        size_bytes: native.size_bytes,
+        container: native.container,
+        duration_secs: native.duration_secs,
+        width: native.width,
+        height: native.height,
+        bitrate_kbps: native.bitrate_kbps,
+        keyframes: native.keyframes,
+        streams: native
+            .streams
+            .into_iter()
+            .map(|s| MediaStreamInfo {
+                kind: s.kind,
+                codec: s.codec,
+                width: s.width,
+                height: s.height,
+                fps: s.fps,
+                bitrate_kbps: s.bitrate_kbps,
+                sample_rate: s.sample_rate,
+                channels: s.channels,
+            })
+            .collect(),
+        parser: native.parser,
     })
 }
 
 async fn probe_media_ffprobe(path: &Path) -> AppResult<MediaInfo> {
+    if !crate::tools::can_spawn_subprocesses() {
+        bail!(AppError::Custom(
+            "当前运行环境不支持运行 ffprobe 子进程，已仅使用内置纯 Rust 解析器".into()
+        ));
+    }
     let ffprobe = locate_ffprobe();
     let output = command(&ffprobe)
         .args([
@@ -2323,6 +1742,11 @@ pub fn extract_keyframes_pure_rust(path: &Path) -> AppResult<Vec<KeyframePoint>>
 }
 
 async fn extract_keyframes_ffprobe(path: &Path) -> AppResult<Vec<KeyframePoint>> {
+    if !crate::tools::can_spawn_subprocesses() {
+        bail!(AppError::Custom(
+            "当前运行环境不支持运行 ffprobe 子进程提取关键帧".into()
+        ));
+    }
     let ffprobe = locate_ffprobe();
     let output = command(&ffprobe)
         .args([
@@ -2853,6 +2277,11 @@ async fn run_ffmpeg_args(args: &[String]) -> AppResult<()> {
 }
 
 async fn run_ffmpeg_args_in_dir(args: &[String], cwd: Option<&Path>) -> AppResult<()> {
+    if !crate::tools::can_spawn_subprocesses() {
+        bail!(AppError::Custom(
+            "当前运行环境不支持启动外部 FFmpeg 子进程".into()
+        ));
+    }
     let mut cmd = ffmpeg_command();
     if let Some(dir) = cwd {
         cmd.current_dir(dir);

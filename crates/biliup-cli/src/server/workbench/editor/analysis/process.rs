@@ -48,6 +48,9 @@ pub(super) fn spawn_piped(
     command: &mut Command,
     start_err: &str,
 ) -> Result<(Child, ChildStdout, ChildStderr), String> {
+    if !crate::tools::can_spawn_subprocesses() {
+        return Err(format!("{start_err}：当前运行环境不支持启动外部子进程"));
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

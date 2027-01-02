@@ -19,13 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -418,17 +419,23 @@ impl TwitchLive {
 }
 
 struct TwitchVideosLive {
+    client: Client,
     url: String,
     name: String,
     twitch_auth_token: Option<String>,
+    gql_url: String,
+    used_ytdlp: AtomicBool,
 }
 
 impl TwitchVideosLive {
     fn new(request: LiveRequest) -> Self {
         Self {
+            client: request.client,
             url: request.url,
             name: request.name,
             twitch_auth_token: request.credentials.twitch_cookie,
+            gql_url: GQL_URL.to_string(),
+            used_ytdlp: AtomicBool::new(false),
         }
     }
 
@@ -462,7 +469,11 @@ impl TwitchVideosLive {
                 platform: "twitch".to_string(),
                 stream_headers: HashMap::new(),
                 danmaku: None,
-                downloader_hint: DownloaderHint::YtDlp,
+                downloader_hint: if self.used_ytdlp.load(Ordering::Relaxed) {
+                    DownloaderHint::YtDlp
+                } else {
+                    DownloaderHint::NativeVod
+                },
                 runtime_options: Some(RuntimeOptions::YtDlp(YtDlpOptions {
                     webpage_url: selection.webpage_url,
                     download_url: selection.download_url,
@@ -482,11 +493,46 @@ impl TwitchVideosLive {
         })
     }
 
-    /// 运行 yt-dlp 提取信息。`flat` 为 true 时用于 /videos 列表页，
-    /// 以 `--flat-playlist` 惰性枚举条目（对应 Python 版 process=False）；
-    /// 为 false 时对单个条目做完整提取。
+    /// 全平台统一优先走纯 Rust Twitch GQL 解析视频 / 剪辑列表；
+    /// 仅当 URL 不在 GQL 覆盖范围或 GQL 请求失败且当前环境允许外部子进程时，才可选回退 `yt-dlp`。
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
         let url = validate_external_http_url(url)?;
+
+        if parse_twitch_videos_url(url).is_some() {
+            match self.extract_info_gql(url).await {
+                Ok(val) => return Ok(val),
+                Err(gql_err) => {
+                    if !tools::can_spawn_subprocesses() {
+                        return Err(gql_err);
+                    }
+                    debug!(
+                        url,
+                        error = %gql_err,
+                        "纯 Rust Twitch GQL 视频列表查询失败，尝试回退 yt-dlp"
+                    );
+                    return match self.extract_info_ytdlp(url, flat).await {
+                        Ok(Some(val)) => {
+                            self.used_ytdlp.store(true, Ordering::Relaxed);
+                            Ok(Some(val))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(_) => Err(gql_err),
+                    };
+                }
+            }
+        }
+
+        if !tools::can_spawn_subprocesses() {
+            return Ok(None);
+        }
+        let val = self.extract_info_ytdlp(url, flat).await?;
+        if val.is_some() {
+            self.used_ytdlp.store(true, Ordering::Relaxed);
+        }
+        Ok(val)
+    }
+
+    async fn extract_info_ytdlp(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
         let mut auth_token = effective_auth_token(self.twitch_auth_token.as_deref());
         loop {
             let cookie_file = match auth_token.as_deref() {
@@ -495,9 +541,23 @@ impl TwitchVideosLive {
             };
             let mut command = Self::build_ytdlp_command(url, flat, cookie_file.as_deref())?;
 
-            let output = command.output().await.map_err(|err| {
-                LiveError::custom(format!("运行 yt-dlp 获取 Twitch 视频信息失败: {err}"))
-            })?;
+            let output = match command.output().await {
+                Ok(output) => output,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    debug!(url, "未检测到可用的 yt-dlp，跳过 Twitch 外部回退");
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(LiveError::custom(format!(
+                        "运行 yt-dlp 获取 Twitch 视频信息失败: {err}"
+                    )));
+                }
+            };
             if output.status.success() {
                 return parse_ytdlp_stdout(&output.stdout);
             }
@@ -511,6 +571,85 @@ impl TwitchVideosLive {
             }
             return Ok(None);
         }
+    }
+
+    /// 纯 Rust Twitch GQL 频道视频 / 剪辑列表查询，返回 yt-dlp 兼容的 playlist JSON。
+    async fn extract_info_gql(&self, url: &str) -> LiveResult<Option<Value>> {
+        let Some((login, tab)) = parse_twitch_videos_url(url) else {
+            return Ok(None);
+        };
+
+        let body = match &tab {
+            TwitchVideosTab::Videos { broadcast_type } => json!({
+                "query": r#"
+                    query ChannelVideos($login: String!, $first: Int!, $type: BroadcastType) {
+                        user(login: $login) {
+                            videos(first: $first, type: $type, sort: TIME) {
+                                edges {
+                                    node {
+                                        id
+                                        title
+                                        createdAt
+                                        previewThumbnailURL(width: 640, height: 360)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                "#,
+                "variables": {
+                    "login": login,
+                    "first": 20,
+                    "type": broadcast_type,
+                }
+            }),
+            TwitchVideosTab::Clips { period } => json!({
+                "query": r#"
+                    query ChannelClips($login: String!, $first: Int!, $period: ClipsPeriod!) {
+                        user(login: $login) {
+                            clips(first: $first, criteria: { period: $period }) {
+                                edges {
+                                    node {
+                                        id
+                                        slug
+                                        title
+                                        url
+                                        createdAt
+                                        thumbnailURL
+                                    }
+                                }
+                            }
+                        }
+                    }
+                "#,
+                "variables": {
+                    "login": login,
+                    "first": 20,
+                    "period": period,
+                }
+            }),
+        };
+
+        let gql = post_gql_value(
+            &self.client,
+            &self.gql_url,
+            self.twitch_auth_token.as_deref(),
+            &body,
+        )
+        .await?;
+
+        let entries = match tab {
+            TwitchVideosTab::Videos { .. } => parse_gql_video_entries(&gql),
+            TwitchVideosTab::Clips { .. } => parse_gql_clip_entries(&gql, &login),
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(json!({
+            "_type": "playlist",
+            "entries": entries,
+        })))
     }
 
     fn build_ytdlp_command(
@@ -578,6 +717,9 @@ impl TwitchVideosLive {
             Some(url) => validate_external_http_url(&url)?.to_string(),
             None => validate_external_http_url(&self.url)?.to_string(),
         };
+        if entry.get("_type").and_then(Value::as_str) == Some("video") {
+            return Ok(entry.clone());
+        }
         Ok(self
             .extract_info(&url, false)
             .await?
@@ -709,6 +851,194 @@ async fn post_gql_batch(
         }
         return serde_json::from_value(body)
             .map_err(|err| LiveError::custom(format!("解析 Twitch GQL 批量响应失败: {err}")));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TwitchVideosTab {
+    Videos { broadcast_type: Option<&'static str> },
+    Clips { period: &'static str },
+}
+
+fn parse_twitch_videos_url(raw: &str) -> Option<(String, TwitchVideosTab)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let login = segments.first()?.trim().to_ascii_lowercase();
+    if login.is_empty()
+        || !login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let section = segments.get(1).copied().unwrap_or("videos").to_ascii_lowercase();
+    let filter_param = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("filter"))
+        .map(|(_, v)| v.to_ascii_lowercase());
+    let range_param = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+        .map(|(_, v)| v.to_ascii_lowercase());
+
+    if section == "clips" || filter_param.as_deref() == Some("clips") {
+        let period = match range_param.as_deref() {
+            Some("24hr" | "1d" | "day") => "LAST_DAY",
+            Some("30d" | "month") => "LAST_MONTH",
+            Some("all") => "ALL_TIME",
+            _ => "LAST_WEEK",
+        };
+        return Some((login, TwitchVideosTab::Clips { period }));
+    }
+
+    let broadcast_type = match filter_param.as_deref() {
+        Some("archives" | "past_broadcasts") => Some("ARCHIVE"),
+        Some("highlights") => Some("HIGHLIGHT"),
+        Some("uploads") => Some("UPLOAD"),
+        _ => None,
+    };
+    Some((login, TwitchVideosTab::Videos { broadcast_type }))
+}
+
+fn sanitize_twitch_thumbnail(raw: &str) -> Option<String> {
+    let replaced = raw
+        .trim()
+        .replace("%{width}", "640")
+        .replace("%{height}", "360")
+        .replace("{width}", "640")
+        .replace("{height}", "360");
+    validate_external_http_url(&replaced)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn parse_gql_video_entries(gql: &Value) -> Vec<Value> {
+    let Some(edges) = gql.pointer("/data/user/videos/edges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for edge in edges {
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let Some(raw_id) = node.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let digits = raw_id.strip_prefix('v').unwrap_or(raw_id);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let canonical_id = format!("v{digits}");
+        let webpage_url = format!("https://www.twitch.tv/videos/{digits}");
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let thumbnail = node
+            .get("previewThumbnailURL")
+            .and_then(Value::as_str)
+            .and_then(sanitize_twitch_thumbnail)
+            .unwrap_or_default();
+        entries.push(json!({
+            "_type": "video",
+            "id": canonical_id,
+            "title": title,
+            "url": webpage_url,
+            "webpage_url": webpage_url,
+            "thumbnail": thumbnail,
+        }));
+    }
+    entries
+}
+
+fn parse_gql_clip_entries(gql: &Value, login: &str) -> Vec<Value> {
+    let Some(edges) = gql.pointer("/data/user/clips/edges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for edge in edges {
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let Some(slug) = node.get("slug").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            continue;
+        }
+        let webpage_url = node
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| validate_external_http_url(u).is_ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://www.twitch.tv/{login}/clip/{slug}"));
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let thumbnail = node
+            .get("thumbnailURL")
+            .and_then(Value::as_str)
+            .and_then(sanitize_twitch_thumbnail)
+            .unwrap_or_default();
+        entries.push(json!({
+            "_type": "video",
+            "id": slug,
+            "title": title,
+            "url": webpage_url,
+            "webpage_url": webpage_url,
+            "thumbnail": thumbnail,
+        }));
+    }
+    entries
+}
+
+async fn post_gql_value(
+    client: &Client,
+    gql_url: &str,
+    auth_token: Option<&str>,
+    body: &Value,
+) -> LiveResult<Value> {
+    let mut auth_token = effective_auth_token(auth_token);
+    loop {
+        let resp = client
+            .post(gql_url)
+            .headers(gql_headers(auth_token.as_deref())?)
+            .json(body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|err| LiveError::custom(format!("请求 Twitch GQL 失败: {}", err.without_url())))?;
+        if !resp.status().is_success() {
+            return Err(LiveError::custom(format!(
+                "请求 Twitch GQL 错误: {}",
+                resp.status()
+            )));
+        }
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|err| LiveError::custom(format!("解析 Twitch GQL 失败: {}", err.without_url())))?;
+        if payload.get("error").and_then(Value::as_str) == Some("Unauthorized") {
+            if let Some(token) = auth_token.take() {
+                mark_auth_token_invalid(&token);
+                continue;
+            }
+            return Err(LiveError::custom("请求 Twitch GQL 错误: Unauthorized"));
+        }
+        return Ok(payload);
     }
 }
 
@@ -1126,5 +1456,132 @@ mod tests {
             assert!(TwitchVideosLive::build_ytdlp_command(invalid, true, None).is_err());
             assert!(TwitchVideosLive::build_ytdlp_command(invalid, false, None).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn twitch_videos_gql_lists_vods_and_clips_and_retries_after_unauthorized() {
+        use axum::http::HeaderMap as AxumHeaderMap;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use crate::downloader::live::{LiveCredentials, LiveOptions};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gql_endpoint = format!("http://{addr}/gql");
+
+        let app = Router::new().route(
+            "/gql",
+            post(|headers: AxumHeaderMap, raw_body: String| async move {
+                let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                if headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("OAuth bad-gql-token-test")
+                {
+                    return Json(json!({"error": "Unauthorized"}));
+                }
+                let query = body["query"].as_str().unwrap_or("");
+                if query.contains("ChannelClips") {
+                    Json(json!({
+                        "data": {
+                            "user": {
+                                "clips": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "id": "1",
+                                                "slug": "ArchivedClipSlug",
+                                                "title": "Old Clip",
+                                                "url": "https://clips.twitch.tv/ArchivedClipSlug",
+                                                "thumbnailURL": "https://clips-media-assets2.twitch.tv/old.jpg"
+                                            }
+                                        },
+                                        {
+                                            "node": {
+                                                "id": "2",
+                                                "slug": "FreshClipSlug",
+                                                "title": "Fresh Clip",
+                                                "url": "https://clips.twitch.tv/FreshClipSlug",
+                                                "thumbnailURL": "https://clips-media-assets2.twitch.tv/fresh.jpg"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "data": {
+                            "user": {
+                                "videos": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "id": "1110001",
+                                                "title": "Archived VOD",
+                                                "previewThumbnailURL": "https://static-cdn.jtvnw.net/cf_vods/111.jpg"
+                                            }
+                                        },
+                                        {
+                                            "node": {
+                                                "id": "2220002",
+                                                "title": "Fresh VOD",
+                                                "previewThumbnailURL": "https://static-cdn.jtvnw.net/cf_vods/222.jpg"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 1. VODs endpoint retries anonymously after Unauthorized and skips archived v1110001.
+        let mut vods = TwitchVideosLive::new(LiveRequest {
+            client: crate::http_client(),
+            url: "https://www.twitch.tv/shroud/videos?filter=archives".to_string(),
+            name: "shroud".to_string(),
+            options: LiveOptions::default(),
+            credentials: LiveCredentials {
+                twitch_cookie: Some("bad-gql-token-test".to_string()),
+                ..Default::default()
+            },
+        });
+        vods.gql_url = gql_endpoint.clone();
+
+        let info = vods.extract_info(&vods.url, true).await.unwrap().unwrap();
+        assert!(!vods.used_ytdlp.load(Ordering::Relaxed));
+        let archive: HashSet<String> = ["v1110001".to_string()].into();
+        let selected = vods.select_entry(&info, &archive).unwrap();
+        let resolved = vods.resolve_entry(selected).await.unwrap();
+        let selection = vods.selection(&resolved).unwrap();
+        assert_eq!(resolved["id"], "v2220002");
+        assert_eq!(selection.webpage_url, "https://www.twitch.tv/videos/2220002");
+        assert_eq!(selection.title, "Fresh VOD");
+
+        // 2. Clips endpoint filters ArchivedClipSlug and selects FreshClipSlug.
+        let mut clips = TwitchVideosLive::new(LiveRequest {
+            client: crate::http_client(),
+            url: "https://www.twitch.tv/shroud/clips?range=7d".to_string(),
+            name: "shroud".to_string(),
+            options: LiveOptions::default(),
+            credentials: LiveCredentials::default(),
+        });
+        clips.gql_url = gql_endpoint;
+
+        let clip_info = clips.extract_info(&clips.url, true).await.unwrap().unwrap();
+        assert!(!clips.used_ytdlp.load(Ordering::Relaxed));
+        let clip_archive: HashSet<String> = ["ArchivedClipSlug".to_string()].into();
+        let clip_selected = clips.select_entry(&clip_info, &clip_archive).unwrap();
+        let clip_sel = clips.selection(clip_selected).unwrap();
+        assert_eq!(clip_selected["id"], "FreshClipSlug");
+        assert_eq!(clip_sel.webpage_url, "https://clips.twitch.tv/FreshClipSlug");
+        assert_eq!(clip_sel.title, "Fresh Clip");
+
+        server.abort();
     }
 }

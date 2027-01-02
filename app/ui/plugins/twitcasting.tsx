@@ -1,6 +1,7 @@
 'use client'
 import React, { useEffect } from 'react'
 import { Form, Select, useFormApi } from '@douyinfe/semi-ui'
+import CookieFilePickerButton from '../CookieFilePickerButton'
 import PlatformPanel from './PlatformPanel'
 
 type Props = {
@@ -54,6 +55,16 @@ const TwitCasting: React.FC<Props> = props => {
           mode="password"
           extraText={
             <div style={{ fontSize: '14px' }}>
+              <div style={{ marginBottom: 6 }}>
+                <CookieFilePickerButton
+                  target="twitcasting-header"
+                  label="从文件选择 Cookie"
+                  notifySuccess
+                  onParsed={(parsed) => {
+                    formApi.setValue('user.twitcasting_cookie', parsed.value)
+                  }}
+                />
+              </div>
               TwitCasting 登录 Cookie，可选。格式：
               <code style={{ color: 'var(--semi-color-primary)' }}>tc_id=xxxxxxx; tc_ss=xxxxxxx;</code>
             </div>
