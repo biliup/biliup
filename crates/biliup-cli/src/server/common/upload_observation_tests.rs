@@ -407,3 +407,104 @@ async fn queue_overview_counts_global_states_and_phases_across_filtered_pages() 
         );
     }
 }
+
+#[tokio::test]
+async fn delete_record_removes_only_terminal_unreferenced_records() {
+    let pool = pool().await;
+    let observations = UploadObservations::new(pool.clone());
+    let new_task = |title: &'static str| NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title,
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    };
+
+    let active = observations.register(new_task("active"));
+    let active_id = active.observation().id().to_owned();
+    assert!(!observations.delete_record(&active_id).await.unwrap());
+
+    let guard = observations.register(new_task("failed"));
+    let task = guard.observation();
+    let id = task.id().to_owned();
+    task.prepare_files([("a.flv".into(), Some(12))]);
+    guard.finish("failed", Some("boom"), None);
+    observations.flush().await;
+    let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upload_observation_files WHERE task_id=?")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(files, 1);
+
+    assert!(observations.delete_record(&id).await.unwrap());
+    assert!(observations.detail(&id).await.unwrap().is_none());
+    let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upload_observation_tasks WHERE id=?")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upload_observation_files WHERE task_id=?")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((tasks, files), (0, 0));
+    assert!(!observations.delete_record(&id).await.unwrap());
+    drop(active);
+}
+
+#[tokio::test]
+async fn delete_record_refuses_pinned_tasks_and_publish_receipts() {
+    let pool = pool().await;
+    let observations = UploadObservations::new(pool.clone());
+    let new_task = |source: &'static str, title: &'static str| NewTask {
+        source,
+        scheduler_group: source,
+        title,
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    };
+
+    let mut pinned = observations.register(new_task("clip", "paused clip"));
+    pinned.pin();
+    let pinned_id = pinned.observation().id().to_owned();
+    pinned.finish_and_keep("paused", Some("601"), None);
+    observations.flush().await;
+    assert!(!observations.delete_record(&pinned_id).await.unwrap());
+    assert!(observations.detail(&pinned_id).await.unwrap().is_some());
+
+    let with_bvid = observations.register(new_task("automatic", "succeeded"));
+    let bvid_id = with_bvid.observation().id().to_owned();
+    with_bvid.finish("succeeded", None, Some("BV1test"));
+    observations.flush().await;
+    assert!(!observations.delete_record(&bvid_id).await.unwrap());
+    assert!(observations.detail(&bvid_id).await.unwrap().is_some());
+
+    let with_parts = observations.register(new_task("automatic", "partial"));
+    let task = with_parts.observation();
+    let parts_id = task.id().to_owned();
+    task.published_parts(7, "BV1pub", vec![(1, Some(1))]).await;
+    with_parts.finish("partial", Some("partial"), None);
+    observations.flush().await;
+    assert!(!observations.delete_record(&parts_id).await.unwrap());
+
+    // 只有数据库里存在（重启后未进内存缓存）的终态记录走 SQL 路径
+    let db_only = observations.register(new_task("manual", "db only"));
+    let db_only_id = db_only.observation().id().to_owned();
+    db_only.finish("failed", Some("boom"), None);
+    let db_receipt = observations.register(new_task("manual", "db receipt"));
+    let db_receipt_id = db_receipt.observation().id().to_owned();
+    db_receipt.finish("succeeded", None, Some("BV1db"));
+    observations.flush().await;
+
+    let restarted = UploadObservations::new(pool);
+    assert!(!restarted.delete_record(&db_receipt_id).await.unwrap());
+    assert!(restarted.detail(&db_receipt_id).await.unwrap().is_some());
+    assert!(restarted.delete_record(&db_only_id).await.unwrap());
+    assert!(restarted.detail(&db_only_id).await.unwrap().is_none());
+}

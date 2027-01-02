@@ -523,6 +523,7 @@ const KNOWN_CONFIG_TOP_KEYS: &[&str] = &[
     "lines",
     "threads",
     "max_upload_limit",
+    "max_rate_limit_retries",
     "delay",
     "event_loop_interval",
     "checker_sleep",

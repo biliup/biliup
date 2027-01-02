@@ -2,12 +2,14 @@
 import { useId, useState } from 'react'
 import Link from 'next/link'
 import { usePolledKey } from '@/app/lib/clips'
-import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers } from 'lucide-react'
+import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers, Trash2 } from 'lucide-react'
+import { useSWRConfig } from 'swr'
 import { Tag } from '@douyinfe/semi-ui'
+import { FormDialog } from '@/app/ui/shell'
 import { recordingEditorHref } from '@/app/lib/workbench'
 import { formatSpan } from '@/app/lib/sessions'
 import {
-  fetchUploadQueueTask, averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
+  fetchUploadQueueTask, deleteUploadQueueRecord, averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
   uploadSourceCards, uploadSourceLabels, uploadStateLabel, uploadStateMeta,
   type QueueLane, type UploadQueueFile, type UploadQueuePage, type UploadQueueSummary, type UploadQueueTask, type UploadSource,
 } from '@/app/lib/upload-queue'
@@ -188,8 +190,12 @@ function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFi
   </div>
 }
 
-function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
+function TaskRow({ task, lane, expanded, onToggle, onDeleted }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void; onDeleted?: (id: string) => void }) {
   const detailsId = useId()
+  const [deleting, setDeleting] = useState(false)
+  const [deleteVisible, setDeleteVisible] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const { mutate } = useSWRConfig()
   const detail = usePolledKey(expanded && task.files == null ? ['upload-task', task.id] as const : null,
     ([, id]) => fetchUploadQueueTask(id),
     (latest, err) => expandedTaskFilesPollInterval(expanded, task, latest, err),
@@ -218,6 +224,39 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
   const manual = task.source === 'manual'
   const stackResult = manual && lane === 'attention'
   const detailsButton = <FileDetailsButton task={task} expanded={expanded} controls={detailsId} onToggle={onToggle} />
+  const canDelete = ['failed', 'partial', 'interrupted', 'unknown', 'paused', 'cancelled', 'skipped'].includes(task.state) && !task.bvid
+  async function deleteRecord() {
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      await deleteUploadQueueRecord(task.id)
+      setDeleteVisible(false)
+      await mutate(['upload-task', task.id] as const, undefined, { revalidate: false })
+      onDeleted?.(task.id)
+      await mutate((key) => Array.isArray(key) && key[0] === 'upload-queue', undefined, { revalidate: true })
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setDeleting(false)
+    }
+  }
+  const deleteButton = canDelete && <button type="button" className={`${styles.detailToggle} ${styles.deleteToggle}`} disabled={deleting} onClick={() => setDeleteVisible(true)} title="删除该任务记录">
+    <Trash2 size={13} aria-hidden="true" />删除记录
+  </button>
+  const deleteModal = canDelete && <FormDialog
+    title="删除任务记录"
+    visible={deleteVisible}
+    size="sm"
+    closable={!deleting}
+    okText="删除"
+    okType="danger"
+    confirmLoading={deleting}
+    onOk={deleteRecord}
+    onCancel={() => { if (!deleting) { setDeleteVisible(false); setDeleteError(null) } }}
+  >
+    <p style={{ margin: '0 0 8px' }}>将从上传队列中删除该任务的记录（含文件明细）。<strong>不会删除已生成的录像文件</strong>，已投稿的稿件也不受影响。</p>
+    {deleteError && <p style={{ margin: 0, color: 'var(--semi-color-danger)' }} role="alert">{deleteError}</p>}
+  </FormDialog>
   const notes = (task.retries > 0 || task.next_retry_at != null || showProblem) && <div className={styles.note}>
     {showProblem && <span><TriangleAlert size={13} aria-hidden="true" />{problem}</span>}
     {task.next_retry_at != null && <span><Timer size={13} aria-hidden="true" />下次重试 <time dateTime={new Date(task.next_retry_at).toISOString()}>{dateTime(task.next_retry_at)}</time></span>}
@@ -279,8 +318,9 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
     </div>}
     {stackResult ? <div className={styles.resultStack}>
       {detailsButton}
+      {deleteButton}
       {notes && <div className={styles.actionInfo}>{notes}</div>}
-    </div> : detailsButton}
+    </div> : <>{detailsButton}{deleteButton && <div className={styles.taskActions}>{deleteButton}</div>}</>}
     {queued && (transfer || notes) && <div className={styles.queueExtra}>{transfer}{notes}</div>}
     <div id={detailsId} className={styles.fileDetails} hidden={!expanded}>
       {expanded && <>
@@ -289,10 +329,11 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
           : !detail.error && <p className={styles.detailMessage} role="status">正在读取文件明细…</p>}
       </>}
     </div>
+    {deleteModal}
   </article>
 }
 
-export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
+export function UploadTaskList({ tasks, onDeleted }: { tasks: UploadQueueTask[]; onDeleted?: (id: string) => void }) {
   const [openTasks, setOpenTasks] = useState<Set<string>>(() => new Set())
   function toggle(id: string) {
     setOpenTasks(current => {
@@ -319,7 +360,7 @@ export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
                 : source === 'sync' ? <><small className={styles.columnHint}>分段动态</small><small className={styles.columnHint}>线路与传输</small></>
                 : source === 'manual' ? <><small className={styles.transferHeading}>文件 / 传输</small><small className={styles.issueHeading}>{lane === 'attention' ? '结果 / 异常' : '重试 / 异常'}</small></> : null}
             </div>
-            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} />)}
+            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} onDeleted={onDeleted} />)}
           </section>
         })}
       </section>)}

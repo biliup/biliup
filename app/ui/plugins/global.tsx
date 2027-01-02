@@ -434,8 +434,21 @@ const Global: React.FC<Props> = ({ disabled }) => {
           min={1}
           precision={0}
           placeholder={6}
-          extraText="同一分段因断网、超时等网络故障上传失败时最多上传几次（含第一次），两次之间从 30 秒起翻倍等待、最长 5 分钟，用完仍失败就跳过该分段、保留录像文件。不填为 6 次（约 12.5 分钟内网络恢复都能补传），填 1 为不重试。B 站限流、风控等拒绝不会重试"
+          extraText="同一分段因断网、超时等网络故障上传失败时最多上传几次（含第一次），两次之间从 30 秒起翻倍等待、最长 5 分钟，用完仍失败就跳过该分段、保留录像文件。不填为 6 次（约 12.5 分钟内网络恢复都能补传），填 1 为不重试。B 站 601 限流等其他拒绝不由这一项重试"
           label="上传重试次数限制（max_upload_limit）"
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        />
+        <Form.InputNumber
+          field="max_rate_limit_retries"
+          min={0}
+          precision={0}
+          extraText="B 站返回 601（上传视频过快）时，同一分段最多自动重传几次（不含首次），每次等待至少 30 分钟，重试次数多了延长到 1 小时封顶。留空视为 1 次（推荐）；填 0 表示关闭自动重传。其他限流、风控不会重传"
+          label="601 限流自动重试次数（max_rate_limit_retries）"
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',

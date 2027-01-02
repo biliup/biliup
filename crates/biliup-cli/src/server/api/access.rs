@@ -246,6 +246,7 @@ mod tests {
         ("GET", "/v1/status"),
         ("GET", "/v1/tools"),
         ("POST", "/v1/uploads"),
+        ("DELETE", "/v1/upload-queue/1"),
         ("GET", "/v1/vod/platforms"),
         ("POST", "/v1/vod/probe"),
         ("GET", "/v1/vod/tasks"),
@@ -327,6 +328,7 @@ mod tests {
             | ("GET", "/v1/users/1")
             | ("GET", "/bili/archive/pre")
             | ("POST", "/v1/uploads")
+            | ("DELETE", "/v1/upload-queue/1")
             | ("POST", "/v1/vod/probe")
             | ("POST", "/v1/vod/tasks")
             | ("DELETE", "/v1/vod/tasks/1")
@@ -360,7 +362,10 @@ mod tests {
             .route("/v1/files/location", ok())
             .route("/v1/files/reveal", post(|| async { StatusCode::OK }))
             .route("/v1/upload-queue", ok())
-            .route("/v1/upload-queue/{id}", ok())
+            .route(
+                "/v1/upload-queue/{id}",
+                get(|| async { StatusCode::OK }).delete(|| async { StatusCode::OK }),
+            )
             .route("/v1/session-merge-candidates", ok())
             .route(
                 "/v1/session-merge-candidates/{id}/confirm",

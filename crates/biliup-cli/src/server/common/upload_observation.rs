@@ -31,6 +31,9 @@ fn terminal(state: &str) -> bool {
             | "skipped"
     )
 }
+fn has_publish_receipt(detail: &TaskDetail) -> bool {
+    detail.task.bvid.is_some() || !detail.publications.is_empty()
+}
 pub fn scrub(error: &str) -> String {
     // Existing scrub removes URL queries, paths and control characters. Also discard
     // credential-bearing response/header diagnostics rather than guessing their format.
@@ -546,6 +549,60 @@ impl UploadObservations {
             processing_history: task.detail.processing_history.clone(),
             publications: task.detail.publications.clone(),
         })
+    }
+    /// 删除一条已结束任务的记录（含文件明细）。
+    /// 运行中/排队中、仍被切片发布队列等内存持有者引用的任务，以及带投稿回执（bvid / publications）的任务不允许删除。
+    pub async fn delete_record(&self, id: &str) -> Result<bool, sqlx::Error> {
+        // 与 flush_dirty 串行，避免删除与快照落盘并发时把记录写回或删到一半交叉
+        let _flush = self.flush.lock().await;
+        let mut in_memory = false;
+        {
+            let inner = lock(&self.inner);
+            if let Some(task) = inner.tasks.get(id) {
+                if !terminal(&task.detail.task.state)
+                    || task.pinned > 0
+                    || has_publish_receipt(&task.detail)
+                {
+                    return Ok(false);
+                }
+                in_memory = true;
+            }
+        }
+        if !in_memory {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT state, snapshot FROM upload_observation_tasks WHERE id=?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((state, snapshot)) = row else {
+                return Ok(false);
+            };
+            if !terminal(&state) {
+                return Ok(false);
+            }
+            let detail: TaskDetail = serde_json::from_str(&snapshot)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            if has_publish_receipt(&detail) {
+                return Ok(false);
+            }
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM upload_observation_files WHERE task_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query("DELETE FROM upload_observation_tasks WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if in_memory {
+            let mut inner = lock(&self.inner);
+            inner.tasks.remove(id);
+            inner.dirty.remove(id);
+        }
+        Ok(in_memory || result.rows_affected() > 0)
     }
     pub async fn list(
         &self,
